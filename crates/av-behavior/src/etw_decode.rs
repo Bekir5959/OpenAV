@@ -199,7 +199,186 @@ pub fn join_registry_key(base: &str, relative: &str) -> String {
     } else {
         format!("{}\\{}", base.trim_end_matches('\\'), relative)
     };
-    joined.chars().take(MAX_STRING_CHARS).collect()
+    // A trailing `\` (`Run\`) would defeat suffix matches on the key: drop it.
+    joined
+        .trim_end_matches('\\')
+        .chars()
+        .take(MAX_STRING_CHARS)
+        .collect()
+}
+
+/// TDH input types the payload walker can size (values of `_TDH_IN_TYPE`, `tdh.h`).
+pub mod in_type {
+    #![allow(missing_docs)]
+    pub const UNICODESTRING: u16 = 1;
+    pub const ANSISTRING: u16 = 2;
+    pub const INT8: u16 = 3;
+    pub const UINT8: u16 = 4;
+    pub const INT16: u16 = 5;
+    pub const UINT16: u16 = 6;
+    pub const INT32: u16 = 7;
+    pub const UINT32: u16 = 8;
+    pub const INT64: u16 = 9;
+    pub const UINT64: u16 = 10;
+    pub const FLOAT: u16 = 11;
+    pub const DOUBLE: u16 = 12;
+    pub const BOOLEAN: u16 = 13;
+    pub const BINARY: u16 = 14;
+    pub const GUID: u16 = 15;
+    pub const POINTER: u16 = 16;
+    pub const FILETIME: u16 = 17;
+    pub const SYSTEMTIME: u16 = 18;
+    pub const SID: u16 = 19;
+    pub const HEXINT32: u16 = 20;
+    pub const HEXINT64: u16 = 21;
+    pub const UNICODECHAR: u16 = 306;
+    pub const ANSICHAR: u16 = 307;
+    pub const SIZET: u16 = 308;
+    pub const WBEMSID: u16 = 310;
+}
+
+/// `EVENT_PROPERTY_INFO` flag: the property is a structure (not sized by the walker).
+pub const PROPERTY_STRUCT: u32 = 1;
+/// `EVENT_PROPERTY_INFO` flag: `length` is the index of the property holding the length.
+pub const PROPERTY_PARAM_LENGTH: u32 = 2;
+/// `EVENT_PROPERTY_INFO` flag: `count` is the index of the property holding the count.
+pub const PROPERTY_PARAM_COUNT: u32 = 4;
+/// Most top-level properties a schema may have for the walker (more: TDH per property).
+pub const MAX_LAYOUT_PROPERTIES: usize = 64;
+/// Most array elements the walker sizes for one property.
+const MAX_LAYOUT_ELEMENTS: usize = 4096;
+
+/// Layout data of one top-level property, from the event's TDH schema (`EVENT_PROPERTY_INFO`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PropLayout {
+    /// TDH input type ([`in_type`]).
+    pub in_type: u16,
+    /// `PROPERTY_FLAGS`.
+    pub flags: u32,
+    /// Fixed element count, or (with [`PROPERTY_PARAM_COUNT`]) the index of the count property.
+    pub count: u16,
+    /// Fixed length (bytes; characters for strings), 0 if none, or (with
+    /// [`PROPERTY_PARAM_LENGTH`]) the index of the length property.
+    pub length: u16,
+}
+
+/// Locates the top-level properties of one event payload from its schema layout: `(offset,
+/// length)` of each property in `data`, in schema order. Walking stops at the first property it
+/// cannot size (structures, counted strings, an unknown type, data too short); that property and
+/// every later one are `None` and are fetched through TDH instead. Never reads outside `data`.
+#[must_use]
+pub fn locate_properties(
+    layout: &[PropLayout],
+    data: &[u8],
+    pointer_size: usize,
+) -> Vec<Option<(usize, usize)>> {
+    let n = layout.len().min(MAX_LAYOUT_PROPERTIES);
+    let mut out: Vec<Option<(usize, usize)>> = Vec::with_capacity(n);
+    let mut off = 0usize;
+    for p in layout.iter().take(n) {
+        let Some(len) = property_size(p, &out, data, off, pointer_size) else {
+            break;
+        };
+        out.push(Some((off, len)));
+        off = off.saturating_add(len);
+    }
+    out.resize(n, None);
+    out
+}
+
+/// Integer value of an already located property (a length or count parameter).
+fn param_value(located: &[Option<(usize, usize)>], data: &[u8], index: u16) -> Option<usize> {
+    let (o, l) = (*located.get(usize::from(index))?)?;
+    usize::try_from(uint_le(data.get(o..o.checked_add(l)?)?)?).ok()
+}
+
+fn property_size(
+    p: &PropLayout,
+    located: &[Option<(usize, usize)>],
+    data: &[u8],
+    off: usize,
+    ptr: usize,
+) -> Option<usize> {
+    if p.flags & PROPERTY_STRUCT != 0 || !(ptr == 4 || ptr == 8) {
+        return None;
+    }
+    let count = if p.flags & PROPERTY_PARAM_COUNT != 0 {
+        param_value(located, data, p.count)?
+    } else {
+        usize::from(p.count.max(1))
+    };
+    let length = if p.flags & PROPERTY_PARAM_LENGTH != 0 {
+        Some(param_value(located, data, p.length)?)
+    } else {
+        (p.length > 0).then_some(usize::from(p.length))
+    };
+    if count > MAX_LAYOUT_ELEMENTS {
+        return None;
+    }
+    let rest = data.get(off..)?;
+    let mut total = 0usize;
+    for _ in 0..count {
+        let n = element_size(p.in_type, length, rest.get(total..)?, ptr)?;
+        total = total.checked_add(n)?;
+        if total > rest.len() {
+            return None;
+        }
+    }
+    Some(total)
+}
+
+fn element_size(t: u16, length: Option<usize>, r: &[u8], ptr: usize) -> Option<usize> {
+    use in_type as T;
+    Some(match t {
+        T::INT8 | T::UINT8 | T::ANSICHAR => 1,
+        T::INT16 | T::UINT16 | T::UNICODECHAR => 2,
+        T::INT32 | T::UINT32 | T::HEXINT32 | T::FLOAT | T::BOOLEAN => 4,
+        T::INT64 | T::UINT64 | T::HEXINT64 | T::DOUBLE | T::FILETIME => 8,
+        T::GUID | T::SYSTEMTIME => 16,
+        T::POINTER | T::SIZET => ptr,
+        T::UNICODESTRING => match length {
+            Some(n) => n.checked_mul(2)?,
+            None => nul_terminated_len(r, 2),
+        },
+        T::ANSISTRING => match length {
+            Some(n) => n,
+            None => nul_terminated_len(r, 1),
+        },
+        T::BINARY => length?,
+        T::SID => sid_len(r)?,
+        T::WBEMSID => {
+            // TOKEN_USER (two pointers) followed by the SID. The size of a null token is not
+            // documented: stop walking (TDH locates that property and the later ones).
+            if pointer(r.get(..ptr)?, ptr)? == 0 {
+                return None;
+            } else {
+                let token = ptr.checked_mul(2)?;
+                token.checked_add(sid_len(r.get(token..)?)?)?
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// Length of a NUL-terminated string of `unit`-byte characters, terminator included; an
+/// unterminated string runs to the end of the data (whole characters only).
+fn nul_terminated_len(r: &[u8], unit: usize) -> usize {
+    r.chunks_exact(unit)
+        .position(|c| c.iter().all(|b| *b == 0))
+        .map_or(
+            r.len()
+                .saturating_sub(r.len().checked_rem(unit).unwrap_or(0)),
+            |i| i.saturating_add(1).saturating_mul(unit),
+        )
+}
+
+/// Size of a binary SID: 8 + 4 per sub-authority.
+fn sid_len(r: &[u8]) -> Option<usize> {
+    let count = usize::from(*r.get(1)?);
+    if *r.first()? != 1 || count > MAX_SUB_AUTHORITIES {
+        return None;
+    }
+    count.checked_mul(4)?.checked_add(8)
 }
 
 /// Exercises every decoder on arbitrary bytes (the `etw_decode` fuzz target). Must never panic;
@@ -208,6 +387,37 @@ pub fn fuzz_decode(data: &[u8]) {
     let selector = data.first().copied().unwrap_or(0);
     let rest = data.get(1..).unwrap_or_default();
     let ptr = if selector & 1 == 0 { 4 } else { 8 };
+    // Payload walker: the first bytes describe a layout, the rest is the payload.
+    let layout: Vec<PropLayout> = rest
+        .chunks_exact(6)
+        .take(usize::from(selector >> 2) % 12)
+        .map(|c| {
+            let w = |i: usize| {
+                u16::from_le_bytes([
+                    c.get(i).copied().unwrap_or(0),
+                    c.get(i.saturating_add(1)).copied().unwrap_or(0),
+                ])
+            };
+            let base = if w(0) & 0x8000 != 0 { 290 } else { 0 };
+            PropLayout {
+                in_type: (w(0) & 0x1f).saturating_add(base),
+                flags: u32::from(w(2) & 0x7),
+                count: w(2) >> 8,
+                length: w(4),
+            }
+        })
+        .collect();
+    let payload = rest
+        .get(layout.len().saturating_mul(6)..)
+        .unwrap_or_default();
+    let spans = locate_properties(&layout, payload, ptr);
+    assert_eq!(spans.len(), layout.len());
+    let mut end = 0usize;
+    for (o, l) in spans.iter().flatten() {
+        assert_eq!(*o, end, "contiguous");
+        end = o.saturating_add(*l);
+        assert!(end <= payload.len(), "in bounds");
+    }
     let _ = uint_le(rest);
     let _ = pointer(rest.get(..ptr).unwrap_or_default(), ptr);
     let (s, t) = utf16_bounded(rest, 16);
@@ -230,6 +440,10 @@ pub fn fuzz_decode(data: &[u8]) {
     let relative: String = text.chars().skip(half).collect();
     let joined = join_registry_key(&base, &relative);
     assert!(joined.chars().count() <= MAX_STRING_CHARS);
+    assert!(
+        !joined.ends_with('\\') || joined.chars().count() == MAX_STRING_CHARS,
+        "a joined key ends without `\\` unless cut at the bound"
+    );
 }
 
 #[cfg(test)]
@@ -238,6 +452,67 @@ mod tests {
 
     fn utf16(s: &str) -> Vec<u8> {
         s.encode_utf16().flat_map(u16::to_le_bytes).collect()
+    }
+
+    fn lay(in_type: u16, flags: u32, count: u16, length: u16) -> PropLayout {
+        PropLayout {
+            in_type,
+            flags,
+            count,
+            length,
+        }
+    }
+
+    #[test]
+    fn payload_walker_locates_properties() {
+        use in_type as T;
+        // pid u32 | ptr | name (UTF-16, NUL) | size u32 | data (BINARY, length = prop 3) |
+        // SID S-1-16-8192 | null WBEMSID (not sized) | struct | u32
+        let mut d = 7u32.to_le_bytes().to_vec();
+        d.extend(0xAAu64.to_le_bytes());
+        d.extend(utf16("ab\0"));
+        d.extend(3u32.to_le_bytes());
+        d.extend([1, 2, 3]);
+        d.extend([1, 1, 0, 0, 0, 0, 0, 16, 0, 0x20, 0, 0]);
+        d.extend(0u64.to_le_bytes());
+        d.extend(9u32.to_le_bytes());
+        let layout = [
+            lay(T::UINT32, 0, 1, 0),
+            lay(T::POINTER, 0, 1, 0),
+            lay(T::UNICODESTRING, 0, 1, 0),
+            lay(T::UINT32, 0, 1, 0),
+            lay(T::BINARY, PROPERTY_PARAM_LENGTH, 1, 3),
+            lay(T::SID, 0, 1, 0),
+            lay(T::WBEMSID, 0, 1, 0),
+            lay(0, PROPERTY_STRUCT, 1, 0),
+            lay(T::UINT32, 0, 1, 0),
+        ];
+        let s = locate_properties(&layout, &d, 8);
+        assert_eq!(
+            s,
+            vec![
+                Some((0, 4)),
+                Some((4, 8)),
+                Some((12, 6)),
+                Some((18, 4)),
+                Some((22, 3)),
+                Some((25, 12)),
+                None,
+                None,
+                None
+            ]
+        );
+        // Truncated data: the string runs to the end, later properties are not located.
+        let s = locate_properties(&layout, d.get(..15).unwrap(), 8);
+        assert_eq!(s.get(2), Some(&Some((12, 2))));
+        assert_eq!(s.get(3), Some(&None));
+        // A huge count parameter is refused, not looped over.
+        let arr = [
+            lay(T::UINT32, 0, 1, 0),
+            lay(T::UINT8, PROPERTY_PARAM_COUNT, 0, 0),
+        ];
+        let s = locate_properties(&arr, &u32::MAX.to_le_bytes(), 4);
+        assert_eq!(s, vec![Some((0, 4)), None]);
     }
 
     #[test]
@@ -359,8 +634,17 @@ mod tests {
             join_registry_key("", r"\REGISTRY\MACHINE"),
             r"\REGISTRY\MACHINE"
         );
-        assert_eq!(join_registry_key(r"\REGISTRY\A\", ""), r"\REGISTRY\A\");
+        // Trailing separators are dropped (they would defeat suffix matches, B-0003).
+        assert_eq!(join_registry_key(r"\REGISTRY\A\", ""), r"\REGISTRY\A");
         assert_eq!(join_registry_key(r"\X", r"\REGISTRY\B"), r"\REGISTRY\B");
+        assert_eq!(
+            join_registry_key(
+                r"\REGISTRY\MACHINE\",
+                r"Software\Microsoft\Windows\CurrentVersion\Run\\"
+            ),
+            r"\REGISTRY\MACHINE\Software\Microsoft\Windows\CurrentVersion\Run"
+        );
+        assert_eq!(join_registry_key("", r"\"), "");
     }
 
     #[test]

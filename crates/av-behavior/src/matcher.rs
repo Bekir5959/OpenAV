@@ -166,12 +166,14 @@ pub fn normalize_command_line(raw: &str) -> String {
     out
 }
 
-/// Normalizes a registry key path (native `\REGISTRY\…` form; common aliases mapped).
+/// Normalizes a registry key path (native `\REGISTRY\…` form; common aliases mapped; trailing
+/// `\` removed so `…\Run\` and `…\Run` compare equal).
 #[must_use]
 pub fn normalize_registry_key(raw: &str) -> String {
     let lower = bounded(raw, MAX_MATCH_VALUE_CHARS)
         .to_lowercase()
         .replace('/', "\\");
+    let lower = lower.trim_end_matches('\\');
     for (alias, native) in [
         ("hkey_local_machine\\", "\\registry\\machine\\"),
         ("hklm\\", "\\registry\\machine\\"),
@@ -182,7 +184,7 @@ pub fn normalize_registry_key(raw: &str) -> String {
             return format!("{native}{rest}");
         }
     }
-    lower
+    lower.to_owned()
 }
 
 /// Normalizes a DNS name (lower case, trailing dot removed).
@@ -625,6 +627,14 @@ mod tests {
             normalize_registry_key(r"HKEY_USERS\S-1\Y"),
             r"\registry\user\s-1\y"
         );
+        // A trailing separator must not defeat suffix matches (B-0003 `…\run`).
+        assert_eq!(
+            normalize_registry_key(
+                r"\REGISTRY\MACHINE\Software\Microsoft\Windows\CurrentVersion\Run\"
+            ),
+            r"\registry\machine\software\microsoft\windows\currentversion\run"
+        );
+        assert_eq!(normalize_registry_key(r"HKLM\X\\"), r"\registry\machine\x");
         assert_eq!(normalize_dns("Example.COM."), "example.com");
     }
 

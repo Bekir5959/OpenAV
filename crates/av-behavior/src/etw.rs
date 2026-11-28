@@ -126,6 +126,73 @@ pub struct NormalizerStats {
     pub reorder_forced: u64,
     /// Processes seeded from the start-up snapshot.
     pub snapshot_processes: u64,
+    /// Records that arrived after records with a later timestamp had already been released
+    /// (older than the release watermark): emitted out of order. Events of a process released
+    /// before its late `ProcessStart` carry an unknown (incomplete) process key.
+    pub late_records: u64,
+    /// Events whose pid was owned by a process that started *after* the event (pid reuse with a
+    /// late start record): emitted with an unknown key (start time 0) instead of the wrong owner.
+    pub stale_pid_owner: u64,
+    /// Renames emitted with an unknown source name (`from` empty: file object never seen).
+    pub renames_from_unknown: u64,
+}
+
+/// Number of [`NormalizerStats`] loss counters.
+const LOSS_COUNTERS: usize = 10;
+
+impl NormalizerStats {
+    /// Counters that mean events are missing or incomplete, with the reason reported in `Lost`
+    /// events ([`Normalizer::report_losses`]).
+    fn loss_counters(&self) -> [(u64, &'static str); LOSS_COUNTERS] {
+        [
+            (
+                self.reorder_forced,
+                "records released early: reorder buffer full",
+            ),
+            (
+                self.late_records,
+                "records arrived after the reorder window (out of order)",
+            ),
+            (
+                self.stale_pid_owner,
+                "events whose pid owner is not known yet (late start)",
+            ),
+            (
+                self.map_evictions,
+                "sensor state evicted (bounded maps full); names may be missing",
+            ),
+            (
+                self.file_name_unknown,
+                "file events dropped: file object name unknown",
+            ),
+            (
+                self.renames_unresolved,
+                "file renames dropped: new name never seen",
+            ),
+            (
+                self.renames_from_unknown,
+                "file renames with an unknown source name",
+            ),
+            (
+                self.registry_key_unresolved,
+                "registry events with an unresolved relative key",
+            ),
+            (
+                self.start_parts_late,
+                "process start parts arrived too late (dropped)",
+            ),
+            (
+                self.starts_without_command_line,
+                "process starts without command line (kernel record missing or late)",
+            ),
+        ]
+    }
+
+    /// Whether any counter means events are missing or incomplete.
+    #[must_use]
+    pub fn lost_any(&self) -> bool {
+        self.loss_counters().iter().any(|(n, _)| *n > 0)
+    }
 }
 
 /// Sensor statistics returned by `run_etw_sensor`.
@@ -164,7 +231,7 @@ impl EtwStats {
             || self.realtime_buffers_lost > 0
             || self.realtime_lost_notices > 0
             || self.session_stopped_externally
-            || self.normalizer.reorder_forced > 0
+            || self.normalizer.lost_any()
     }
 }
 
@@ -457,6 +524,10 @@ pub struct Normalizer {
     keys: BoundedMap<u64, String>,
     renames: BoundedMap<u64, PendingRename>,
     stats: NormalizerStats,
+    /// Time of the newest record released so far; older records arriving later are late.
+    watermark: u64,
+    /// Loss counters already reported as `Lost` events.
+    reported: [u64; LOSS_COUNTERS],
 }
 
 /// Two start parts belong together when their timestamps are this close.
@@ -481,6 +552,8 @@ impl Normalizer {
             keys: BoundedMap::new(limits.max_registry_keys),
             renames: BoundedMap::new(limits.max_pending_renames),
             stats: NormalizerStats::default(),
+            watermark: 0,
+            reported: [0; LOSS_COUNTERS],
         }
     }
 
@@ -496,8 +569,13 @@ impl Normalizer {
         self.buffer.len()
     }
 
-    /// Adds a record. Releases the oldest records early (counted) if the buffer is full.
+    /// Adds a record. Releases the oldest records early (counted) if the buffer is full. A record
+    /// older than the newest released one can no longer be put in order: it is released next,
+    /// counted in [`NormalizerStats::late_records`].
     pub fn push(&mut self, raw: RawEvent, out: &mut Vec<Event>) {
+        if raw.time < self.watermark {
+            self.stats.late_records = self.stats.late_records.saturating_add(1);
+        }
         match raw.kind {
             RawKind::KernelStart(k) => {
                 self.push_start(raw.time, raw.pid, raw.thread_id, Some(k), None);
@@ -534,6 +612,30 @@ impl Normalizer {
             .renames
             .drain_where(|p| p.time.saturating_add(limit) < now);
         self.stats.renames_unresolved = self.stats.renames_unresolved.saturating_add(expired);
+    }
+
+    /// Emits one session-wide `Lost` event per loss counter of [`NormalizerStats`] that grew
+    /// since the last report (count = the increase, reason names the counter), so incomplete
+    /// views are never silent. The sensor calls this periodically and at the end.
+    pub fn report_losses(&mut self, now: u64, out: &mut Vec<Event>) {
+        let counters = self.stats.loss_counters();
+        for ((cur, reason), prev) in counters.iter().zip(self.reported.iter_mut()) {
+            if *cur > *prev {
+                let count = cur.saturating_sub(*prev);
+                *prev = *cur;
+                out.push(Event {
+                    time: now,
+                    process: ProcessKey::NONE,
+                    thread_id: None,
+                    kind: EventKind::Lost {
+                        count,
+                        reason: (*reason).to_owned(),
+                    },
+                    source: EventSource::Etw,
+                });
+                self.stats.emitted = self.stats.emitted.saturating_add(1);
+            }
+        }
     }
 
     /// Releases everything (end of session).
@@ -604,6 +706,7 @@ impl Normalizer {
         let Some(((time, seq), slot)) = self.buffer.pop_first() else {
             return;
         };
+        self.watermark = self.watermark.max(time);
         match slot {
             Slot::Start {
                 pid,
@@ -620,14 +723,45 @@ impl Normalizer {
         }
     }
 
-    fn key_of(&self, pid: u32) -> ProcessKey {
-        ProcessKey {
-            pid,
-            start_time: self.pids.get(&pid).copied().unwrap_or(0),
-        }
+    /// The process that owned `pid` at `time`. A known owner that started after `time` is a
+    /// newer process (pid reuse; the event's own start is late or lost) — by more than the
+    /// [`MERGE_WINDOW`] clock tolerance (creation times and session timestamps come from
+    /// different clocks): the event gets an
+    /// unknown key (start time 0, an incomplete placeholder downstream) instead of the wrong
+    /// owner, counted in [`NormalizerStats::stale_pid_owner`].
+    fn key_at(&mut self, pid: u32, time: u64) -> ProcessKey {
+        let start_time = match self.pids.get(&pid).copied() {
+            Some(s) if s > time.saturating_add(MERGE_WINDOW) => {
+                self.stats.stale_pid_owner = self.stats.stale_pid_owner.saturating_add(1);
+                0
+            }
+            Some(s) => s,
+            None => 0,
+        };
+        ProcessKey { pid, start_time }
+    }
+
+    /// Like [`Self::key_at`] for a parent/creator reference; a newer owner means the referenced
+    /// process is gone (not a loss), so it is not counted.
+    fn reference_at(&self, pid: u32, time: u64) -> ProcessKey {
+        let start_time = self
+            .pids
+            .get(&pid)
+            .copied()
+            .filter(|s| *s <= time)
+            .unwrap_or(0);
+        ProcessKey { pid, start_time }
     }
 
     fn remember_pid(&mut self, pid: u32, start_time: u64) {
+        // A late start must not replace a newer owner of the same pid.
+        if self
+            .pids
+            .get(&pid)
+            .is_some_and(|s| *s > start_time.saturating_add(MERGE_WINDOW))
+        {
+            return;
+        }
         let ev = self.pids.insert(pid, start_time);
         self.stats.map_evictions = self.stats.map_evictions.saturating_add(ev);
     }
@@ -664,17 +798,22 @@ impl Normalizer {
             .map(|k| k.parent_pid)
             .or(proc_part.as_ref().map(|p| p.parent_pid))
             .unwrap_or(0);
+        let mut creator = None;
         if let Some(p) = &proc_part
             && p.creator_pid != 0
             && p.creator_pid != parent_pid
+            && p.creator_pid != pid
         {
             self.stats.parent_mismatch = self.stats.parent_mismatch.saturating_add(1);
+            // The creator is alive while it creates the child, so its current owner is right;
+            // an unknown creator (start not seen) is left out rather than guessed.
+            let c = self.reference_at(p.creator_pid, start_time);
+            if self.pids.get(&c.pid) == Some(&c.start_time) {
+                creator = Some(c);
+            }
         }
-        let mut parent = self.key_of(parent_pid);
-        if parent.start_time > start_time {
-            // The pid now belongs to a newer process: the real parent is gone.
-            parent.start_time = 0;
-        }
+        // A newer owner of the parent pid means the real parent is gone (start time 0).
+        let parent = self.reference_at(parent_pid, start_time);
         let image = match (&proc_part, &kernel) {
             (Some(p), _) if !p.image.is_empty() => p.image.clone(),
             (_, Some(k)) => k.image_file_name.clone(),
@@ -710,6 +849,7 @@ impl Normalizer {
                 integrity,
                 session_id,
                 user_sid,
+                creator,
             },
             source: EventSource::Etw,
         };
@@ -736,7 +876,11 @@ impl Normalizer {
             source,
             kind,
         } = raw;
-        let process = self.key_of(pid);
+        let process = match &kind {
+            // Session-wide or self-keyed records do not look up an acting process.
+            RawKind::Lost { .. } | RawKind::Snapshot { .. } => ProcessKey::NONE,
+            _ => self.key_at(pid, time),
+        };
         let kind = match kind {
             RawKind::KernelStart(_) | RawKind::ProcStart(_) => return,
             RawKind::Snapshot {
@@ -746,10 +890,7 @@ impl Normalizer {
                 session_id,
             } => {
                 self.stats.snapshot_processes = self.stats.snapshot_processes.saturating_add(1);
-                let mut parent = self.key_of(parent_pid);
-                if parent.start_time > create_time {
-                    parent.start_time = 0;
-                }
+                let parent = self.reference_at(parent_pid, create_time);
                 self.remember_pid(pid, create_time);
                 let event = Event {
                     time,
@@ -766,6 +907,7 @@ impl Normalizer {
                         integrity: None,
                         session_id,
                         user_sid: None,
+                        creator: None,
                     },
                     source,
                 };
@@ -773,7 +915,10 @@ impl Normalizer {
                 return;
             }
             RawKind::ProcStop { exit_code } => {
-                self.pids.remove(&pid);
+                // Forget the owner only if this stop belongs to it (not to an older process).
+                if process.start_time != 0 {
+                    self.pids.remove(&pid);
+                }
                 EventKind::ProcessStop { exit_code }
             }
             RawKind::ImageLoad { path } => EventKind::ImageLoad { path },
@@ -830,8 +975,19 @@ impl Normalizer {
                         self.stats.map_evictions = self.stats.map_evictions.saturating_add(ev);
                         EventKind::FileRename { from, to: path }
                     }
-                    _ => {
-                        // The event names the old path: wait for the new one (same file key).
+                    None => {
+                        // Unknown file object (opened before the sensor started, or evicted):
+                        // `RenamePath`'s FilePath is the new name; the old one is unknown.
+                        self.stats.renames_from_unknown =
+                            self.stats.renames_from_unknown.saturating_add(1);
+                        EventKind::FileRename {
+                            from: String::new(),
+                            to: path,
+                        }
+                    }
+                    Some(_) => {
+                        // The event names the known (old) path: wait for the new one (same file
+                        // key).
                         let ev = self.renames.insert(
                             file_key,
                             PendingRename {
@@ -1210,7 +1366,7 @@ mod tests {
                 ),
             ],
         );
-        assert_eq!(out.len(), 2, "{out:#?}");
+        assert_eq!(out.len(), 3, "{out:#?}");
         assert_eq!(
             out[0].kind,
             EventKind::FileRename {
@@ -1219,8 +1375,23 @@ mod tests {
             }
         );
         assert_eq!(out[1].kind.name(), "file_write");
+        // Unknown file object: `RenamePath`'s FilePath is the new name, the old one unknown.
+        assert_eq!(
+            out[2].kind,
+            EventKind::FileRename {
+                from: String::new(),
+                to: r"C:\t\g.txt".to_owned()
+            }
+        );
         let s = n.stats();
-        assert_eq!((s.renames_resolved_late, s.renames_unresolved), (1, 1));
+        assert_eq!(
+            (
+                s.renames_resolved_late,
+                s.renames_unresolved,
+                s.renames_from_unknown
+            ),
+            (1, 0, 1)
+        );
     }
 
     #[test]
@@ -1447,6 +1618,195 @@ mod tests {
             EtwError::NeedsAdministrator
                 .to_string()
                 .contains("administrator")
+        );
+        // Every normalizer incompleteness counter alone makes the run lossy (exit 3).
+        for i in 0..LOSS_COUNTERS {
+            let mut n = NormalizerStats::default();
+            let field = match i {
+                0 => &mut n.reorder_forced,
+                1 => &mut n.late_records,
+                2 => &mut n.stale_pid_owner,
+                3 => &mut n.map_evictions,
+                4 => &mut n.file_name_unknown,
+                5 => &mut n.renames_unresolved,
+                6 => &mut n.renames_from_unknown,
+                7 => &mut n.registry_key_unresolved,
+                8 => &mut n.start_parts_late,
+                _ => &mut n.starts_without_command_line,
+            };
+            *field = 1;
+            let s = EtwStats {
+                normalizer: n,
+                ..EtwStats::default()
+            };
+            assert!(s.lost_any(), "counter {i}: {n:?}");
+        }
+    }
+
+    #[test]
+    fn loss_counters_are_reported_once_as_lost_events() {
+        let mut n = norm();
+        let mut out = Vec::new();
+        // A start without its kernel part (no command line) and a write to an unknown object.
+        n.push(raw(S, 9, pstart(4, 4, S, r"C:\w\a.exe")), &mut out);
+        n.push(
+            raw(
+                2 * S,
+                9,
+                RawKind::FileWrite {
+                    file_object: 1,
+                    file_key: 1,
+                },
+            ),
+            &mut out,
+        );
+        n.finish(&mut out);
+        let before = out.len();
+        n.report_losses(10 * S, &mut out);
+        let lost: Vec<(u64, String)> = out
+            .iter()
+            .skip(before)
+            .map(|e| match &e.kind {
+                EventKind::Lost { count, reason } => {
+                    assert_eq!(e.process, ProcessKey::NONE);
+                    (*count, reason.clone())
+                }
+                k => panic!("unexpected {k:?}"),
+            })
+            .collect();
+        assert_eq!(lost.len(), 2, "{lost:?}");
+        assert!(lost.iter().all(|(c, _)| *c == 1), "{lost:?}");
+        assert!(
+            lost.iter()
+                .any(|(_, r)| r.contains("file object name unknown"))
+        );
+        assert!(lost.iter().any(|(_, r)| r.contains("without command line")));
+        // Nothing new: nothing reported again.
+        let len = out.len();
+        n.report_losses(11 * S, &mut out);
+        assert_eq!(out.len(), len);
+    }
+
+    #[test]
+    fn late_records_are_counted_and_never_get_a_stale_pid_owner() {
+        let mut n = norm();
+        let mut out = Vec::new();
+        // pid 50 belongs to an old process; it exits (stop lost) and pid 50 is reused at 20 s.
+        n.push(raw(S, 50, pstart(4, 4, S, r"C:\w\old.exe")), &mut out);
+        n.push(
+            raw(20 * S, 50, pstart(4, 4, 20 * S, r"C:\w\new.exe")),
+            &mut out,
+        );
+        n.drain(30 * S, &mut out);
+        assert_eq!(out.len(), 2);
+        // A record of the old process at 10 s arrives after 20 s was released: late, and its pid
+        // owner (started at 20 s) is newer than the event, so the key is unknown, not `new.exe`.
+        n.push(
+            raw(10 * S, 50, RawKind::FileDelete { path: "x".into() }),
+            &mut out,
+        );
+        n.finish(&mut out);
+        let e = out.last().unwrap();
+        assert_eq!(e.kind.name(), "file_delete");
+        assert_eq!(
+            e.process,
+            ProcessKey {
+                pid: 50,
+                start_time: 0
+            }
+        );
+        let s = n.stats();
+        assert_eq!((s.late_records, s.stale_pid_owner), (1, 1));
+        // A late start of the old owner does not replace the newer owner of the pid.
+        n.push(raw(2 * S, 51, pstart(4, 4, 2 * S, r"C:\w\x.exe")), &mut out);
+        n.push(raw(21 * S, 50, RawKind::Dns { name: "a".into() }), &mut out);
+        n.finish(&mut out);
+        assert_eq!(
+            out.last().unwrap().process,
+            ProcessKey {
+                pid: 50,
+                start_time: 20 * S
+            }
+        );
+    }
+
+    #[test]
+    fn creator_is_reported_when_it_differs_from_the_spoofed_parent() {
+        let mut n = norm();
+        let out = run(
+            &mut n,
+            vec![
+                raw(S, 10, pstart(4, 4, S, r"C:\Windows\explorer.exe")),
+                raw(2 * S, 20, pstart(10, 10, 2 * S, r"C:\o\WINWORD.EXE")),
+                // cmd.exe reports explorer (10) as parent but was created by winword (20).
+                raw(
+                    3 * S,
+                    30,
+                    pstart(10, 20, 3 * S, r"C:\Windows\System32\cmd.exe"),
+                ),
+                // Creator unknown to the sensor: left out, never guessed.
+                raw(
+                    4 * S,
+                    31,
+                    pstart(10, 99, 4 * S, r"C:\Windows\System32\cmd.exe"),
+                ),
+                // Creator equal to the parent: no creator.
+                raw(
+                    5 * S,
+                    32,
+                    pstart(10, 10, 5 * S, r"C:\Windows\System32\cmd.exe"),
+                ),
+            ],
+        );
+        let creators: Vec<Option<ProcessKey>> = out
+            .iter()
+            .skip(2)
+            .map(|e| match &e.kind {
+                EventKind::ProcessStart {
+                    creator, parent, ..
+                } => {
+                    assert_eq!(parent.pid, 10);
+                    *creator
+                }
+                k => panic!("unexpected {k:?}"),
+            })
+            .collect();
+        assert_eq!(
+            creators,
+            vec![
+                Some(ProcessKey {
+                    pid: 20,
+                    start_time: 2 * S
+                }),
+                None,
+                None
+            ]
+        );
+        assert_eq!(n.stats().parent_mismatch, 2);
+    }
+
+    #[test]
+    fn registry_key_with_trailing_separator_is_trimmed() {
+        let mut n = norm();
+        let out = run(
+            &mut n,
+            vec![raw(
+                S,
+                7,
+                RawKind::RegistryOpen {
+                    key_object: 0x10,
+                    base: r"\REGISTRY\MACHINE".into(),
+                    relative: r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run\".into(),
+                    status: 0,
+                    created_new: true,
+                },
+            )],
+        );
+        assert_eq!(
+            out[0].kind,
+            EventKind::RegistryCreateKey {
+                key: r"\REGISTRY\MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Run".into()
+            }
         );
     }
 }

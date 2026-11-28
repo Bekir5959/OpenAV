@@ -35,6 +35,7 @@ fn events() -> Vec<Event> {
                 integrity: None,
                 session_id: None,
                 user_sid: None,
+                creator: None,
             },
         )
     };

@@ -50,6 +50,9 @@ pub struct ProcessNode {
     pub key: ProcessKey,
     /// Its parent, if known.
     pub parent: Option<ProcessKey>,
+    /// The real creating process when it differs from `parent` (see
+    /// [`EventKind::ProcessStart`]`::creator`); not linked as a parent.
+    pub creator: Option<ProcessKey>,
     /// Image path as reported by the sensor (verbatim, untrusted); `None` for placeholders.
     pub image: Option<String>,
     /// Normalized image path (see [`crate::matcher`]).
@@ -96,6 +99,7 @@ impl ProcessNode {
         Self {
             key,
             parent: None,
+            creator: None,
             image: None,
             image_norm: None,
             command_line: None,
@@ -205,16 +209,26 @@ impl ProcessTree {
                 command_line,
                 integrity,
                 user_sid,
+                creator,
                 ..
-            } => self.start(
-                event.process,
-                *parent,
-                event.time,
-                image,
-                command_line,
-                *integrity,
-                user_sid.clone(),
-            ),
+            } => {
+                self.start(
+                    event.process,
+                    *parent,
+                    event.time,
+                    image,
+                    command_line,
+                    *integrity,
+                    user_sid.clone(),
+                );
+                // The creator is only remembered (for `parent.*` matching), never linked: it is
+                // looked up when needed and not kept alive as a placeholder.
+                let creator = creator
+                    .filter(|c| *c != ProcessKey::NONE && *c != event.process && *c != *parent);
+                if let Some(n) = self.nodes.get_mut(&event.process) {
+                    n.creator = creator;
+                }
+            }
             EventKind::ProcessStop { .. } => {
                 self.ensure(event.process);
                 self.stop(event.process, event.time);
@@ -365,6 +379,16 @@ impl ProcessTree {
             .and_then(|p| self.nodes.get(&p))
     }
 
+    /// The real creator node of `key` when it differs from the reported parent and is known
+    /// (see [`ProcessNode::creator`]).
+    #[must_use]
+    pub fn creator(&self, key: &ProcessKey) -> Option<&ProcessNode> {
+        self.nodes
+            .get(key)
+            .and_then(|n| n.creator)
+            .and_then(|c| self.nodes.get(&c))
+    }
+
     /// Ancestors of `key`, nearest first, at most [`TreeLimits::max_depth`] of them; stops at
     /// an unknown parent or a cycle.
     #[must_use]
@@ -450,6 +474,7 @@ mod tests {
                 integrity: None,
                 session_id: None,
                 user_sid: None,
+                creator: None,
             },
             source: EventSource::Synthetic,
         }

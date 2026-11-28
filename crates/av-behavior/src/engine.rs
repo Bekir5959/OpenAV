@@ -326,6 +326,7 @@ impl Engine {
         };
         let acting = self.tree.get(&event.process);
         let parent = self.tree.parent(&event.process);
+        let creator = self.tree.creator(&event.process);
         let mut scope_truncated = 0u64;
         for (ci, cond) in rule.conditions.iter().enumerate() {
             if !cond.event.matches(&event.kind) {
@@ -343,7 +344,10 @@ impl Engine {
                             .all(|(f, m)| f.extract(n).is_some_and(|v| m.matches(&v)))
                     })
             };
-            if !fields_ok || !proc_ok(&cond.process, acting) || !proc_ok(&cond.parent, parent) {
+            // `parent.*` holds for the reported parent or for the real creator (parent-PID
+            // spoofing must not hide an Office parent behind a spoofed explorer.exe).
+            let parent_ok = proc_ok(&cond.parent, parent) || proc_ok(&cond.parent, creator);
+            if !fields_ok || !proc_ok(&cond.process, acting) || !parent_ok {
                 continue;
             }
             let mut subjects = match cond.scope {
@@ -693,6 +697,7 @@ mod tests {
                 integrity: None,
                 session_id: None,
                 user_sid: None,
+                creator: None,
             },
         )
     }
@@ -965,5 +970,67 @@ mod tests {
         };
         let rules = RuleSet::default();
         assert!(Engine::new(rules, cfg, DeviceMap::new()).is_err());
+    }
+
+    /// T-72: parent-PID spoofing. `cmd.exe` reports explorer.exe as its parent, but winword.exe
+    /// really created it; B-0001 (`parent.image_name` = Office) must still fire.
+    #[test]
+    fn parent_conditions_also_match_the_real_creator() {
+        let mut e = Engine::new(
+            crate::builtin::builtin_rules().unwrap(),
+            EngineConfig::default(),
+            DeviceMap::new(),
+        )
+        .unwrap();
+        let spoofed = |creator: Option<ProcessKey>| {
+            ev(
+                3 * S,
+                k(30),
+                EventKind::ProcessStart {
+                    parent: k(10),
+                    image: r"C:\Windows\System32\cmd.exe".into(),
+                    command_line: "cmd.exe /c whoami".into(),
+                    command_line_truncated: false,
+                    integrity: None,
+                    session_id: None,
+                    user_sid: None,
+                    creator,
+                },
+            )
+        };
+        let base = [
+            start(S, 10, 1, r"C:\Windows\explorer.exe"),
+            start(
+                2 * S,
+                20,
+                10,
+                r"C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE",
+            ),
+        ];
+        // Without the creator, the spoofed parent hides the Office origin (the known gap).
+        let mut alerts = run(&mut e, &base);
+        alerts.extend(run(&mut e, &[spoofed(None)]));
+        assert!(
+            alerts.iter().all(|a| a.rule_id != "B-0001"),
+            "explorer.exe parent alone must not fire B-0001: {alerts:?}"
+        );
+        // With the real creator known, B-0001 fires for cmd.exe.
+        let mut e2 = Engine::new(
+            crate::builtin::builtin_rules().unwrap(),
+            EngineConfig::default(),
+            DeviceMap::new(),
+        )
+        .unwrap();
+        let mut alerts = run(&mut e2, &base);
+        alerts.extend(run(&mut e2, &[spoofed(Some(k(20)))]));
+        let hit: Vec<&Alert> = alerts.iter().filter(|a| a.rule_id == "B-0001").collect();
+        assert_eq!(hit.len(), 1, "{alerts:?}");
+        assert_eq!(hit.first().map(|a| a.subject), Some(k(30)));
+        assert!(
+            hit.first()
+                .and_then(|a| a.subject_image.as_deref())
+                .is_some_and(|i| i.ends_with("cmd.exe")),
+            "{hit:?}"
+        );
     }
 }

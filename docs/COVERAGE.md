@@ -72,7 +72,7 @@
 | T1068 | Exploitation (including BYOVD) | ❌ | behavior | — | — | P4 | T-08, T-10, T-11, T-13 |
 | T1548.002 | UAC bypass | ❌ | behavior | — | — | P4 | |
 | T1055 | Process injection | ❌ | behavior, memscan | — | — | P4/P6 | no ETW-TI → 🟡 at best (T-25..T-28) |
-| T1134 | Access token manipulation | ❌ | behavior | — | — | P4 | |
+| T1134 | Access token manipulation | ❌ | behavior | — | — | P4 | T1134.004 (parent-PID spoofing) is not detected as such, but no longer hides an Office parent from B-0001: `parent.*` also matches the real creator (T-72) |
 
 ### TA0005 Defense Evasion
 

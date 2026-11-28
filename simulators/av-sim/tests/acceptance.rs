@@ -37,6 +37,36 @@ const CASES: [(&str, Option<&str>, &str); 7] = [
 /// Holdback (3 s) + ETW flush (1 s) + margin.
 const WAIT: Duration = Duration::from_secs(30);
 const NEGATIVE_WAIT: Duration = Duration::from_secs(12);
+/// Backstop: the sensor stops by itself even if the test never sets `stop` (all cases with
+/// their waits and undos take a few minutes).
+const SENSOR_MAX: Duration = Duration::from_secs(15 * 60);
+
+/// Sets the stop flag when dropped — also while a panic unwinds inside `thread::scope`, so the
+/// sensor thread ends (and its ETW sessions are stopped) instead of the scope join hanging.
+struct StopOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// A `vssadmin.exe` start whose (non-empty) command line contains `list`: proof that the sensor
+/// saw the `shadow-list` negative case, with its command line, before "no B-0002" is asserted.
+fn is_shadow_list_start(kind: &EventKind) -> bool {
+    match kind {
+        EventKind::ProcessStart {
+            image,
+            command_line,
+            ..
+        } => {
+            basename_is(image, "vssadmin.exe")
+                && !command_line.is_empty()
+                && command_line.to_ascii_lowercase().contains("list")
+        }
+        _ => false,
+    }
+}
 
 fn sim(dir: &Path, cmd: &str, undo: bool) -> Result<(), String> {
     let mut c = Command::new(env!("CARGO_BIN_EXE_av-sim"));
@@ -89,14 +119,19 @@ fn all_simulators_are_detected() {
     let events = AtomicU64::new(0);
     // Events that belong to the simulators, printed when a case fails (CI diagnostics).
     let trace: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let shadow_list_seen = AtomicU64::new(0);
     let stop = AtomicBool::new(false);
     let cfg = EtwConfig {
         session_name: "av-sim-acceptance".to_owned(),
+        max_duration: Some(SENSOR_MAX),
         ..EtwConfig::default()
     };
     let mut failures: Vec<String> = Vec::new();
 
     let stats = std::thread::scope(|s| {
+        // Declared before the sensor thread is spawned, so it drops (sets `stop`) before the
+        // scope joins the thread on any panic below.
+        let _stop_on_drop = StopOnDrop(&stop);
         let sensor = s.spawn(|| {
             let mut engine = Engine::new(
                 builtin_rules().unwrap(),
@@ -110,6 +145,9 @@ fn all_simulators_are_detected() {
                     events.fetch_add(1, Ordering::SeqCst);
                     if let EventKind::Lost { .. } = &event.kind {
                         eprintln!("sensor: {:?}", event.kind);
+                    }
+                    if is_shadow_list_start(&event.kind) {
+                        shadow_list_seen.fetch_add(1, Ordering::SeqCst);
                     }
                     if is_relevant(&event.kind) {
                         let mut t = trace.lock().unwrap();
@@ -150,6 +188,7 @@ fn all_simulators_are_detected() {
 
         for (cmd, expected, image) in CASES {
             let mark = alerts.lock().unwrap().len();
+            let seen_mark = shadow_list_seen.load(Ordering::SeqCst);
             if let Err(e) = sim(&dir, cmd, false) {
                 failures.push(e);
                 continue;
@@ -176,6 +215,18 @@ fn all_simulators_are_detected() {
                 }
                 None => {
                     std::thread::sleep(NEGATIVE_WAIT);
+                    // The absence of B-0002 only counts if the sensor really saw the start.
+                    let t = Instant::now();
+                    while shadow_list_seen.load(Ordering::SeqCst) == seen_mark && t.elapsed() < WAIT
+                    {
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                    if shadow_list_seen.load(Ordering::SeqCst) == seen_mark {
+                        failures.push(format!(
+                            "{cmd}: the sensor never reported a vssadmin.exe start with a \
+                             `list` command line; the negative case proves nothing"
+                        ));
+                    }
                     let wrong: Vec<Seen> = alerts
                         .lock()
                         .unwrap()
@@ -205,6 +256,10 @@ fn all_simulators_are_detected() {
     let _ = std::fs::remove_dir(&dir);
     let stats = stats.unwrap();
     assert!(stats.records > 0, "no ETW records: {stats:?}");
+    assert!(
+        stats.normalizer.starts_merged > 0,
+        "no process start had both parts (command line + full image): {stats:?}"
+    );
     assert!(
         failures.is_empty(),
         "acceptance failures:\n{}",

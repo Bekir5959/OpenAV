@@ -139,6 +139,36 @@ impl Drop for Trace {
     }
 }
 
+/// Stops both sessions and closes both traces — explicitly at the end of the run and, through
+/// `Drop`, when the consumer unwinds (a panicking sink). Without it a panic would reach the
+/// thread-scope join while both `ProcessTrace` calls still run: a deadlock.
+struct Shutdown<'a> {
+    user: &'a mut Session,
+    kernel: &'a mut Session,
+    user_trace: &'a mut Trace,
+    kernel_trace: &'a mut Trace,
+}
+
+impl Shutdown<'_> {
+    fn sessions(&self) -> [&Session; 2] {
+        [&*self.user, &*self.kernel]
+    }
+
+    /// Idempotent: stopping a stopped session and closing a closed trace do nothing.
+    fn stop_all(&mut self) {
+        let _ = self.user.stop();
+        let _ = self.kernel.stop();
+        self.user_trace.close();
+        self.kernel_trace.close();
+    }
+}
+
+impl Drop for Shutdown<'_> {
+    fn drop(&mut self) {
+        self.stop_all();
+    }
+}
+
 /// Runs `ProcessTrace` for one real-time handle until the session stops or the trace is closed.
 fn process_trace(handle: PROCESSTRACE_HANDLE) -> u32 {
     // SAFETY: one valid real-time handle from OpenTraceW; real-time traces take no time range.
@@ -227,7 +257,12 @@ impl Consumer<'_> {
                         self.lost(u64::from(ev), "ETW session lost events (buffers full)");
                     }
                     if rb > 0 {
-                        self.lost(0, "ETW session lost real-time buffers");
+                        // Each lost buffer held at least one event: the buffer count is the best
+                        // known (lower-bound) event count.
+                        self.lost(
+                            u64::from(rb),
+                            "ETW session lost real-time buffers (count is a lower bound)",
+                        );
                     }
                     if let Some(slot) = self.loss.get_mut(i) {
                         *slot = l;
@@ -243,6 +278,46 @@ impl Consumer<'_> {
         }
         gone
     }
+}
+
+/// Set by the console control handler installed by [`ctrl_c_stop_flag`].
+static CTRL_C_STOP: AtomicBool = AtomicBool::new(false);
+
+/// Console control handler: Ctrl+C / Ctrl+Break set [`CTRL_C_STOP`] (handled); other events
+/// (close, logoff, shutdown) keep the default handling.
+unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> windows_sys::core::BOOL {
+    use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT};
+    if ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT {
+        CTRL_C_STOP.store(true, Ordering::SeqCst);
+        1
+    } else {
+        0
+    }
+}
+
+/// Installs a console control handler that turns Ctrl+C / Ctrl+Break into a stop request and
+/// returns the flag it sets, to pass as `stop` to [`run_etw_sensor`] (so the sessions are stopped
+/// and the summary is printed instead of the process being killed).
+///
+/// # Errors
+/// [`EtwError::Win32`] if `SetConsoleCtrlHandler` fails.
+pub fn ctrl_c_stop_flag() -> Result<&'static AtomicBool, EtwError> {
+    // SAFETY: registers a handler with the required ABI that only stores to a static atomic;
+    // it stays valid for the life of the process (never removed).
+    let ok = unsafe {
+        windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(console_ctrl_handler), 1)
+    };
+    if ok == 0 {
+        let code = std::io::Error::last_os_error()
+            .raw_os_error()
+            .and_then(|c| u32::try_from(c).ok())
+            .unwrap_or(0);
+        return Err(EtwError::Win32 {
+            call: "SetConsoleCtrlHandler",
+            code,
+        });
+    }
+    Ok(&CTRL_C_STOP)
 }
 
 /// Runs the ETW sensor until `stop` is set, `cfg.max_duration` has elapsed, the sink returns
@@ -289,8 +364,9 @@ pub fn run_etw_sensor(
         loss: [SessionLoss::default(); 2],
     };
 
+    let handles = [user_trace.handle, kernel_trace.handle];
     std::thread::scope(|s| {
-        for handle in [user_trace.handle, kernel_trace.handle] {
+        for handle in handles {
             let (ended, trace_error) = (&ended, &trace_error);
             s.spawn(move || {
                 let rc = process_trace(handle);
@@ -300,6 +376,13 @@ pub fn run_etw_sensor(
                 ended.fetch_add(1, Ordering::SeqCst);
             });
         }
+        // From here on, any unwind stops the sessions so both ProcessTrace threads return.
+        let mut shutdown = Shutdown {
+            user: &mut user,
+            kernel: &mut kernel,
+            user_trace: &mut user_trace,
+            kernel_trace: &mut kernel_trace,
+        };
         if cfg.snapshot {
             match process_snapshot() {
                 Ok(list) => {
@@ -332,9 +415,10 @@ pub fn run_etw_sensor(
             c.pump(&rx);
             if last_poll.elapsed() >= Duration::from_secs(1) {
                 last_poll = Instant::now();
-                if c.poll_losses(&ctx, [&user, &kernel]) {
+                if c.poll_losses(&ctx, shutdown.sessions()) {
                     stats.session_stopped_externally = true;
                 }
+                c.norm.report_losses(now_filetime(), &mut c.out);
             }
             if ended.load(Ordering::SeqCst) > 0 {
                 stats.session_stopped_externally = true;
@@ -359,11 +443,8 @@ pub fn run_etw_sensor(
         }
         // Final loss counters before the sessions go away, then stop them so ProcessTrace
         // flushes and returns; the scope joins both threads.
-        let _ = c.poll_losses(&ctx, [&user, &kernel]);
-        let _ = user.stop();
-        let _ = kernel.stop();
-        user_trace.close();
-        kernel_trace.close();
+        let _ = c.poll_losses(&ctx, shutdown.sessions());
+        shutdown.stop_all();
     });
 
     for raw in rx.try_iter() {
@@ -384,6 +465,7 @@ pub fn run_etw_sensor(
         c.lost(tail_lost, "ETW records lost while stopping");
     }
     c.norm.finish(&mut c.out);
+    c.norm.report_losses(now_filetime(), &mut c.out);
     c.deliver();
 
     stats.records = ctx.records.load(Ordering::Relaxed);

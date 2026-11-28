@@ -164,6 +164,27 @@ pub fn platform_sensor(
     }
 }
 
+/// The stop flag for `behave`: on Windows, the flag set by a Ctrl+C / Ctrl+Break console
+/// handler (so the sessions are stopped and the summary printed); `fallback` elsewhere or if the
+/// handler cannot be installed (reported on stderr; Ctrl+C then ends the process).
+#[must_use]
+pub fn platform_stop_flag(fallback: &AtomicBool) -> &AtomicBool {
+    #[cfg(windows)]
+    {
+        match av_behavior::win::ctrl_c_stop_flag() {
+            Ok(flag) => flag,
+            Err(e) => {
+                eprintln!("warning: Ctrl+C will not stop the sensor cleanly: {e}");
+                fallback
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        fallback
+    }
+}
+
 /// NT device → drive letter map for path normalization (empty outside Windows).
 #[must_use]
 pub fn platform_devices() -> DeviceMap {
@@ -213,6 +234,7 @@ mod tests {
                 integrity: None,
                 session_id: None,
                 user_sid: None,
+                creator: None,
             },
             source: EventSource::Synthetic,
         }

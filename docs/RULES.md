@@ -80,7 +80,10 @@ Matching is case-insensitive; values and patterns are normalized the same way:
 
 `process` / `parent` tables match attributes from the process tree (`image`, `image_name`,
 `command_line`, `integrity`, `user_sid`) of the acting process / its parent. Processes the tree
-never saw start (placeholders) have no attributes, so such matchers do not match them.
+never saw start (placeholders) have no attributes, so such matchers do not match them. A `parent`
+table holds when it matches the reported parent **or** the real creating process
+(`ProcessStart::creator`, set when the sensor knows it and it differs), so parent-PID spoofing
+cannot hide an Office parent (T-72).
 
 **Scope** names the acting process relative to the rule's *subject* (the process the alert and
 score belong to): `self` — the subject acted; `child` — a direct child of the subject acted (for

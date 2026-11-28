@@ -21,7 +21,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use av_cli::behave::{
-    BehaveOptions, BehaveRecord, alert_line, platform_devices, platform_sensor, run_behave,
+    BehaveOptions, BehaveRecord, alert_line, platform_devices, platform_sensor, platform_stop_flag,
+    run_behave,
 };
 use av_cli::quarantine;
 use av_cli::watch::{WatchOptions, WatchRecord, run_watch};
@@ -583,13 +584,15 @@ fn run_behave_command(
         rules_dir,
         for_secs,
     };
-    let stop = std::sync::atomic::AtomicBool::new(false);
+    let fallback = std::sync::atomic::AtomicBool::new(false);
+    // Ctrl+C sets the flag (Windows): sessions stop and the summary is still printed.
+    let stop = platform_stop_flag(&fallback);
     let mut output_failures: u64 = 0;
     let result = run_behave(
         &opts,
         platform_devices(),
         platform_sensor,
-        &stop,
+        stop,
         events,
         &mut |record| {
             let written = match (format, record) {

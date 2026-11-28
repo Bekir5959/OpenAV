@@ -8,7 +8,7 @@
 //! | `office-child` | copies itself to `<dir>\WINWORD.EXE`; that copy runs `cmd.exe /c echo av-sim` | B-0001 |
 //! | `shadow-list` | `vssadmin list shadows` (read-only; negative case) | none |
 //! | `shadow-delete-dryrun` | `vssadmin delete shadows /for=Z: /quiet` — refused unless `Z:` does not exist, so it fails harmlessly | B-0002 |
-//! | `run-key` | HKCU `…\CurrentVersion\Run` value `AvSimTest` = `cmd.exe /c echo av-sim` (via `reg.exe`) | B-0003 |
+//! | `run-key` | HKCU `…\CurrentVersion\Run` value `AvSimTest` = `cmd.exe /c echo av-sim` (via `reg.exe`; `--undo` deletes it only while it still holds exactly that data) | B-0003 |
 //! | `encoded-ps` | `powershell -NoProfile -EncodedCommand <Write-Output av-sim>` | B-0004 |
 //! | `rename-burst` | creates 25 marked files in `<dir>` and renames them to `*.avsimlocked` | B-0005 |
 //! | `certutil-dryrun` | `certutil -urlcache -f http://127.0.0.1:9/av-sim <dir>\x` — refused if anything listens on that port | B-0006 |
@@ -16,8 +16,9 @@
 //! Safety rules (`simulators/README.md`): every subcommand refuses to run without
 //! `--i-am-in-a-vm` and `--dir <existing test directory>`, touches only files it created itself
 //! (marked with [`MARKER`] or a marked sidecar), and `--undo` reverses its change. Nothing here
-//! executes a sample or downloads anything. Process spawning is Windows-only; `rename-burst`
-//! (plain file operations) also runs elsewhere.
+//! executes a sample or downloads anything. Process spawning is Windows-only and uses absolute
+//! System32 paths (`GetSystemDirectoryW`, never `PATH`); `rename-burst` (plain file operations)
+//! also runs elsewhere.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
@@ -431,18 +432,95 @@ pub fn run(inv: &Invocation) -> Result<String, String> {
 
 #[cfg(windows)]
 mod platform {
-    use std::path::Path;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::fs::MetadataExt;
+    use std::path::{Path, PathBuf};
     use std::process::{Command as Process, Stdio};
     use std::time::Instant;
 
+    /// `FILE_ATTRIBUTE_REPARSE_POINT`.
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
     use super::{
-        CHILD_TIMEOUT, Command, OFFICE_COPY, ensure_port_closed, is_marked, office_paths, plan,
-        write_marked,
+        CHILD_TIMEOUT, Command, ECHO_COMMAND, OFFICE_COPY, RUN_VALUE, ensure_port_closed,
+        is_marked, office_paths, plan, write_marked,
     };
 
+    /// `HKCU` sub key of [`super::RUN_KEY`].
+    const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// The System32 directory from `GetSystemDirectoryW` (not from `PATH` or the environment).
+    fn system_dir() -> Result<PathBuf, String> {
+        let mut buf = vec![0u16; 1024];
+        let cap = u32::try_from(buf.len()).unwrap_or(0);
+        // SAFETY: `buf` has `cap` writable UTF-16 units; the call writes at most that many.
+        let n = unsafe {
+            windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(
+                buf.as_mut_ptr(),
+                cap,
+            )
+        };
+        let n = usize::try_from(n).unwrap_or(0);
+        match buf.get(..n) {
+            Some(s) if n > 0 => Ok(PathBuf::from(OsString::from_wide(s))),
+            _ => Err("GetSystemDirectoryW failed".to_owned()),
+        }
+    }
+
+    /// Absolute path of a plan program inside System32 (never resolved through `PATH`).
+    fn system_program(program: &str) -> Result<PathBuf, String> {
+        let dir = system_dir()?;
+        Ok(if program.eq_ignore_ascii_case("powershell.exe") {
+            dir.join(r"WindowsPowerShell\v1.0").join(program)
+        } else {
+            dir.join(program)
+        })
+    }
+
+    /// The current `HKCU\…\Run` `AvSimTest` value (`None` if absent).
+    fn run_value() -> Result<Option<String>, String> {
+        use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+        use windows_sys::Win32::System::Registry::{
+            HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW,
+        };
+        let (key, value) = (wide(RUN_SUBKEY), wide(RUN_VALUE));
+        let mut buf = vec![0u16; 512];
+        let mut bytes = u32::try_from(buf.len().saturating_mul(2)).unwrap_or(0);
+        // SAFETY: valid predefined key, NUL-terminated names alive for the call, and `buf` has
+        // `bytes` writable bytes; RegGetValueW updates `bytes` to the size written.
+        let rc = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &raw mut bytes,
+            )
+        };
+        if rc == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if rc != 0 {
+            // Also ERROR_MORE_DATA: longer than anything av-sim writes, so not ours.
+            return Err(format!("cannot read the {RUN_VALUE} value (error {rc})"));
+        }
+        let units = usize::try_from(bytes / 2).unwrap_or(0);
+        let s = buf.get(..units).unwrap_or_default();
+        let s = s.split(|c| *c == 0).next().unwrap_or_default();
+        Ok(Some(String::from_utf16_lossy(s)))
+    }
+
     /// Runs one program with a timeout; returns its exit code (killed → error).
-    fn spawn(program: &str, args: &[String]) -> Result<i32, String> {
-        let mut child = Process::new(program)
+    fn spawn(program: &Path, args: &[String]) -> Result<i32, String> {
+        let program = program.display();
+        let mut child = Process::new(program.to_string())
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -469,7 +547,7 @@ mod platform {
     fn run_plan(command: Command, dir: &Path, undo: bool) -> Result<String, String> {
         let name = command.name();
         let (program, args) = plan(command, dir, undo).ok_or_else(|| format!("{name}: no plan"))?;
-        let code = spawn(program, &args)?;
+        let code = spawn(&system_program(program)?, &args)?;
         Ok(format!(
             "{name}{}: ran {program} {} (exit code {code})",
             if undo { " --undo" } else { "" },
@@ -482,13 +560,33 @@ mod platform {
         match command {
             Command::OfficeChild => {
                 let (copy, sidecar) = office_paths(dir);
-                if std::fs::symlink_metadata(&copy).is_ok() && !is_marked(&sidecar) {
-                    return Err(format!("{name}: {} exists and is not ours", copy.display()));
+                if let Ok(meta) = std::fs::symlink_metadata(&copy) {
+                    if !is_marked(&sidecar) {
+                        return Err(format!("{name}: {} exists and is not ours", copy.display()));
+                    }
+                    // Never write through a link: only our own plain file may be replaced.
+                    if !meta.file_type().is_file()
+                        || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                    {
+                        return Err(format!(
+                            "{name}: {} is a link or reparse point; refusing",
+                            copy.display()
+                        ));
+                    }
+                    std::fs::remove_file(&copy).map_err(|e| format!("{name}: {e}"))?;
                 }
                 let me = std::env::current_exe().map_err(|e| format!("{name}: {e}"))?;
                 write_marked(&sidecar, "sidecar of the av-sim WINWORD.EXE copy\n")
                     .map_err(|e| format!("{name}: {e}"))?;
-                std::fs::copy(&me, &copy).map_err(|e| format!("{name}: {e}"))?;
+                // `create_new` fails on anything that appeared at the path meanwhile (also links).
+                let mut src = std::fs::File::open(&me).map_err(|e| format!("{name}: {e}"))?;
+                let mut dst = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&copy)
+                    .map_err(|e| format!("{name}: {e}"))?;
+                std::io::copy(&mut src, &mut dst).map_err(|e| format!("{name}: {e}"))?;
+                drop(dst);
                 let dir_arg = dir.to_string_lossy().into_owned();
                 let args = [
                     "office-child-stage2".to_owned(),
@@ -496,7 +594,7 @@ mod platform {
                     "--dir".to_owned(),
                     dir_arg,
                 ];
-                let code = spawn(&copy.to_string_lossy(), &args)?;
+                let code = spawn(&copy, &args)?;
                 if code != 0 {
                     return Err(format!("{name}: {OFFICE_COPY} stage failed ({code})"));
                 }
@@ -515,8 +613,9 @@ mod platform {
                 run_plan(command, dir, false)
             }
             Command::ShadowDeleteDryrun => {
-                if Path::new(r"Z:\").exists() {
-                    return Err(format!("{name}: drive Z: exists; refusing to run"));
+                // Only when Z: certainly does not exist (an error counts as "may exist").
+                if !matches!(Path::new(r"Z:\").try_exists(), Ok(false)) {
+                    return Err(format!("{name}: drive Z: exists or is unknown; refusing"));
                 }
                 run_plan(command, dir, false)
             }
@@ -531,8 +630,17 @@ mod platform {
         }
     }
 
+    /// Deletes `AvSimTest` only if it still holds exactly what `run-key` writes.
     pub(super) fn run_undo_run_key(dir: &Path) -> Result<String, String> {
-        run_plan(Command::RunKey, dir, true)
+        match run_value()? {
+            None => Ok(format!(
+                "run-key --undo: no {RUN_VALUE} value; nothing to undo"
+            )),
+            Some(v) if v == ECHO_COMMAND => run_plan(Command::RunKey, dir, true),
+            Some(_) => Err(format!(
+                "run-key --undo: {RUN_VALUE} holds data av-sim did not write; left alone"
+            )),
+        }
     }
 }
 

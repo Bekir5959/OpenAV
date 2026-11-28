@@ -398,8 +398,14 @@ impl Field {
                 }
             }
             (K::FileRename { from, to }, f) => {
+                // An empty `from` means the sensor does not know the old name: every field
+                // derived from it is unknown (no condition on it can match).
+                let from_known = !from.is_empty();
                 let (from, to) = (path(from), path(to));
                 match f {
+                    Self::From | Self::FromExtension | Self::ExtensionChanged if !from_known => {
+                        None
+                    }
                     Self::From => Some(from),
                     Self::To => Some(to),
                     Self::ToName => Some(basename(&to).to_owned()),
@@ -1227,5 +1233,33 @@ reason = "known admin tool"
         assert!(!valid_attack("T1059.01"));
         assert!(!valid_attack("t1059"));
         assert!(!valid_attack("T1059x001"));
+    }
+
+    #[test]
+    fn rename_with_unknown_source_has_no_source_fields() {
+        let rename = |from: &str| Event {
+            time: 1,
+            process: crate::event::ProcessKey::NONE,
+            thread_id: None,
+            kind: EventKind::FileRename {
+                from: from.to_owned(),
+                to: r"C:\d\a.locked".to_owned(),
+            },
+            source: crate::event::EventSource::Synthetic,
+        };
+        let devices = DeviceMap::new();
+        let unknown = rename("");
+        for f in [Field::From, Field::FromExtension, Field::ExtensionChanged] {
+            assert_eq!(f.extract(&unknown, &devices), None, "{f:?}");
+        }
+        assert_eq!(
+            Field::ToExtension.extract(&unknown, &devices).as_deref(),
+            Some("locked")
+        );
+        let known = rename(r"C:\d\a.txt");
+        assert_eq!(
+            Field::ExtensionChanged.extract(&known, &devices).as_deref(),
+            Some("true")
+        );
     }
 }

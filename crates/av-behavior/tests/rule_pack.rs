@@ -75,6 +75,7 @@ impl Stream {
                 integrity: None,
                 session_id: Some(1),
                 user_sid: None,
+                creator: None,
             },
         );
         self

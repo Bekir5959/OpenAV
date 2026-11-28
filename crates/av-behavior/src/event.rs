@@ -53,7 +53,7 @@ pub enum Transport {
 pub enum EventKind {
     /// A process started. `Event::process` is the new process.
     ProcessStart {
-        /// The parent (creator) process.
+        /// The reported parent process (`ParentId`; spoofable, see `creator`).
         parent: ProcessKey,
         /// Full image path as reported by the OS (may be an NT path such as
         /// `\Device\HarddiskVolume3\Windows\System32\cmd.exe`).
@@ -69,6 +69,13 @@ pub enum EventKind {
         session_id: Option<u32>,
         /// User SID string (`S-1-5-...`), if known.
         user_sid: Option<String>,
+        /// The process that really created the new one, when the sensor knows it **and** it
+        /// differs from `parent` (parent-PID spoofing via `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`,
+        /// or brokered launches such as `runas`/COM). `parent` is the reported, spoofable parent;
+        /// behaviour rules match `parent.*` conditions against both. Additive field: absent in
+        /// older JSON (defaults to `None`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        creator: Option<ProcessKey>,
     },
     /// A process exited.
     ProcessStop {
@@ -231,12 +238,42 @@ mod tests {
                 integrity: Some(Integrity::Medium),
                 session_id: Some(1),
                 user_sid: Some("S-1-5-21-1-2-3-1001".to_owned()),
+                creator: None,
             },
             source: EventSource::Synthetic,
         };
         let json = serde_json::to_string(&e).unwrap();
         assert!(json.contains("\"kind\":\"process_start\""), "{json}");
         assert_eq!(e.kind.name(), "process_start");
+        assert_eq!(serde_json::from_str::<Event>(&json).unwrap(), e);
+        assert!(
+            !json.contains("creator"),
+            "absent creator is serialized: {json}"
+        );
+    }
+
+    #[test]
+    fn process_start_creator_round_trips_and_defaults_to_none() {
+        let mut e: Event = serde_json::from_str(
+            r#"{"time":1,"process":{"pid":2,"start_time":1},"thread_id":null,
+            "kind":{"kind":"process_start","parent":{"pid":1,"start_time":0},"image":"a.exe",
+            "command_line":"","command_line_truncated":false,"integrity":null,
+            "session_id":null,"user_sid":null},"source":"synthetic"}"#,
+        )
+        .unwrap();
+        let EventKind::ProcessStart { creator, .. } = &mut e.kind else {
+            panic!("not a process start: {e:?}");
+        };
+        assert_eq!(
+            *creator, None,
+            "older JSON without `creator` must still parse"
+        );
+        *creator = Some(ProcessKey {
+            pid: 77,
+            start_time: 5,
+        });
+        let json = serde_json::to_string(&e).unwrap();
+        assert!(json.contains(r#""creator":{"pid":77"#), "{json}");
         assert_eq!(serde_json::from_str::<Event>(&json).unwrap(), e);
     }
 }
