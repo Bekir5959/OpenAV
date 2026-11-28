@@ -1,0 +1,11 @@
+[package]
+name = "av-ml"
+description = "Static ML: EMBER v3-compatible feature extraction, a dependency-free flat-array tree evaluator, calibration and the signed model format"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

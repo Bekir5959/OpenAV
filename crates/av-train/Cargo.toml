@@ -1,0 +1,11 @@
+[package]
+name = "av-train"
+description = "ML training pipeline: reads EMBER2024 JSONL, vectorizes, trains GBDT models, calibrates, reports metrics and produces signed models"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

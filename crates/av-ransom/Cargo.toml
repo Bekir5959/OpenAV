@@ -1,0 +1,11 @@
+[package]
+name = "av-ransom"
+description = "Ransomware protection: canary files, entropy/magic-corruption counters, pre-write backup, rollback and SMB share monitoring"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

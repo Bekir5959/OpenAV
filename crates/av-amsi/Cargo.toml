@@ -1,0 +1,14 @@
+[package]
+name = "av-amsi"
+description = "AMSI provider (in-process COM server implementing IAntimalwareProvider)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints]
+workspace = true

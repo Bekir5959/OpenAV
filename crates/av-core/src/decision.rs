@@ -1,0 +1,492 @@
+//! Turning signals into a verdict.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::signal::{Direction, Signal, SignalSource};
+
+/// Final classification. A verdict is separate from the action (quarantine, block).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    /// No known suspicion. Does not mean "certainly clean".
+    Clean,
+    /// Should be monitored / reviewed by a human.
+    Suspicious,
+    /// Malicious.
+    Malicious,
+}
+
+/// Decision thresholds. Validate configuration-loaded policies with [`Policy::validate`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Policy {
+    /// Score at or above this is `Suspicious`.
+    pub suspicious_threshold: i32,
+    /// Score at or above this is `Malicious`.
+    pub malicious_threshold: i32,
+    /// A single `Malicious` signal at or above this confidence yields `Malicious` directly —
+    /// but only if its source is in `decisive_sources`.
+    pub decisive_confidence: u8,
+    /// Sources allowed to convict on their own (default: hash DB and YARA). Heuristic sources
+    /// (PE, names, ML, …) only add points, so they can never convict a file alone.
+    pub decisive_sources: Vec<SignalSource>,
+    /// Benign signals can lower the total score by at most this much (positive number).
+    pub max_benign_reduction: i32,
+    /// Per-source cap on harmful score. E.g. PE heuristics alone (uncorroborated by another
+    /// source) cannot reach the `Suspicious` threshold. Sources not listed are uncapped.
+    pub source_caps: Vec<(SignalSource, i32)>,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            suspicious_threshold: 40,
+            malicious_threshold: 100,
+            decisive_confidence: 90,
+            decisive_sources: vec![SignalSource::Hash, SignalSource::Yara],
+            max_benign_reduction: 30,
+            source_caps: vec![
+                (SignalSource::Pe, 35),
+                (SignalSource::Name, 35),
+                (SignalSource::FileType, 20),
+                (SignalSource::Archive, 45),
+                (SignalSource::Signature, 60),
+                (SignalSource::Limits, 30),
+                (SignalSource::Ml, 60),
+            ],
+        }
+    }
+}
+
+/// Why a [`Policy`] is invalid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyError {
+    /// `suspicious_threshold` must be > 0 and < `malicious_threshold`.
+    Thresholds,
+    /// `decisive_confidence` must be in 1..=100.
+    DecisiveConfidence,
+    /// `max_benign_reduction` must be ≥ 0.
+    BenignReduction,
+    /// Caps must be ≥ 0 and each source may appear at most once.
+    SourceCaps,
+}
+
+impl std::fmt::Display for PolicyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = match self {
+            Self::Thresholds => "thresholds must satisfy 0 < suspicious < malicious",
+            Self::DecisiveConfidence => "decisive_confidence must be in 1..=100",
+            Self::BenignReduction => "max_benign_reduction must be >= 0",
+            Self::SourceCaps => "source caps must be >= 0 and unique per source",
+        };
+        f.write_str(s)
+    }
+}
+
+impl std::error::Error for PolicyError {}
+
+impl Policy {
+    /// Checks the invariants that [`decide`] relies on. Call this on every policy loaded from
+    /// configuration.
+    ///
+    /// # Errors
+    /// The first violated invariant.
+    pub fn validate(&self) -> Result<(), PolicyError> {
+        if self.suspicious_threshold <= 0 || self.suspicious_threshold >= self.malicious_threshold {
+            return Err(PolicyError::Thresholds);
+        }
+        if self.decisive_confidence == 0 || self.decisive_confidence > 100 {
+            return Err(PolicyError::DecisiveConfidence);
+        }
+        if self.max_benign_reduction < 0 {
+            return Err(PolicyError::BenignReduction);
+        }
+        let mut seen = BTreeSet::new();
+        for (src, cap) in &self.source_caps {
+            if *cap < 0 || !seen.insert(*src) {
+                return Err(PolicyError::SourceCaps);
+            }
+        }
+        Ok(())
+    }
+
+    fn cap_for(&self, source: SignalSource) -> i32 {
+        self.source_caps
+            .iter()
+            .find(|(s, _)| *s == source)
+            .map_or(i32::MAX, |(_, c)| (*c).max(0))
+    }
+}
+
+/// A verdict together with its justification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Decision {
+    /// Classification.
+    pub verdict: Verdict,
+    /// Total risk score (after caps and the benign reduction). On the decisive path it is raised to
+    /// at least `malicious_threshold`.
+    pub score: i32,
+    /// IDs of the signals that determined the verdict: the decisive signals, otherwise every
+    /// signal that contributed points (also for `Clean`, so a score of 39 stays explainable).
+    /// Sorted and de-duplicated.
+    pub reasons: Vec<String>,
+}
+
+/// Combines signals under a policy. Pure, deterministic and independent of signal order.
+///
+/// Rules:
+/// 1. A `Malicious` signal from a source in `decisive_sources` with confidence ≥
+///    `decisive_confidence` → `Malicious`. (`confidence` drives only this rule; `score` drives
+///    only the score.)
+/// 2. Signals with the same `(source, id)` count once (the highest-scoring one), so the same
+///    indicator in 500 archive entries does not add up 500 times.
+/// 3. Harmful scores are capped per source by `source_caps` and then summed.
+/// 4. The benign reduction is at most `max_benign_reduction`; the score never goes below 0.
+///    `Info` signals have no effect; harmful signals with a negative score count as 0.
+/// 5. The score is compared against the thresholds.
+///
+/// For containers, call this **per object**; a container's verdict is the worst verdict of its
+/// children (not the sum).
+#[must_use]
+pub fn decide(signals: &[Signal], policy: &Policy) -> Decision {
+    let mut decisive: BTreeSet<&str> = BTreeSet::new();
+    // (source, id) → highest harmful score / highest benign reduction
+    let mut harmful: BTreeMap<(SignalSource, &str), i32> = BTreeMap::new();
+    let mut benign: BTreeMap<(SignalSource, &str), i32> = BTreeMap::new();
+
+    for s in signals {
+        let key = (s.source, s.id.as_str());
+        match s.direction {
+            Direction::Malicious | Direction::Suspicious => {
+                if s.direction == Direction::Malicious
+                    && s.confidence.get() >= policy.decisive_confidence
+                    && policy.decisive_sources.contains(&s.source)
+                {
+                    decisive.insert(s.id.as_str());
+                }
+                let e = harmful.entry(key).or_insert(0);
+                *e = (*e).max(s.score.max(0));
+            }
+            Direction::Benign => {
+                let e = benign.entry(key).or_insert(0);
+                *e = (*e).max(s.score.min(0).saturating_abs());
+            }
+            Direction::Info => {}
+        }
+    }
+
+    let mut per_source: BTreeMap<SignalSource, i32> = BTreeMap::new();
+    let mut contributing: BTreeSet<&str> = BTreeSet::new();
+    for ((source, id), score) in &harmful {
+        if *score > 0 {
+            contributing.insert(id);
+            let e = per_source.entry(*source).or_insert(0);
+            *e = e.saturating_add(*score);
+        }
+    }
+    let harmful_total = per_source
+        .iter()
+        .map(|(src, sum)| (*sum).min(policy.cap_for(*src)))
+        .fold(0i32, i32::saturating_add);
+    let benign_total = benign.values().fold(0i32, |a, b| a.saturating_add(*b));
+    let reduction = benign_total.min(policy.max_benign_reduction.max(0));
+    let score = harmful_total.saturating_sub(reduction).max(0);
+
+    if !decisive.is_empty() {
+        return Decision {
+            verdict: Verdict::Malicious,
+            score: score.max(policy.malicious_threshold),
+            reasons: decisive.into_iter().map(str::to_string).collect(),
+        };
+    }
+
+    let verdict = if score >= policy.malicious_threshold {
+        Verdict::Malicious
+    } else if score >= policy.suspicious_threshold {
+        Verdict::Suspicious
+    } else {
+        Verdict::Clean
+    };
+    Decision {
+        verdict,
+        score,
+        reasons: contributing.into_iter().map(str::to_string).collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::signal::Confidence;
+
+    fn sig_full(
+        src: SignalSource,
+        direction: Direction,
+        confidence: u8,
+        score: i32,
+        id: &str,
+    ) -> Signal {
+        Signal::new(
+            src,
+            direction,
+            Confidence::new(confidence),
+            score,
+            id,
+            "test",
+        )
+    }
+
+    fn sig(direction: Direction, confidence: u8, score: i32, id: &str) -> Signal {
+        sig_full(SignalSource::Yara, direction, confidence, score, id)
+    }
+
+    fn sig_src(src: SignalSource, score: i32, id: &str) -> Signal {
+        sig_full(src, Direction::Suspicious, 50, score, id)
+    }
+
+    #[test]
+    fn empty_is_clean() {
+        let d = decide(&[], &Policy::default());
+        assert_eq!(d.verdict, Verdict::Clean);
+        assert_eq!(d.score, 0);
+        assert!(d.reasons.is_empty());
+    }
+
+    #[test]
+    fn decisive_malicious_wins_even_with_benign() {
+        let s = [
+            sig_full(
+                SignalSource::Hash,
+                Direction::Malicious,
+                100,
+                100,
+                "HASH-SHA256",
+            ),
+            sig_full(
+                SignalSource::Signature,
+                Direction::Benign,
+                100,
+                -1000,
+                "SIG-MS",
+            ),
+        ];
+        let d = decide(&s, &Policy::default());
+        assert_eq!(d.verdict, Verdict::Malicious);
+        assert_eq!(d.reasons, vec!["HASH-SHA256".to_string()]);
+    }
+
+    #[test]
+    fn low_confidence_malicious_is_only_points() {
+        let s = [sig(Direction::Malicious, 50, 45, "Y-LOW")];
+        assert_eq!(decide(&s, &Policy::default()).verdict, Verdict::Suspicious);
+    }
+
+    #[test]
+    fn heuristic_sources_cannot_convict_alone() {
+        let p = Policy::default();
+        for src in [
+            SignalSource::Pe,
+            SignalSource::Name,
+            SignalSource::Ml,
+            SignalSource::Limits,
+        ] {
+            let d = decide(&[sig_full(src, Direction::Malicious, 100, 100, "H")], &p);
+            assert_ne!(d.verdict, Verdict::Malicious, "{src:?} convicted alone");
+        }
+        let d = decide(
+            &[sig_full(
+                SignalSource::Hash,
+                Direction::Malicious,
+                100,
+                1,
+                "H",
+            )],
+            &p,
+        );
+        assert_eq!(d.verdict, Verdict::Malicious);
+    }
+
+    #[test]
+    fn benign_reduction_is_capped() {
+        // 120 harmful points, -1000 benign → at most 30 removed → 90 → Suspicious.
+        let s = [
+            sig(Direction::Suspicious, 60, 60, "A"),
+            sig(Direction::Suspicious, 60, 60, "B"),
+            sig_full(
+                SignalSource::Signature,
+                Direction::Benign,
+                100,
+                -1000,
+                "SIG",
+            ),
+        ];
+        let d = decide(&s, &Policy::default());
+        assert_eq!(d.score, 90);
+        assert_eq!(d.verdict, Verdict::Suspicious);
+    }
+
+    #[test]
+    fn benign_cannot_go_negative_and_info_is_ignored() {
+        let s = [
+            sig(Direction::Benign, 100, -50, "SIG"),
+            sig(Direction::Info, 100, 500, "INFO"),
+        ];
+        let d = decide(&s, &Policy::default());
+        assert_eq!(d.score, 0);
+        assert_eq!(d.verdict, Verdict::Clean);
+    }
+
+    #[test]
+    fn thresholds_are_inclusive() {
+        let p = Policy::default();
+        assert_eq!(
+            decide(&[sig(Direction::Suspicious, 50, 39, "x")], &p).verdict,
+            Verdict::Clean
+        );
+        assert_eq!(
+            decide(&[sig(Direction::Suspicious, 50, 40, "x")], &p).verdict,
+            Verdict::Suspicious
+        );
+        assert_eq!(
+            decide(&[sig(Direction::Suspicious, 50, 100, "x")], &p).verdict,
+            Verdict::Malicious
+        );
+    }
+
+    #[test]
+    fn negative_scores_on_harmful_signals_are_ignored() {
+        // Bypass the normalizing constructor: decide() must still ignore a wrong sign.
+        let mut bad = sig(Direction::Suspicious, 50, 1, "bad-config");
+        bad.score = -100;
+        let s = [bad, sig(Direction::Suspicious, 50, 40, "x")];
+        assert_eq!(decide(&s, &Policy::default()).score, 40);
+    }
+
+    #[test]
+    fn saturates_instead_of_overflowing() {
+        let s = [
+            sig(Direction::Suspicious, 50, i32::MAX, "a"),
+            sig(Direction::Suspicious, 50, i32::MAX, "b"),
+        ];
+        assert_eq!(decide(&s, &Policy::default()).score, i32::MAX);
+    }
+
+    #[test]
+    fn same_id_counted_once() {
+        let s: Vec<_> = (0..500)
+            .map(|_| sig(Direction::Suspicious, 50, 30, "ARCHIVE-X"))
+            .collect();
+        assert_eq!(decide(&s, &Policy::default()).score, 30);
+    }
+
+    #[test]
+    fn pe_heuristics_alone_cannot_reach_suspicious() {
+        let s = [
+            sig_src(SignalSource::Pe, 25, "PE-A"),
+            sig_src(SignalSource::Pe, 25, "PE-B"),
+            sig_src(SignalSource::Pe, 25, "PE-C"),
+        ];
+        let d = decide(&s, &Policy::default());
+        assert_eq!(d.score, 35);
+        assert_eq!(d.verdict, Verdict::Clean);
+    }
+
+    #[test]
+    fn corroborated_pe_reaches_suspicious() {
+        let s = [
+            sig_src(SignalSource::Pe, 30, "PE-A"),
+            sig_src(SignalSource::Name, 20, "NAME-B"),
+        ];
+        assert_eq!(decide(&s, &Policy::default()).verdict, Verdict::Suspicious);
+    }
+
+    #[test]
+    fn order_does_not_matter_and_sources_do_not_collide() {
+        let a = sig_src(SignalSource::Pe, 50, "X");
+        let b = sig_src(SignalSource::Yara, 50, "X");
+        let p = Policy::default();
+        let d1 = decide(&[a.clone(), b.clone()], &p);
+        let d2 = decide(&[b, a], &p);
+        assert_eq!(d1, d2);
+        assert_eq!(d1.score, 85, "Pe capped at 35 + Yara 50");
+    }
+
+    #[test]
+    fn adding_harmful_signals_never_lowers_verdict_or_score() {
+        let p = Policy::default();
+        let base = vec![
+            sig_src(SignalSource::Yara, 50, "X"),
+            sig_full(SignalSource::Signature, Direction::Benign, 100, -30, "SIG"),
+        ];
+        let before = decide(&base, &p);
+        let extras = [
+            sig_src(SignalSource::Pe, 10, "X"),
+            sig_src(SignalSource::Pe, 90, "Y"),
+            sig_full(SignalSource::Ml, Direction::Malicious, 100, 100, "M"),
+            sig(Direction::Malicious, 10, 5, "Z"),
+        ];
+        for extra in extras {
+            for pos in 0..=base.len() {
+                let mut more = base.clone();
+                more.insert(pos, extra.clone());
+                let after = decide(&more, &p);
+                assert!(after.verdict >= before.verdict, "{extra:?} at {pos}");
+                assert!(after.score >= before.score, "{extra:?} at {pos}");
+            }
+        }
+    }
+
+    #[test]
+    fn clean_keeps_contributing_reasons() {
+        let d = decide(
+            &[sig(Direction::Suspicious, 50, 39, "Y-LOW")],
+            &Policy::default(),
+        );
+        assert_eq!(d.verdict, Verdict::Clean);
+        assert_eq!(d.reasons, vec!["Y-LOW".to_string()]);
+    }
+
+    #[test]
+    fn policy_validation() {
+        assert!(Policy::default().validate().is_ok());
+        let p = Policy {
+            suspicious_threshold: 0,
+            ..Policy::default()
+        };
+        assert_eq!(p.validate(), Err(PolicyError::Thresholds));
+        let p = Policy {
+            suspicious_threshold: 100,
+            ..Policy::default()
+        };
+        assert_eq!(p.validate(), Err(PolicyError::Thresholds));
+        let p = Policy {
+            decisive_confidence: 0,
+            ..Policy::default()
+        };
+        assert_eq!(p.validate(), Err(PolicyError::DecisiveConfidence));
+        let p = Policy {
+            max_benign_reduction: -1,
+            ..Policy::default()
+        };
+        assert_eq!(p.validate(), Err(PolicyError::BenignReduction));
+        let mut p = Policy::default();
+        p.source_caps.push((SignalSource::Pe, 10));
+        assert_eq!(p.validate(), Err(PolicyError::SourceCaps));
+        let mut p = Policy::default();
+        p.source_caps[0].1 = -1;
+        assert_eq!(p.validate(), Err(PolicyError::SourceCaps));
+    }
+
+    #[test]
+    fn policy_rejects_unknown_fields() {
+        let json = serde_json::to_string(&Policy::default()).unwrap();
+        let bad = json.replacen('{', "{\"surprise\":1,", 1);
+        assert!(serde_json::from_str::<Policy>(&bad).is_err());
+        assert_eq!(
+            serde_json::from_str::<Policy>(&json).unwrap(),
+            Policy::default()
+        );
+    }
+}

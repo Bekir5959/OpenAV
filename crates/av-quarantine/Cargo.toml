@@ -1,0 +1,31 @@
+[package]
+name = "av-quarantine"
+description = "Encrypted quarantine with metadata and handle-based, junction-safe move/restore"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+av-fs = { path = "../av-fs" }
+# AES-256-GCM (NIST SP 800-38D), pure Rust. No default features: keys/nonces come from `getrandom`.
+aes-gcm = { version = "0.10.3", default-features = false, features = ["aes", "alloc", "zeroize"] }
+# Per-item key derivation (RFC 5869 / NIST SP 800-56C).
+hkdf = "0.12.4"
+zeroize = "1.8"
+getrandom = "0.4.3"
+sha2 = "0.10"
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# DPAPI wrapping of the master key.
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+
+[dev-dependencies]
+av-testkit = { path = "../av-testkit" }
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

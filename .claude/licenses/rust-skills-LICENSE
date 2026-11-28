@@ -1,0 +1,53 @@
+NOTE (written by the importer, not by upstream)
+================================================
+Source: https://github.com/actionbook/rust-skills
+Commit: 5c40d3ad785193231b7d0dbfb8e1eb447e5edd94
+
+At this commit the upstream repository does NOT contain a LICENSE file,
+although its README links to one. The licence is declared as MIT in three
+places, quoted verbatim:
+
+  README.md line 8:
+    [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+  README.md lines 339-341:
+    ## License
+    MIT License - see [LICENSE](LICENSE) for details.
+  .claude-plugin/plugin.json:
+    "author": { "name": "ZhangHanDong", "url": "https://github.com/ZhangHanDong" },
+    "license": "MIT",
+  metadata.json:
+    "author": "ZhangHanDong",
+    "license": "MIT",
+
+Because upstream ships no licence text, the standard MIT License text
+(SPDX: MIT) is reproduced below. The copyright line is inferred from the
+declared author and is NOT taken from an upstream file.
+
+The imported skill `unsafe-checker` states (metadata.json) that its rules are
+derived from https://github.com/Rust-Coding-Guidelines/rust-coding-guidelines-zh,
+which is itself MIT licensed:
+"Copyright (c) 2021 Rust Coding Guidelines (Unofficial)".
+
+------------------------------------------------------------------------
+MIT License
+
+Copyright (c) ZhangHanDong and the rust-skills contributors
+Copyright (c) 2021 Rust Coding Guidelines (Unofficial)   [unsafe-checker rules]
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

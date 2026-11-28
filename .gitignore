@@ -1,0 +1,12 @@
+/target
+**/*.rs.bk
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts
+# Real malware samples and large datasets NEVER enter the repository.
+/samples
+/data
+*.dat
+
+# Claude Code agent worktrees (local only)
+/.claude/worktrees/

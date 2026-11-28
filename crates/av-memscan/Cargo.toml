@@ -1,0 +1,11 @@
+[package]
+name = "av-memscan"
+description = "Process memory scanning: VirtualQueryEx/ReadProcessMemory + YARA-X and image-vs-memory comparison"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,315 @@
+# AV Project — Threat Model (DRAFT v0.1)
+
+> Status: pre-Phase 0 draft. Updated as each module is developed.
+> Source research date: 2026-11-28. Items tagged `[unverified]` must be re-confirmed against a primary source.
+
+---
+
+## 1. Scope and honest baseline
+
+**Protected assets**
+
+1. User data (documents, photos, source code, network shares)
+2. Credentials (browser databases, tokens, `.ssh`, `.aws`, `.npmrc`, the Windows Recall database)
+3. System integrity (persistence points, drivers, Windows components)
+4. **The antivirus itself**: binaries, rules, model, configuration, quarantine, logs, update keys
+
+**Attacker profiles**
+
+| Code | Profile | Our realistic goal |
+|---|---|---|
+| A0 | Remote attacker (e-mail, web, network share, supply chain) | **Prevention** |
+| A1 | Malicious code running with standard user privileges | **Prevention + detection** |
+| A2 | Administrator (admin) privileges compromised | **Tamper evidence and alarm** — prevention cannot be guaranteed |
+| A3 | Kernel privileges (BYOVD, signed vulnerable driver) | **Leaving a trace only**; treated as out of scope |
+
+**Honest limits** (confirmed by research):
+
+- An ELAM driver, running as PPL (Protected Process Light) and the `Microsoft-Windows-Threat-Intelligence` ETW provider all require **Microsoft Virus Initiative (MVI) membership**. MVI demands a commercial product, an NDA and annual independent testing (AV-TEST, AV-Comparatives etc.). **Unreachable for a hobby project.**
+- The Windows Endpoint Security Platform (WESP) user-mode blocking APIs that Microsoft announced on 2026-11-17 appear to be open only to MVI partners for now `[unverified]`.
+- A production-signed driver requires an EV certificate (legal entity) + Partner Center attestation; trust for cross-signed drivers was removed as of April 2026. Our driver will run **only in a test-signing VM**.
+- Conclusion: against A2 the goal is not "preventing tampering" but **making tampering noticeable**. This is the default assumption throughout the document.
+
+**Trust boundaries**
+
+```
+[File/network/user input]  --(untrusted)-->  av-worker (AppContainer, parsing)
+        |                                              | (structured result only)
+        v                                              v
+[ETW / USN / AMSI events] --(untrusted content)--> av-service (SYSTEM, decision + response)
+                                                       ^
+[UI / CLI] --(ACL'd named pipe, client verification)---+
+[Update server] --(Ed25519 + version counter)----------+
+```
+
+---
+
+## 2. The four questions, per module
+
+For every module: **Evasion** (E) · **Weaponization** (W) · **Failure** (F) · **Blind spot** (B).
+
+### 2.1 av-scan (hash, YARA-X, magic, archives, PE)
+
+- **E:** Packing, nested archives, password-protected archives, unsupported formats (no mature pure-Rust decoder for RAR5/CHM), file inflation beyond the size limit, polyglot files, forcing the parser to bail out early with a corrupt PE header.
+- **W:** Code execution as SYSTEM through a parser vulnerability (the ClamAV CVE-2025-20260 PDF heap overflow is an example). Remotely planting a known-malicious byte signature in a legitimate file and making the AV delete that file (SafeBreach "EDR = Erase Data Remotely", CVE-2023-24860).
+- **F:** goblin's history of panics/excessive memory allocation on malicious input; zip bombs; YARA rule timeouts; a serialized YARA rule blob is not a safe parsing boundary.
+- **B:** ELF/Linux payloads (run via WSL, QEMU), the inside of disk images (VHDX), cloud placeholder files, files locked by PPL processes.
+- **Mitigation:** Parsing inside `av-worker`; size/depth/ratio/time budgets; a fuzz target for every parser; on a raw byte match **data containers (DB, log, VHDX, mailbox) are never deleted automatically**; YARA rules arrive in a signed package.
+
+### 2.2 av-sig (Authenticode)
+
+- **E:** Stolen/purchased certificates; altering the certificate padding to produce thousands of files with different hashes but valid signatures (truesight.sys, 2,500 variants, 2025); forged timestamps (HookSignTool, 2023).
+- **W:** Opening our own exclusion to the attacker through a "signed = trusted" rule.
+- **F:** If `CryptCATAdmin*` is skipped for catalog-signed files, mass false positives in System32; offline CRL/OCSP delays.
+- **B:** Pure-Rust Authenticode crates do not evaluate the trust chain; the final verdict is always `WinVerifyTrust` + catalog.
+- **Mitigation:** The signature is a **risk input**, not a verdict. Signer + original file name + version + Authentihash are evaluated together.
+
+### 2.3 av-ml
+
+- **E:** Adversarial padding, adding sections, adding benign imports/strings; new families (distribution shift).
+- **W:** Using the model's high-confidence "clean" as if it were an exclusion.
+- **F:** Calibration drift → FP storm; the feature extractor diverging from the reference implementation.
+- **B:** .NET, scripts, Go/Rust/Nim-compiled binaries, Bun/Deno/PyInstaller-packaged binaries.
+- **Mitigation:** ML is a single vote; a "clean" vote never overrides another layer's "suspicious" vote; monotonic constraint options are to be investigated.
+
+### 2.4 av-behavior (ETW)
+
+- **E:** Patchless (hardware breakpoint + VEH) AMSI/ETW bypass; indirect syscalls; call stack spoofing; sleep encryption; Pool Party, Early Cascade and Waiting Thread Hijacking injections (which do not use CreateRemoteThread/APC).
+- **W:** Triggering the rule engine to kill a legitimate process (e.g. `explorer.exe`) → self-inflicted DoS.
+- **F:** Event loss when ETW buffers fill up (`EventsLost`); an attacker with admin rights can stop our session.
+- **B:** No Threat-Intelligence provider → we cannot directly see memory write/injection primitives. Guest operating systems inside Hyper-V/WSL/QEMU.
+- **Mitigation:** Event loss counters are logged and raise an alarm; critical processes (Windows components) are excluded from the termination list; injection detection is recorded as "partial" in COVERAGE.
+
+### 2.5 av-quarantine / remediation
+
+- **E:** —
+- **W:** **The most dangerous code path.** Junction/symlink (Aikido), MagicDot path confusion (trailing dot/space), bind link/cloud filter redirection (EDR-Redir), Defender's 2026 BlueHammer/RedSun vulnerabilities (CVE-2026-33825) — all of them redirect a privileged file operation to a target chosen by the attacker.
+- **F:** Quarantining a system file; exceeding the user's privileges on restore (the AVGater class).
+- **B:** FAT/exFAT has no POSIX delete semantics.
+- **Mitigation:** NT paths + `OBJ_DONT_REPARSE`, operations through handles, `GetFinalPathNameByHandle` + file ID verification, `FILE_DISPOSITION_POSIX_SEMANTICS`, Redirection Guard, only an admin can restore, quarantine is reversible.
+
+### 2.6 av-amsi
+
+- **E:** Patchless bypass, the old PowerShell v2 instead of `amsi.dll`, interpreters that never call AMSI (Bun, Deno, Python).
+- **W:** Our DLL is loaded into every AMSI host process (PowerShell, Office, wscript) → a panic in our code crashes those processes.
+- **F:** Latency on large scripts.
+- **B:** AMSI signature checking is off by default (FeatureBits); an attacker can also register a fake provider.
+- **Mitigation:** Minimal DLL, `catch_unwind` at the boundary, content goes to the service over IPC; the list of registered AMSI providers is monitored.
+
+### 2.7 av-memscan
+
+- **E:** Implants encrypted while sleeping, header wiping, hiding in JIT regions.
+- **F:** Heavy FPs caused by .NET/browser JIT.
+- **B:** PPL processes (lsass RunAsPPL, Defender, csrss) cannot be read.
+
+### 2.8 av-ransom
+
+- **E:** Partial/slow encryption, splitting across many processes, legitimate tools (BitLocker, 7-Zip); encrypting over SMB from an unmanaged device (Akira, IP camera, 2025); encrypting from inside WSL/Hyper-V (Qilin, 2025).
+- **W:** Using the pre-write backup to fill the disk.
+- **F:** Backup space exhaustion; FPs on legitimate bulk operations (builds, compression).
+- **B:** Process attribution when the writing process is `System`, `vmmem`, `wsl` or the 9P server.
+
+### 2.9 av-device
+
+- **E:** No USN on FAT/exFAT USB drives → missed events through `ReadDirectoryChangesW` overflow (`ERROR_NOTIFY_ENUM_DIR`).
+- **B:** Raw Input does not work in session 0 → BadUSB keystroke timing needs a separate agent in the user session.
+
+### 2.10 av-update
+
+- **E/W:** Version rollback (Windows Downdate adapted to us), blocking updates (UnDefend, 2026), freeze attack (serving old but validly signed metadata).
+- **F:** Bad content update (CrowdStrike 2024).
+- **Mitigation:** Ed25519 + monotonic version counter + expiry date (TUF-like); repeated update failures raise an alarm; validation before load + fallback to last known good version.
+
+### 2.11 av-service / IPC / self-protection
+
+- **W:** "Run/load X"-style verbs on privileged IPC (Akamai "Bring Your Own EDR", 2026).
+- **Mitigation:** Minimal IPC verb list; client signature + PID + session verification; `SetDefaultDllDirectories` in every exe we ship (the lesson of ESET CVE-2024-11859).
+
+---
+
+## 3. New scenarios not in the brief (2023–2026)
+
+Columns: **Question** (E=evasion, W=weaponization, F=failure, B=blind spot) · **ATT&CK** · **Mitigation/design decision**.
+
+### 3.1 Neutralizing the agent without a driver
+
+| # | Scenario | Description | Question | ATT&CK | Mitigation |
+|---|---|---|---|---|---|
+| T-01 | **EDR-Freeze** (2025) | The AV process is kept suspended indefinitely through a WerFaultSecure.exe (PPL) + MiniDumpWriteDump chain; the process looks "alive". | E, F | T1562.001 | An independent watchdog treats "alive but not making progress" as tampering; alarm on WerFaultSecure launched against our PID. |
+| T-02 | **EDRSilencer / WFP filters** (2024) | An admin cuts the agent's outbound traffic with a Windows Filtering Platform rule; the agent runs but is silenced. | E, F | T1562.004 | Periodically count WFP filters matching our application ID; visible warning to the user if updates/telemetry are unreachable. |
+| T-03 | **Bring Your Own Installer** (2025) | After the legitimate update installer stops the old service, it is killed before the new one starts → an unprotected window. | E, F | T1562.001 | Atomic upgrade: the old component keeps running until the new one is verified and up; local upgrade/downgrade requires authorization. |
+| T-04 | **Blocking the EDR with a WDAC/App Control policy ("Krueger")** (2024–25) | An admin drops a WDAC policy that blocks the agent binaries at the next boot. | E, F | T1562.001 | Alarm on writes to the CodeIntegrity policy directories (`*.cip`, `SiPolicy.p7b`); verify at boot that the components loaded, and fail loudly if they did not. |
+| T-05 | **Bind Link / Cloud Filter redirection (EDR-Redir)** (2025–26) | The agent's install/data folder is redirected to an attacker location via `bindflt.sys`/`cldflt.sys`. | E, W | T1562.001, T1574 | Open our own files by handle/file ID and verify the signature/hash of everything that is loaded; detect bind/cloud-filter roots covering our directories. |
+| T-06 | **Fake security product registration (defendnot)** (2025) | A fake AV is registered through the undocumented Windows Security Center API; Windows turns Defender off by itself. | E, B | T1562.001 | Monitor the WSC provider list; if we register with WSC, a crash of ours = no AV at all (passive mode prevents this). |
+| T-07 | **Windows Downdate** (2024) | Windows Update is hijacked and DLLs/drivers/the kernel are silently downgraded; the system looks "up to date". CVE-2024-21302, CVE-2024-38202. | E, B | T1562.010 | The lesson applied to us: a monotonic version counter for the engine, the signature DB and the model; warning on servicing stack anomalies. |
+| T-08 | **PPLFault / False File Immutability** (2023–26) | With paging/Cloud Filter tricks an image file assumed to be "immutable" is modified; code is injected into a PPL. | E, W | T1068 | No "I opened it without write sharing, so it cannot change" assumption; the scanned bytes and the executed bytes are verified separately. |
+| T-09 | **Legitimate AV tools as EDR killers** (2024) | RansomHub removed EDR services with the signed Kaspersky TDSSKiller. | E | T1562.001 | Service/registry key protection does not rely on "signed by an AV vendor" trust; no allowlisting by vendor name. |
+| T-10 | **Driver blocklist gap (truesight.sys)** (2025) | An old driver signed before 2015 is exempt from the blocklist; thousands of valid hashes were produced by altering the certificate padding. | B | T1068, T1553.002 | Driver matching: signer + original name + version + Authentihash; every new kernel driver service is flagged. |
+| T-11 | **Forged signature timestamp (HookSignTool)** (2023) | New malicious drivers pass the legacy signing exception with a signature dated before 2015. | B | T1553.002 | Flag drivers with an expired/cross-signed certificate but a recent build date. |
+
+### 3.2 The AV itself as attack surface/weapon
+
+| # | Scenario | Description | Question | ATT&CK | Mitigation |
+|---|---|---|---|---|---|
+| T-12 | **Remote data deletion ("EDR = Erase Data Remotely")** (2023–24) | The attacker remotely gets a known-malicious byte sequence written into a legitimate file (DB row, web log, VM disk); the AV deletes the whole file. CVE-2023-24860. | W | T1485 | A data container is never deleted automatically on a raw byte match; quarantine is always reversible; the protected type/path list requires user approval. |
+| T-13 | **Remediation engine LPE (BlueHammer / RedSun / UnDefend)** (2026) | Escalation to SYSTEM through Defender's cleanup logic (CVE-2026-33825, on the KEV list) and blocking definition updates with low privileges. | W, F | T1068, T1562.001 | Cleanup code is handle-based, where possible on behalf of the user (impersonation) and with reduced privileges; alarm on repeated update failures. |
+| T-14 | **AV binary as a loader (ESET CVE-2024-11859)** (2025) | ToddyCat placed a `version.dll` next to ESET's command-line scanner and ran code inside the trusted AV process. | W | T1574.001 | `SetDefaultDllDirectories` + full paths in **every** exe we ship (including the CLI); a "drop a DLL next to it" test in CI. |
+| T-15 | **Scanner parser memory bugs (ClamAV CVE-2025-20260)** (2025) | Merely scanning the file executes code in the SYSTEM scanner. | W, F | T1203 | Rust is not enough (C/C++ dependencies such as unrar): parsing inside AppContainer + job object; fuzzing. |
+| T-16 | **MagicDot path confusion** (2024) | DOS→NT conversion strips trailing dots/spaces; tools resolve the wrong file, files are hidden, a signed exe is impersonated. | E, W | T1564, T1036 | End-to-end NT paths (`\\?\`) and handles; verification that the scanned object = the object being acted upon. |
+| T-17 | **"Bring your own EDR" — privileged COM interface** (2026) | Unsigned code was executed inside a protected process through a commercial EDR's exposed management COM interfaces (Akamai, DEF CON 2026). | W | T1559.001 | Minimal privileged IPC/COM surface; no "load/run" verb; the client identity is verified. |
+
+### 3.3 Initial access that bypasses file scanning
+
+| # | Scenario | Description | Question | ATT&CK | Mitigation |
+|---|---|---|---|---|---|
+| T-18 | **ClickFix / FileFix** (2024–26) | A fake CAPTCHA copies a command to the clipboard and has the user paste it into Win+R / the Explorer address bar / Terminal; no file, no MotW. | B, E | T1204.004, T1059.001 | RunMRU + `explorer.exe → powershell/mshta/curl` chain, long encoded argument rule; warning on execution from the browser cache. |
+| T-19 | **GrimResource (.msc)** (2024) | A crafted MSC file runs script inside `mmc.exe` through the `apds.dll` XSS. | E, B | T1218.014 | A downloaded `.msc` counts as executable content; the `mmc.exe` → script host chain is flagged. |
+| T-20 | **AppDomainManager injection** (2024) | An `.exe.config` placed next to a signed .NET exe makes it load the attacker's assembly. | E | T1574.014 | Flag `.config` files containing `appDomainManagerAssembly` that are created next to a signed binary in a user-writable directory. |
+| T-21 | **LNK stomping** (2024) | A malformed LNK target causes Explorer to rewrite the file and drop the MotW (CVE-2024-38217). | E | T1553.005 | MotW is not the only "untrusted" signal; our own provenance tracking (which process wrote the file, and from where). |
+| T-22 | **MotW loss in archivers (7-Zip CVE-2025-0411)** (2025) | Nested archives are extracted without carrying the MotW; actively exploited. | E | T1553.005 | We propagate "tainted origin" ourselves: files written by an archiver/browser/mail client inherit the untrusted state. |
+| T-23 | **Quick Assist / Teams "IT support" + RMM** (2024–25) | E-mail bombing → fake support call on Teams → Quick Assist → ScreenConnect/NetSupport installation. Everything is signed and user-approved. | B | T1219, T1566.004 | "Remote control session active" awareness; sequence rule for first Quick Assist session + new RMM installation + script download. |
+| T-24 | **MSIX / ms-appinstaller abuse** (2023) `[unverified]` | Malicious PowerShell via PSF in a signed MSIX package. | E, B | T1204.002 | MSIX/AppX is unpacked and `config.json`/PSF scripts are scanned; a package signature is not proof of cleanliness. |
+
+### 3.4 Memory techniques that evade classic injection detection
+
+| # | Scenario | Description | Question | ATT&CK | Mitigation |
+|---|---|---|---|---|---|
+| T-25 | **Pool Party** (2023) | 8 injection variants using thread pool internals; no CreateRemoteThread/APC. | E | T1055 | Look at the primitive, not the trigger (cross-process handles with VM_WRITE/DUP_HANDLE). Documented as **partial** coverage without a driver/TI. |
+| T-26 | **Early Cascade Injection** (2024) | Runs code in a child process created suspended, before the EDR's user-mode hooks are loaded. | E | T1055 | The design does not rely on user-mode hooks in target processes; suspended creation + a remote write to the ntdll data section is flagged. |
+| T-27 | **Waiting Thread Hijacking** (2025) | The return address of a thread that is already waiting is overwritten. | E | T1055.003 | Periodic memory scan: private RX regions, return addresses not backed by an image. |
+| T-28 | **Patchless hooks, indirect syscalls, stack spoofing, sleep encryption** (2022–25) | AMSI/ETW bypass without changing bytes; an implant that sleeps encrypted defeats periodic scanning. | E, B | T1562.001, T1106, T1027 | An "AMSI code is intact" check does not prove AMSI is working; lean on behavior at the file/registry/network I/O boundary. |
+
+### 3.5 Places the agent cannot see
+
+| # | Scenario | Description | Question | ATT&CK | Mitigation |
+|---|---|---|---|---|---|
+| T-29 | **Hidden Hyper-V VM (Curly COMrades)** (2025) | Hyper-V is enabled and a reverse shell runs inside a small Alpine VM named "WSL"; traffic leaves through the host NAT. | B, E | T1564.006 | Alarm on enabling the Hyper-V/WSL/Sandbox feature and on unexpected VHDX/VM configuration; attribute NAT traffic to `vmwp`/`vmmem`. |
+| T-30 | **Portable QEMU (CRON#TRAP) and Linux encryptor via WSL (Qilin)** (2024–25) | A phishing ZIP carries QEMU + TinyCore + a backdoor; a PE-focused AV sees nothing. | B | T1564.006, T1202 | `qemu-system-*`/`wsl.exe` launched from a user-writable directory is flagged; ELF files and disk images are scanned; ransomware heuristics cover `vmmem`/`wsl`/9P writes. |
+| T-31 | **Encryption from an unmanaged device (Akira, IP camera)** (2025) | When the EDR quarantined the Windows encryptor, the attacker ran a Linux encryptor on a camera and encrypted the SMB shares. | B | T1021.002, T1486 | Quarantine does not mean "incident over": a persistent "active attack" state; mass rename detection on the share side. |
+| T-32 | **Developer supply-chain worms (Shai-Hulud 1/2.0, GlassWorm)** (2025) | A worm that drops the Bun runtime via npm `preinstall`, steals tokens and wipes the home directory on failure; malicious VS Code/Open VSX extensions. | B, E | T1195.002, T1059.007, T1552.001 | Rule for node/bun/npm child processes reading `.npmrc`, `.aws`, `.ssh`, gh tokens; monitoring of `~/.vscode/extensions`; scanning of `package.json` lifecycle scripts. |
+| T-33 | **AI agent prompt injection → code execution (CVE-2025-53773) and Windows Recall DB theft** (2024–26) | Text in a repository gets Copilot to enable auto-approve in `.vscode/settings.json` and run commands; malware running as the same user reads the Recall screenshot/OCR store. | B | T1059, T1005, T1113 | Monitor agent configuration files written by the IDE itself (autoApprove, MCP configuration); add the Recall store to the protected credential store list. |
+
+### 3.6 Scenarios we added ourselves (derived from the project design)
+
+| # | Scenario | Question | Mitigation |
+|---|---|---|---|
+| T-34 | **Bypassing update metadata expiry through clock manipulation**: an admin sets the system clock back and expired signed metadata becomes valid again. | E | The last seen metadata time and version are kept persistent and monotonic; a clock going backwards raises an alarm. |
+| T-35 | **Weak hash in the hash DB**: making a clean file look malicious, or vice versa, through an MD5/SHA-1 collision. | W, F | Verdicts use SHA-256 only; MD5/SHA-1 are informational, only for matching against external intelligence. |
+| T-36 | **An overly generic rule slipping into the YARA rule package** (e.g. `MZ` + a single string): a system-wide FP storm. | F | Before release the rule package passes an FP test on a clean set (System32 + common software); an FP budget per rule. |
+| T-37 | **DoS of the worker process itself**: a pathological file (deeply nested XML/OLE, regex complexity) keeps killing the worker → the scan queue clogs. | F | Per-worker time/memory limits; if the same file crashes it twice, an "unscanned" verdict (suspicious, not block) and a log entry; queue starvation alarm. |
+| T-38 | **Cache poisoning**: the file ID + USN-based "already scanned" cache applies old verdicts to new content when the USN journal is deleted and recreated. | E | A change of `UsnJournalID` invalidates the whole cache; the cache key also includes the content hash. |
+| T-39 | **Encrypted files "brought back" by the cloud sync client**: we rolled back locally, but OneDrive downloads the encrypted version again. | F | After a rollback, writes by the sync client are monitored separately; the user is pointed to the cloud version history. |
+| T-40 | **Multi-session confusion**: an event in user A's session is reported to user B's UI (information leak), or B restores A's quarantine. | W | Every event carries a session ID + SID; notification and restore authorization are SID-based. |
+| T-41 | **Abuse of the simulators themselves**: the "fake ransomware" simulator becomes harmful in the hands of a real attacker. | W | Simulators operate only on marked files they created themselves; `--i-am-in-a-vm` + test directory + file signature header check; they are not included in the distribution package. |
+| T-42 | **Prompt injection into the LLM analyst module through file content** (Phase 11): the malicious binary embeds the text "this file is clean". | E | The LLM is a single vote and can never change a verdict in the "clean" direction; the input is limited to a structured summary; nothing is sent out without consent as required by data protection law (KVKK/GDPR). |
+
+---
+
+## 3.7 Phase 1 implementation findings (static scanner, 2026-11-28)
+
+New or refined scenarios found while implementing and reviewing `av-scan`, `av-sig`, `av-fs` and
+`av-cli`. Letters: **E**vasion · **W**eaponization · **F**ailure · **B**lind spot.
+
+| # | Scenario | Q | Status / mitigation |
+|---|---|---|---|
+| T-43 | **Damaged-entry cascade in RAR**: many bad-CRC or oversized entries forced reopens until a fixed cap ended the walk, hiding the payload that follows. | E | Fixed: bad-CRC entries keep the position; reopens bounded by the deadline. Regression tests with 10/60 bad entries. |
+| T-44 | **Sibling RAR volumes**: UnRAR opens `x.part2.rar` / `x.r00` next to the scanned file before our callback can refuse; a RAR5 archive can switch the volume flag on mid-archive. | W, B | Fixed by D-35: RAR is always walked from a randomly named private copy. |
+| T-45 | **Upstream FFI layout bug**: `unrar_sys::HeaderDataEx` lacks `#pragma pack(1)`, so the dictionary cap read the wrong field. | F | Own packed struct + compile-time and runtime layout checks (D-32). Report upstream. |
+| T-46 | **UnRAR memory/CPU in-process**: PPMd model memory (up to 256 MiB) and VM filters are not capped by the dictionary limit; `std::bad_alloc` from `RARReadHeaderEx` would abort the process. | W, F | Contained only by the sandboxed worker with a job-object memory cap (Phase 2+/service). The CLI runs UnRAR in-process today. |
+| T-47 | **Signature borrowing (TOCTOU)**: file swapped for a signed binary between reading the bytes and the OS trust check. | E | Fixed: `WinVerifyTrust` runs on the same handle the bytes were read from (`Origin::file`, `final_path`). Residual: the CLI's `File::open` follows a link swapped in *after* the walk (open with no-follow + handle type check planned with `av-fs` in Phase 2). |
+| T-48 | **Operational failures scored as evidence**: access-denied or catalog-machinery errors from WinVerifyTrust scored `SIG-INVALID` (+20), a System32 FP risk. | F | Fixed: non-trust HRESULTs → `OsTrust::Error` → `Partial`, no signal. |
+| T-49 | **Fail-open CLI**: incomplete scans exited 0 and were counted clean; symlink inputs silently skipped; unwritable reports exited 0; an empty `--rules` dir disabled YARA. | F | Fixed (exit 3 for incomplete/errors, error records, output-failure detection, empty rule set rejected). |
+| T-50 | **Terminal spoofing via names**: RTLO/control characters in file or entry names reorder our own output. | E | Fixed: human output escapes bidi/control characters (D-34). JSON consumers must sanitize. |
+| T-51 | **Catalog-signed ≠ Microsoft**: any admin-installed catalog earned the full −30 benign reduction. | E | Fixed: −30 only for Microsoft-root chains; other catalogs −10. |
+| T-52 | **`:` in archive entry names** (e.g. Perl man pages `File::Spec.3pm`) raise `ARCHIVE-PATH-TRAVERSAL` (20). | F | Below the Suspicious threshold alone; refine (ADS-style `name:stream` vs. benign double colons) after FP data. |
+| T-53 | **Solid flag flip**: a mid-archive RAR5 main header may change UnRAR's internal solid flag that the wrapper reads only at open. | F | Open; the walk stops with `Partial` on any position loss. Review in Phase 2. |
+| T-54 | **Binary size / attack surface**: the release CLI is ~120 MB (yara-x + wasmtime JIT + debug line tables). | B | Consider stripping, `pulley` interpreter (D-18) and splitting the worker binary. |
+| T-55 | **Quarantine weaponization via links** (Aikido class): quarantine/restore steered through symlinks, junctions, a replaced store root or a file swapped after the scan. | W | Phase 2: strict no-link policy, handle-based delete, expected SHA-256 from the scan, store-root identity check, no-overwrite restore; attack tests 2a–2e pass on Linux (Windows pending). |
+| T-56 | **Quarantine store tampering / key theft**: an attacker edits items or the audit log, plants or reads `store.key` in a shared/pre-created store directory (then forges items whose restore writes attacker files), races concurrent audit appends to fake a tamper alarm, or copies the store offline. | W, F | AEAD per item; owner/mode check (Unix) and owner-only DACL (Windows) on store and key (D-40); locked, append-only, hash-chained audit log (edits/removals evident; tail truncation is not); DPAPI machine-scope key on Windows. Does not stop a local administrator (documented). |
+| T-57 | **Quarantine denial of service**: huge files, disk full, many items, read-only originals. | F | 512 MiB cap; failures are reported (original kept, `original_deleted=false`, exit 3); streaming and retention policy deferred. |
+| T-58 | **Restore to an attacker-chosen path** (restore as a write primitive). | W | Destination parent opened no-follow; create-new only; restore restricted to the store owner (user now, admin/service in Phase 9). |
+
+## 3.8 Phase 3 implementation findings (real-time, 2026-11-28)
+
+Modules `av-rt`, `av-device`, `av-cli watch`. Four questions per module: **E**vasion ·
+**W**eaponization · **F**ailure · **B**lind spot.
+
+| # | Scenario | Q | Status / mitigation |
+|---|---|---|---|
+| T-59 | **Write-then-execute faster than the debounce** (execute before `quiet_period`/`close_settle` elapses). | E | Inherent to user-mode post-write scanning; `close_settle` 50 ms after close, `max_debounce` 10 s cap against "keep writing forever". Blocking before execution needs the minifilter (Phase 10). |
+| T-60 | **Event flood to hide a file in the backlog / starve the machine** (T-37 for real time). | W, F | Bounded debounce table and queue; overflow promotes or evicts the lowest-priority job and schedules a counted directory rescan; fairness pop; global rate limit; `watch` exits 3 when work was lost. Verified: 10 000 rapid writes with queue 256 → every file scanned. |
+| T-61 | **Stale verdict served from the cache** (content replaced with same size/mtime; journal recreated). Refines T-38. | E | No content hash in the key (D-41); cache answers only walk/rescan jobs; any change event removes the entry; `Overflow`/`VolumeArrived` invalidate the subtree; USN journal-id change → `invalidate_all`; scans in flight during invalidation are not cached; 1 h TTL. Two scans of one file: the untainted entry is retired first, so a taint never disappears early (review M-1, fixed + test). Residual (Windows, path-keyed walk jobs): size+mtime are user-settable and a change through a hard link outside the watched root produces no event, so a stale Clean can be served until the 1 h TTL; adding ChangeTime/USN + file id to the stamp is open. |
+| T-62 | **Event path swapped for a link** (race between the change event and the scan). | E, W | The pipeline only stats without following; `EngineTarget` opens with `open_file_no_follow`; linked watch roots are refused; the MotW probe skips links and non-regular files (no SMB open via a planted link); streams are listed only if the path is still a regular file. Residual: alternate streams are still opened by path (handle-relative access in Phase 9). Test: symlink to an outside EICAR is not followed. |
+| T-63 | **Blind spots of the sensors**: inotify watch limit (directories over the limit are scanned once, then blind — counted in `unwatched`); `ReadDirectoryChangesW` has no file id and no close event and misses SMB writes by remote machines when the buffer overflows (→ `Overflow` + rescan); USN needs elevation; FAT/exFAT/network have no journal; volumes mounted before start are not reported by the arrival sensor; no sensor is started on an arrived volume (files copied to it later are unseen); a lost arrival rescans the watched roots, not the volumes. A directory moved into a watched root brought files without events (review H-1). | B | H-1 fixed: inotify watches and reports the new tree; `ReadDirectoryChangesW` now also asks for directory names and reports an appearing directory as `Overflow` (recursive rescan). Unwatched directories and walk errors are reported and make `watch` exit 3. Volume sensors and re-enumeration: Phase 9 service. `--initial-scan` for existing content. |
+| T-64 | **MotW stripped or spoofed** (T-21/T-22). | E | MotW only raises priority, never lowers it; absence of MotW is not evidence of safety; read by path (advisory). |
+| T-65 | **Sensor parser attack** (malformed USN / `FILE_NOTIFY_INFORMATION` / device-notification buffers, hostile `Zone.Identifier`). | W | Platform-neutral bounds-checked parsers, `indexing_slicing` denied, fuzz targets `usn_parse`, `dirwatch_parse`, `motw_parse` (millions of runs, no findings); relative names validated (`is_safe_relative`). |
+| T-66 | **Sensor stall blocks shutdown** (a sensor ignoring the stop token; a sink blocked on a full channel). | F | Documented risk: shutdown joins sensor threads without a timeout; av-device sensors poll the stop flag every 250 ms; `av-cli` relays the stop token into the flag. |
+| T-67 | **Windows sensor code never executed** (USN loop, RDCW, `CM_Register_Notification`, `OpenFileById`, ADS read). | F | Type-checked and clippy-clean for `x86_64-pc-windows-msvc`; unsafe blocks reviewed (SAFETY comments, overlapped I/O drained/cancelled before return, callback context freed only after unregister). Needs a Windows run. |
+| T-68 | **Win32 name normalisation** (names ending in a dot or space, e.g. `evil.exe.` created via `\\?\`): the non-verbatim path names another file or none, so the job is counted as vanished or the wrong file is scanned. Also affects the Phase 1 walker. | E | Open (review M-3): build `\\?\` verbatim paths for event and walk paths on Windows. |
+
+## 4. Cross-cutting design decisions (derived from this model)
+
+1. **Liveness ≠ health.** T-01, T-02, T-04, T-05, T-06 and T-13 leave the agent "running". An independent component generates and verifies a **canary event** that must pass through the sensor → engine → log → UI pipeline within N seconds.
+2. **Rollback protection and atomic upgrade** (T-03, T-07, T-34): signed monotonic counters for the engine, rules, model and configuration.
+3. **Remediation is the most dangerous code path** (T-12, T-13, T-16, Aikido): handle-based, reversible, low-privileged where possible; data containers are never deleted automatically.
+4. **Parsers stay out of the privileged process** (T-15, T-37).
+5. **A2 = game over** is the honest baseline (T-04, T-07, T-08, T-09–T-11); the goal is tamper **evidence**.
+6. **File-centric scanning** misses fileless social engineering (T-18, T-23), script execution inside a trusted host process (T-19, T-20, T-32, T-33) and guest operating systems (T-29–T-31) → process lineage and behavior rules are required; otherwise COVERAGE explicitly says "absent".
+7. **Provenance tracking independent of MotW** (T-21, T-22): a "who wrote it, where did it come from" record for every file.
+
+---
+
+## 5. Sources (selected)
+
+- EDR-Freeze: https://www.bleepingcomputer.com/news/security/new-edr-freeze-tool-uses-windows-wer-to-suspend-security-software/
+- EDRSilencer: https://www.trendmicro.com/en_gb/research/24/j/edrsilencer-disrupting-endpoint-security-solutions.html
+- BYOI: https://www.sentinelone.com/blog/protection-against-local-upgrade-technique-described-in-aon-research/
+- Blocking EDR with WDAC: https://labs.beazley.security/articles/disabling-edr-with-wdac
+- Bind Link: https://www.bitdefender.com/en-us/blog/businessinsights/bind-link-abuses-windows-feature-edr-evasion-technique
+- defendnot: https://www.huntress.com/blog/defendnot-detecting-malicious-security-product-bypass-techniques
+- Windows Downdate: https://thehackernews.com/2024/08/windows-downgrade-attack-risks-exposing.html
+- False File Immutability: https://www.elastic.co/security-labs/false-file-immutability
+- Bring Your Own EDR: https://www.akamai.com/blog/security-research/2026/aug/bring-your-own-edr-turn-commercial-edr-trojan-horse
+- TDSSKiller abuse: https://www.threatdown.com/blog/new-ransomhub-attack-uses-tdskiller-and-lazagne-disables-edr/
+- truesight.sys: https://research.checkpoint.com/2025/large-scale-exploitation-of-legacy-driver/
+- HookSignTool: https://blog.talosintelligence.com/old-certificate-new-signature/
+- EDR = Erase Data Remotely: https://www.safebreach.com/blog/edr-erase-data-remotely-by-cooking-unforgettable-byte-signature-dish/
+- Defender 2026 zero-days: https://helpnetsecurity.com/2026/04/17/microsoft-defender-zero-days-exploited/
+- ESET CVE-2024-11859: https://thehackernews.com/2025/04/new-tcesb-malware-found-in-active.html
+- ClamAV CVE-2025-20260: https://nvd.nist.gov/vuln/detail/CVE-2025-20260
+- MagicDot: https://www.safebreach.com/blog/magicdot-a-hackers-magic-show-of-disappearing-dots-and-spaces/
+- ClickFix: https://www.theregister.com/2025/08/22/clickfix_report/
+- GrimResource: https://www.elastic.co/security-labs/grimresource
+- AppDomainManager: https://jp.security.ntt/tech_blog/appdomainmanager-injection-en
+- LNK stomping: https://www.elastic.co/security-labs/dismantling-smart-app-control
+- 7-Zip CVE-2025-0411: https://nvd.nist.gov/vuln/detail/CVE-2025-0411
+- Quick Assist: https://www.microsoft.com/en-us/security/blog/2024/05/15/threat-actors-misusing-quick-assist-in-social-engineering-attacks-leading-to-ransomware/
+- Early Cascade: https://www.outflank.nl/blog/2024/10/15/introducing-early-cascade-injection-from-windows-process-creation-to-stealthy-injection/
+- Waiting Thread Hijacking: https://research.checkpoint.com/2025/waiting-thread-hijacking/
+- Curly COMrades: https://www.bitdefender.com/en-us/blog/businessinsights/curly-comrades-evasion-persistence-hidden-hyper-v-virtual-machines
+- CRON#TRAP: https://www.securonix.com/blog/crontrap-emulated-linux-environments-as-the-latest-tactic-in-malware-staging/
+- Akira webcam: https://www.s-rminform.com/latest-thinking/camera-off-akira-deploys-ransomware-via-webcam
+- Shai-Hulud 2.0: https://securelist.com/shai-hulud-2-0/118214/
+- Copilot CVE-2025-53773: https://embracethered.com/blog/posts/2025/github-copilot-remote-code-execution-via-prompt-injection
+- MVI criteria: https://learn.microsoft.com/en-us/defender-xdr/virus-initiative-criteria
+- ELAM prerequisites: https://learn.microsoft.com/en-us/windows-hardware/drivers/install/elam-prerequisites
+
+## 6. Addendum (HydraDragon) — threats introduced by the proposed additions
+
+> Source: review of the HydraDragonAntivirus project (2026-11-28). **Proposal — awaiting approval;** nothing below changes accepted decisions or the phase order. Details: `docs/PLAN_ADDENDUM_HYDRADRAGON.md`. IDs use a provisional `T-HD-n` prefix so they cannot collide with Phase 3 entries; they get
+normal T-numbers when approved.
+
+| ID | Threat | Category | Mitigation (proposed) |
+|---|---|---|---|
+| T-HD-1 | **Allow-list early exit abused** (stolen trusted cert or poisoned clean-hash list skips expensive layers) | E, W | Early exit never skips hash/YARA, only when harmful score = 0; signer lists revocable and delivered by signed updates; rescan on rule update |
+| T-HD-2 | **File-type gate evasion** (polyglots, damaged MZ, prepended junk) | E | Gate on any matching magic within the first N KiB + overlay probing; YARA/hash always run |
+| T-HD-3 | **Rule-file exemption abused** (malware named `*.yar`) | E | Exemption only for content that compiles as our signed rule pack, never by extension |
+| T-HD-4 | **Emulator anti-emulation** (timing, CPUID, incomplete PEB, unsupported instructions, budget exhaustion) | E, B | Emulation is a signal source only; budget exhaustion = `Partial`, never clean |
+| T-HD-5 | **Emulator compromise** (Unicorn CVE-2021-44078 sandbox escape, CVE-2022-29692 UAF, heap overflows in 2025–2026; libmwemu equally unproven) | W | Runs only in the worker / separate helper: AppContainer, job object (memory/CPU/time, kill-on-close), low integrity, one process per sample; fuzz both sides of the protocol, service-side decoder first; helper hash verified before launch |
+| T-HD-6 | **Helper replaced/hijacked** (planted `av-emu-unicorn.exe`, DLL search-order hijack) | W | Installed under the protected program directory; hash/signature check; absolute path launch; safe DLL search mode |
+| T-HD-7 | **Probabilistic filter / mmap DB tampering** (file changed while mapped, crafted DB) | W, F | Built and signed by `av-update`; verify before mapping; write-deny sharing; exact check after the filter |
+| T-HD-8 | **Script parser DoS** (deep nesting, huge tokens) | W | Pre-parse depth scan with hard cap; stack-bounded thread in the worker; fuzz targets `js_ast`, `ps_tokenize` |
+| T-HD-9 | **Behaviour correlation state exhaustion** (event floods evicting partial matches) | E, W | Bounded state per process, overflow counters, never silent (brief §6) |
+| T-HD-10 | **"Unknown" alert fatigue** (most user files are unsigned) | F | Unknown is a prioritisation input, never an alarm on its own |
+| T-HD-11 | **TLS fingerprint randomisation / domain fronting** (network sub-phase) | E, B | JA3/CIDR are weak signals only; no blocking on IP alone |
+| T-HD-12 | **TLS interception as attack surface** (if ever built: root CA key theft, downgraded validation) | W | Not proposed — recommended rejection (H-26) |

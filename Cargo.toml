@@ -1,0 +1,47 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Shared dependency versions are pinned here.
+[workspace.dependencies]
+av-core = { path = "crates/av-core" }
+av-scan = { path = "crates/av-scan" }
+av-sig = { path = "crates/av-sig" }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.154"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+# No panics in service code (docs/PROJECT_BRIEF.md §6). Allowed in tests via clippy.toml.
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+dbg_macro = "deny"
+# Catch silent overflow/truncation bugs on untrusted input.
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+arithmetic_side_effects = "warn"
+undocumented_unsafe_blocks = "deny"
+mem_forget = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+# Keep unwinding: panic boundaries use catch_unwind.
+panic = "unwind"
+debug = "line-tables-only"
+overflow-checks = true

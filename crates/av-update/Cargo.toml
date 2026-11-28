@@ -1,0 +1,11 @@
+[package]
+name = "av-update"
+description = "Signed updates: Ed25519, monotonic version counter, expiry and freeze-attack protection"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

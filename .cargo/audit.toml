@@ -1,0 +1,8 @@
+# cargo-audit configuration. Every ignored advisory needs a justification (docs/DECISIONS.md).
+[advisories]
+ignore = [
+    # RUSTSEC-2026-0543 "chrono is unmaintained": only a *build* dependency of yara-x-proto
+    # (protobuf code generation in yara-x's build script); not linked into any shipped binary.
+    # Re-check on every yara-x update (D-36).
+    "RUSTSEC-2026-0543",
+]

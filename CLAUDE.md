@@ -1,0 +1,202 @@
+# CLAUDE.md — operating manual for Claude Code in this repository
+
+Rust antivirus / EDR for Windows 10/11 x64 (hobby project, professional standards). Product name is
+undecided; the temporary crate prefix is `av-` ("Kalkan" was a placeholder and is **not** the name).
+
+## 0. Language policy
+
+- Everything is **English**: documentation, code comments, rustdoc, commit messages, PR text, and
+  all communication with sub-agents.
+- Never lose existing code or documents: move/archive instead of deleting, and ask before any
+  destructive change.
+
+## 1. Read first
+
+| Document | Role |
+|---|---|
+| `docs/DECISIONS.md` | **Authoritative decision log** — wins over everything else below |
+| `docs/PROJECT_BRIEF.md` | Original project brief: goals, attack surface, roadmap (phases 0–12) |
+| `docs/ARCHITECTURE.md` | Process model, crates, data flows, language map |
+| `docs/THREAT_MODEL.md` | Threat model (T-01…T-42); update it for every new module |
+| `docs/COVERAGE.md` | MITRE ATT&CK coverage map; update when detections change |
+| `docs/RESEARCH.md` | Crate and platform research with sources |
+| `docs/TESTING.md`, `docs/RULES.md` | Test strategy, rule-writing guide |
+| `.claude/THIRD_PARTY.md` | Imported skills/agents, their sources and licenses |
+| `docs/audits/` | Audit reports produced by the `audit` skill (open findings to fix) |
+| `docs/STANDARDS.md` | International standards alignment ("aligned, not certified") and claims we must never make |
+| `docs/CRYPTO_POLICY.md`, `docs/PRIVACY.md` | Approved algorithms and key management; privacy/transparency statement |
+
+**Status (2026-11-28):** Phase 1 (static CLI scanner) is implemented: `av-cli scan` with hash DB,
+YARA-X, file type, archives (zip/7z/tar/gz/rar), PE analysis, name tricks, Authenticode and a
+per-object JSON report. Remaining Phase 1 acceptance work needs Windows: System32 false-positive run
+(`corpus_calibration`), ADS and WinVerifyTrust tests. GitHub Actions jobs currently get no runner;
+locally all gates pass (see the latest `/audit`).
+Phase 2 (encrypted, handle-based, junction-safe quarantine: `av-fs` + `av-quarantine` +
+`av-cli quarantine`) is implemented; its Windows code paths still need a Windows run.
+Phase 3 (user-mode real-time protection: `av-rt` pipeline, `av-device` Windows sensors,
+`av-cli watch`) is implemented; the acceptance test (new EICAR caught within seconds) passes on
+Linux via inotify (~0.1 s); the Windows sensors (`ReadDirectoryChangesW`, USN, device arrival,
+MotW) are type-checked but never executed. Next: Phase 4 (behaviour monitoring) per
+`docs/PROJECT_BRIEF.md` §8.
+
+## 2. Language map
+
+| Language | Where | What it does | How it is built |
+|---|---|---|---|
+| **Rust** (edition 2024, MSRV 1.95, toolchain pinned 1.97.0) | `crates/*`, `fuzz/` | All first-party code: engine, service, CLI, drivers later | Cargo workspace |
+| **C++** (third-party only) | inside the `unrar_sys` crate (UnRAR 7.1, 83 `.cpp`/64 `.hpp`) | RAR decompression for `av-scan` | `unrar_sys/build.rs` via the `cc` crate, warnings **disabled** upstream, static link |
+| **Win32 C ABI** | `windows-sys` / `windows` crates | Raw FFI to OS APIs (Windows-only code paths) | Rust bindings, no C compiler |
+| **C ABI exports** (planned) | `av-amsi` (cdylib) | COM entry points for the AMSI provider | Cargo `cdylib` |
+| YARA rule language | `rules/yara/` (Phase 1) | Detection rules compiled by yara-x | yara-x at run time |
+| TOML / YAML / Markdown | config, `.github/workflows/`, docs | Build config, CI, documentation | — |
+
+Cross-language links today: **Rust → C++** only through `unrar_sys` (hand-written `extern "C"`
+declarations, no bindgen). Deliberately pure-Rust replacements: `libbz2-rs-sys` (bzip2),
+`miniz_oxide` (deflate), `lzma-rust2` (xz/LZMA). Planned: `yara-x` (pure Rust + wasmtime JIT),
+kernel driver with `windows-drivers-rs` + bindgen over `fltKernel.h` (Phase 10, test-signing VM
+only). Known upstream issue: `unrar_sys/build.rs` uses host `cfg!(windows)` instead of
+`CARGO_CFG_TARGET_OS`, so Linux→Windows cross-builds link the wrong libraries.
+
+When a new language or native component is added, update this table, `docs/ARCHITECTURE.md`,
+the `audit` skill and add a matching language skill under `.claude/skills/`.
+
+## 3. Architecture and modules
+
+Layered detection: **no layer decides alone.** Every layer emits `av_core::Signal`s; `av_core::decide`
+combines them into `Clean | Suspicious | Malicious` with recorded reasons. Untrusted data is parsed
+only in the low-privilege worker (AppContainer + job object); file operations use handles and NT
+paths, never re-resolved paths.
+
+| Crate | Kind | Responsibility |
+|---|---|---|
+| `av-core` | lib | Signal, Verdict, `decide` (per-source caps, dedup by (source,id), decisive sources), `Budget`/`BudgetReader`, `ScanStatus` |
+| `av-scan` | lib | Hash DB, YARA-X, file type, bounded archive walk (zip/7z/rar/tar/gz), PE analysis, name tricks |
+| `av-sig` | lib | Authenticode: WinVerifyTrust + catalog (Windows), pure-Rust digest check |
+| `av-ml` / `av-train` | lib / bin | EMBER-style features, native tree evaluator / Rust training pipeline |
+| `av-behavior` | lib | ETW consumer, process tree, ATT&CK-tagged rules, scoring |
+| `av-memscan` | lib | Process memory scanning |
+| `av-amsi` | cdylib + rlib | AMSI provider (COM) |
+| `av-ransom` | lib | Canaries, entropy/magic counters, backup and rollback |
+| `av-quarantine` | lib | Encrypted, handle-based, junction-safe quarantine |
+| `av-device` | lib | Windows sensors: USN journal, `ReadDirectoryChangesW`, device arrival, MotW parser, USB tricks |
+| `av-rt` | lib | Real-time pipeline: debounce, bounded priority queue, verdict cache, rate limit, never-silent drops; inotify dev sensor |
+| `av-update` | lib | Ed25519-signed updates with anti-rollback |
+| `av-worker` / `av-sandbox` | bin / lib | Low-privilege parsing worker and its launcher |
+| `av-fs` | lib | Safe file primitives (`OBJ_DONT_REPARSE`, file IDs, POSIX delete) |
+| `av-ipc` | lib | ACL'd named-pipe IPC with client verification |
+| `av-service` / `av-agent` | bin | Windows service / per-session user agent |
+| `av-cli` | bin | Command-line scanner, JSON report |
+| `av-llm` | lib | Optional LLM analyst — a single vote that can only raise suspicion |
+| `av-testkit` | lib (test-only) | EICAR generator and in-memory archive builders; never shipped |
+
+Other directories: `fuzz/` (cargo-fuzz targets, separate workspace), `rules/`, `simulators/`
+(harmless test simulators), `driver/` (Phase 10), `docs/`, `.claude/`.
+
+## 4. Build and test commands
+
+### Rust (required before every commit)
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo check --workspace --all-targets --target x86_64-pc-windows-msvc --exclude av-scan --exclude av-cli  # Windows type-check (D-29, D-36)
+cargo +1.95 check --workspace --all-targets                             # MSRV (D-30)
+cargo deny check                                                        # licenses, bans, advisories, sources
+cargo audit --deny warnings                                             # RustSec advisories (also: -f fuzz/Cargo.lock)
+cargo +nightly fuzz build                                               # all fuzz targets compile
+cargo +nightly fuzz run <target> -- -max_total_time=60                  # targets: cargo fuzz list
+```
+
+Notes: `.cargo/config.toml` links the MSVC CRT statically — never set `RUSTFLAGS` for Windows
+builds (it would override that; Linux-only sanitizer runs may set it). Release builds must stay on the x86-64-v1 baseline (no `target-cpu=native`; release
+binaries must run on older CPUs without SSSE3/SSE4.1/AVX).
+
+### C / C++
+
+There is **no first-party C/C++ yet**. When some is added:
+
+```sh
+# compile flags (cc crate: .warnings(true).extra_warnings(true).flag("-Werror") for first-party code)
+-Wall -Wextra -Werror
+clang-tidy <files> -- <flags>                 # must be clean (checks: bugprone-*, cert-*, clang-analyzer-*, performance-*)
+cppcheck --enable=warning,style,performance,portability --error-exitcode=1 --inline-suppr <dirs>
+# tests under sanitizers
+CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" CXXFLAGS="$CFLAGS -fno-sanitize=vptr" \
+RUSTFLAGS="-Zsanitizer=address" cargo +nightly test --target x86_64-unknown-linux-gnu
+# fuzzing: libFuzzer (clang -fsanitize=fuzzer,address)
+```
+
+Vendored third-party C++ (UnRAR inside `unrar_sys`) is exempt from the warnings policy (we do not
+patch upstream) but is audited informationally with cppcheck by the `audit` skill and must only run
+inside the sandboxed worker with the D-19 limits.
+
+### Other languages and files
+
+| Kind | Formatter / linter | Test |
+|---|---|---|
+| YARA rules | `av-cli rules check rules/` (Phase 1); every rule needs `id` and `confidence` meta | positive + negative test per rule |
+| GitHub Actions YAML | `actionlint` (if installed) | — |
+| TOML | `taplo fmt --check` (if installed) | — |
+| Markdown | `markdownlint` (if installed) | — |
+
+## 5. Non-negotiable rules
+
+**Rust**
+- `cargo fmt`, `cargo clippy -- -D warnings` and `cargo test` must pass on every commit.
+- Every `unsafe` block has a `// SAFETY:` comment explaining why it is sound (enforced by the
+  `clippy::undocumented_unsafe_blocks` lint). Keep unsafe blocks minimal, one operation each.
+- No `unwrap`/`expect`/`panic!`/`todo!`/`unreachable!` in non-test code (workspace lints).
+  Crates that parse untrusted input also deny `clippy::indexing_slicing`; use `get`, checked or
+  saturating arithmetic.
+
+**C / C++**
+- `-Wall -Wextra` always on (first-party: `-Werror`); clang-tidy and cppcheck clean; tests run under
+  AddressSanitizer and UndefinedBehaviorSanitizer.
+
+**FFI boundaries (Rust ↔ C/C++/Win32/COM)**
+- Always check: **ownership** (who allocates, who frees, with which allocator), **null pointers**,
+  **buffer sizes** (pass lengths explicitly, never trust a NUL terminator from untrusted data),
+  **error returns** (every return code/HRESULT is checked and mapped to a Rust error).
+- Panics must never unwind across FFI: wrap exported functions and callbacks in `catch_unwind`.
+- Callbacks from C must be able to abort work (e.g. budget exhausted) — see D-19 for UnRAR.
+
+**Other languages**: use that language's standard formatter, linter and test tools.
+
+**Malware safety**
+- **Never** add a real malware sample to the repository. Tests use the EICAR test string, assembled
+  at run time by `av_testkit::eicar()` (never stored in one piece), and harmless simulators.
+- Sample/test files are **never executed**. Simulators require `--i-am-in-a-vm` and a test directory.
+- `/samples` and `/data` are git-ignored; never commit datasets.
+
+**Untrusted input**
+- Every piece of code that parses files or external data treats its input as hostile, enforces
+  size/depth/time budgets (`av_core::Budget`), and **must have a fuzz target**
+  (Rust: `cargo-fuzz` in `fuzz/`; C/C++: libFuzzer). A new parser without a fuzz target is incomplete.
+
+**Project process** (from the brief)
+- Plan first, then code; respect phase order and acceptance criteria (`docs/PROJECT_BRIEF.md` §8).
+- **Ask the maintainer before**: anything kernel-driver related, changing system settings, installing
+  services, or deleting files outside the repo/scratch space.
+- For every module answer the four threat-model questions (bypass / weaponize / failure / blind spot)
+  in `docs/THREAT_MODEL.md` and update `docs/COVERAGE.md`.
+- Passive mode first (detect and report; do not fight Windows Defender).
+- Privacy: no file or content leaves the machine (cloud/LLM) without explicit consent.
+- Record decisions in `docs/DECISIONS.md` (append; never rewrite history).
+
+## 6. Claude Code setup in this repo
+
+- `.claude/skills/` — project skills `audit` (full multi-language audit + review agents) and `docs`
+  (keeps README, ARCHITECTURE and in-code docs current), plus imported skills (superpowers
+  workflow skills, selected Rust skills, C/C++ safety). See `.claude/THIRD_PARTY.md`.
+- `.claude/agents/` — PR review agents from `pr-review-toolkit` (code review, silent failures,
+  type design, test coverage, comments, simplification).
+- `.claude/commands/` — imported slash commands (if any).
+- Run `/audit` before opening a PR; run `/docs` after changing public APIs or architecture.
+
+## 7. Git
+
+- Work on feature branches; never push to a branch you were not asked to use.
+- Commit messages and PR descriptions in English. Do not commit secrets, datasets or samples.
+- Every commit message ends with the trailer
+  `Co-Authored-By: Bekir <195922150+Bekir5959@users.noreply.github.com>`. Do **not** add `Claude-Session:` links to commit messages.

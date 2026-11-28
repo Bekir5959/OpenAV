@@ -1,0 +1,529 @@
+//! Command-line scanner and JSON report generator.
+//!
+//! ```text
+//! av-cli scan [--format human|jsonl] [--rules DIR]... [--no-builtin-rules] [--hashdb FILE]
+//!             [--threads N] [--max-depth N] [--max-file-size-mb N] <PATH>...
+//! av-cli quarantine [--store DIR] add <FILE> [--allow-clean] [--force-system]
+//! av-cli quarantine [--store DIR] list | restore <ID> [--to PATH] | purge <ID> | audit
+//! av-cli watch [--format human|jsonl] [--initial-scan] [--for-secs N] [--workers N]
+//!             [--devices] <DIR>...
+//! av-cli rules check <DIR>
+//! av-cli version
+//! ```
+//!
+//! Exit codes: 0 clean, 1 suspicious found, 2 malicious found, 3 errors, incomplete scans or
+//! usage errors (nothing found but not everything could be scanned).
+//! Platform-independent.
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use av_cli::quarantine;
+use av_cli::watch::{WatchOptions, run_watch};
+use av_cli::{
+    EngineOptions, build_engine, collect_targets, display_safe, explain, label, run_scan,
+};
+use av_core::ScanLimits;
+use clap::{Parser, Subcommand, ValueEnum};
+
+#[derive(Parser)]
+#[command(
+    name = "av-cli",
+    version,
+    about = "Antivirus command-line scanner (passive: detect and report only)"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Scan files and directories (symlinks/junctions are never followed).
+    Scan {
+        /// Files or directories to scan.
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = Format::Human)]
+        format: Format,
+        /// Extra YARA rule directory (repeatable).
+        #[arg(long = "rules")]
+        rule_dirs: Vec<PathBuf>,
+        /// Do not load the built-in rule pack.
+        #[arg(long)]
+        no_builtin_rules: bool,
+        /// SHA-256 hash database file.
+        #[arg(long)]
+        hashdb: Option<PathBuf>,
+        /// Worker threads (default: up to 4).
+        #[arg(long)]
+        threads: Option<usize>,
+        /// Maximum archive nesting depth.
+        #[arg(long)]
+        max_depth: Option<u32>,
+        /// Largest file to scan in MiB (larger files: prefix only, reported as partial).
+        #[arg(long)]
+        max_file_size_mb: Option<u64>,
+        /// Also print clean files (human format).
+        #[arg(long)]
+        verbose: bool,
+    },
+    /// Watch directories and scan files as they are written (real-time, passive: report only).
+    Watch {
+        /// Directories to watch recursively (links are refused).
+        #[arg(required = true)]
+        dirs: Vec<PathBuf>,
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = Format::Human)]
+        format: Format,
+        /// Extra YARA rule directory (repeatable).
+        #[arg(long = "rules")]
+        rule_dirs: Vec<PathBuf>,
+        /// Do not load the built-in rule pack.
+        #[arg(long)]
+        no_builtin_rules: bool,
+        /// SHA-256 hash database file.
+        #[arg(long)]
+        hashdb: Option<PathBuf>,
+        /// Also scan the files that already exist, once, at start-up.
+        #[arg(long)]
+        initial_scan: bool,
+        /// Stop after N seconds and print a summary (default: run until terminated).
+        #[arg(long)]
+        for_secs: Option<u64>,
+        /// Concurrent scans (default: 2).
+        #[arg(long, default_value_t = 2)]
+        workers: usize,
+        /// Also scan newly mounted volumes: USB drives, ISO/VHD (Windows).
+        #[arg(long)]
+        devices: bool,
+        /// Also print clean files (human format).
+        #[arg(long)]
+        verbose: bool,
+    },
+    /// Quarantine: explicit, user-initiated (the scanner never quarantines on its own).
+    Quarantine {
+        /// Store directory (default: AV_QUARANTINE_DIR or the per-user data directory).
+        #[arg(long, global = true)]
+        store: Option<PathBuf>,
+        #[command(subcommand)]
+        command: QuarantineCommand,
+    },
+    /// Rule pack utilities.
+    Rules {
+        #[command(subcommand)]
+        command: RulesCommand,
+    },
+    /// Print version, rule and limit information.
+    Version,
+}
+
+#[derive(Subcommand)]
+enum RulesCommand {
+    /// Compile and validate every rule file in a directory (meta fields included).
+    Check {
+        /// Rule directory.
+        dir: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum QuarantineCommand {
+    /// Scan a file and move it into the encrypted quarantine.
+    Add {
+        /// File to quarantine (links are never followed).
+        path: PathBuf,
+        /// Quarantine even if the engine finds the file clean.
+        #[arg(long)]
+        allow_clean: bool,
+        /// Allow files inside the Windows directory (never-touch list).
+        #[arg(long)]
+        force_system: bool,
+    },
+    /// List quarantined items.
+    List {
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = Format::Human)]
+        format: Format,
+    },
+    /// Restore an item (never overwrites; refuses linked destination directories).
+    Restore {
+        /// Item id (from `list`).
+        id: String,
+        /// Destination path (default: the original location).
+        #[arg(long)]
+        to: Option<PathBuf>,
+    },
+    /// Permanently delete an item from the store.
+    Purge {
+        /// Item id (from `list`).
+        id: String,
+    },
+    /// Verify the hash chain of the quarantine audit log and print it.
+    Audit,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Format {
+    /// Human-readable lines for non-clean files and a summary.
+    Human,
+    /// One JSON object per file plus a final summary object.
+    Jsonl,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    match cli.command {
+        Command::Version => match build_engine(&EngineOptions::default()) {
+            Ok(engine) => {
+                let _ = writeln!(
+                    out,
+                    "av-cli {}\nbuilt-in rules: {} (fingerprint {})",
+                    env!("CARGO_PKG_VERSION"),
+                    engine.rules().len(),
+                    engine.rules().fingerprint()
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(&e),
+        },
+        Command::Quarantine { store, command } => {
+            run_quarantine(&mut out, store.as_deref(), command)
+        }
+        Command::Watch {
+            dirs,
+            format,
+            rule_dirs,
+            no_builtin_rules,
+            hashdb,
+            initial_scan,
+            for_secs,
+            workers,
+            devices,
+            verbose,
+        } => {
+            let opts = EngineOptions {
+                builtin_rules: !no_builtin_rules,
+                rule_dirs,
+                hashdb,
+                limits: ScanLimits::default(),
+            };
+            let engine = match build_engine(&opts) {
+                Ok(e) => e,
+                Err(e) => return fail(&e),
+            };
+            let wopts = WatchOptions {
+                roots: dirs,
+                duration: for_secs.map(std::time::Duration::from_secs),
+                initial_scan,
+                workers,
+                devices,
+            };
+            let mut output_failures: u64 = 0;
+            let result = run_watch(engine, &wopts, &mut |record| {
+                if !write_record(&mut out, format, verbose, record) {
+                    output_failures = output_failures.saturating_add(1);
+                }
+            });
+            let ws = match result {
+                Ok(ws) => ws,
+                Err(e) => return fail(&e),
+            };
+            let written = match format {
+                Format::Jsonl => match serde_json::to_string(&ws) {
+                    Ok(line) => writeln!(out, "{line}").and_then(|()| out.flush()).is_ok(),
+                    Err(e) => {
+                        eprintln!("cannot serialize summary: {e}");
+                        false
+                    }
+                },
+                Format::Human => {
+                    let s = &ws.summary;
+                    let m = &ws.metrics;
+                    writeln!(
+                        out,
+                        "\nscanned {} | clean {} | suspicious {} | malicious {} | incomplete {} | errors {}\n\
+                         events {} | dropped {} | rescans {} | lost rescans {} | abandoned {}",
+                        s.scanned,
+                        s.clean,
+                        s.suspicious,
+                        s.malicious,
+                        s.incomplete,
+                        s.errors,
+                        m.events,
+                        m.dropped,
+                        m.rescans,
+                        m.rescans_lost,
+                        m.abandoned
+                    )
+                    .and_then(|()| out.flush())
+                    .is_ok()
+                }
+            };
+            if output_failures > 0 || !written {
+                eprintln!("error: report records could not be written");
+                return ExitCode::from(3);
+            }
+            ExitCode::from(ws.exit_code())
+        }
+        Command::Rules {
+            command: RulesCommand::Check { dir },
+        } => {
+            let opts = EngineOptions {
+                builtin_rules: false,
+                rule_dirs: vec![dir],
+                ..EngineOptions::default()
+            };
+            match build_engine(&opts) {
+                Ok(engine) => {
+                    let _ = writeln!(out, "OK: {} rules", engine.rules().len());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(&e),
+            }
+        }
+        Command::Scan {
+            paths,
+            format,
+            rule_dirs,
+            no_builtin_rules,
+            hashdb,
+            threads,
+            max_depth,
+            max_file_size_mb,
+            verbose,
+        } => {
+            let mut limits = ScanLimits::default();
+            if let Some(d) = max_depth {
+                limits.max_depth = d;
+            }
+            if let Some(mb) = max_file_size_mb {
+                limits.max_file_size = mb.saturating_mul(1024 * 1024);
+            }
+            let opts = EngineOptions {
+                builtin_rules: !no_builtin_rules,
+                rule_dirs,
+                hashdb,
+                limits,
+            };
+            let engine = match build_engine(&opts) {
+                Ok(e) => e,
+                Err(e) => return fail(&e),
+            };
+            let threads = threads.unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map_or(1, |n| n.get())
+                    .min(4)
+            });
+            let collected = collect_targets(&paths);
+            // Output failures (closed pipe, full disk) make the report unusable: counted below.
+            let mut output_failures: u64 = 0;
+            let mut summary = run_scan(&engine, &collected, threads, &mut |record| {
+                if !write_record(&mut out, format, verbose, record) {
+                    output_failures = output_failures.saturating_add(1);
+                }
+            });
+            let summary_written = match format {
+                Format::Jsonl => match serde_json::to_string(&summary) {
+                    Ok(line) => writeln!(out, "{line}").and_then(|()| out.flush()).is_ok(),
+                    Err(e) => {
+                        eprintln!("cannot serialize summary: {e}");
+                        false
+                    }
+                },
+                Format::Human => writeln!(
+                    out,
+                    "\nscanned {} | clean {} | suspicious {} | malicious {} | incomplete {} | errors {} | skipped links {}",
+                    summary.scanned,
+                    summary.clean,
+                    summary.suspicious,
+                    summary.malicious,
+                    summary.incomplete,
+                    summary.errors,
+                    summary.skipped
+                )
+                .and_then(|()| out.flush())
+                .is_ok(),
+            };
+            if !summary_written {
+                output_failures = output_failures.saturating_add(1);
+            }
+            if output_failures > 0 {
+                for _ in 0..output_failures {
+                    summary.add_output_error();
+                }
+                eprintln!("error: {output_failures} report record(s) could not be written");
+                // An unwritable report is unusable regardless of what it would have said.
+                return ExitCode::from(3);
+            }
+            ExitCode::from(summary.exit_code())
+        }
+    }
+}
+
+/// Writes one record in the chosen format; `false` if it could not be written.
+fn write_record(
+    out: &mut impl Write,
+    format: Format,
+    verbose: bool,
+    record: &av_cli::FileRecord,
+) -> bool {
+    match format {
+        Format::Jsonl => match serde_json::to_string(record) {
+            // Flushed per record: watch output is consumed while the process keeps running.
+            Ok(line) => writeln!(out, "{line}").and_then(|()| out.flush()).is_ok(),
+            Err(e) => {
+                eprintln!(
+                    "cannot serialize record for {}: {e}",
+                    display_safe(&record.path)
+                );
+                false
+            }
+        },
+        Format::Human => match label(record, verbose) {
+            None => true,
+            Some(l) => {
+                let mut ok = writeln!(out, "{l} {}", display_safe(&record.path)).is_ok();
+                for line in explain(record) {
+                    ok &= writeln!(out, "           {line}").is_ok();
+                }
+                ok && out.flush().is_ok()
+            }
+        },
+    }
+}
+
+fn run_quarantine(
+    out: &mut impl Write,
+    store_dir: Option<&std::path::Path>,
+    command: QuarantineCommand,
+) -> ExitCode {
+    let store = match quarantine::open_store(store_dir) {
+        Ok(s) => s,
+        Err(e) => return fail(&e),
+    };
+    let ok = |r: std::io::Result<()>| {
+        if r.is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(3)
+        }
+    };
+    match command {
+        QuarantineCommand::Add {
+            path,
+            allow_clean,
+            force_system,
+        } => {
+            let engine = match build_engine(&EngineOptions::default()) {
+                Ok(e) => e,
+                Err(e) => return fail(&e),
+            };
+            let opts = quarantine::AddOptions {
+                allow_clean,
+                force_system,
+            };
+            match quarantine::add(&engine, &store, &path, opts) {
+                Err(e) => fail(&e),
+                Ok(res) => {
+                    let mut text = format!(
+                        "quarantined {} as {} (verdict {:?}, sha256 {})",
+                        display_safe(&path.display().to_string()),
+                        res.outcome.id,
+                        res.report.verdict,
+                        res.report.sha256
+                    );
+                    if !res.outcome.original_deleted {
+                        text.push_str(&format!(
+                            "\nWARNING: the original could not be removed: {}",
+                            display_safe(res.outcome.delete_error.as_deref().unwrap_or("unknown"))
+                        ));
+                    }
+                    if let Some(e) = &res.outcome.audit_error {
+                        text.push_str(&format!(
+                            "\nWARNING: audit log not written: {}",
+                            display_safe(e)
+                        ));
+                    }
+                    let complete =
+                        res.outcome.original_deleted && res.outcome.audit_error.is_none();
+                    if writeln!(out, "{text}").is_err() || !complete {
+                        ExitCode::from(3)
+                    } else {
+                        ExitCode::SUCCESS
+                    }
+                }
+            }
+        }
+        QuarantineCommand::List { format } => match store.list() {
+            Err(e) => fail(&e.to_string()),
+            Ok(entries) => {
+                let mut res = Ok(());
+                for e in &entries {
+                    let line = match format {
+                        Format::Jsonl => match serde_json::to_string(e) {
+                            Ok(l) => l,
+                            Err(err) => return fail(&format!("cannot serialize {}: {err}", e.id)),
+                        },
+                        Format::Human => match (&e.metadata, &e.error) {
+                            (Some(m), _) => format!(
+                                "{}  {}  {}  {} bytes  {}",
+                                e.id,
+                                m.quarantined_at,
+                                m.verdict.as_deref().unwrap_or("-"),
+                                m.size,
+                                display_safe(&m.original_path.display)
+                            ),
+                            (None, err) => format!(
+                                "{}  UNREADABLE: {}",
+                                e.id,
+                                display_safe(err.as_deref().unwrap_or("unknown"))
+                            ),
+                        },
+                    };
+                    res = res.and(writeln!(out, "{line}"));
+                }
+                if matches!(format, Format::Human) {
+                    res = res.and(writeln!(out, "{} item(s)", entries.len()));
+                }
+                ok(res)
+            }
+        },
+        QuarantineCommand::Restore { id, to } => match store.restore(&id, to.as_deref()) {
+            Err(e) => fail(&e.to_string()),
+            Ok(dest) => ok(writeln!(
+                out,
+                "restored {id} to {}",
+                display_safe(&dest.display().to_string())
+            )),
+        },
+        QuarantineCommand::Purge { id } => match store.purge(&id) {
+            Err(e) => fail(&e.to_string()),
+            Ok(()) => ok(writeln!(out, "purged {id}")),
+        },
+        QuarantineCommand::Audit => match store.audit_log() {
+            Err(e) => fail(&e.to_string()),
+            Ok(records) => {
+                let mut res = Ok(());
+                for r in &records {
+                    match serde_json::to_string(r) {
+                        Ok(line) => res = res.and(writeln!(out, "{}", display_safe(&line))),
+                        Err(e) => return fail(&format!("cannot serialize audit record: {e}")),
+                    }
+                }
+                res = res.and(writeln!(out, "hash chain OK: {} record(s)", records.len()));
+                ok(res)
+            }
+        },
+    }
+}
+
+fn fail(message: &str) -> ExitCode {
+    // Messages can carry attacker-chosen file names (D-34): escape control and bidi characters.
+    eprintln!("error: {}", display_safe(message));
+    ExitCode::from(3)
+}

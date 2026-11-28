@@ -1,0 +1,4 @@
+# Link the CRT statically: no VC++ redistributable needed (Microsoft "Distributable Code" terms).
+# NOTE: the RUSTFLAGS env var overrides this setting; CI must not set RUSTFLAGS.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

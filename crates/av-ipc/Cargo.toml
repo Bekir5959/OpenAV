@@ -1,0 +1,11 @@
+[package]
+name = "av-ipc"
+description = "ACL-protected named-pipe IPC between the service and its clients, client verification and the message schema"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,177 @@
+# MITRE ATT&CK Coverage Map (Enterprise — Windows)
+
+> Status key: ✅ present · 🟡 partial · ❌ absent · ⛔ out of scope (with rationale)
+> Every row: technique, status, module, rule ID, test ID, related threat scenario (THREAT_MODEL T-xx).
+> Updated at the end of Phase 1 (static scanner); Phase 3 update (2026-11-28): real-time `av-cli watch` re-runs the same static detections when files are written (Linux verified, Windows unexecuted), so rows marked P1/P3 now also apply on write. The "Plan" column shows the target phase (P1 = Phase 1, etc.). Phase 1 detections are static (file content and names), so most are 🟡: they catch the artifact, not the behavior.
+
+## Summary
+
+| Tactic | ✅ | 🟡 | ❌ | ⛔ |
+|---|---|---|---|---|
+| TA0043 Reconnaissance | 0 | 0 | 0 | all (pre-endpoint) |
+| TA0042 Resource Development | 0 | 0 | 0 | all (pre-endpoint) |
+| TA0001 Initial Access | 0 | 1 | 4 | 0 |
+| TA0002 Execution | 0 | 0 | 9 | 0 |
+| TA0003 Persistence | 0 | 0 | 11 | 0 |
+| TA0004 Privilege Escalation | 0 | 0 | 4 | 0 |
+| TA0005 Defense Evasion | 3 | 5 | 14 | 0 |
+| TA0006 Credential Access | 0 | 0 | 4 | 0 |
+| TA0007 Discovery | 0 | 0 | 1 | 0 |
+| TA0008 Lateral Movement | 0 | 0 | 2 | 0 |
+| TA0009 Collection | 0 | 0 | 4 | 0 |
+| TA0011 Command and Control | 0 | 0 | 4 | 0 |
+| TA0010 Exfiltration | 0 | 0 | 2 | 0 |
+| TA0040 Impact | 0 | 0 | 5 | 0 |
+
+## Detail
+
+### TA0001 Initial Access
+
+| Technique | Name | Status | Module | Rule | Test | Plan | Note / T-xx |
+|---|---|---|---|---|---|---|---|
+| T1566.001 | Phishing: attachment | 🟡 | scan (archive, yara, filetype) | ARCHIVE-*, YARA | `eicar_matrix.rs`, `archive/tests.rs` | P1/P3 | zip/7z/rar/tar/gz recursively scanned; password-protected archives flagged (`ARCHIVE-ENCRYPTED`). Office/OneNote/LNK/CHM/HTA parsing still missing |
+| T1566.004 | Phishing: voice (vishing) | ❌ | behavior | — | — | P4 | T-23 Quick Assist |
+| T1091 | Replication through removable media | ❌ | device | — | `usbtrick` unit tests | P3 | `usb_root_findings` (autorun.inf, hidden folder + same-name LNK) implemented and tested, **not yet wired** into `watch`; new volumes are scanned with `watch --devices` (Windows, unexecuted) |
+| T1195.002 | Software supply chain | ❌ | behavior | — | — | P4 | T-32 Shai-Hulud |
+| T1200 | Hardware additions (BadUSB) | ❌ | device, agent | — | — | P3 | HID keystroke timing |
+
+### TA0002 Execution
+
+| Technique | Name | Status | Module | Rule | Test | Plan | Note / T-xx |
+|---|---|---|---|---|---|---|---|
+| T1059.001 | PowerShell | ❌ | amsi, behavior | — | — | P4/P5 | |
+| T1059.003 | Windows command shell | ❌ | behavior | — | — | P4 | |
+| T1059.005 | Visual Basic | ❌ | amsi, scan | — | — | P5 | |
+| T1059.007 | JavaScript | ❌ | amsi, behavior | — | — | P5 | Bun/Deno/Node are outside AMSI (T-32) |
+| T1047 | WMI | ❌ | behavior | — | — | P4 | |
+| T1053.005 | Scheduled task | ❌ | behavior | — | — | P4 | |
+| T1204.002 | User execution: file | ❌ | scan, behavior | — | — | P1/P4 | T-24 MSIX |
+| T1204.004 | User execution: malicious copy and paste | ❌ | behavior | — | — | P4 | T-18 ClickFix |
+| T1203 | Exploitation for client execution | ❌ | behavior | — | — | P4 | T-15 (against us) |
+
+### TA0003 Persistence
+
+| Technique | Name | Status | Module | Rule | Test | Plan | Note / T-xx |
+|---|---|---|---|---|---|---|---|
+| T1547.001 | Run keys / Startup folder | ❌ | behavior | — | — | P4 | fake persistence simulator |
+| T1547.004 | Winlogon helper DLL | ❌ | behavior | — | — | P4 | |
+| T1543.003 | Windows service | ❌ | behavior | — | — | P4 | T-10 new driver service |
+| T1546.003 | WMI event subscription | ❌ | behavior | — | — | P4 | |
+| T1546.010 | AppInit DLLs | ❌ | behavior | — | — | P4 | |
+| T1546.012 | IFEO injection | ❌ | behavior | — | — | P4 | |
+| T1546.015 | COM hijacking | ❌ | behavior | — | — | P4 | |
+| T1197 | BITS jobs | ❌ | behavior | — | — | P4 | |
+| T1176 | Browser extensions | ❌ | behavior, scan | — | — | P4 | |
+| T1137 | Office add-ins | ❌ | behavior | — | — | P4 | |
+| T1574.014 | AppDomainManager | ❌ | scan, behavior | — | — | P4 | T-20 |
+
+### TA0004 Privilege Escalation
+
+| Technique | Name | Status | Module | Rule | Test | Plan | Note / T-xx |
+|---|---|---|---|---|---|---|---|
+| T1068 | Exploitation (including BYOVD) | ❌ | behavior | — | — | P4 | T-08, T-10, T-11, T-13 |
+| T1548.002 | UAC bypass | ❌ | behavior | — | — | P4 | |
+| T1055 | Process injection | ❌ | behavior, memscan | — | — | P4/P6 | no ETW-TI → 🟡 at best (T-25..T-28) |
+| T1134 | Access token manipulation | ❌ | behavior | — | — | P4 | |
+
+### TA0005 Defense Evasion
+
+| Technique | Name | Status | Module | Rule | Test | Plan | Note / T-xx |
+|---|---|---|---|---|---|---|---|
+| T1562.001 | Disable security tools | ❌ | service, watchdog | — | — | P9 | T-01..T-06, T-09 |
+| T1562.004 | Modify firewall (WFP) | ❌ | service | — | — | P9 | T-02 EDRSilencer |
+| T1562.006 | Indicator blocking (ETW) | ❌ | behavior | — | — | P4 | EventsLost monitoring |
+| T1562.010 | Downgrade attack | ❌ | update | — | — | P9 | T-07, T-34 |
+| T1218.005 | Mshta | ❌ | behavior | — | — | P4 | LOLBin |
+| T1218.010 | Regsvr32 | ❌ | behavior | — | — | P4 | LOLBin |
+| T1218.011 | Rundll32 | ❌ | behavior | — | — | P4 | LOLBin |
+| T1218.014 | MMC | ❌ | behavior, scan | — | — | P4 | T-19 GrimResource |
+| T1140 | Deobfuscate/decode information (certutil) | ❌ | behavior | — | — | P4 | |
+| T1574.001 | DLL search order / sideloading | ❌ | scan, behavior | — | — | P1/P4 | T-14 (our own binaries) |
+| T1036.005 | Masquerading: right name, wrong place | 🟡 | scan (names) | NAME-SYSTEM-MASQUERADE, NAME-LOOKALIKE | `names.rs` tests | P1/P4 | static name/path check only; process-level check in P4 |
+| T1036.002 | RTLO | ✅ | scan (names), cli | NAME-BIDI-CONTROL | `names.rs` tests, `display_safe` test | P1 | CLI output escapes bidi/control characters |
+| T1036.007 | Double extension | ✅ | scan (names) | NAME-DOUBLE-EXT, NAME-PADDED-EXT | `names.rs` tests | P1 | |
+| T1036.008 | Masquerade file type | ✅ | scan (filetype) | FT-EXT-MISMATCH | `filetype.rs` tests | P1 | executable/script content behind a document/image extension |
+| T1564.004 | NTFS ADS | 🟡 | fs (streams), cli | — | `av-fs` `finds_named_stream` (Windows-only, not yet run) | P1 | every named `$DATA` stream is scanned as its own record |
+| T1564.006 | Run virtual instance | ❌ | behavior | — | — | P4 | T-29, T-30 |
+| T1027.002 | Software packing | 🟡 | scan (pe) | PE-PACKER-SECTION, PE-HIGH-ENTROPY-CODE, PE-FEW-IMPORTS | `pe.rs` tests | P1/P6/P7 | indicators only (capped at 35); UPX unpacker, memory scan and ML pending |
+| T1027.013 | Encrypted/encoded file | 🟡 | scan (archive) | ARCHIVE-ENCRYPTED | `archive/tests.rs`, `eicar_matrix.rs` | P1 | flagged + Partial status (D-21) |
+| T1553.002 | Code signing abuse | 🟡 | sig | SIG-HASH-MISMATCH, SIG-INVALID, SIG-MALFORMED | `av-sig` tests (Windows OS-trust tests not yet run) | P1 | SigThief / tampered files via digest mismatch; stolen-but-valid certificates not detectable statically |
+| T1553.005 | MotW bypass | ❌ | scan, device | — | `motw` tests, `motw_parse` fuzz | P3 | MotW parsed and used to raise scan priority only (T-64); no detection of MotW removal yet |
+| T1620 | Reflective code loading | ❌ | memscan | — | — | P6 | |
+| T1497 | Virtualization/sandbox evasion | ❌ | behavior | — | — | P4/P11 | |
+
+### TA0006 Credential Access
+
+| Technique | Name | Status | Module | Rule | Test | Plan | Note / T-xx |
+|---|---|---|---|---|---|---|---|
+| T1003.001 | LSASS memory | ❌ | behavior | — | — | P4 | |
+| T1555.003 | Browser credentials (infostealer) | ❌ | behavior | — | — | P4 | T-33 Recall |
+| T1552.001 | Credentials in files | ❌ | behavior | — | — | P4 | T-32 |
+| T1056.001 | Keylogging | ❌ | behavior, agent | — | — | P4 | |
+
+### TA0007 Discovery
+
+| Technique | Name | Status | Module | Rule | Test | Plan | Note / T-xx |
+|---|---|---|---|---|---|---|---|
+| T1518.001 | Security software discovery | ❌ | behavior | — | — | P4 | |
+
+### TA0008 Lateral Movement
+
+| Technique | Name | Status | Module | Rule | Test | Plan | Note / T-xx |
+|---|---|---|---|---|---|---|---|
+| T1021.002 | SMB / Windows admin shares | ❌ | ransom | — | — | P8 | T-31 |
+| T1219 | Remote access software (RMM) | ❌ | behavior | — | — | P4 | T-23 |
+
+### TA0009 Collection
+
+| Technique | Name | Status | Module | Rule | Test | Plan | Note / T-xx |
+|---|---|---|---|---|---|---|---|
+| T1115 | Clipboard data | ❌ | agent | — | — | P4 | crypto address replacement |
+| T1113 | Screen capture | ❌ | behavior | — | — | P4 | T-33 |
+| T1005 | Data from local system | ❌ | behavior | — | — | P4 | |
+| T1560 | Archive collected data | ❌ | behavior | — | — | P4 | |
+
+### TA0011 Command and Control
+
+| Technique | Name | Status | Module | Rule | Test | Plan | Note / T-xx |
+|---|---|---|---|---|---|---|---|
+| T1071.001 | Web protocols | ❌ | behavior | — | — | P4 | including LLM APIs |
+| T1071.004 | DNS (tunneling) | ❌ | behavior | — | — | P4 | |
+| T1102 | Web service (Telegram/Discord) | ❌ | behavior | — | — | P4 | |
+| T1105 | Ingress tool transfer | ❌ | behavior | — | — | P4 | |
+
+### TA0010 Exfiltration
+
+| Technique | Name | Status | Module | Rule | Test | Plan | Note / T-xx |
+|---|---|---|---|---|---|---|---|
+| T1567 | Over web service | ❌ | behavior | — | — | P4 | |
+| T1048 | Alternative protocol | ❌ | behavior | — | — | P4 | |
+
+### TA0040 Impact
+
+| Technique | Name | Status | Module | Rule | Test | Plan | Note / T-xx |
+|---|---|---|---|---|---|---|---|
+| T1486 | Data encrypted for impact | ❌ | ransom | — | — | P8 | fake ransomware simulator |
+| T1490 | Inhibit system recovery (vssadmin) | ❌ | behavior | — | — | P4 | |
+| T1485 | Data destruction | ❌ | ransom | — | — | P8 | T-12 (against us) |
+| T1496 | Resource hijacking (miner) | ❌ | behavior | — | — | P4 | |
+| T1499 | Endpoint DoS | ❌ | service | — | — | P9 | T-37 |
+
+## Addendum (HydraDragon) — proposed coverage changes
+
+> Source: review of the HydraDragonAntivirus project (2026-11-28). **Proposal — awaiting approval;** nothing below changes accepted decisions or the phase order. Details: `docs/PLAN_ADDENDUM_HYDRADRAGON.md`. None of these rows are implemented; they would change the status column only once built and tested.
+
+| Technique | Name | Today | Proposed by | Phase | Planned test |
+|---|---|---|---|---|---|
+| T1027.002 | Software packing | 🟡 (PE packer heuristics) | H-12/H-14 emulation unpacking + rescan | 6.5 | UPX-packed own harmless program; packed clean fixture stays clean |
+| T1027.001 | Binary padding | ❌ | H-9a trailing-padding trim + rescan | 1.5 | 300 MiB zero-padded PE fixture |
+| T1036.008 | Masquerade file type (icon) | ❌ | H-8 icon pHash | 1.5 | EXE with document icon fixture |
+| T1553.002 | Code signing (stolen certs) | 🟡 (Authenticode validity) | H-5 signer block/PUA lists | 1.5 | test-cert block-list fixture |
+| T1055.012 | Process hollowing | ❌ | H-21 staged rule (suspend → write → set context → resume) | 4 | harmless hollowing simulator on own child |
+| T1490 | Inhibit system recovery | ❌ | H-22 process-tree rule (`vssadmin delete shadows`) | 4 | simulator invoking a harmless `vssadmin list` variant |
+| T1565.001 / T1562.001 | Hosts-file tampering (block AV/update domains) | ❌ | H-24 hosts baseline + change rule | 4 | test entry in a VM |
+| T1547.001 / T1546.012 | Run keys / IFEO persistence | ❌ | H-24 registry persistence checks | 4 | VM test keys |
+| T1059.001 / T1059.007 | PowerShell / JavaScript obfuscation | ❌ | H-20 tokenizer/AST folding | 5 | obfuscated harmless test scripts |
+| T1071.001 / T1573 | C2 over web / encrypted channel | ❌ | H-25 JA3 + CIDR lists (weak signal) | network sub-phase | pcap-free unit tests on ClientHello bytes |
+| — (file infector) | Virus infecting PE hosts | 🟡 (`PE-ENTRY-OUTSIDE`) | H-13 EPO candidate + emulation | 6.5 | own non-replicating infector simulator |

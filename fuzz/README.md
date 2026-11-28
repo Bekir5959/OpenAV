@@ -1,0 +1,28 @@
+# Fuzz targets
+
+Every piece of code that parses untrusted input must have a fuzz target here (CLAUDE.md §5,
+docs/DECISIONS.md D-25). This crate is a separate Cargo workspace (it needs nightly + libFuzzer).
+
+| Target | Code under test | Invariants checked |
+|---|---|---|
+| `filetype_detect` | `av_scan::filetype::{detect, ext_mismatch}` | no panic |
+| `archive_walk` | `av_scan::archive::walk` for zip/7z/rar4/rar5/gzip/tar/ooxml (first byte selects the kind) | no panic, total unpacked bytes ≤ budget, terminates |
+| `pe_analyze` | `av_scan::pe::analyze_pe` | no panic/abort, overlay range inside the input |
+| `names_check` | `av_scan::names::check_name` | no panic on arbitrary Unicode |
+| `hashdb_parse` | `av_scan::hashdb::HashDb::parse` | no panic; every parsed digest is found by `check` |
+| `quarantine_parse` | `av_quarantine::format` (`.q` container, plaintext metadata) and the audit-log parser | no panic on arbitrary bytes with a fixed key |
+| `sig_inspect` | `av_sig::inspect_embedded` | no panic; `digest_match == Some(true)` implies `present` |
+| `motw_parse` | `av_device::parse_motw` (`Zone.Identifier` content) | no panic; size caps respected; no control characters in values; only zones 0–2 are trusted; deterministic |
+| `usn_parse` | `av_device::usn` (USN_RECORD_V2/V3 framing, other versions stepped over, `USN_JOURNAL_DATA`) | no panic; the iterator stops after an error and always consumes input; V2 ids fit in 64 bits |
+| `dirwatch_parse` | `av_device::notify` (`FILE_NOTIFY_INFORMATION`), `av_device::volume` (storage descriptor, device-notification event data) | no panic; the iterator stops after an error and always consumes input; accepted relative names cannot escape the watched directory |
+
+```sh
+cargo +nightly fuzz list
+cargo +nightly fuzz build
+cargo +nightly fuzz run archive_walk -- -max_total_time=300 -rss_limit_mb=2048
+```
+
+Corpora and crash artifacts (`fuzz/corpus`, `fuzz/artifacts`) are git-ignored. Never seed corpora
+with real malware; use EICAR-based and synthetic inputs (`av-testkit` builders). Fuzzing runs on
+Linux (cargo-fuzz is fragile on Windows MSVC). The audit skill builds all targets and smoke-runs
+each one.

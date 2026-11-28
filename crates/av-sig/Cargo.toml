@@ -1,0 +1,41 @@
+[package]
+name = "av-sig"
+description = "Authenticode verification: the OS trust decision (WinVerifyTrust + catalog) and pure-Rust signer metadata"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+av-core.workspace = true
+# Pure-Rust Authenticode parsing (PHASE1_PLAN M4). `authenticode` 0.6 is built on digest 0.10,
+# so the hashers below are the 0.10 line on purpose (the rest of the workspace may use 0.11).
+authenticode = { version = "0.6.0", default-features = false, features = ["std", "object"] }
+object = { version = "0.39", default-features = false, features = ["read_core", "pe"] }
+sha1 = "0.10"
+sha2 = "0.10"
+# Already in the tree through `authenticode`; used directly to list certificates without going
+# through `AuthenticodeSignature::certificates`, which panics on signatures without certificates.
+cms = { version = "0.2.3", default-features = false }
+der = { version = "0.7.10", default-features = false }
+serde.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_Security_Cryptography_Sip",
+    "Win32_Security_WinTrust",
+] }
+
+[dev-dependencies]
+serde_json.workspace = true
+# Test-only: builds a synthetic (cryptographically meaningless) Authenticode blob.
+const-oid = { version = "0.9.6", default-features = false, features = ["db"] }
+spki = { version = "0.7.3", default-features = false }
+x509-cert = { version = "0.2.5", default-features = false }
+
+[lints]
+workspace = true

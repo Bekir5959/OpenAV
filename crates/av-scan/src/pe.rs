@@ -1,0 +1,1403 @@
+//! PE structural analysis (goblin + our own sanity checks).
+//!
+//! CONTRACT (Phase 1, frozen): the signatures of `PeFacts`, `PeReport` and `analyze_pe` do not
+//! change. Signal ID prefix: `PE-`.
+//!
+//! Rules: no single PE heuristic reaches the `Suspicious` threshold (40) on its own (source cap
+//! 35, see `av_core::Policy`). Traits common in legitimate Microsoft binaries (TLS callbacks,
+//! .NET, compressed resources, few imports, reproducible-build timestamps) are `Info` or no
+//! signal at all. The certificate table is not counted as overlay.
+//!
+//! | ID | Direction | Score | ATT&CK | Meaning |
+//! |---|---|---|---|---|
+//! | [`WX_SECTION_ID`] | Suspicious | 20 | — | writable + executable section |
+//! | [`ENTRY_OUTSIDE_ID`] | Suspicious | 20 | — | entry point outside every section or in writable data |
+//! | [`PACKER_SECTION_ID`] | Suspicious | 25 | T1027.002 | section name of a known packer/protector |
+//! | [`HIGH_ENTROPY_CODE_ID`] | Suspicious | 15 | T1027.002 | executable section entropy > 7.2 |
+//! | [`FEW_IMPORTS_ID`] | Suspicious | 10 | T1027.002 | < 3 imports together with one of the two above |
+//! | [`OVERLAY_HIGH_ENTROPY_ID`] | Suspicious | 10 | — | overlay ≥ 64 KiB with entropy > 7.6 |
+//! | [`MALFORMED_ID`] | Suspicious | 15 | — | claims to be a PE but cannot be parsed |
+//! | [`DOTNET_ID`], [`TLS_CALLBACKS_ID`], [`OVERLAY_ID`] | Info | 0 | — | facts for the report |
+//!
+//! Parser of untrusted input: covered by the `pe_analyze` fuzz target.
+
+use std::ops::Range;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use av_core::{ScanLimits, ScanStatus, Signal, SignalSource};
+use goblin::options::ParseMode;
+use goblin::pe::PE;
+use goblin::pe::options::ParseOptions;
+use serde::{Deserialize, Serialize};
+
+/// A section is both writable and executable.
+pub const WX_SECTION_ID: &str = "PE-WX-SECTION";
+/// The entry point is outside every section, or inside a writable non-code section.
+pub const ENTRY_OUTSIDE_ID: &str = "PE-ENTRY-OUTSIDE";
+/// A section carries the name of a known packer/protector.
+pub const PACKER_SECTION_ID: &str = "PE-PACKER-SECTION";
+/// An executable section has very high entropy (compressed/encrypted code).
+pub const HIGH_ENTROPY_CODE_ID: &str = "PE-HIGH-ENTROPY-CODE";
+/// Almost no imports, together with a packer section or high-entropy code.
+pub const FEW_IMPORTS_ID: &str = "PE-FEW-IMPORTS";
+/// Large, high-entropy overlay (certificate table excluded).
+pub const OVERLAY_HIGH_ENTROPY_ID: &str = "PE-OVERLAY-HIGH-ENTROPY";
+/// The file claims to be a PE but cannot be parsed.
+pub const MALFORMED_ID: &str = "PE-MALFORMED";
+/// Info: CLR header present.
+pub const DOTNET_ID: &str = "PE-DOTNET";
+/// Info: TLS callbacks present.
+pub const TLS_CALLBACKS_ID: &str = "PE-TLS-CALLBACKS";
+/// Info: data after the last section (certificate table excluded).
+pub const OVERLAY_ID: &str = "PE-OVERLAY";
+
+const SCN_CNT_CODE: u32 = 0x0000_0020;
+const SCN_MEM_DISCARDABLE: u32 = 0x0200_0000;
+const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+const SCN_MEM_WRITE: u32 = 0x8000_0000;
+const SUBSYSTEM_NATIVE: u16 = 1;
+
+/// The Windows loader rejects images with more sections; more are not analyzed.
+const MAX_SECTIONS: usize = 96;
+/// Executable sections smaller than this are not judged by entropy.
+const MIN_ENTROPY_LEN: usize = 512;
+const CODE_ENTROPY_THRESHOLD: f64 = 7.2;
+const OVERLAY_ENTROPY_THRESHOLD: f64 = 7.6;
+const OVERLAY_ENTROPY_MIN_LEN: usize = 64 * 1024;
+const FEW_IMPORTS_BELOW: usize = 3;
+
+/// Section names left behind by packers and protectors (lower-case).
+const PACKER_SECTIONS: &[&str] = &[
+    "upx0", "upx1", "upx2", "upx3", ".aspack", ".adata", ".mpress1", ".mpress2", ".petite",
+    ".nsp0", ".nsp1", ".nsp2", ".vmp0", ".vmp1", ".vmp2", ".themida", ".winlice", ".enigma1",
+    ".enigma2", "pec1", "pec2", "pec2to", ".rlpack", ".perplex",
+];
+
+/// PE facts consumed by other layers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeFacts {
+    /// 64-bit?
+    pub is_64: bool,
+    /// DLL?
+    pub is_dll: bool,
+    /// Driver (native subsystem)?
+    pub is_driver: bool,
+    /// .NET (CLR header) present?
+    pub is_dotnet: bool,
+    /// Certificate table (Authenticode) present?
+    pub has_cert_table: bool,
+    /// Overlay range excluding the certificate table (if any).
+    pub overlay: Option<Range<usize>>,
+    /// Number of sections.
+    pub sections: usize,
+    /// Number of imported functions.
+    pub imports: usize,
+    /// Name of the section containing the entry point.
+    pub entry_section: Option<String>,
+}
+
+/// PE analysis result.
+#[derive(Debug, Clone)]
+pub struct PeReport {
+    /// Signals.
+    pub signals: Vec<Signal>,
+    /// Facts (`None` if parsing failed).
+    pub facts: Option<PeFacts>,
+    /// Whether the PE could be analyzed: `Unscanned` if parsing failed or panicked (caught),
+    /// `Partial` if some structures were skipped (limits, malformed tables). Never `Complete`
+    /// unless the whole structure was analyzed — "not analyzed" must not look like "clean".
+    pub status: ScanStatus,
+}
+
+/// One section header, copied out of goblin.
+#[derive(Debug)]
+struct Section {
+    name: String,
+    virtual_address: u32,
+    virtual_size: u32,
+    raw_offset: u32,
+    raw_size: u32,
+    characteristics: u32,
+}
+
+impl Section {
+    const fn has(&self, flag: u32) -> bool {
+        self.characteristics & flag != 0
+    }
+
+    /// Does the mapped section contain `rva`?
+    fn contains_rva(&self, rva: u32) -> bool {
+        let start = u64::from(self.virtual_address);
+        let size = u64::from(self.virtual_size.max(self.raw_size));
+        let rva = u64::from(rva);
+        rva >= start && rva < start.saturating_add(size)
+    }
+}
+
+/// Everything we need from goblin, as owned data (nothing borrowed leaves `catch_unwind`).
+#[derive(Debug)]
+struct Parsed {
+    is_64: bool,
+    is_dll: bool,
+    subsystem: u16,
+    entry: u32,
+    size_of_headers: u32,
+    total_sections: usize,
+    sections: Vec<Section>,
+    /// `None` when the import table was not parsed.
+    imports: Option<usize>,
+    has_clr: bool,
+    /// File offset and size of the certificate table.
+    cert_table: Option<(u32, u32)>,
+    tls_callbacks: bool,
+}
+
+/// How much of the image goblin is asked to parse.
+#[derive(Debug, Clone, Copy)]
+enum Depth {
+    /// Strict mode, every table we use.
+    Full,
+    /// Recover from malformed tables where goblin can.
+    Permissive,
+    /// Permissive, and the import table is skipped.
+    NoImports,
+}
+
+/// Runs goblin inside `catch_unwind`; a panic is reported as an error.
+fn parse(data: &[u8], depth: Depth) -> Result<Parsed, String> {
+    // `&[u8]` is unwind-safe; the wrapper only silences the closure-capture check.
+    catch_unwind(AssertUnwindSafe(|| parse_inner(data, depth)))
+        .unwrap_or_else(|_| Err("the PE parser panicked".to_owned()))
+}
+
+fn parse_inner(data: &[u8], depth: Depth) -> Result<Parsed, String> {
+    let mut opts = ParseOptions::default();
+    // Certificates are located through the security data directory only; resources are not
+    // needed (and resource trees are a classic parser-stress vector).
+    opts.parse_attribute_certificates = false;
+    opts.parse_resources = false;
+    opts.parse_imports = !matches!(depth, Depth::NoImports);
+    opts.parse_mode = match depth {
+        Depth::Full => ParseMode::Strict,
+        Depth::Permissive | Depth::NoImports => ParseMode::Permissive,
+    };
+    let pe = PE::parse_with_opts(data, &opts).map_err(|e| truncate(&e.to_string()))?;
+    let optional = pe
+        .header
+        .optional_header
+        .as_ref()
+        .ok_or_else(|| "no optional header".to_owned())?;
+    let dirs = &optional.data_directories;
+    let sections = pe
+        .sections
+        .iter()
+        .take(MAX_SECTIONS)
+        .map(|s| Section {
+            name: section_name(s),
+            virtual_address: s.virtual_address,
+            virtual_size: s.virtual_size,
+            raw_offset: s.pointer_to_raw_data,
+            raw_size: s.size_of_raw_data,
+            characteristics: s.characteristics,
+        })
+        .collect();
+    Ok(Parsed {
+        is_64: pe.is_64,
+        is_dll: pe.is_lib,
+        subsystem: optional.windows_fields.subsystem,
+        entry: pe.entry,
+        size_of_headers: optional.windows_fields.size_of_headers,
+        total_sections: pe.sections.len(),
+        sections,
+        imports: opts.parse_imports.then_some(pe.imports.len()),
+        has_clr: dirs
+            .get_clr_runtime_header()
+            .is_some_and(|d| d.virtual_address != 0 && d.size != 0),
+        cert_table: dirs
+            .get_certificate_table()
+            .filter(|d| d.virtual_address != 0 && d.size != 0)
+            .map(|d| (d.virtual_address, d.size)),
+        tls_callbacks: pe
+            .tls_data
+            .as_ref()
+            .is_some_and(|t| !t.callbacks.is_empty()),
+    })
+}
+
+/// Printable, bounded section name.
+fn section_name(section: &goblin::pe::section_table::SectionTable) -> String {
+    let raw = section.name().map_or_else(
+        |_| String::from_utf8_lossy(&section.name).into_owned(),
+        str::to_owned,
+    );
+    raw.trim_end_matches('\0')
+        .chars()
+        .take(64)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
+/// Bounds a parser message (it may quote attacker-controlled data).
+fn truncate(message: &str) -> String {
+    message
+        .chars()
+        .take(200)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// `MZ` + in-bounds `e_lfanew` pointing at `PE\0\0`: the file claims to be a PE image.
+fn claims_pe(data: &[u8]) -> bool {
+    let lfanew = data
+        .get(0x3c..0x40)
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map(u32::from_le_bytes)
+        .and_then(|v| usize::try_from(v).ok());
+    data.starts_with(b"MZ")
+        && lfanew
+            .and_then(|off| data.get(off..off.checked_add(4)?))
+            .is_some_and(|sig| sig == b"PE\0\0")
+}
+
+/// Shannon entropy in bits per byte (0.0 – 8.0).
+fn entropy(bytes: &[u8]) -> f64 {
+    if bytes.is_empty() {
+        return 0.0;
+    }
+    let mut counts = [0u64; 256];
+    for &b in bytes {
+        if let Some(c) = counts.get_mut(usize::from(b)) {
+            *c = c.saturating_add(1);
+        }
+    }
+    #[allow(clippy::cast_precision_loss)] // inputs are far below 2^52 bytes
+    let total = bytes.len() as f64;
+    counts
+        .iter()
+        .filter(|&&c| c > 0)
+        .map(|&c| {
+            #[allow(clippy::cast_precision_loss)]
+            let p = c as f64 / total;
+            -p * p.log2()
+        })
+        .sum()
+}
+
+/// Bounds-checked sub-slice `[offset, offset + size)`, clamped to the end of `data`.
+fn clamped(data: &[u8], offset: usize, size: usize) -> &[u8] {
+    let end = offset.saturating_add(size).min(data.len());
+    data.get(offset..end).unwrap_or_default()
+}
+
+fn to_usize(v: u32) -> usize {
+    usize::try_from(v).unwrap_or(usize::MAX)
+}
+
+/// Overlay range: from the end of the last section's raw data to the end of the file, with the
+/// certificate table cut out. Pushes a reason to `partial` for out-of-bounds structures.
+fn overlay_range(data: &[u8], parsed: &Parsed, partial: &mut Vec<String>) -> Option<Range<usize>> {
+    let len = data.len();
+    let mut end = to_usize(parsed.size_of_headers).min(len);
+    let mut truncated = false;
+    for s in parsed.sections.iter().filter(|s| s.raw_size > 0) {
+        let section_end = to_usize(s.raw_offset).saturating_add(to_usize(s.raw_size));
+        if section_end > len {
+            truncated = true;
+        }
+        end = end.max(section_end.min(len));
+    }
+    if truncated {
+        partial.push("section data extends beyond the end of the file".to_owned());
+    }
+    let mut overlay = end..len;
+    if let Some((offset, size)) = parsed.cert_table {
+        let cert_start = to_usize(offset);
+        let cert_end = cert_start.saturating_add(to_usize(size));
+        if cert_end > len {
+            partial.push("certificate table extends beyond the end of the file".to_owned());
+        } else if cert_start >= end {
+            // The certificate table normally closes the file. Data may sit before it (installer
+            // payloads) or after it (appended later); report the larger part.
+            let before = end..cert_start;
+            let after = cert_end..len;
+            overlay = if after.len() > before.len() {
+                after
+            } else {
+                before
+            };
+        }
+        // A certificate table inside section data is not overlay: nothing to cut out.
+    }
+    (!overlay.is_empty()).then_some(overlay)
+}
+
+/// Builds facts and signals from the parsed headers.
+fn evaluate(data: &[u8], parsed: &Parsed, partial: &mut Vec<String>) -> (PeFacts, Vec<Signal>) {
+    let mut signals = Vec::new();
+    let is_driver = parsed.subsystem == SUBSYSTEM_NATIVE;
+
+    if parsed.total_sections > parsed.sections.len() {
+        partial.push(format!(
+            "{} sections, only the first {MAX_SECTIONS} were analyzed",
+            parsed.total_sections
+        ));
+    }
+
+    // Writable + executable. Drivers routinely ship a discardable RWX `INIT` section.
+    let wx: Vec<&str> = parsed
+        .sections
+        .iter()
+        .filter(|s| s.has(SCN_MEM_WRITE) && s.has(SCN_MEM_EXECUTE))
+        .filter(|s| !(is_driver && s.has(SCN_MEM_DISCARDABLE)))
+        .map(|s| s.name.as_str())
+        .collect();
+    if let Some(first) = wx.first() {
+        signals.push(Signal::suspicious(
+            SignalSource::Pe,
+            60,
+            20,
+            WX_SECTION_ID,
+            format!(
+                "{} writable and executable section(s), e.g. {first:?}",
+                wx.len()
+            ),
+        ));
+    }
+
+    // Entry point. Zero means "no entry point" (resource-only DLLs, some drivers).
+    let mut entry_section = None;
+    if parsed.entry != 0 {
+        match parsed
+            .sections
+            .iter()
+            .find(|s| s.contains_rva(parsed.entry))
+        {
+            Some(s) => {
+                entry_section = Some(s.name.clone());
+                if s.has(SCN_MEM_WRITE) && !s.has(SCN_MEM_EXECUTE) && !s.has(SCN_CNT_CODE) {
+                    signals.push(Signal::suspicious(
+                        SignalSource::Pe,
+                        60,
+                        20,
+                        ENTRY_OUTSIDE_ID,
+                        format!("entry point is in the writable data section {:?}", s.name),
+                    ));
+                }
+            }
+            None => signals.push(Signal::suspicious(
+                SignalSource::Pe,
+                60,
+                20,
+                ENTRY_OUTSIDE_ID,
+                format!("entry point {:#x} is outside every section", parsed.entry),
+            )),
+        }
+    }
+
+    // Packer section names.
+    let packer = parsed
+        .sections
+        .iter()
+        .find(|s| PACKER_SECTIONS.contains(&s.name.to_ascii_lowercase().as_str()));
+    if let Some(s) = packer {
+        signals.push(
+            Signal::suspicious(
+                SignalSource::Pe,
+                80,
+                25,
+                PACKER_SECTION_ID,
+                format!("section name {:?} belongs to a known packer", s.name),
+            )
+            .with_attack(["T1027.002"]),
+        );
+    }
+
+    // Entropy of executable sections. The byte budget bounds the work when hostile headers make
+    // many sections overlap the same data.
+    let mut entropy_budget = data.len();
+    let mut budget_hit = false;
+    let mut high_entropy: Option<(&str, f64)> = None;
+    for s in parsed
+        .sections
+        .iter()
+        .filter(|s| s.has(SCN_MEM_EXECUTE) || s.has(SCN_CNT_CODE))
+    {
+        let raw = clamped(data, to_usize(s.raw_offset), to_usize(s.raw_size));
+        if raw.len() < MIN_ENTROPY_LEN {
+            continue;
+        }
+        let Some(rest) = entropy_budget.checked_sub(raw.len()) else {
+            budget_hit = true;
+            continue;
+        };
+        entropy_budget = rest;
+        let e = entropy(raw);
+        if e > CODE_ENTROPY_THRESHOLD && high_entropy.is_none_or(|(_, best)| e > best) {
+            high_entropy = Some((&s.name, e));
+        }
+    }
+    if budget_hit {
+        partial
+            .push("overlapping executable sections; entropy was not computed for all".to_owned());
+    }
+    if let Some((name, e)) = high_entropy {
+        signals.push(
+            Signal::suspicious(
+                SignalSource::Pe,
+                60,
+                15,
+                HIGH_ENTROPY_CODE_ID,
+                format!(
+                    "executable section {name:?} has entropy {e:.2} (packed or encrypted code)"
+                ),
+            )
+            .with_attack(["T1027.002"]),
+        );
+    }
+
+    // Few imports only count together with another packing indicator.
+    if let Some(imports) = parsed.imports
+        && imports < FEW_IMPORTS_BELOW
+        && (packer.is_some() || high_entropy.is_some())
+    {
+        signals.push(
+            Signal::suspicious(
+                SignalSource::Pe,
+                50,
+                10,
+                FEW_IMPORTS_ID,
+                format!("only {imports} imported function(s) in a packed-looking image"),
+            )
+            .with_attack(["T1027.002"]),
+        );
+    }
+
+    // Overlay.
+    let overlay = overlay_range(data, parsed, partial);
+    if let Some(range) = &overlay {
+        let bytes = data.get(range.clone()).unwrap_or_default();
+        signals.push(Signal::info(
+            SignalSource::Pe,
+            OVERLAY_ID,
+            format!("{} bytes of overlay after the last section", bytes.len()),
+        ));
+        if bytes.len() >= OVERLAY_ENTROPY_MIN_LEN {
+            let e = entropy(bytes);
+            if e > OVERLAY_ENTROPY_THRESHOLD {
+                signals.push(Signal::suspicious(
+                    SignalSource::Pe,
+                    40,
+                    10,
+                    OVERLAY_HIGH_ENTROPY_ID,
+                    format!("{} byte overlay with entropy {e:.2}", bytes.len()),
+                ));
+            }
+        }
+    }
+
+    if parsed.has_clr {
+        signals.push(Signal::info(
+            SignalSource::Pe,
+            DOTNET_ID,
+            ".NET (CLR) image",
+        ));
+    }
+    if parsed.tls_callbacks {
+        signals.push(Signal::info(
+            SignalSource::Pe,
+            TLS_CALLBACKS_ID,
+            "TLS callbacks run before the entry point",
+        ));
+    }
+
+    let facts = PeFacts {
+        is_64: parsed.is_64,
+        is_dll: parsed.is_dll,
+        is_driver,
+        is_dotnet: parsed.has_clr,
+        has_cert_table: parsed.cert_table.is_some(),
+        overlay,
+        sections: parsed.total_sections,
+        imports: parsed.imports.unwrap_or(0),
+        entry_section,
+    };
+    (facts, signals)
+}
+
+/// Analyzes PE bytes. Never panics on any input: goblin runs inside `catch_unwind` and all of
+/// our own arithmetic is checked.
+///
+/// Only the first `limits.max_file_size` bytes are looked at. Status:
+/// * `Complete` — strict parse succeeded and every structure we rely on is inside the file;
+/// * `Partial` — facts are present but something was skipped: the file was cut at the size
+///   limit, goblin needed its permissive mode (malformed tables), the import table could not
+///   be parsed, section data or the certificate table lie outside the file, or there are more
+///   than 96 sections;
+/// * `Unscanned` — no facts. If the file nevertheless claims to be a PE (`MZ` + `PE\0\0`),
+///   [`MALFORMED_ID`] (Suspicious, 15) is emitted.
+///
+/// See the module documentation for the signal table.
+#[must_use]
+pub fn analyze_pe(data: &[u8], limits: &ScanLimits) -> PeReport {
+    let cap = usize::try_from(limits.max_file_size).unwrap_or(usize::MAX);
+    let full_len = data.len();
+    let data = data.get(..cap).unwrap_or(data);
+    let mut partial = Vec::new();
+    if data.len() < full_len {
+        partial.push(format!(
+            "file is larger than the size limit; first {cap} bytes analyzed"
+        ));
+    }
+
+    let mut attempt = parse(data, Depth::Full);
+    if let Err(strict_error) = &attempt {
+        let strict_error = strict_error.clone();
+        attempt = parse(data, Depth::Permissive).inspect(|_| {
+            partial.push(format!("malformed PE tables ({strict_error})"));
+        });
+        if attempt.is_err() {
+            attempt = parse(data, Depth::NoImports).inspect(|_| {
+                partial.push(format!("import table could not be parsed ({strict_error})"));
+            });
+        }
+        // Keep the strict-mode message: it names the first problem.
+        attempt = attempt.map_err(|_| strict_error);
+    }
+
+    let parsed = match attempt {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            let mut signals = Vec::new();
+            if claims_pe(data) {
+                signals.push(Signal::suspicious(
+                    SignalSource::Pe,
+                    60,
+                    15,
+                    MALFORMED_ID,
+                    format!("file has a PE signature but cannot be parsed: {error}"),
+                ));
+            }
+            return PeReport {
+                signals,
+                facts: None,
+                status: ScanStatus::unscanned(format!("PE parse error: {error}")),
+            };
+        }
+    };
+
+    let (facts, signals) = evaluate(data, &parsed, &mut partial);
+    let status = partial
+        .into_iter()
+        .fold(ScanStatus::Complete, ScanStatus::with_partial);
+    PeReport {
+        signals,
+        facts: Some(facts),
+        status,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::arithmetic_side_effects, clippy::cast_possible_truncation)]
+mod tests {
+    use av_core::{Direction, Policy, Verdict, decide};
+
+    use super::*;
+
+    const CODE: u32 = 0x6000_0020; // CNT_CODE | MEM_EXECUTE | MEM_READ
+    const DATA: u32 = 0xC000_0040; // INITIALIZED_DATA | MEM_READ | MEM_WRITE
+    const RDATA: u32 = 0x4000_0040; // INITIALIZED_DATA | MEM_READ
+    const FILE_ALIGN: usize = 0x200;
+    const SECTION_ALIGN: u32 = 0x1000;
+    const LFANEW: usize = 0x80;
+
+    /// Minimal PE image builder for tests (headers, sections, optional import table, TLS
+    /// directory, CLR directory, overlay and certificate table). Not a general-purpose writer.
+    #[derive(Clone)]
+    struct TestPe {
+        is_64: bool,
+        dll: bool,
+        subsystem: u16,
+        /// Entry point RVA; `None` = start of the first section.
+        entry: Option<u32>,
+        sections: Vec<(String, Vec<u8>, u32)>,
+        /// Number of functions imported from one DLL (0 = no import table).
+        imports: usize,
+        tls_callback: bool,
+        clr: bool,
+        overlay: Vec<u8>,
+        cert: Option<Vec<u8>>,
+        trailer: Vec<u8>,
+    }
+
+    /// Where the builder put things.
+    struct Layout {
+        bytes: Vec<u8>,
+        sections_end: usize,
+        cert: Option<Range<usize>>,
+    }
+
+    impl TestPe {
+        fn new(is_64: bool) -> Self {
+            Self {
+                is_64,
+                dll: false,
+                subsystem: 3,
+                entry: None,
+                sections: vec![
+                    (".text".into(), code_bytes(0x600), CODE),
+                    (".data".into(), vec![0u8; 0x200], DATA),
+                ],
+                imports: 4,
+                tls_callback: false,
+                clr: false,
+                overlay: Vec::new(),
+                cert: None,
+                trailer: Vec::new(),
+            }
+        }
+
+        fn build(&self) -> Vec<u8> {
+            self.layout().bytes
+        }
+
+        fn layout(&self) -> Layout {
+            let image_base: u64 = if self.is_64 { 0x1_4000_0000 } else { 0x40_0000 };
+            let ptr = if self.is_64 { 8usize } else { 4 };
+            let mut sections = self.sections.clone();
+            let mut dirs = [(0u32, 0u32); 16];
+
+            if self.imports > 0 {
+                let base = next_rva(&sections);
+                let n = self.imports;
+                let thunks = (n + 1) * ptr;
+                let ilt = 40;
+                let iat = ilt + thunks;
+                let dll_name = iat + thunks;
+                let names = dll_name + 16;
+                let mut d = vec![0u8; names + n * 16];
+                put32(&mut d, 0, base + ilt as u32);
+                put32(&mut d, 12, base + dll_name as u32);
+                put32(&mut d, 16, base + iat as u32);
+                d[dll_name..dll_name + 12].copy_from_slice(b"KERNEL32.dll");
+                for i in 0..n {
+                    let hint_name = names + i * 16;
+                    let text = format!("Function{i:03}");
+                    d[hint_name + 2..hint_name + 2 + text.len()].copy_from_slice(text.as_bytes());
+                    let rva = u64::from(base) + hint_name as u64;
+                    for table in [ilt, iat] {
+                        d[table + i * ptr..table + (i + 1) * ptr]
+                            .copy_from_slice(&rva.to_le_bytes()[..ptr]);
+                    }
+                }
+                dirs[1] = (base, 40);
+                sections.push((".idata".into(), d, DATA));
+            }
+
+            if self.tls_callback {
+                let base = next_rva(&sections);
+                let va = |off: usize| image_base + u64::from(base) + off as u64;
+                let mut d = vec![0u8; 0x80];
+                // Directory at 0, raw data 0x40..0x48, index at 0x48, callbacks at 0x50.
+                let fields = [va(0x40), va(0x48), va(0x48), va(0x50)];
+                for (i, f) in fields.iter().enumerate() {
+                    d[i * ptr..(i + 1) * ptr].copy_from_slice(&f.to_le_bytes()[..ptr]);
+                }
+                let callback = image_base + u64::from(SECTION_ALIGN);
+                d[0x50..0x50 + ptr].copy_from_slice(&callback.to_le_bytes()[..ptr]);
+                dirs[9] = (base, if self.is_64 { 40 } else { 24 });
+                sections.push((".tls".into(), d, DATA));
+            }
+
+            if self.clr {
+                let base = next_rva(&sections);
+                let mut d = vec![0u8; 0x100];
+                put32(&mut d, 0, 72); // cb
+                d[4..8].copy_from_slice(&[2, 0, 5, 0]); // runtime version 2.5
+                put32(&mut d, 8, base + 0x60); // metadata RVA
+                put32(&mut d, 12, 0x20); // metadata size
+                put32(&mut d, 16, 1); // COMIMAGE_FLAGS_ILONLY
+                d[0x60..0x64].copy_from_slice(b"BSJB");
+                dirs[14] = (base, 72);
+                sections.push((".cormeta".into(), d, RDATA));
+            }
+
+            let opt_size = if self.is_64 { 240usize } else { 224 };
+            let headers_len = LFANEW + 4 + 20 + opt_size + sections.len() * 40;
+            let headers_size = align(headers_len, FILE_ALIGN);
+
+            // Raw layout of the sections.
+            let mut raw_offsets = Vec::new();
+            let mut offset = headers_size;
+            for (_, data, _) in &sections {
+                raw_offsets.push(offset);
+                offset += align(data.len(), FILE_ALIGN);
+            }
+            let sections_end = offset;
+            let cert_range = self.cert.as_ref().map(|c| {
+                let start = sections_end + self.overlay.len();
+                start..start + c.len()
+            });
+            if let Some(r) = &cert_range {
+                dirs[4] = (r.start as u32, r.len() as u32);
+            }
+
+            let mut out = vec![0u8; headers_size];
+            out[..2].copy_from_slice(b"MZ");
+            put32(&mut out, 0x3c, LFANEW as u32);
+            out[LFANEW..LFANEW + 4].copy_from_slice(b"PE\0\0");
+            let coff = LFANEW + 4;
+            put16(&mut out, coff, if self.is_64 { 0x8664 } else { 0x014c });
+            put16(&mut out, coff + 2, sections.len() as u16);
+            put16(&mut out, coff + 16, opt_size as u16);
+            let mut characteristics = 0x0002u16; // EXECUTABLE_IMAGE
+            characteristics |= if self.is_64 { 0x0020 } else { 0x0100 };
+            if self.dll {
+                characteristics |= 0x2000;
+            }
+            put16(&mut out, coff + 18, characteristics);
+
+            let opt = coff + 20;
+            put16(&mut out, opt, if self.is_64 { 0x20b } else { 0x10b });
+            out[opt + 2] = 14; // linker version
+            put32(&mut out, opt + 4, 0x600); // size of code
+            put32(&mut out, opt + 16, self.entry.unwrap_or(SECTION_ALIGN));
+            put32(&mut out, opt + 20, SECTION_ALIGN); // base of code
+            let win = if self.is_64 {
+                out[opt + 24..opt + 32].copy_from_slice(&image_base.to_le_bytes());
+                opt + 32
+            } else {
+                put32(&mut out, opt + 24, SECTION_ALIGN * 2); // base of data
+                put32(&mut out, opt + 28, image_base as u32);
+                opt + 32
+            };
+            put32(&mut out, win, SECTION_ALIGN);
+            put32(&mut out, win + 4, FILE_ALIGN as u32);
+            put16(&mut out, win + 8, 6); // OS version
+            put16(&mut out, win + 16, 6); // subsystem version
+            put32(&mut out, win + 24, next_rva(&sections)); // size of image
+            put32(&mut out, win + 28, headers_size as u32);
+            put16(&mut out, win + 36, self.subsystem);
+            put16(&mut out, win + 38, 0x8160); // dll characteristics
+            // Stack/heap reserve+commit: 4 pointer-sized fields, then loader flags and count.
+            let after_sizes = win + 40 + 4 * ptr;
+            put32(&mut out, after_sizes + 4, 16); // number of data directories
+            let dir_table = after_sizes + 8;
+            assert_eq!(dir_table + 16 * 8, opt + opt_size);
+            for (i, (rva, size)) in dirs.iter().enumerate() {
+                put32(&mut out, dir_table + i * 8, *rva);
+                put32(&mut out, dir_table + i * 8 + 4, *size);
+            }
+
+            let table = opt + opt_size;
+            for (i, (name, data, flags)) in sections.iter().enumerate() {
+                let h = table + i * 40;
+                out[h..h + name.len()].copy_from_slice(name.as_bytes());
+                put32(&mut out, h + 8, data.len() as u32);
+                put32(&mut out, h + 12, next_rva(&sections[..i]));
+                put32(&mut out, h + 16, align(data.len(), FILE_ALIGN) as u32);
+                put32(&mut out, h + 20, raw_offsets[i] as u32);
+                put32(&mut out, h + 36, *flags);
+            }
+            for (_, data, _) in &sections {
+                out.extend_from_slice(data);
+                out.resize(align(out.len(), FILE_ALIGN), 0);
+            }
+            assert_eq!(out.len(), sections_end);
+            out.extend_from_slice(&self.overlay);
+            if let Some(c) = &self.cert {
+                out.extend_from_slice(c);
+            }
+            out.extend_from_slice(&self.trailer);
+            Layout {
+                bytes: out,
+                sections_end,
+                cert: cert_range,
+            }
+        }
+    }
+
+    /// RVA of a section placed after `sections` (the first section starts at `SECTION_ALIGN`).
+    fn next_rva(sections: &[(String, Vec<u8>, u32)]) -> u32 {
+        sections.iter().fold(SECTION_ALIGN, |rva, (_, data, _)| {
+            rva + align(data.len().max(1), SECTION_ALIGN as usize) as u32
+        })
+    }
+
+    fn put16(buf: &mut [u8], at: usize, v: u16) {
+        buf[at..at + 2].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn put32(buf: &mut [u8], at: usize, v: u32) {
+        buf[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn align(v: usize, to: usize) -> usize {
+        v.div_ceil(to) * to
+    }
+
+    /// Low-entropy filler that looks vaguely like code.
+    fn code_bytes(len: usize) -> Vec<u8> {
+        [0x55u8, 0x8b, 0xec, 0x33, 0xc0, 0x5d, 0xc3, 0x90]
+            .iter()
+            .copied()
+            .cycle()
+            .take(len)
+            .collect()
+    }
+
+    /// Deterministic high-entropy bytes (xorshift64*).
+    fn noise(len: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed | 1;
+        (0..len)
+            .map(|_| {
+                x ^= x >> 12;
+                x ^= x << 25;
+                x ^= x >> 27;
+                (x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 56) as u8
+            })
+            .collect()
+    }
+
+    /// A fake `WIN_CERTIFICATE` blob (never parsed by `analyze_pe`).
+    fn fake_cert(len: usize) -> Vec<u8> {
+        let mut c = noise(len, 77);
+        c[..4].copy_from_slice(&(len as u32).to_le_bytes());
+        c[4..8].copy_from_slice(&[0x00, 0x02, 0x02, 0x00]);
+        c
+    }
+
+    fn analyze(data: &[u8]) -> PeReport {
+        analyze_pe(data, &ScanLimits::default())
+    }
+
+    fn ids(report: &PeReport) -> Vec<&str> {
+        report.signals.iter().map(|s| s.id.as_str()).collect()
+    }
+
+    fn suspicious_ids(report: &PeReport) -> Vec<&str> {
+        report
+            .signals
+            .iter()
+            .filter(|s| s.direction != Direction::Info)
+            .map(|s| s.id.as_str())
+            .collect()
+    }
+
+    fn signal<'a>(report: &'a PeReport, id: &str) -> &'a Signal {
+        report
+            .signals
+            .iter()
+            .find(|s| s.id == id)
+            .unwrap_or_else(|| panic!("no {id} in {:?}", ids(report)))
+    }
+
+    #[test]
+    fn entropy_values() {
+        assert!(entropy(&[]).abs() < f64::EPSILON);
+        assert!(entropy(&[7u8; 4096]).abs() < f64::EPSILON);
+        let all: Vec<u8> = (0..=255u8).cycle().take(4096).collect();
+        assert!((entropy(&all) - 8.0).abs() < 1e-9);
+        assert!(entropy(&noise(64 * 1024, 1)) > 7.9);
+        assert!(entropy(&code_bytes(4096)) < 3.5);
+    }
+
+    #[test]
+    fn minimal_pe32_and_pe32_plus_are_complete_and_quiet() {
+        for is_64 in [false, true] {
+            let report = analyze(&TestPe::new(is_64).build());
+            assert!(report.status.is_complete(), "{:?}", report.status);
+            assert_eq!(
+                report.facts,
+                Some(PeFacts {
+                    is_64,
+                    is_dll: false,
+                    is_driver: false,
+                    is_dotnet: false,
+                    has_cert_table: false,
+                    overlay: None,
+                    sections: 3,
+                    imports: 4,
+                    entry_section: Some(".text".into()),
+                })
+            );
+            assert!(report.signals.is_empty(), "{:?}", ids(&report));
+        }
+    }
+
+    #[test]
+    fn dll_driver_and_resource_only_facts() {
+        for is_64 in [false, true] {
+            // Resource-only DLL: no entry point, no imports, one data section. Must be quiet.
+            let mut pe = TestPe::new(is_64);
+            pe.dll = true;
+            pe.entry = Some(0);
+            pe.imports = 0;
+            pe.sections = vec![(".rsrc".into(), noise(0x4000, 3), RDATA)];
+            let report = analyze(&pe.build());
+            assert!(report.status.is_complete(), "{:?}", report.status);
+            let facts = report.facts.clone().unwrap();
+            assert!(facts.is_dll && !facts.is_driver);
+            assert_eq!((facts.sections, facts.imports), (1, 0));
+            assert_eq!(facts.entry_section, None);
+            assert!(report.signals.is_empty(), "{:?}", ids(&report));
+
+            // Driver with the usual discardable RWX INIT section: no W+X signal.
+            let mut pe = TestPe::new(is_64);
+            pe.subsystem = SUBSYSTEM_NATIVE;
+            pe.sections
+                .push(("INIT".into(), code_bytes(0x200), 0xE200_0020));
+            let report = analyze(&pe.build());
+            assert!(report.facts.clone().unwrap().is_driver);
+            assert!(report.signals.is_empty(), "{:?}", ids(&report));
+        }
+    }
+
+    #[test]
+    fn few_imports_alone_is_not_a_signal() {
+        let mut pe = TestPe::new(true);
+        pe.imports = 1;
+        let report = analyze(&pe.build());
+        assert_eq!(report.facts.clone().unwrap().imports, 1);
+        assert!(report.signals.is_empty(), "{:?}", ids(&report));
+    }
+
+    #[test]
+    fn wx_section() {
+        for is_64 in [false, true] {
+            let mut pe = TestPe::new(is_64);
+            pe.sections
+                .push((".wx".into(), code_bytes(0x200), 0xE000_0020));
+            let report = analyze(&pe.build());
+            assert!(report.status.is_complete());
+            assert_eq!(suspicious_ids(&report), [WX_SECTION_ID]);
+            let s = signal(&report, WX_SECTION_ID);
+            assert_eq!(
+                (s.direction, s.score, s.source),
+                (Direction::Suspicious, 20, SignalSource::Pe)
+            );
+        }
+        // The INIT exemption is for drivers only.
+        let mut pe = TestPe::new(true);
+        pe.sections
+            .push(("INIT".into(), code_bytes(0x200), 0xE200_0020));
+        assert_eq!(suspicious_ids(&analyze(&pe.build())), [WX_SECTION_ID]);
+    }
+
+    #[test]
+    fn packer_section_and_few_imports() {
+        let mut pe = TestPe::new(false);
+        pe.sections = vec![
+            ("UPX0".into(), code_bytes(0x400), CODE),
+            ("UPX1".into(), code_bytes(0x400), CODE),
+        ];
+        let report = analyze(&pe.build());
+        assert_eq!(suspicious_ids(&report), [PACKER_SECTION_ID]);
+        let s = signal(&report, PACKER_SECTION_ID);
+        assert_eq!(
+            (s.score, s.attack.as_slice()),
+            (25, &["T1027.002".to_owned()][..])
+        );
+        assert_eq!(
+            report.facts.clone().unwrap().entry_section.as_deref(),
+            Some("UPX0")
+        );
+
+        pe.imports = 2;
+        let report = analyze(&pe.build());
+        assert_eq!(suspicious_ids(&report), [PACKER_SECTION_ID, FEW_IMPORTS_ID]);
+        assert_eq!(signal(&report, FEW_IMPORTS_ID).score, 10);
+
+        for name in [
+            ".aspack", ".adata", ".MPRESS1", ".MPRESS2", ".petite", ".nsp0", ".vmp0", ".vmp1",
+        ] {
+            let mut pe = TestPe::new(true);
+            pe.sections.push((name.into(), vec![0u8; 0x200], RDATA));
+            assert_eq!(
+                suspicious_ids(&analyze(&pe.build())),
+                [PACKER_SECTION_ID],
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn high_entropy_code() {
+        let mut pe = TestPe::new(true);
+        pe.sections = vec![(".text".into(), noise(0x4000, 9), CODE)];
+        let report = analyze(&pe.build());
+        assert_eq!(suspicious_ids(&report), [HIGH_ENTROPY_CODE_ID]);
+        assert_eq!(signal(&report, HIGH_ENTROPY_CODE_ID).score, 15);
+
+        pe.imports = 0;
+        let report = analyze(&pe.build());
+        assert_eq!(
+            suspicious_ids(&report),
+            [HIGH_ENTROPY_CODE_ID, FEW_IMPORTS_ID]
+        );
+
+        // High entropy in data/resources is not a signal.
+        let mut pe = TestPe::new(true);
+        pe.sections.push((".rsrc".into(), noise(0x4000, 9), RDATA));
+        assert!(analyze(&pe.build()).signals.is_empty());
+    }
+
+    #[test]
+    fn entry_point_outside_sections_or_in_data() {
+        for is_64 in [false, true] {
+            // Far beyond the image.
+            let mut pe = TestPe::new(is_64);
+            pe.entry = Some(0x00f0_0000);
+            let report = analyze(&pe.build());
+            assert_eq!(suspicious_ids(&report), [ENTRY_OUTSIDE_ID]);
+            assert_eq!(signal(&report, ENTRY_OUTSIDE_ID).score, 20);
+            assert_eq!(report.facts.clone().unwrap().entry_section, None);
+
+            // Inside the headers.
+            pe.entry = Some(0x100);
+            assert_eq!(suspicious_ids(&analyze(&pe.build())), [ENTRY_OUTSIDE_ID]);
+
+            // Inside the writable .data section.
+            pe.entry = Some(SECTION_ALIGN * 2 + 0x10);
+            let report = analyze(&pe.build());
+            assert_eq!(suspicious_ids(&report), [ENTRY_OUTSIDE_ID]);
+            assert_eq!(
+                report.facts.clone().unwrap().entry_section.as_deref(),
+                Some(".data")
+            );
+
+            // Last byte of .text is fine.
+            pe.entry = Some(SECTION_ALIGN + 0x5ff);
+            assert!(analyze(&pe.build()).signals.is_empty());
+        }
+    }
+
+    #[test]
+    fn overlay_without_certificate_table() {
+        let mut pe = TestPe::new(true);
+        pe.overlay = b"small appended config".to_vec();
+        let layout = pe.layout();
+        let report = analyze(&layout.bytes);
+        assert!(report.status.is_complete());
+        let facts = report.facts.clone().unwrap();
+        assert!(!facts.has_cert_table);
+        assert_eq!(facts.overlay, Some(layout.sections_end..layout.bytes.len()));
+        assert_eq!(ids(&report), [OVERLAY_ID]);
+        assert_eq!(signal(&report, OVERLAY_ID).direction, Direction::Info);
+
+        // Large and compressed/encrypted.
+        pe.overlay = noise(OVERLAY_ENTROPY_MIN_LEN, 5);
+        let report = analyze(&pe.build());
+        assert_eq!(ids(&report), [OVERLAY_ID, OVERLAY_HIGH_ENTROPY_ID]);
+        assert_eq!(signal(&report, OVERLAY_HIGH_ENTROPY_ID).score, 10);
+
+        // One byte below the size threshold, or large but low entropy: info only.
+        pe.overlay = noise(OVERLAY_ENTROPY_MIN_LEN - 1, 5);
+        assert_eq!(ids(&analyze(&pe.build())), [OVERLAY_ID]);
+        pe.overlay = code_bytes(OVERLAY_ENTROPY_MIN_LEN * 2);
+        assert_eq!(ids(&analyze(&pe.build())), [OVERLAY_ID]);
+    }
+
+    #[test]
+    fn certificate_table_is_not_overlay() {
+        for is_64 in [false, true] {
+            // Signed file, nothing else appended: a big high-entropy certificate table must not
+            // look like an overlay.
+            let mut pe = TestPe::new(is_64);
+            pe.cert = Some(fake_cert(OVERLAY_ENTROPY_MIN_LEN * 2));
+            let report = analyze(&pe.build());
+            assert!(report.status.is_complete(), "{:?}", report.status);
+            let facts = report.facts.clone().unwrap();
+            assert!(facts.has_cert_table);
+            assert_eq!(facts.overlay, None);
+            assert!(report.signals.is_empty(), "{:?}", ids(&report));
+
+            // Payload between the sections and the certificate table (signed installer).
+            pe.overlay = noise(OVERLAY_ENTROPY_MIN_LEN, 6);
+            let layout = pe.layout();
+            let cert = layout.cert.clone().unwrap();
+            let report = analyze(&layout.bytes);
+            assert_eq!(
+                report.facts.clone().unwrap().overlay,
+                Some(layout.sections_end..cert.start)
+            );
+            assert_eq!(ids(&report), [OVERLAY_ID, OVERLAY_HIGH_ENTROPY_ID]);
+
+            // Data appended after the certificate table.
+            pe.overlay = Vec::new();
+            pe.trailer = b"appended after the signature".to_vec();
+            let layout = pe.layout();
+            let cert = layout.cert.clone().unwrap();
+            let report = analyze(&layout.bytes);
+            assert_eq!(
+                report.facts.clone().unwrap().overlay,
+                Some(cert.end..layout.bytes.len())
+            );
+            assert_eq!(ids(&report), [OVERLAY_ID]);
+        }
+    }
+
+    #[test]
+    fn certificate_table_out_of_bounds_is_partial() {
+        let mut pe = TestPe::new(true);
+        pe.cert = Some(fake_cert(0x400));
+        let mut bytes = pe.build();
+        bytes.truncate(bytes.len() - 0x100);
+        let report = analyze(&bytes);
+        assert!(
+            matches!(report.status, ScanStatus::Partial { .. }),
+            "{:?}",
+            report.status
+        );
+        let facts = report.facts.clone().unwrap();
+        assert!(facts.has_cert_table);
+        assert!(facts.overlay.is_some());
+    }
+
+    #[test]
+    fn dotnet_and_tls_are_info_only() {
+        for is_64 in [false, true] {
+            let mut pe = TestPe::new(is_64);
+            pe.clr = true;
+            let report = analyze(&pe.build());
+            assert!(report.facts.clone().unwrap().is_dotnet);
+            assert!(
+                report.facts.is_some() && !matches!(report.status, ScanStatus::Unscanned { .. })
+            );
+            assert_eq!(ids(&report), [DOTNET_ID]);
+            assert_eq!(signal(&report, DOTNET_ID).score, 0);
+
+            let mut pe = TestPe::new(is_64);
+            pe.tls_callback = true;
+            let report = analyze(&pe.build());
+            assert!(report.status.is_complete(), "{:?}", report.status);
+            assert_eq!(ids(&report), [TLS_CALLBACKS_ID]);
+            assert_eq!(signal(&report, TLS_CALLBACKS_ID).direction, Direction::Info);
+        }
+    }
+
+    #[test]
+    fn all_heuristics_together_stay_below_suspicious() {
+        let mut pe = TestPe::new(false);
+        pe.sections = vec![
+            ("UPX0".into(), noise(0x4000, 2), 0xE000_0020),
+            (".data".into(), vec![0u8; 0x200], DATA),
+        ];
+        pe.imports = 1;
+        pe.entry = Some(SECTION_ALIGN * 5); // start of .data
+        pe.overlay = noise(OVERLAY_ENTROPY_MIN_LEN, 4);
+        let report = analyze(&pe.build());
+        assert_eq!(
+            suspicious_ids(&report),
+            [
+                WX_SECTION_ID,
+                ENTRY_OUTSIDE_ID,
+                PACKER_SECTION_ID,
+                HIGH_ENTROPY_CODE_ID,
+                FEW_IMPORTS_ID,
+                OVERLAY_HIGH_ENTROPY_ID
+            ]
+        );
+        let decision = decide(&report.signals, &Policy::default());
+        assert_eq!(decision.verdict, Verdict::Clean);
+        assert_eq!(decision.score, 35);
+    }
+
+    #[test]
+    fn non_pe_input_is_unscanned_without_signals() {
+        for data in [
+            &b""[..],
+            b"MZ",
+            b"hello world, this is not a PE file at all",
+            b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+            &[0u8; 4096],
+        ] {
+            let report = analyze(data);
+            assert!(matches!(report.status, ScanStatus::Unscanned { .. }));
+            assert!(report.facts.is_none());
+            assert!(report.signals.is_empty());
+        }
+    }
+
+    #[test]
+    fn claimed_but_unparsable_pe_is_malformed() {
+        // Valid signature, then garbage where the COFF/optional headers should be.
+        let mut bytes = TestPe::new(true).build();
+        bytes.truncate(LFANEW + 4 + 10);
+        let report = analyze(&bytes);
+        assert!(matches!(report.status, ScanStatus::Unscanned { .. }));
+        assert!(report.facts.is_none());
+        assert_eq!(ids(&report), [MALFORMED_ID]);
+        let s = signal(&report, MALFORMED_ID);
+        assert_eq!((s.direction, s.score), (Direction::Suspicious, 15));
+
+        // Unsupported optional-header magic.
+        let mut bytes = TestPe::new(false).build();
+        put16(&mut bytes, LFANEW + 24, 0x0999);
+        let report = analyze(&bytes);
+        assert!(report.facts.is_none());
+        assert_eq!(ids(&report), [MALFORMED_ID]);
+    }
+
+    #[test]
+    fn size_limit_makes_the_scan_partial() {
+        let mut pe = TestPe::new(true);
+        pe.overlay = vec![0x41; 0x1000];
+        let layout = pe.layout();
+        let limits = ScanLimits {
+            max_file_size: (layout.sections_end + 0x10) as u64,
+            ..ScanLimits::default()
+        };
+        let report = analyze_pe(&layout.bytes, &limits);
+        assert!(matches!(report.status, ScanStatus::Partial { .. }));
+        let overlay = report.facts.unwrap().overlay.unwrap();
+        assert_eq!(overlay, layout.sections_end..layout.sections_end + 0x10);
+
+        let limits = ScanLimits {
+            max_file_size: 0,
+            ..ScanLimits::default()
+        };
+        let report = analyze_pe(&layout.bytes, &limits);
+        assert!(report.facts.is_none() && !report.status.is_complete());
+    }
+
+    /// Invariants that must hold for any input.
+    fn check_invariants(data: &[u8], report: &PeReport) {
+        match &report.facts {
+            Some(facts) => {
+                assert!(!matches!(report.status, ScanStatus::Unscanned { .. }));
+                if let Some(o) = &facts.overlay {
+                    assert!(o.start < o.end && o.end <= data.len());
+                }
+            }
+            None => assert!(matches!(report.status, ScanStatus::Unscanned { .. })),
+        }
+        for s in &report.signals {
+            assert!(s.id.starts_with("PE-"));
+            assert_eq!(s.source, SignalSource::Pe);
+        }
+        let verdict = decide(&report.signals, &Policy::default()).verdict;
+        assert_eq!(
+            verdict,
+            Verdict::Clean,
+            "PE heuristics alone must never convict"
+        );
+    }
+
+    fn rich_samples() -> Vec<Vec<u8>> {
+        [false, true]
+            .into_iter()
+            .map(|is_64| {
+                let mut pe = TestPe::new(is_64);
+                pe.tls_callback = true;
+                pe.clr = true;
+                pe.overlay = b"overlay".to_vec();
+                pe.cert = Some(fake_cert(0x80));
+                pe.build()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn truncation_at_every_offset_never_panics() {
+        for sample in rich_samples() {
+            let full = analyze(&sample);
+            assert!(full.facts.is_some());
+            for len in 0..sample.len() {
+                let cut = &sample[..len];
+                let report = analyze(cut);
+                check_invariants(cut, &report);
+                // Section data is missing: a truncated image is never a complete scan.
+                assert!(!report.status.is_complete(), "complete at length {len}");
+            }
+        }
+    }
+
+    #[test]
+    fn deterministic_bit_flips_never_panic() {
+        for sample in rich_samples() {
+            // Every bit of the headers, then a pseudo-random spread over the rest.
+            let header_bits = 0x400 * 8;
+            for bit in 0..header_bits {
+                let mut mutated = sample.clone();
+                mutated[bit / 8] ^= 1 << (bit % 8);
+                check_invariants(&mutated, &analyze(&mutated));
+            }
+            let mut x = 0x9e37_79b9_7f4a_7c15u64;
+            for _ in 0..2000 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let mut mutated = sample.clone();
+                let pos = (x as usize) % mutated.len();
+                mutated[pos] ^= 1 << ((x >> 40) % 8);
+                // A second, nearby flip to reach multi-field corruptions.
+                let pos2 = (pos + ((x >> 48) as usize % 64)) % mutated.len();
+                mutated[pos2] ^= 1 << ((x >> 56) % 8);
+                check_invariants(&mutated, &analyze(&mutated));
+            }
+        }
+    }
+
+    /// Writes small valid images to the directory named by `AV_PE_SEED_DIR` (seed corpus for the
+    /// `pe_analyze` fuzz target). Not run by default.
+    #[test]
+    #[ignore = "needs AV_PE_SEED_DIR"]
+    fn write_fuzz_seeds() {
+        let Ok(dir) = std::env::var("AV_PE_SEED_DIR") else {
+            return;
+        };
+        let mut samples = rich_samples();
+        samples.push(TestPe::new(false).build());
+        samples.push(TestPe::new(true).build());
+        for (i, sample) in samples.iter().enumerate() {
+            std::fs::write(format!("{dir}/seed-{i}.bin"), sample).unwrap();
+        }
+    }
+
+    /// Calibration helper, not run by default: analyzes every file under the directories listed
+    /// in `AV_PE_CORPUS` (`;`-separated) and fails if a file's PE signals alone reach
+    /// `Suspicious`, printing a per-signal histogram. Point it at `C:\Windows\System32`.
+    #[test]
+    #[ignore = "needs AV_PE_CORPUS"]
+    fn corpus_calibration() {
+        let Ok(dirs) = std::env::var("AV_PE_CORPUS") else {
+            return;
+        };
+        let mut histogram = std::collections::BTreeMap::<String, usize>::new();
+        let mut files = 0usize;
+        let mut stack: Vec<std::path::PathBuf> = dirs.split(';').map(Into::into).collect();
+        while let Some(path) = stack.pop() {
+            if path.is_dir() {
+                if let Ok(entries) = std::fs::read_dir(&path) {
+                    stack.extend(entries.flatten().map(|e| e.path()));
+                }
+                continue;
+            }
+            let Ok(data) = std::fs::read(&path) else {
+                continue;
+            };
+            if !claims_pe(&data) {
+                continue;
+            }
+            files += 1;
+            let report = analyze(&data);
+            check_invariants(&data, &report);
+            let status = match &report.status {
+                ScanStatus::Complete => "status:complete",
+                ScanStatus::Partial { .. } => "status:partial",
+                ScanStatus::Unscanned { .. } => "status:unscanned",
+            };
+            *histogram.entry(status.to_owned()).or_default() += 1;
+            if !report.status.is_complete() {
+                println!("{}: {:?}", path.display(), report.status);
+            }
+            for s in &report.signals {
+                *histogram.entry(s.id.clone()).or_default() += 1;
+                if s.direction != Direction::Info {
+                    println!("{}: {} ({})", path.display(), s.id, s.reason);
+                }
+            }
+        }
+        println!("{files} PE files\n{histogram:#?}");
+    }
+}

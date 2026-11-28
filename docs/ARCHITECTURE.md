@@ -1,0 +1,200 @@
+# AV Project — Architecture (DRAFT v0.1)
+
+> Status: Phase 1 (static CLI scanner) implemented; Windows runtime checks (System32 FP run, ADS, WinVerifyTrust) still to be executed on a Windows VM. The rationale for the technology choices is in `docs/RESEARCH.md`.
+> Principle: **Rust is the primary language** (memory safety + speed). No Python, including for ML training. C/C++ is accepted only as a side component (e.g. `unrar`, LightGBM at training time); C/C++ code that touches untrusted data always runs inside the low-privilege worker and is listed in `docs/DECISIONS.md`.
+> Language policy (D-23): documentation, code comments and agent communication are in English.
+
+---
+
+## Language map
+
+Which language lives where in this repository:
+
+- **Rust — all first-party code.** A single Cargo workspace (edition 2024, MSRV 1.90, toolchain pinned to 1.97.0). The crates under `crates/` are: `av-core`, `av-scan`, `av-sig`, `av-ml`, `av-train`, `av-behavior`, `av-memscan`, `av-amsi` (cdylib), `av-ransom`, `av-quarantine`, `av-device`, `av-rt`, `av-update`, `av-worker`, `av-sandbox`, `av-fs`, `av-ipc`, `av-service`, `av-agent`, `av-cli`, `av-llm` and `av-testkit` (test-only).
+- **C++ — third-party only.** The UnRAR 7.1 source is vendored inside the `unrar_sys` crate (83 `.cpp` / 64 `.hpp` files). It is compiled by that crate's `build.rs` through the `cc` crate with warnings disabled, and linked statically into `av-scan` for RAR extraction. The FFI declarations are hand-written (no bindgen). This code runs only inside the low-privilege worker (D-03, D-19). Known issue: its `build.rs` uses the host-side `cfg!(windows)` instead of `CARGO_CFG_TARGET_OS`, which breaks cross-compilation (a Linux→Windows build tries to link pthread).
+- **Win32 C ABI.** Reached through the `windows-sys` / `windows` crates: raw FFI to OS APIs, on Windows-only code paths.
+- **C ABI exports (planned).** `av-amsi` will export the COM entry points (`DllGetClassObject` etc.).
+- **Pure-Rust replacements, chosen deliberately** instead of C libraries: `libbz2-rs-sys` (the bzip2 C API implemented in Rust), `miniz_oxide` (deflate), `lzma-rust2` (xz/LZMA).
+- **Planned, not yet in the tree:** `yara-x` (pure Rust; embeds the wasmtime/Cranelift JIT), a Rust kernel driver via `windows-drivers-rs` (bindgen over `fltKernel.h`; Phase 10), and optional C++ LightGBM at training time only.
+- **Other file types:** TOML (Cargo manifests and configuration, future behavior rules), YAML (GitHub Actions), Markdown (docs), and the YARA rule language (`rules/yara`, from Phase 1).
+- **Build system:** Cargo only (plus `cc` for the vendored C++). There is no CMake, Make or MSBuild in first-party code.
+
+---
+
+## 1. Design principles
+
+1. **No layer decides on its own.** Every layer produces an `av_core::Signal { source, direction, confidence (0–100), score, id, reason, attack, path }`; `av_core::decide` combines them → `Verdict::{Clean, Suspicious, Malicious}`. A verdict is not an action (quarantine/block is decided separately). The reasons are always logged.
+2. **Untrusted data is never parsed in a privileged process.** All file parsing happens inside `av-worker` (AppContainer + job object).
+3. **Handles, not paths.** Files are opened with an NT path + `OBJ_DONT_REPARSE`, operations go through the handle, and identity is tracked by file ID (+ volume serial).
+4. **Events are never dropped silently.** Queue overflow, ETW `EventsLost`, worker crash → counter + log + configurable fail-open/fail-closed.
+5. **Passive mode is the default.** In the early phases we only detect + report; we do not conflict with Defender.
+6. **No `unwrap`/`expect`/`panic!` in service code** (enforced by clippy lints). `catch_unwind` at FFI boundaries.
+7. **Platform-independent core.** Parsing, rules, scoring, ML and the quarantine format are pure logic that also compiles and is tested on Linux; Windows-specific code sits in thin adapters behind `cfg(windows)`.
+8. **Honest limits.** ELAM/PPL/ETW-TI/production-signed drivers require MVI and are closed to us (see THREAT_MODEL §1). The design is user-mode first; the driver is an optional component for the test-signing VM only.
+
+---
+
+## 2. Process model
+
+```
+┌──────────────────────── User session (one per session) ────────────────────────────┐
+│  av-tray (Tauri 2, standard user)          av-agent (session agent)                  │
+│    notifications, settings, quarantine UI        Raw Input / HID timing,             │
+│                                                  clipboard monitoring, user context  │
+└──────────────┬───────────────────────────────────────┬──────────────────────────────┘
+               │ named pipe (ACL + client signature/PID/SID verification)
+┌──────────────▼─────────────────── Session 0 ─────────────────────────────────────────┐
+│ av-service (SYSTEM, Windows service)                                                 │
+│   ├─ orchestrator: event bus (bounded channels, backpressure)                        │
+│   ├─ sensors: USN watcher · RDCW fallback · device arrival · ETW consumer · AMSI channel│
+│   ├─ decision engine (av-core::verdict) · behavior engine (av-behavior)              │
+│   ├─ response: quarantine, process termination, ransomware rollback                  │
+│   ├─ update verifier · hash-chained log · canary/health check                        │
+│   └─ worker pool manager ──► av-worker × N (AppContainer, job, ACG/CIG)              │
+│                                     inherits handles, opens no paths, returns results│
+│ av-watchdog (separate service): is the service making progress? is the canary line working?│
+└──────────────────────────────────────────────────────────────────────────────────────┘
+ In every AMSI host process: av_amsi.dll (in-proc COM, minimal; sends content to the service over IPC)
+ Optional (Phase 10, test VM only): minifilter driver
+```
+
+---
+
+## 3. Crates and responsibilities
+
+| Crate | Kind | Responsibility | Platform | Main dependencies |
+|---|---|---|---|---|
+| `av-core` | lib | **Implemented:** `Signal`, `Verdict`, `Policy`, `decide` (per-source caps, dedup by id, capped benign reduction), `ScanLimits`, `Budget`, `BudgetReader`/`read_bounded`, `ScanStatus`. Planned: events, file identity, config | pure | `serde` |
+| `av-scan` | lib | **Implemented:** `engine` (per-object report tree), `hashdb` (SHA-256), `yara` (YARA-X, validated meta), `filetype`, `archive::walk` (zip/OOXML/JAR/APK/MSIX, 7z, tar, gzip, RAR4/5 via own `unrar_sys` wrapper), `pe` (goblin), `names`. Planned: UPX unpacking, CAB/ISO/MSI/OneNote/LNK | pure (+ UnRAR C++ via `unrar_sys`; in-process in the CLI, worker-only in the service) | `yara-x`, `sha2`, `goblin`, `zip`, `flate2`, `sevenz-rust2`, `tar`, `unrar_sys`, `tempfile`, `av-sig` |
+| `av-sig` | lib | **Implemented:** pure-Rust embedded Authenticode inspection (`authenticode` + `object` + `cms`), Windows `verify_os` (WinVerifyTrust + catalogs + Microsoft-root chain policy), `to_signals` | win + pure | `authenticode`, `object`, `cms`, `der`, `sha1`/`sha2` 0.10, `windows-sys` |
+| `av-ml` | lib | EMBER v3-compatible feature extraction, flat-array tree evaluator, calibration table, signed model format | pure | — (dependency-free evaluator) |
+| `av-train` | bin | EMBER2024 JSONL reading, vectorization, GBDT training, calibration, metrics, model conversion | runs on Linux | `perpetual`, `forust-ml`, optional `lightgbm3` (C++, training only), `serde_json`, `rayon`, `memmap2` |
+| `av-behavior` | lib | ETW consumer, event normalization, process tree, rule engine (TOML, ATT&CK-tagged), scoring | win + pure | `windows-sys`, `ferrisetw` (vendored/fork) |
+| `av-memscan` | lib | `VirtualQueryEx`/`ReadProcessMemory` + YARA-X, image-vs-memory comparison (pe-sieve logic) | win | `windows-sys`, `yara-x` |
+| `av-amsi` | cdylib | `IAntimalwareProvider(2)` COM server | win | `windows` (`implement`) |
+| `av-ransom` | lib | canary files, entropy/magic corruption counters, pre-write backup, rollback, SMB monitoring | win + pure | — |
+| `av-quarantine` | lib | **Implemented (Phase 2):** encrypted store (`AVQ1`: AES-256-GCM + HKDF-SHA256 per item, algorithm id, header as AAD), DPAPI-wrapped master key on Windows / 0600 on Unix, quarantine/restore/list/purge by handle, never-touch list, hash-chained JSON Lines audit log | win + pure | `aes-gcm`, `hkdf`, `sha2`, `zeroize`, `getrandom`, `serde_json`, `av-fs` |
+| `av-device` | lib | **Implemented (Phase 3, Windows paths not yet executed):** USN journal sensor (`FSCTL_READ_USN_JOURNAL`, `OpenFileById`, journal-id/wrap → `Overflow`), `ReadDirectoryChangesW` sensor, device arrival (`CM_Register_Notification`, bus-type volume classification incl. ISO/VHD), `Zone.Identifier` (MotW) parser/reader, USB `autorun.inf` / hidden-folder-decoy heuristics; all parsers platform-neutral and fuzzed (`motw_parse`, `usn_parse`, `dirwatch_parse`). Planned: HID arrival (Phase 4) | win + pure | `windows-sys`, `av-fs` |
+| `av-rt` | lib | **Implemented (Phase 3):** engine-independent real-time pipeline — per-file debounce (FileRef or path), bounded priority queue (removable/virtual volume, MotW, executable types first; fairness pop), verdict cache with invalidation/taint (T-38), global rate limit (T-37), bounded walks for `Overflow`/`VolumeArrived`, never-silent drops (counted + rescans), `Metrics`; Linux inotify development sensor | pure (+ Linux inotify) | `av-core`, `serde`, `rustix` |
+| `av-update` | lib | Ed25519-signed packages, monotonic version, expiry, freeze protection | pure | `ed25519-dalek`, `sha2` |
+| `av-worker` | bin | low-privilege parsing worker; requests over stdin/handles, structured responses | win + pure | `av-scan`, `av-ml` |
+| `av-sandbox` | lib | AppContainer profile, mitigation policies, job object, handle list | win | `windows-sys` |
+| `av-fs` | lib | **Implemented:** no-follow open of files/directories (Unix `openat2`/`O_NOFOLLOW` walk; Windows `FILE_FLAG_OPEN_REPARSE_POINT` + final-path verification), `FileId`, `SafeDir::create_new/open_child/remove_child_if_same`, delete by handle (POSIX semantics on Windows), ADS enumeration, `final_path`, `protected_system_roots` | win + pure | `rustix`, `windows-sys` |
+| `av-ipc` | lib | named pipe server/client, SDDL, client verification, message schema | win + pure | `tokio`, `serde` |
+| `av-service` | bin | service, orchestration, watchdog interface | win | `windows-service`, `tokio` |
+| `av-agent` | bin | user-session agent: HID/keystroke timing, clipboard monitoring | win | `windows-sys` |
+| `av-cli` | bin + lib | **Implemented:** `scan` (human / JSON Lines, thread pool, no symlink/junction following, ADS records on Windows), `quarantine`, `watch` (real-time via `av-rt`; inotify on Linux, `ReadDirectoryChangesW` + optional device arrival on Windows; no-follow opens; final `watch_summary` with pipeline metrics), `rules check`, `version`; exit codes 0/1/2/3 | pure | `clap`, `walkdir`, `serde_json`, `av-fs` |
+| `av-llm` | lib | (Phase 11, optional) structured report → LLM; single vote, only in the "more suspicious" direction | pure | — |
+| `av-testkit` | lib (dev-dependency only) | EICAR generator (assembled at run time) and in-memory zip/7z/tar/gzip/RAR5-stored builders for tests; never shipped | pure | `zip`, `sevenz-rust2`, `tar`, `flate2` |
+
+> Added to the list in `docs/PROJECT_BRIEF.md` §3 (approved): `av-train` (replacing the Python `training/` directory), `av-sandbox`, `av-fs`, `av-ipc`, `av-agent`. Rationale: security-critical primitives are gathered in a single, tested place.
+
+---
+
+## 4. Data flows
+
+### 4.1 On-demand scan (Phase 1)
+
+```
+CLI → FileIdentity(open handle, file ID, size) → hand the handle over to the worker
+worker: magic → (if archive) recurse within the extraction budget → hash → YARA-X → PE/signature metadata → ML features+score
+      → Vec<Signal>
+service/CLI: av-sig (OS trust verdict) → combine verdict → JSON report (with reasons)
+```
+
+### 4.2 Real-time (Phase 3)
+
+```
+USN (USN_REASON_CLOSE) / RDCW / device arrival → debounce + cache (file ID + USN + content hash)
+→ scan queue (priority: has MotW, from USB, executable) → pipeline 4.1 → response policy
+```
+
+As implemented (Phase 3): sensors (`av-device` on Windows, inotify on Linux) push
+`av_core::ChangeEvent`s into `av_rt::Pipeline` → debounce per file → bounded priority queue →
+workers call `av-cli`'s `EngineTarget` (no-follow open → `Engine::scan_bytes`, ADS on Windows) →
+records to the CLI output. The cache key is (file key, size, mtime; plus dev/inode/ctime on Unix),
+not a content hash: the pipeline never opens files, so T-38 is covered by invalidation (change
+events, `Overflow`, journal-id change → `invalidate_all`, taint of scans in flight). The CLI uses
+`ReadDirectoryChangesW` per watched root (unprivileged); the volume-wide USN sensor is for the
+elevated service (Phase 9). Response policy: report only (passive mode).
+
+### 4.3 Behavior (Phase 4)
+
+```
+ETW (Kernel-Process/File/Registry/Network, DNS-Client, PowerShell, WMI, TaskScheduler)
++ Security event log (EvtSubscribe) → normalized Event → process tree → rule engine
+→ cumulative risk per process → threshold → Suspicious/Block → response
+```
+
+---
+
+## 5. Verdict combination (first version)
+
+- Every `Signal` carries a **direction** (`Malicious`/`Suspicious`/`Benign`/`Info`), an integer **confidence** 0–100 and an integer **score**. Implemented in `av_core::decide`; its rustdoc is the normative description.
+- Decisive signals: a `Malicious` signal with confidence ≥ `Policy::decisive_confidence` (90) → `Malicious` (report only in passive mode). Intended for SHA-256 blocklist matches and high-confidence YARA rules (restricting this to those sources is an open audit finding).
+- Otherwise: same-`id` signals count once, harmful scores are capped per source (`Pe` 35, `Name` 35, `FileType` 20, `Archive` 45, `Signature` 60, `Limits` 30, `Ml` 60), benign reduction is capped at 30, thresholds are 40 (`Suspicious`) and 100 (`Malicious`).
+- Scan completeness is reported separately as `ScanStatus` (D-21); a container's verdict is the worst verdict of its children.
+- "Good" signals (valid Microsoft catalog signature, do-not-touch list) lower the score, but **a "clean" vote from ML or the LLM can never** cancel another layer's suspicion signal on its own.
+- Do-not-touch list (Windows components, catalog-signed Microsoft files): `Suspicious` + human approval instead of `Block`.
+- All thresholds live in the configuration; the calibration report is kept under `docs/`.
+
+---
+
+## 6. ML pipeline (entirely Rust)
+
+```
+EMBER2024 JSONL (HF: joyce8/EMBER2024, Apache-2.0, ~48 GB)
+  → av-train vectorize  (serde_json + rayon; EMBER v3, 2568 dimensions; FeatureHasher = MurmurHash3 x86_32 seed 0)
+  → f32 memmap
+  → av-train fit        (perpetual / forust-ml / LightGBM compared; temporal split)
+     ├─ main model (unconstrained)
+     └─ monotonic model (only "attacker can only increase" features) — robustness against adversarial padding
+  → calibration (isotonic/PAV, hand-written) + threshold (benign FPR ≤ 1e-3)
+  → converter → KMDL binary format (flat node arrays + schema hash + calibration) → Ed25519 signature
+av-ml (agent): verify signature → bounds-checked parse → dependency-free tree evaluator
+```
+
+- **No** `ort`/ONNX on the agent side (C++ DLL, perpetual RC, supply-chain risk).
+- The `pefilewarnings` (88) and signify-dependent `authenticode` (8) dimensions are specific to pefile/signify; in v1 they are zeroed and our own model is retrained (we do not chase bit parity).
+- **Hardware constraint:** training is done in this cloud container (≈15 GB RAM, 4 cores, ≈60 GB disk, ephemeral). The full PE set takes ≈ 48 GB in f64 → it does not fit. Strategy: a temporally stratified subset (300k–600k rows), pre-reducing features to u8 histogram bins, a separate model per type (Win32/Win64/.NET). Because LightGBM's u8 binning is the most memory-efficient option it is a candidate on the training side (C++ side component); the agent still uses only the Rust evaluator.
+- **Target CPU baseline:** x86-64-v1 (SSE2). Release binaries must run on older x86-64 CPUs without SSSE3/SSE4.1/AVX (pre-2011 class); `target-cpu=native` or v2+ features are **not used** at compile time, SIMD only with runtime detection.
+
+---
+
+## 7. Storage and file layout (Windows)
+
+| Path | Content | ACL |
+|---|---|---|
+| `%ProgramFiles%\<Name>\` | binaries | SYSTEM/Admin write, everyone reads |
+| `%ProgramData%\<Name>\db\` | signature DB, YARA, model (signed) | service SID + Admin only |
+| `%ProgramData%\<Name>\quarantine\` | encrypted quarantine | service SID only |
+| `%ProgramData%\<Name>\log\` | hash-chained log | service writes, Admin reads |
+| `%ProgramData%\<Name>\config\` | signed configuration | service SID + Admin |
+
+---
+
+## 8. Development and test environment
+
+- **Linux (this repository/CI):** pure crates are compiled, tested and fuzzed. Windows code is type-checked with `cargo check --workspace --target x86_64-pc-windows-msvc --exclude av-scan` (rust-std only; `av-scan` is excluded because `unrar_sys` needs the MSVC C++ toolchain, D-29). `cargo-xwin` is not used in CI (D-15).
+- **GitHub Actions `windows-latest`** (Server 2025): Windows-specific unit/integration tests; because Defender is active, EICAR tests run in an exclusion folder.
+- **Local Windows 10 22H2 VM (VirtualBox, D-17):** ETW, AMSI, USN, service, simulator and (Phase 10) test-signing driver tests. Windows 11 testing needs newer hardware (24H2 does not run on pre-2011-class CPUs).
+- Wine is only meaningful for pure logic tests; ETW/AMSI/USN/AppContainer/SCM are not emulated.
+
+## 9. Addendum (HydraDragon) — proposed architecture additions
+
+> Source: review of the HydraDragonAntivirus project (2026-11-28). **Proposal — awaiting approval;** nothing below changes accepted decisions or the phase order. Details: `docs/PLAN_ADDENDUM_HYDRADRAGON.md`.
+
+| Proposal | Where | Architectural effect |
+|---|---|---|
+| Staged engine with cost order and allow-only early exit (H-1) | `av-scan::engine` | Stages: hash → file type → names → YARA → PE/signature → ML → emulation. An allow source may skip only ML/emulation/deep recursion, never hash/YARA, and only with zero harmful score so far. |
+| Reputation axis "Unknown" (H-2) | `av-core`, report | Separate from `Verdict` and `ScanStatus` (same pattern as D-21); used for prioritisation, never as an alarm. |
+| Overlay carving + trimmed rescans (H-9) | `av-scan::pe`, `engine` | New child-object kinds `<overlay:0x…>`, `<trimmed>`, later `<emu-dump:0x…>` in the object tree. |
+| Hash DB v2 (H-6) | `av-scan::hashdb` | BinaryFuse16 front filter + sorted, mmap'd 32-byte records; built by `av-update`, read-only at scan time. |
+| **New crate `av-emu`** (H-12, sub-phase 6.5) | worker | Engine-neutral emulation-provider protocol (length-prefixed, versioned, domain-level frames). Default backend libmwemu (Apache-2.0) in-process inside the worker. |
+| **Optional external helper `av-emu-unicorn`** (H-12) | separate repository/workspace, GPL-2.0 | Separate executable; product talks to it only over stdin/stdout with the `av-emu` protocol; one process per sample, job object + AppContainer; product works without it (`Partial: emulation unavailable`). Not a workspace member, not linked. |
+| Behaviour rules with named conditions / `at_least(n)` (H-21, H-22) | `av-behavior`, `rules/behavior/` | Bounded per-process correlation state; mandatory `attack` and `false_positives` fields. |
+| "Trusted processes stay monitored" (H-23) | `av-behavior` | Design rule: no static/signature verdict disables behaviour monitoring. |
+| Network telemetry (H-25, optional, after Phase 9) | new crate (name TBD) | JA3 from `tls-parser`, CIDR/PSL lists; detect and report only. TLS interception is **not** proposed (H-26). |
+
+Process model impact: one new optional child process type (emulation helper), launched by the worker
+launcher (`av-sandbox`) with the same restrictions as the parsing worker.

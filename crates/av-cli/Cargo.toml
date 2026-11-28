@@ -1,0 +1,31 @@
+[package]
+name = "av-cli"
+description = "Command-line scanner and JSON report generator"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "av-cli"
+path = "src/main.rs"
+
+[dependencies]
+av-core.workspace = true
+av-scan.workspace = true
+av-fs = { path = "../av-fs" }
+av-quarantine = { path = "../av-quarantine" }
+av-rt = { path = "../av-rt" }
+av-device = { path = "../av-device" }
+serde.workspace = true
+serde_json.workspace = true
+clap = { version = "4.5", features = ["derive"] }
+walkdir = "2.5.1"
+
+[dev-dependencies]
+av-testkit = { path = "../av-testkit" }
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

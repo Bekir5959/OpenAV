@@ -1,0 +1,52 @@
+# cargo-deny configuration: licenses, security advisories, banned crates and sources.
+[graph]
+targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.93
+# Some allowed licenses are pre-approved for planned dependencies; do not warn when unused.
+unused-allowed-license = "allow"
+# GPL/AGPL/LGPL are banned (must not taint shipped binaries). MPL-2.0 approved (2026-11-28).
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "0BSD",
+    "CC0-1.0",
+    "MPL-2.0",
+    # bzip2 license (permissive, BSD-style): libbz2-rs-sys, the pure-Rust bzip2 used by zip/sevenz-rust2 (D-28).
+    "bzip2-1.0.6",
+]
+# NOTE: unrar_sys declares MIT OR Apache-2.0 but vendors UnRAR under the UnRAR license,
+# which cargo-deny cannot see. Tracked manually: docs/DECISIONS.md D-20.
+exceptions = []
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    # ort: permanent RC + downloads prebuilt binaries from a CDN by default (supply chain).
+    { crate = "ort", reason = "ONNX Runtime is not used in the agent; see docs/DECISIONS.md D-13" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

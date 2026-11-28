@@ -1,0 +1,753 @@
+//! Command-line scanner: builds the engine, walks the given paths (never following symlinks or
+//! junctions), scans every file — and on Windows every NTFS alternate data stream — on a pool of
+//! worker threads, and produces per-file records plus a summary.
+//!
+//! The binary (`main.rs`) only parses arguments and prints.
+
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::time::Instant;
+
+use av_core::{ScanLimits, ScanStatus, Verdict};
+use av_scan::engine::{Engine, EngineConfig, ObjectReport, Origin};
+use av_scan::hashdb::HashDb;
+use av_scan::yara::{RuleSet, builtin_sources, load_dir};
+use serde::Serialize;
+
+pub mod quarantine;
+pub mod watch;
+
+/// JSON report schema version.
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// Options that build the engine.
+#[derive(Debug, Clone)]
+pub struct EngineOptions {
+    /// Include the built-in rule pack.
+    pub builtin_rules: bool,
+    /// Extra rule directories.
+    pub rule_dirs: Vec<PathBuf>,
+    /// Optional hash database file.
+    pub hashdb: Option<PathBuf>,
+    /// Scan limits.
+    pub limits: ScanLimits,
+}
+
+impl Default for EngineOptions {
+    fn default() -> Self {
+        Self {
+            builtin_rules: true,
+            rule_dirs: Vec::new(),
+            hashdb: None,
+            limits: ScanLimits::default(),
+        }
+    }
+}
+
+/// Builds the engine from options.
+///
+/// # Errors
+/// Rule compile/validation errors, a rule directory without rule files, an empty rule set,
+/// an unreadable or malformed hash database, an invalid policy.
+pub fn build_engine(opts: &EngineOptions) -> Result<Engine, String> {
+    let mut sources = if opts.builtin_rules {
+        builtin_sources()
+    } else {
+        Vec::new()
+    };
+    for dir in &opts.rule_dirs {
+        let found = load_dir(dir).map_err(|e| e.to_string())?;
+        // A mistyped directory must not silently disable YARA.
+        if found.is_empty() {
+            return Err(format!("no *.yar / *.yara rule files in {}", dir.display()));
+        }
+        sources.extend(found);
+    }
+    let rules = RuleSet::compile(&sources).map_err(|e| e.to_string())?;
+    if rules.is_empty() {
+        return Err("the rule set is empty; refusing to scan without YARA rules".to_string());
+    }
+    let hashdb = match &opts.hashdb {
+        None => HashDb::new(),
+        Some(p) => {
+            let text = std::fs::read_to_string(p)
+                .map_err(|e| format!("cannot read hash database {}: {e}", p.display()))?;
+            HashDb::parse(&text).map_err(|e| format!("{}: {e}", p.display()))?
+        }
+    };
+    let config = EngineConfig {
+        limits: opts.limits.clone(),
+        ..EngineConfig::default()
+    };
+    Engine::new(config, rules, hashdb).map_err(|e| e.to_string())
+}
+
+/// One thing to scan: a regular file found while walking the inputs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    /// Path on disk.
+    pub path: PathBuf,
+}
+
+/// Result for one scanned file or stream.
+#[derive(Debug, Clone, Serialize)]
+pub struct FileRecord {
+    /// Record type for JSON Lines output (`"file"`).
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    /// Display path (`path:stream` for alternate data streams).
+    pub path: String,
+    /// Scan report (absent if the file could not be read at all).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report: Option<ObjectReport>,
+    /// Error that prevented the scan.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Wall-clock time in milliseconds.
+    pub duration_ms: u64,
+}
+
+impl FileRecord {
+    /// Verdict of the record (`None` if the file could not be scanned).
+    #[must_use]
+    pub fn verdict(&self) -> Option<Verdict> {
+        self.report.as_ref().map(|r| r.verdict)
+    }
+}
+
+/// Run summary.
+#[derive(Debug, Clone, Serialize)]
+pub struct Summary {
+    /// Record type (`"summary"`).
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    /// Report schema version.
+    pub schema: u32,
+    /// Scanner version.
+    pub engine_version: &'static str,
+    /// SHA-256 over all rule sources.
+    pub rules_fingerprint: String,
+    /// Number of rules.
+    pub rules: usize,
+    /// Number of hash database entries.
+    pub hashdb_entries: usize,
+    /// Limits used.
+    pub limits: ScanLimits,
+    /// Records (files + streams).
+    pub scanned: u64,
+    /// Clean **and completely scanned** records (incomplete clean records are not counted here).
+    pub clean: u64,
+    /// Suspicious records.
+    pub suspicious: u64,
+    /// Malicious records.
+    pub malicious: u64,
+    /// Records with an incomplete scan (Partial/Unscanned somewhere in the tree).
+    pub incomplete: u64,
+    /// Records that could not be scanned at all, plus walk and output errors.
+    pub errors: u64,
+    /// Symlinks, junctions and special files inside the scanned trees that were not followed.
+    pub skipped: u64,
+}
+
+impl Summary {
+    pub(crate) fn new(engine: &Engine) -> Self {
+        Self {
+            kind: "summary",
+            schema: SCHEMA_VERSION,
+            engine_version: env!("CARGO_PKG_VERSION"),
+            rules_fingerprint: engine.rules().fingerprint().to_string(),
+            rules: engine.rules().len(),
+            hashdb_entries: engine.hashdb().len(),
+            limits: engine.config().limits.clone(),
+            scanned: 0,
+            clean: 0,
+            suspicious: 0,
+            malicious: 0,
+            incomplete: 0,
+            errors: 0,
+            skipped: 0,
+        }
+    }
+
+    pub(crate) fn add(&mut self, r: &FileRecord) {
+        match &r.report {
+            None => self.errors = self.errors.saturating_add(1),
+            Some(rep) => {
+                self.scanned = self.scanned.saturating_add(1);
+                let incomplete = rep.incomplete();
+                if incomplete {
+                    self.incomplete = self.incomplete.saturating_add(1);
+                }
+                match rep.verdict {
+                    Verdict::Clean if !incomplete => self.clean = self.clean.saturating_add(1),
+                    Verdict::Clean => {}
+                    Verdict::Suspicious => self.suspicious = self.suspicious.saturating_add(1),
+                    Verdict::Malicious => self.malicious = self.malicious.saturating_add(1),
+                }
+            }
+        }
+    }
+
+    /// Records an output (write/serialization) failure: the report is incomplete.
+    pub fn add_output_error(&mut self) {
+        self.errors = self.errors.saturating_add(1);
+    }
+
+    /// Process exit code: 2 if anything is malicious, else 1 if suspicious, else 3 if anything
+    /// could not be scanned completely (errors or incomplete scans — "could not analyze" must
+    /// never look clean, D-21), else 0.
+    #[must_use]
+    pub fn exit_code(&self) -> u8 {
+        if self.malicious > 0 {
+            2
+        } else if self.suspicious > 0 {
+            1
+        } else if self.errors > 0 || self.incomplete > 0 {
+            3
+        } else {
+            0
+        }
+    }
+}
+
+/// Result of [`collect_targets`].
+#[derive(Debug, Default)]
+pub struct Collected {
+    /// Regular files to scan.
+    pub targets: Vec<Target>,
+    /// Walk errors and inputs that cannot be scanned (e.g. an input that is a symlink).
+    pub errors: Vec<FileRecord>,
+    /// Symlinks, junctions and special files inside the trees that were not followed.
+    pub skipped: u64,
+}
+
+/// Walks the inputs. Symlinks and junctions are never followed — not even when given as an
+/// input (a scanner that follows links can be steered outside the requested tree). An input that
+/// is not a regular file or directory becomes an error record; links inside a tree are counted
+/// as skipped.
+#[must_use]
+pub fn collect_targets(inputs: &[PathBuf]) -> Collected {
+    let mut out = Collected::default();
+    for input in inputs {
+        let walker = walkdir::WalkDir::new(input)
+            .follow_links(false)
+            .follow_root_links(false);
+        for entry in walker {
+            match entry {
+                Ok(e) if e.file_type().is_file() => out.targets.push(Target {
+                    path: e.into_path(),
+                }),
+                Ok(e) if e.file_type().is_dir() => {}
+                Ok(e) if e.depth() == 0 => out.errors.push(error_record(
+                    e.path().display().to_string(),
+                    "not a regular file or directory (symlinks and junctions are not followed)"
+                        .to_string(),
+                )),
+                Ok(_) => out.skipped = out.skipped.saturating_add(1),
+                Err(e) => out.errors.push(error_record(
+                    e.path()
+                        .map_or_else(|| input.display().to_string(), |p| p.display().to_string()),
+                    e.to_string(),
+                )),
+            }
+        }
+    }
+    out
+}
+
+fn error_record(path: String, error: String) -> FileRecord {
+    FileRecord {
+        kind: "file",
+        path,
+        report: None,
+        error: Some(error),
+        duration_ms: 0,
+    }
+}
+
+/// Opens `path` and reads at most `max + 1` bytes (so the engine can tell that the file was
+/// truncated). The handle is returned so later checks (OS signature trust) use the same object.
+///
+/// With `no_follow`, the file is opened with [`av_fs::open_file_no_follow`]: no component of the
+/// path may be a symlink, junction or other reparse point. The real-time watcher uses this
+/// because its paths come from change events that an attacker can race; the on-demand scan
+/// already refuses links while walking.
+fn read_capped(path: &Path, max: u64, no_follow: bool) -> std::io::Result<(File, Vec<u8>)> {
+    let file = if no_follow {
+        av_fs::open_file_no_follow(path, false)
+            .map_err(|e| std::io::Error::other(e.to_string()))?
+            .file()
+            .try_clone()?
+    } else {
+        File::open(path)?
+    };
+    let mut data = Vec::new();
+    (&file).take(max.saturating_add(1)).read_to_end(&mut data)?;
+    Ok((file, data))
+}
+
+fn scan_path(
+    engine: &Engine,
+    scanner: &mut av_scan::yara::YaraScanner<'_>,
+    path: &Path,
+    display: String,
+    is_stream: bool,
+    no_follow: bool,
+) -> FileRecord {
+    let started = Instant::now();
+    let name = if is_stream {
+        display.rsplit(':').next().unwrap_or_default().to_string()
+    } else {
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let parent = path.parent().map(|p| p.to_string_lossy().into_owned());
+    let record = match read_capped(
+        path,
+        engine.config().limits.max_file_size,
+        no_follow && !is_stream,
+    ) {
+        Err(e) => error_record(display, e.to_string()),
+        Ok((file, data)) => {
+            let origin = Origin {
+                path: Some(path),
+                file: Some(&file),
+                parent_dir: parent.as_deref(),
+            };
+            let report = engine.scan_bytes(scanner, &name, &data, origin);
+            FileRecord {
+                kind: "file",
+                path: display,
+                report: Some(report),
+                error: None,
+                duration_ms: 0,
+            }
+        }
+    };
+    FileRecord {
+        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        ..record
+    }
+}
+
+pub(crate) fn scan_target(
+    engine: &Engine,
+    scanner: &mut av_scan::yara::YaraScanner<'_>,
+    target: &Target,
+    out: &mpsc::Sender<FileRecord>,
+    no_follow: bool,
+) {
+    let display = target.path.display().to_string();
+    // A closed receiver means the consumer is gone; nothing useful left to do.
+    let _ = out.send(scan_path(
+        engine,
+        scanner,
+        &target.path,
+        display.clone(),
+        false,
+        no_follow,
+    ));
+    // The main stream was opened without following links; streams are listed and opened by
+    // path. In watch mode refuse a path that is (now) a link, which narrows the swap window
+    // (T-62; handle-relative stream access is a Phase 9 item).
+    if no_follow && std::fs::symlink_metadata(&target.path).is_ok_and(|m| !m.file_type().is_file())
+    {
+        let _ = out.send(error_record(
+            format!("{display}:*"),
+            "path is no longer a regular file; streams not scanned".to_string(),
+        ));
+        return;
+    }
+    match av_fs::streams::alternate_streams(&target.path) {
+        Ok(list) => {
+            if list.truncated {
+                let _ = out.send(error_record(
+                    format!("{display}:*"),
+                    format!(
+                        "more than {} alternate data streams; the rest were not scanned",
+                        av_fs::streams::MAX_STREAMS
+                    ),
+                ));
+            }
+            // Absolute base path: a relative `a:stream` would mean "drive A:".
+            let base = std::path::absolute(&target.path).unwrap_or_else(|_| target.path.clone());
+            for s in list.streams {
+                let stream_display = format!("{}:{}", base.display(), s.name);
+                let stream_path = PathBuf::from(&stream_display);
+                let _ = out.send(scan_path(
+                    engine,
+                    scanner,
+                    &stream_path,
+                    stream_display,
+                    true,
+                    no_follow,
+                ));
+            }
+        }
+        Err(e) => {
+            let _ = out.send(error_record(
+                format!("{display}:*"),
+                format!("cannot list streams: {e}"),
+            ));
+        }
+    }
+}
+
+/// Scans all collected targets on `threads` workers (each with its own YARA scanner) and streams
+/// records to `on_record` on the calling thread as they complete. Returns the summary.
+pub fn run_scan(
+    engine: &Engine,
+    collected: &Collected,
+    threads: usize,
+    on_record: &mut dyn FnMut(&FileRecord),
+) -> Summary {
+    let mut summary = Summary::new(engine);
+    summary.skipped = collected.skipped;
+    for r in &collected.errors {
+        summary.add(r);
+        on_record(r);
+    }
+    let targets = collected.targets.as_slice();
+    let next = AtomicUsize::new(0);
+    let (tx, rx) = mpsc::channel::<FileRecord>();
+    std::thread::scope(|scope| {
+        for _ in 0..threads.max(1) {
+            let tx = tx.clone();
+            let next = &next;
+            scope.spawn(move || {
+                let mut scanner = engine.scanner();
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(target) = targets.get(i) else { break };
+                    scan_target(engine, &mut scanner, target, &tx, false);
+                }
+            });
+        }
+        drop(tx);
+        for record in rx {
+            summary.add(&record);
+            on_record(&record);
+        }
+    });
+    summary
+}
+
+/// Makes untrusted names safe to print on a terminal: control characters and Unicode
+/// bidirectional/invisible formatting characters (RTLO etc.) are shown as `\u{XXXX}`, so a name
+/// like `invoice<U+202E>exe.pdf` cannot visually disguise itself in our own output.
+#[must_use]
+pub fn display_safe(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        let dangerous = c.is_control()
+            || matches!(c,
+                '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}');
+        if dangerous {
+            out.push_str(&format!("\\u{{{:04X}}}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Human-readable label for a record, or `None` if it should not be printed (clean and
+/// complete, unless `verbose`).
+#[must_use]
+pub fn label(record: &FileRecord, verbose: bool) -> Option<&'static str> {
+    match (record.verdict(), &record.error) {
+        (Some(Verdict::Malicious), _) => Some("MALICIOUS "),
+        (Some(Verdict::Suspicious), _) => Some("SUSPICIOUS"),
+        (None, _) => Some("ERROR     "),
+        _ if record.report.as_ref().is_some_and(ObjectReport::incomplete) => Some("PARTIAL   "),
+        _ if verbose => Some("clean     "),
+        _ => None,
+    }
+}
+
+/// Lines describing why a record is not clean: one line per object in the tree that has its own
+/// non-clean decision or an incomplete status, with the container path.
+#[must_use]
+pub fn explain(record: &FileRecord) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(e) = &record.error {
+        lines.push(format!("error: {}", display_safe(e)));
+    }
+    if let Some(rep) = &record.report {
+        rep.walk(&mut |path, node| {
+            let own_flag = !node.reasons.is_empty() && node.score > 0
+                || node
+                    .signals
+                    .iter()
+                    .any(|s| s.direction == av_core::Direction::Malicious);
+            let location = display_safe(&path.join(" / "));
+            if own_flag {
+                lines.push(format!(
+                    "{location}: score {} [{}]",
+                    node.score,
+                    node.reasons.join(", ")
+                ));
+            }
+            if let ScanStatus::Partial { reasons } | ScanStatus::Unscanned { reasons } =
+                &node.status
+            {
+                lines.push(format!(
+                    "{location}: incomplete ({})",
+                    display_safe(&reasons.join("; "))
+                ));
+            }
+        });
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("av-cli-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn scan_dir(dir: &Path) -> (Summary, Vec<FileRecord>) {
+        let engine = build_engine(&EngineOptions::default()).unwrap();
+        let collected = collect_targets(&[dir.to_path_buf()]);
+        let mut records = Vec::new();
+        let s = run_scan(&engine, &collected, 2, &mut |r| records.push(r.clone()));
+        (s, records)
+    }
+
+    #[test]
+    fn finds_eicar_plain_and_in_zip_and_skips_clean() {
+        let d = temp_dir("basic");
+        std::fs::write(d.join("eicar.com"), av_testkit::eicar()).unwrap();
+        std::fs::write(d.join("clean.txt"), b"hello").unwrap();
+        std::fs::write(
+            d.join("a.zip"),
+            av_testkit::zip(&[("x/eicar.com", &av_testkit::eicar())]),
+        )
+        .unwrap();
+        let (s, records) = scan_dir(&d);
+        assert_eq!(s.scanned, 3);
+        assert_eq!(s.clean, 1);
+        assert_eq!(
+            s.malicious, 2,
+            "plain and zipped EICAR must both be malicious"
+        );
+        assert_eq!(s.exit_code(), 2);
+        let plain = records
+            .iter()
+            .find(|r| r.path.ends_with("eicar.com"))
+            .unwrap();
+        assert_eq!(plain.verdict(), Some(Verdict::Malicious));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_not_followed() {
+        let d = temp_dir("links");
+        let outside = temp_dir("links-outside");
+        std::fs::write(outside.join("eicar.com"), av_testkit::eicar()).unwrap();
+        std::os::unix::fs::symlink(&outside, d.join("link")).unwrap();
+        let (s, _) = scan_dir(&d);
+        assert_eq!(s.scanned, 0);
+        assert_eq!(s.skipped, 1);
+        // A symlink given directly as input is an error, not silently "clean".
+        let (s, records) = scan_dir(&d.join("link"));
+        assert_eq!(s.scanned, 0);
+        assert_eq!(s.errors, 1);
+        assert_eq!(s.exit_code(), 3);
+        assert!(
+            records[0]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("not followed")
+        );
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn missing_input_is_an_error_record() {
+        let (s, records) = scan_dir(Path::new("/definitely/not/here/av-cli"));
+        assert_eq!(s.errors, 1);
+        assert_eq!(s.exit_code(), 3);
+        assert!(records[0].error.is_some());
+    }
+
+    #[test]
+    fn incomplete_scans_are_not_clean_and_exit_3() {
+        let d = temp_dir("incomplete");
+        // Truncated gzip: the container cannot be fully decompressed.
+        let mut gz = av_testkit::gzip(&vec![b'a'; 100_000]);
+        gz.truncate(gz.len() / 2);
+        std::fs::write(d.join("broken.gz"), gz).unwrap();
+        let (s, records) = scan_dir(&d);
+        assert_eq!(s.scanned, 1);
+        assert_eq!(s.incomplete, 1);
+        assert_eq!(
+            s.clean, 0,
+            "an incomplete scan must not be counted as clean"
+        );
+        assert_eq!(s.exit_code(), 3);
+        assert_eq!(label(&records[0], false), Some("PARTIAL   "));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn exit_code_precedence() {
+        let engine = build_engine(&EngineOptions::default()).unwrap();
+        let mut s = Summary::new(&engine);
+        assert_eq!(s.exit_code(), 0);
+        s.incomplete = 1;
+        assert_eq!(s.exit_code(), 3);
+        s.suspicious = 1;
+        assert_eq!(s.exit_code(), 1);
+        s.malicious = 1;
+        assert_eq!(s.exit_code(), 2);
+        let mut s = Summary::new(&engine);
+        s.add_output_error();
+        assert_eq!(s.exit_code(), 3);
+    }
+
+    #[test]
+    fn labels() {
+        let clean = FileRecord {
+            kind: "file",
+            path: "x".into(),
+            report: None,
+            error: Some("boom".into()),
+            duration_ms: 0,
+        };
+        assert_eq!(label(&clean, false), Some("ERROR     "));
+    }
+
+    #[test]
+    fn json_lines_are_valid_json() {
+        let d = temp_dir("json");
+        std::fs::write(d.join("eicar.com"), av_testkit::eicar()).unwrap();
+        let (s, records) = scan_dir(&d);
+        let line = serde_json::to_string(&records[0]).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["type"], "file");
+        assert_eq!(v["report"]["verdict"], "malicious");
+        let sv: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(sv["schema"], SCHEMA_VERSION);
+        assert_eq!(sv["rules_fingerprint"].as_str().unwrap().len(), 64);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn explain_lists_reasons() {
+        let d = temp_dir("explain");
+        std::fs::write(d.join("eicar.com"), av_testkit::eicar()).unwrap();
+        let (_, records) = scan_dir(&d);
+        let lines = explain(&records[0]);
+        assert!(
+            lines.iter().any(|l| l.contains("EICAR_TEST_FILE")),
+            "{lines:?}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn bad_hashdb_and_bad_rules_fail_engine_build() {
+        let d = temp_dir("badcfg");
+        std::fs::write(d.join("db.txt"), "not a hash\n").unwrap();
+        let opts = EngineOptions {
+            hashdb: Some(d.join("db.txt")),
+            ..EngineOptions::default()
+        };
+        assert!(build_engine(&opts).is_err());
+        std::fs::write(d.join("bad.yar"), "rule x { condition: true }").unwrap();
+        let opts = EngineOptions {
+            rule_dirs: vec![d.clone()],
+            ..EngineOptions::default()
+        };
+        assert!(build_engine(&opts).unwrap_err().contains("missing"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn empty_rule_dir_and_empty_rule_set_are_errors() {
+        let d = temp_dir("emptyrules");
+        let opts = EngineOptions {
+            rule_dirs: vec![d.clone()],
+            ..EngineOptions::default()
+        };
+        assert!(build_engine(&opts).unwrap_err().contains("no *.yar"));
+        let opts = EngineOptions {
+            builtin_rules: false,
+            ..EngineOptions::default()
+        };
+        assert!(build_engine(&opts).unwrap_err().contains("empty"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn display_safe_escapes_bidi_and_control() {
+        assert_eq!(display_safe("a\u{202E}b"), "a\\u{202E}b");
+        assert_eq!(display_safe("x\ny\u{1b}[31m"), "x\\u{000A}y\\u{001B}[31m");
+        assert_eq!(display_safe("normal-ğüş.txt"), "normal-ğüş.txt");
+    }
+
+    /// False-positive calibration (Phase 1 acceptance, D-22): scans the directory in
+    /// `AV_FP_CORPUS` (e.g. `C:\Windows\System32`) with the full engine and requires 0 Malicious
+    /// and every Suspicious SHA-256 to be listed in `tests/fp_allowlist.txt`. Prints a histogram
+    /// of signal IDs. Fails (does not skip) when the variable or directory is missing.
+    #[test]
+    #[ignore = "needs AV_FP_CORPUS (run on Windows against System32)"]
+    fn fp_corpus_calibration() {
+        let dir = std::env::var_os("AV_FP_CORPUS").expect("set AV_FP_CORPUS to a directory");
+        let dir = PathBuf::from(dir);
+        assert!(dir.is_dir(), "AV_FP_CORPUS is not a directory");
+        let allow: std::collections::BTreeSet<String> = include_str!("../tests/fp_allowlist.txt")
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(|l| {
+                l.split_whitespace()
+                    .next()
+                    .unwrap_or_default()
+                    .to_lowercase()
+            })
+            .collect();
+        let engine = build_engine(&EngineOptions::default()).unwrap();
+        let collected = collect_targets(&[dir]);
+        let mut histogram = std::collections::BTreeMap::<String, u64>::new();
+        let mut unexpected = Vec::new();
+        let summary = run_scan(&engine, &collected, 4, &mut |r| {
+            if let Some(rep) = &r.report {
+                rep.walk(&mut |_, n| {
+                    for s in &n.signals {
+                        *histogram.entry(s.id.clone()).or_default() += 1;
+                    }
+                });
+                if rep.verdict != Verdict::Clean && !allow.contains(&rep.sha256) {
+                    unexpected.push(format!("{:?} {} {}", rep.verdict, rep.sha256, r.path));
+                }
+            }
+        });
+        println!("summary: {summary:?}");
+        for (id, n) in &histogram {
+            println!("{n:>8}  {id}");
+        }
+        assert!(summary.scanned > 0, "no files scanned");
+        assert_eq!(
+            summary.malicious, 0,
+            "malicious detections: {unexpected:#?}"
+        );
+        assert!(unexpected.is_empty(), "not in allow-list: {unexpected:#?}");
+    }
+}
