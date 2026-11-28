@@ -674,3 +674,44 @@ fn private_dacl_can_be_applied_and_owner_is_accepted() {
         .verify_private()
         .unwrap();
 }
+
+/// The 8.3 short form of an existing path, if the volume has short names (`None` otherwise).
+#[cfg(windows)]
+fn short_path(p: &Path) -> Option<PathBuf> {
+    let out = std::process::Command::new("cmd")
+        .arg("/C")
+        .arg(format!("for %I in (\"{}\") do @echo %~sI", p.display()))
+        .output()
+        .ok()?;
+    let s = String::from_utf8(out.stdout).ok()?;
+    let short = PathBuf::from(s.trim());
+    (out.status.success() && short != p && short.exists()).then_some(short)
+}
+
+/// First Windows CI run: `%TEMP%` was `C:\Users\RUNNER~1\...` and every no-follow open failed
+/// with `PathMismatch`, because the handle's final path uses long names.
+#[cfg(windows)]
+#[test]
+fn short_names_in_the_path_are_accepted_but_links_are_still_refused() {
+    let (_tmp, root) = scratch();
+    let long_dir = root.join("a rather long directory name");
+    fs::create_dir(&long_dir).unwrap();
+    fs::write(long_dir.join("payload file.txt"), b"x").unwrap();
+    let Some(short_dir) = short_path(&long_dir) else {
+        eprintln!("skipped: no 8.3 names on this volume");
+        return;
+    };
+    open_dir_no_follow(&short_dir).expect("short directory name must be accepted");
+    let short_file = short_path(&long_dir.join("payload file.txt"))
+        .unwrap_or_else(|| short_dir.join("payload file.txt"));
+    open_file_no_follow(&short_file, false).expect("short file name must be accepted");
+
+    // A junction reached through its short name is still a link.
+    let junction = root.join("a rather long junction name");
+    if link_dir(&long_dir, &junction)
+        && let Some(short_junction) = short_path(&junction)
+    {
+        assert!(open_dir_no_follow(&short_junction).is_err());
+        assert!(open_file_no_follow(&short_junction.join("payload file.txt"), false).is_err());
+    }
+}

@@ -38,9 +38,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
     FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo, FileBasicInfo, FileDispositionInfo,
     FileDispositionInfoEx, FileIdInfo, FileRenameInfo, GetFileAttributesW,
-    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType, INVALID_FILE_ATTRIBUTES,
-    LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, OPEN_EXISTING, READ_CONTROL,
-    SYNCHRONIZE, SetFileInformationByHandle, UnlockFileEx, WRITE_DAC,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType, GetLongPathNameW,
+    INVALID_FILE_ATTRIBUTES, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+    OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE, SetFileInformationByHandle, UnlockFileEx, WRITE_DAC,
 };
 use windows_sys::Win32::System::IO::{OVERLAPPED, OVERLAPPED_0, OVERLAPPED_0_0};
 use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
@@ -210,13 +210,46 @@ pub(crate) fn file_id(file: &File) -> io::Result<FileId> {
 }
 
 /// Checks that the handle's final path is the path we asked for and returns it.
+///
+/// The final path always uses long names, while the requested path may contain 8.3 short names
+/// (`C:\Users\RUNNER~1\...`; `%TEMP%` often does). On a mismatch the requested path is expanded
+/// with `GetLongPathNameW` and compared again. That call only translates names component by
+/// component; it does not resolve junctions or symbolic links, so a link anywhere in the path
+/// still produces a different final path and is refused.
 fn check_final(file: &File, expected: &[u16]) -> Result<PathBuf, OpenError> {
     let actual = final_path(file)?;
-    if winpath::same_path(&to_wide(actual.as_os_str()), expected) {
+    let actual_w = to_wide(actual.as_os_str());
+    if winpath::same_path(&actual_w, expected)
+        || long_path(expected).is_some_and(|long| winpath::same_path(&actual_w, &long))
+    {
         Ok(actual)
     } else {
         Err(OpenError::PathMismatch)
     }
+}
+
+/// Upper bound for a path returned by `GetLongPathNameW` (UTF-16 units, the NT limit).
+const MAX_LONG_PATH: u32 = 32_768;
+
+/// The long-name form of an existing path, or `None` (path gone, no change, or an error).
+fn long_path(path: &[u16]) -> Option<Vec<u16>> {
+    if path.contains(&0) {
+        return None;
+    }
+    let mut z = Vec::with_capacity(path.len().saturating_add(1));
+    z.extend_from_slice(path);
+    z.push(0);
+    let mut buf = vec![0u16; usize::try_from(MAX_LONG_PATH).ok()?];
+    // SAFETY: `z` is NUL-terminated and outlives the call; `buf` is a writable buffer of exactly
+    // MAX_LONG_PATH UTF-16 units, and that length is passed. The function writes at most that many
+    // units (including the NUL) and returns the length without the NUL, or the required size
+    // (> MAX_LONG_PATH) / 0 on failure.
+    let n = unsafe { GetLongPathNameW(z.as_ptr(), buf.as_mut_ptr(), MAX_LONG_PATH) };
+    if n == 0 || n >= MAX_LONG_PATH {
+        return None;
+    }
+    buf.truncate(usize::try_from(n).ok()?);
+    (buf.as_slice() != path).then_some(buf)
 }
 
 /// After a failed open: decide whether the name is a reparse point or a directory, only to
@@ -993,11 +1026,12 @@ mod security {
 
 pub(crate) fn is_within(opened: &Opened, root: &Path) -> io::Result<bool> {
     let actual = final_path(&opened.file)?;
-    let root = std::path::absolute(root)?;
-    Ok(winpath::is_under(
-        &to_wide(actual.as_os_str()),
-        &to_wide(root.as_os_str()),
-    ))
+    let root = to_wide(std::path::absolute(root)?.as_os_str());
+    // The final path uses long names; `root` may contain 8.3 short names (see `check_final`).
+    let root_long = long_path(&root);
+    let actual = to_wide(actual.as_os_str());
+    Ok(winpath::is_under(&actual, &root)
+        || root_long.is_some_and(|long| winpath::is_under(&actual, &long)))
 }
 
 /// The system Windows directory (not the per-session one that `GetWindowsDirectoryW` may return
