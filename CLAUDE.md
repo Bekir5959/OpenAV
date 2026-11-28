@@ -160,9 +160,9 @@ inside the sandboxed worker with the D-19 limits.
   commit message names the test, says why the old expectation is wrong, and the new assertion is at
   least as strict (it checks the new behaviour, not nothing). Every such change is called out in
   the next audit report.
-- Known, documented exceptions only: the informational System32 calibration step in CI
-  (`continue-on-error` until the first run is reviewed, D-22) and `#[ignore]`d tests that need
-  external fixtures or Windows/admin rights (each says why in its attribute message).
+- Known, documented exceptions only: `#[ignore]`d tests that need external fixtures or
+  Windows/admin rights (each says why in its attribute message). No CI step may use
+  `continue-on-error` (the System32 calibration step is blocking since D-45).
 
 **C / C++**
 - `-Wall -Wextra` always on (first-party: `-Werror`); clang-tidy and cppcheck clean; tests run under

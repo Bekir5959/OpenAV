@@ -727,11 +727,44 @@ mod tests {
         let collected = collect_targets(&[dir]);
         let mut histogram = std::collections::BTreeMap::<String, u64>::new();
         let mut unexpected = Vec::new();
+        // For the review of each run (D-22): which files could not be read or were scanned only
+        // in part, and which carry signals worth a look even below the Suspicious threshold.
+        const NOTABLE: [&str; 7] = [
+            "SIG-INVALID",
+            "SIG-HASH-MISMATCH",
+            av_scan::names::DOUBLE_EXT_ID,
+            av_scan::names::LOOKALIKE_ID,
+            av_scan::names::BIDI_CONTROL_ID,
+            av_scan::names::PADDED_EXT_ID,
+            av_scan::names::SYSTEM_MASQUERADE_ID,
+        ];
+        let mut not_scanned = Vec::new();
+        let mut notable = Vec::new();
         let summary = run_scan(&engine, &collected, 4, &mut |r| {
+            if let Some(e) = &r.error {
+                not_scanned.push(format!("error      {}: {e}", r.path));
+            }
             if let Some(rep) = &r.report {
-                rep.walk(&mut |_, n| {
+                rep.walk(&mut |path, n| {
                     for s in &n.signals {
                         *histogram.entry(s.id.clone()).or_default() += 1;
+                        if NOTABLE.contains(&s.id.as_str()) {
+                            notable.push(format!(
+                                "{:<18} {} ({})",
+                                s.id,
+                                path.join(" / "),
+                                s.reason
+                            ));
+                        }
+                    }
+                    if let ScanStatus::Partial { reasons } | ScanStatus::Unscanned { reasons } =
+                        &n.status
+                    {
+                        not_scanned.push(format!(
+                            "incomplete {}: {}",
+                            path.join(" / "),
+                            reasons.join("; ")
+                        ));
                     }
                 });
                 if rep.verdict != Verdict::Clean && !allow.contains(&rep.sha256) {
@@ -742,6 +775,14 @@ mod tests {
         println!("summary: {summary:?}");
         for (id, n) in &histogram {
             println!("{n:>8}  {id}");
+        }
+        println!("not scanned or incomplete ({}):", not_scanned.len());
+        for line in &not_scanned {
+            println!("  {line}");
+        }
+        println!("notable signals below the threshold ({}):", notable.len());
+        for line in &notable {
+            println!("  {line}");
         }
         assert!(summary.scanned > 0, "no files scanned");
         assert_eq!(

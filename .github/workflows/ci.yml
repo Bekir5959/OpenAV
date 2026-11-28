@@ -43,10 +43,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked --no-fail-fast
-      # Phase 1 acceptance (D-22): no false positives on System32. Informational until the
-      # first run has been reviewed and tests/fp_allowlist.txt filled in.
+      # Phase 1 acceptance (D-22): no Malicious and no unlisted Suspicious result on System32.
+      # Blocking since the first reviewed run (21,523 files, 0 Malicious, 0 Suspicious; D-45).
       - name: System32 false-positive calibration
-        continue-on-error: true
         env:
           AV_FP_CORPUS: C:\Windows\System32
         run: cargo test -p av-cli --release --locked fp_corpus_calibration -- --ignored --nocapture
