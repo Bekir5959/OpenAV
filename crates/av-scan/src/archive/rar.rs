@@ -56,6 +56,14 @@
 //!   result is recognizable as contention rather than as a hostile archive.
 
 use std::cell::Cell;
+
+// UnRAR's `pathfn.cpp` (`GetRarDataPath`) calls the registry API (`RegOpenKeyExW`,
+// `RegQueryValueExW`, `RegCloseKey`), but `unrar_sys`'s build script does not link advapi32, so
+// every Windows binary that contains UnRAR failed to link (found by the first Windows CI run).
+// The empty block only adds the import library; no function from it is declared or called here.
+#[cfg(windows)]
+#[link(name = "advapi32")]
+unsafe extern "system" {}
 use std::ffi::{c_char, c_int, c_uint};
 use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
