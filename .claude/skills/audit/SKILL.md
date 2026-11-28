@@ -64,7 +64,13 @@ Read the logs, then review these areas yourself:
 4. **Project invariants** (`CLAUDE.md` §5, `docs/DECISIONS.md`): no `unwrap/expect/panic` outside
    tests, handle-based file operations, no data leaves the machine, verdict ≠ action, benign signals
    capped, EICAR assembled at run time, simulators locked.
-5. **Supply chain** — new dependencies: license (cargo-deny), maintenance, native code, build
+5. **Test integrity** (`CLAUDE.md` §5) — read `test-integrity.txt` and the test diff since the
+   base: any deleted test, new `#[ignore]`, removed or loosened assertion (`assert!` →
+   weaker/none, exact value → range, `is_err()` instead of a specific error), shrunk input, raised
+   timeout/limit, widened allowlist, `continue-on-error`, or platform skip is a **High** finding
+   unless the commit message documents an intentional behaviour change and the new assertion is at
+   least as strict. List every changed test expectation in the report, justified or not.
+6. **Supply chain** — new dependencies: license (cargo-deny), maintenance, native code, build
    scripts that download things.
 
 ## Stage 3 — review agents (pr-review-toolkit)
@@ -72,7 +78,9 @@ Read the logs, then review these areas yourself:
 Launch these agents from `.claude/agents/` **in parallel** (one message, multiple Agent calls).
 Brief each in English with: the scope (files or diff range), this project's rules (point them at
 `CLAUDE.md` §5 and `docs/DECISIONS.md`), and ask for findings with file:line, severity and a
-concrete failure scenario. Do not pass them your own conclusions.
+concrete failure scenario. Do not pass them your own conclusions. Tell `code-reviewer` and
+`pr-test-analyzer` explicitly to check whether any test was weakened to make it pass (§5 "Test
+integrity") and to report it as High.
 
 | Agent | Focus here |
 |---|---|

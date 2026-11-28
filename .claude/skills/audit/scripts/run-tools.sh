@@ -152,6 +152,28 @@ if have actionlint; then run yaml-actionlint actionlint; else skip yaml-actionli
 if have taplo; then run toml-taplo taplo fmt --check; else skip toml-taplo "taplo not installed"; fi
 if have markdownlint; then run md-markdownlint markdownlint '**/*.md' --ignore target; else skip md-markdownlint "markdownlint not installed"; fi
 
+# ---------------------------------------------------------------- test integrity (CLAUDE.md §5)
+# Inventory for the manual review: tests that are ignored or expected to panic, CI steps allowed to
+# fail, and the test diff since the base (AUDIT_BASE, default: the previous audit's commit if
+# recorded, else HEAD~20). Weakened tests are a High finding unless intentionally documented.
+{
+  base="${AUDIT_BASE:-$(git rev-parse -q --verify HEAD~20 || git rev-list --max-parents=0 HEAD | tail -1)}"
+  echo "# base: $base"
+  echo "# test counts: #[test] $(git grep -c '#\[test\]' -- 'crates' 'fuzz' | awk -F: '{s+=$NF} END {print s+0}')," \
+       "#[ignore] $(git grep -c '#\[ignore' -- 'crates' | awk -F: '{s+=$NF} END {print s+0}')"
+  echo "# ignored / should_panic tests (each must say why)"
+  git grep -n -E '#\[(ignore|should_panic)' -- crates || true
+  echo "# CI steps allowed to fail"
+  git grep -n 'continue-on-error' -- .github || true
+  echo "# removed test functions / assertion lines, commit by commit since the base"
+  echo "# (per commit, so a weakening in an intermediate commit is not hidden by a wide diff)"
+  git log -p --reverse --format='@@COMMIT %h %s' "$base"..HEAD -- crates fuzz .github \
+    | awk '/^@@COMMIT /{c=substr($0,10); next}
+           /^-[^-]/ && /(#\[test\]|#\[ignore|assert|fn [a-z0-9_]+\(\)|continue-on-error)/ {
+             if (c != last) { print "== " c; last = c } print }' || true
+} > "$OUT/test-integrity.txt" 2>&1
+printf 'test-integrity\tINFO (review manually)\t%s\n' "$OUT/test-integrity.txt" >> "$SUMMARY"
+
 # ---------------------------------------------------------------- malware-safety checks
 {
   echo "# files that look like executables/archives committed to git (must be none or justified)"

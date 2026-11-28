@@ -152,6 +152,18 @@ inside the sandboxed worker with the D-19 limits.
   Crates that parse untrusted input also deny `clippy::indexing_slicing`; use `get`, checked or
   saturating arithmetic.
 
+**Test integrity**
+- A failing test is fixed by fixing the code, **never by weakening the test**: do not delete or
+  `#[ignore]` it, loosen or remove assertions, shrink inputs, raise timeouts/limits, widen
+  allowlists, add `continue-on-error` or skip it on a platform to get green.
+- A test expectation may change only when the behaviour change is intentional and documented: the
+  commit message names the test, says why the old expectation is wrong, and the new assertion is at
+  least as strict (it checks the new behaviour, not nothing). Every such change is called out in
+  the next audit report.
+- Known, documented exceptions only: the informational System32 calibration step in CI
+  (`continue-on-error` until the first run is reviewed, D-22) and `#[ignore]`d tests that need
+  external fixtures or Windows/admin rights (each says why in its attribute message).
+
 **C / C++**
 - `-Wall -Wextra` always on (first-party: `-Werror`); clang-tidy and cppcheck clean; tests run under
   AddressSanitizer and UndefinedBehaviorSanitizer.
