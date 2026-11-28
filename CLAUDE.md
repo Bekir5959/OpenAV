@@ -201,7 +201,8 @@ inside the sandboxed worker with the D-19 limits.
 - **This repository is public.** Never put personal information about contributors (names in
   prose, contact details, hardware, location, habits), conversation content, instructions given
   in chat, or session links into any file, code comment, commit message or PR text. Describe
-  decisions as project decisions.
+  decisions as project decisions. Never add files, images or screenshots shared in chat to the
+  repository.
 - CI (`.github/workflows/ci.yml`) runs **only when triggered manually** (`workflow_dispatch`);
   do not add push/PR triggers. Trigger it after meaningful code changes (new features, fixes that
   need a Windows run, dependency or toolchain changes) or before a merge — not for documentation
