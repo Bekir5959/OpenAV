@@ -30,8 +30,9 @@ undecided; the temporary crate prefix is `av-` ("Kalkan" was a placeholder and i
 **Status (2026-11-28):** Phase 1 (static CLI scanner) is implemented: `av-cli scan` with hash DB,
 YARA-X, file type, archives (zip/7z/tar/gz/rar), PE analysis, name tricks, Authenticode and a
 per-object JSON report. Remaining Phase 1 acceptance work needs Windows: System32 false-positive run
-(`corpus_calibration`), ADS and WinVerifyTrust tests. GitHub Actions jobs currently get no runner;
-locally all gates pass (see the latest `/audit`).
+(`corpus_calibration`), ADS and WinVerifyTrust tests. CI runs on GitHub-hosted runners
+(Linux + Windows) when triggered manually; the first Windows runs build and lint the whole
+workspace, Windows test failures are being fixed.
 Phase 2 (encrypted, handle-based, junction-safe quarantine: `av-fs` + `av-quarantine` +
 `av-cli quarantine`) is implemented; its Windows code paths still need a Windows run.
 Phase 3 (user-mode real-time protection: `av-rt` pipeline, `av-device` Windows sensors,
@@ -196,6 +197,13 @@ inside the sandboxed worker with the D-19 limits.
 - Run `/audit` before opening a PR; run `/docs` after changing public APIs or architecture.
 
 ## 7. Git
+
+- **This repository is public.** Never put personal information about contributors (names in
+  prose, contact details, hardware, location, habits), conversation content, instructions given
+  in chat, or session links into any file, code comment, commit message or PR text. Describe
+  decisions as project decisions.
+- CI (`.github/workflows/ci.yml`) runs **only when triggered manually** (`workflow_dispatch`);
+  do not add push/PR triggers.
 
 - Work on feature branches; never push to a branch you were not asked to use.
 - Commit messages and PR descriptions in English. Do not commit secrets, datasets or samples.

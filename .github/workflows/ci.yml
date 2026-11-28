@@ -1,9 +1,9 @@
 name: CI
 
+# Manual only: run from the Actions tab ("Run workflow") or `gh workflow run ci.yml` when needed.
+# Commits and pull requests do not trigger CI automatically.
 on:
-  push:
-    branches: ["**"]
-  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
