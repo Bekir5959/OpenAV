@@ -29,16 +29,19 @@ undecided; the temporary crate prefix is `av-` ("Kalkan" was a placeholder and i
 
 **Status (2026-11-28):** Phase 1 (static CLI scanner) is implemented: `av-cli scan` with hash DB,
 YARA-X, file type, archives (zip/7z/tar/gz/rar), PE analysis, name tricks, Authenticode and a
-per-object JSON report. Remaining Phase 1 acceptance work needs Windows: System32 false-positive run
-(`corpus_calibration`), ADS and WinVerifyTrust tests. CI runs on GitHub-hosted runners
+per-object JSON report; its System32 false-positive acceptance is met on the Windows CI runner
+(21,527 files, 0 Malicious, 0 Suspicious, D-45). CI runs on GitHub-hosted runners
 (Linux + Windows) when triggered manually; the first Windows runs build and lint the whole
-workspace, Windows test failures are being fixed.
+workspace and all tests pass there (System32 calibration and Phase 4 acceptance are blocking steps).
 Phase 2 (encrypted, handle-based, junction-safe quarantine: `av-fs` + `av-quarantine` +
-`av-cli quarantine`) is implemented; its Windows code paths still need a Windows run.
+`av-cli quarantine`) is implemented; its tests pass on the Windows CI runner.
 Phase 3 (user-mode real-time protection: `av-rt` pipeline, `av-device` Windows sensors,
 `av-cli watch`) is implemented; the acceptance test (new EICAR caught within seconds) passes on
 Linux via inotify (~0.1 s); the Windows sensors (`ReadDirectoryChangesW`, USN, device arrival,
-MotW) are type-checked but never executed. Next: Phase 4 (behaviour monitoring) per
+MotW) have unit tests passing on the Windows CI runner.
+Phase 4 (behaviour engine: process tree, TOML rules B-0001…B-0006, scoring; own ETW sensor;
+`av-cli behave`; `simulators/av-sim`) is implemented; its acceptance test (every simulator
+detected on the Windows CI runner via real ETW) passes. Next: Phase 5 (AMSI provider) per
 `docs/PROJECT_BRIEF.md` §8.
 
 ## 2. Language map
