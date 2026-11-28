@@ -784,7 +784,7 @@ impl Header {
         let pack_size = join_u32(raw.pack_size_high, raw.pack_size);
         let unp_size = join_u32(raw.unp_size_high, raw.unp_size);
         Self {
-            name: wide_to_string(&name_w),
+            name: portable_name(wide_to_string(&name_w)),
             is_dir: flags & sys::RHDF_DIRECTORY != 0,
             encrypted: flags & sys::RHDF_ENCRYPTED != 0,
             split_before: flags & sys::RHDF_SPLITBEFORE != 0,
@@ -798,6 +798,18 @@ impl Header {
 
 fn join_u32(high: c_uint, low: c_uint) -> u64 {
     (u64::from(high) << 32) | u64::from(low)
+}
+
+/// UnRAR converts stored names to the host's separator, so on Windows entry names arrive as
+/// `dir\file` (found by the first Windows CI run). Every other archive format reports `/`; use it
+/// for RAR too so reports, name checks and tests do not depend on the host. A backslash cannot be
+/// part of a Windows file name, so the mapping is lossless there.
+fn portable_name(name: String) -> String {
+    if cfg!(windows) {
+        name.replace('\\', "/")
+    } else {
+        name
+    }
 }
 
 /// Converts a wide string from UnRAR. The terminator is searched within the array bounds only.

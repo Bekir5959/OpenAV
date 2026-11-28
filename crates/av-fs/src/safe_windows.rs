@@ -252,6 +252,19 @@ fn long_path(path: &[u16]) -> Option<Vec<u16>> {
     (buf.as_slice() != path).then_some(buf)
 }
 
+/// Whether anything (file, directory, link) has this name. `GetFileAttributesW` does not follow
+/// a reparse point in the last component. Only used to classify an error that already happened.
+fn exists(path: &[u16]) -> bool {
+    if path.contains(&0) {
+        return false;
+    }
+    let mut z = path.to_vec();
+    z.push(0);
+    // SAFETY: `z` is a NUL-terminated UTF-16 string that outlives the call.
+    let attrs = unsafe { GetFileAttributesW(z.as_ptr()) };
+    attrs != INVALID_FILE_ATTRIBUTES
+}
+
 /// After a failed open: decide whether the name is a reparse point or a directory, only to
 /// report a precise error (the open has already been refused). `GetFileAttributesW` does not
 /// follow a reparse point in the last component.
@@ -456,7 +469,17 @@ impl Dir {
             FILE_SHARE_READ,
             CREATE_NEW,
             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
-        )?;
+        )
+        .map_err(|e| {
+            // CREATE_NEW over an existing *directory* fails with ERROR_ACCESS_DENIED, not
+            // ERROR_FILE_EXISTS (seen on the first Windows CI run). The contract is
+            // `AlreadyExists` whenever anything has the name.
+            if e.raw_os_error() == i32::try_from(ERROR_ACCESS_DENIED).ok() && exists(&path) {
+                io::Error::new(io::ErrorKind::AlreadyExists, e)
+            } else {
+                e
+            }
+        })?;
         let verified = verify_regular(&file)
             .and_then(|()| check_final(&file, &path))
             .and_then(|p| Ok((p, file_id(&file)?)));

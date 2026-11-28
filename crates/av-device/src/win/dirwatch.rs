@@ -206,23 +206,31 @@ mod tests {
         let path = dir.path().join("sub").join("new.bin");
         std::fs::write(&path, b"hello").unwrap();
 
-        let mut seen = false;
+        // The new directory is reported as `Overflow` for itself (rescan its content, review
+        // finding H-1); the file inside it gets its own event.
+        let (mut seen_file, mut seen_dir_rescan) = (false, false);
         while let Ok(event) = rx.recv_timeout(Duration::from_secs(5)) {
             assert_eq!(event.sensor, Sensor::DirectoryWatch);
-            assert_ne!(
-                event.path,
-                dir.path().join("sub"),
-                "directories are skipped"
-            );
+            if event.path == dir.path().join("sub") {
+                assert_eq!(
+                    event.reason,
+                    ChangeReason::Overflow,
+                    "a directory is never a scan target"
+                );
+                seen_dir_rescan = true;
+            }
             if event.path == path {
-                seen = true;
+                seen_file = true;
+            }
+            if seen_file && seen_dir_rescan {
                 break;
             }
         }
-        assert!(seen, "no event for the new file");
+        assert!(seen_file, "no event for the new file");
+        assert!(seen_dir_rescan, "no rescan request for the new directory");
         stop.store(true, Ordering::Relaxed);
         let stats = sensor.join().unwrap().unwrap();
-        assert!(stats.emitted >= 1 && stats.overflows == 0);
+        assert!(stats.emitted >= 2 && stats.overflows == 0 && stats.directory_rescans >= 1);
     }
 
     #[test]
