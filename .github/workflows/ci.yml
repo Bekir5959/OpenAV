@@ -49,6 +49,10 @@ jobs:
         env:
           AV_FP_CORPUS: C:\Windows\System32
         run: cargo test -p av-cli --release --locked fp_corpus_calibration -- --ignored --nocapture
+      # Phase 4 acceptance (D-47): every harmless av-sim simulator is detected by the live ETW
+      # sensor + behaviour engine (GitHub Windows runners are administrators). Blocking.
+      - name: Behaviour simulators acceptance (ETW)
+        run: cargo test -p av-sim --locked --test acceptance -- --ignored --nocapture
 
   msrv:
     name: MSRV 1.95 (check)

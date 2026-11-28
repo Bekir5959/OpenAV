@@ -6,7 +6,9 @@ use av_scan::hashdb::{HashDb, parse_sha256_hex};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    let Ok(text) = std::str::from_utf8(data) else { return };
+    let Ok(text) = std::str::from_utf8(data) else {
+        return;
+    };
     if let Ok(db) = HashDb::parse(text) {
         for line in text.lines() {
             let line = line.trim();

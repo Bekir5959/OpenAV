@@ -7,6 +7,7 @@
 //! av-cli quarantine [--store DIR] list | restore <ID> [--to PATH] | purge <ID> | audit
 //! av-cli watch [--format human|jsonl] [--initial-scan] [--for-secs N] [--workers N]
 //!             [--devices] <DIR>...
+//! av-cli behave [--format human|jsonl] [--rules DIR] [--events] [--for-secs N]   (Windows, admin)
 //! av-cli rules check <DIR>      (YARA *.yar and behaviour *.toml; also DIR/yara, DIR/behavior)
 //! av-cli version
 //! ```
@@ -19,6 +20,9 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use av_cli::behave::{
+    BehaveOptions, BehaveRecord, alert_line, platform_devices, platform_sensor, run_behave,
+};
 use av_cli::quarantine;
 use av_cli::watch::{WatchOptions, WatchRecord, run_watch};
 use av_cli::{
@@ -110,6 +114,22 @@ enum Command {
         store: Option<PathBuf>,
         #[command(subcommand)]
         command: QuarantineCommand,
+    },
+    /// Monitor process behaviour live with the ETW sensor and the behaviour rules (Windows,
+    /// elevated administrator; passive: alerts only).
+    Behave {
+        /// Output format for alerts and the summary.
+        #[arg(long, value_enum, default_value_t = Format::Human)]
+        format: Format,
+        /// Behaviour rule directory (`*.toml`; default: the built-in pack).
+        #[arg(long = "rules")]
+        rules_dir: Option<PathBuf>,
+        /// Also print every normalized event as a JSON line.
+        #[arg(long)]
+        events: bool,
+        /// Stop after N seconds and print a summary (default: run until terminated).
+        #[arg(long)]
+        for_secs: Option<u64>,
     },
     /// Rule pack utilities.
     Rules {
@@ -280,6 +300,12 @@ fn main() -> ExitCode {
             }
             ExitCode::from(ws.exit_code())
         }
+        Command::Behave {
+            format,
+            rules_dir,
+            events,
+            for_secs,
+        } => run_behave_command(&mut out, format, rules_dir, events, for_secs),
         Command::Rules {
             command: RulesCommand::Check { dir },
         } => match av_cli::check_rules(&dir) {
@@ -544,6 +570,92 @@ fn run_quarantine(
             }
         },
     }
+}
+
+fn run_behave_command(
+    out: &mut impl Write,
+    format: Format,
+    rules_dir: Option<PathBuf>,
+    events: bool,
+    for_secs: Option<u64>,
+) -> ExitCode {
+    let opts = BehaveOptions {
+        rules_dir,
+        for_secs,
+    };
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let mut output_failures: u64 = 0;
+    let result = run_behave(
+        &opts,
+        platform_devices(),
+        platform_sensor,
+        &stop,
+        events,
+        &mut |record| {
+            let written = match (format, record) {
+                (Format::Human, BehaveRecord::Alert(a)) => {
+                    writeln!(out, "{}", display_safe(&alert_line(a))).is_ok()
+                }
+                _ => match serde_json::to_string(&record) {
+                    Ok(line) => writeln!(out, "{line}").is_ok(),
+                    Err(_) => false,
+                },
+            };
+            if !written {
+                output_failures = output_failures.saturating_add(1);
+            }
+        },
+    );
+    let summary = match result {
+        Ok(s) => s,
+        Err(e) => return fail(&e),
+    };
+    let written = match format {
+        Format::Jsonl => match serde_json::to_string(&serde_json::json!({
+            "record": "summary",
+            "summary": summary,
+        })) {
+            Ok(line) => writeln!(out, "{line}").and_then(|()| out.flush()).is_ok(),
+            Err(_) => false,
+        },
+        Format::Human => {
+            let (s, e) = (&summary.sensor, &summary.engine);
+            writeln!(
+                out,
+                "\nalerts {} | suspicious {} | malicious {}\n\
+                 ETW records {} | ignored {} | decode failures {} | queue full {} | events lost {} | \
+                 RT buffers lost {} | RT lost notices {} | session stopped externally {}\n\
+                 engine events {} | lost notices {} | out of order {} | processes {} | incomplete {} | \
+                 tree evictions {} | partial evictions {} | score evictions {}",
+                summary.alerts,
+                summary.suspicious,
+                summary.malicious,
+                s.records,
+                s.ignored,
+                s.decode_failures,
+                s.queue_full,
+                s.etw_events_lost,
+                s.realtime_buffers_lost,
+                s.realtime_lost_notices,
+                s.session_stopped_externally,
+                e.events,
+                e.lost_notices,
+                e.out_of_order,
+                e.processes,
+                e.incomplete_processes,
+                e.tree_evictions,
+                e.partial_evictions,
+                e.score_evictions
+            )
+            .and_then(|()| out.flush())
+            .is_ok()
+        }
+    };
+    if output_failures > 0 || !written {
+        eprintln!("error: report records could not be written");
+        return ExitCode::from(3);
+    }
+    ExitCode::from(summary.exit_code())
 }
 
 fn fail(message: &str) -> ExitCode {

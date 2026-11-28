@@ -1,0 +1,1452 @@
+//! Platform-neutral half of the ETW sensor: configuration, statistics, errors, and the
+//! [`Normalizer`] that turns decoded ETW records ([`RawEvent`]) into contract [`Event`]s.
+//!
+//! The Windows half (`crate::win`, `cfg(windows)`) owns the sessions and TDH and only produces
+//! [`RawEvent`]s; everything stateful happens here so it can be unit-tested on any platform:
+//!
+//! - **Reorder buffer.** Two ETW sessions (the private system logger for process start with
+//!   command line, and the manifest-provider session) deliver on their own threads with per-CPU
+//!   buffers, so records arrive slightly out of order. Records are held for
+//!   [`EtwConfig::reorder_holdback`] and released in timestamp order.
+//! - **Process start merge.** The kernel `Process/Start` record carries the command line and
+//!   user SID; `Microsoft-Windows-Kernel-Process` event 1 carries the full image path, the exact
+//!   creation time and the integrity label. Both parts of one start are merged; a start whose
+//!   partner never arrives is released alone and counted.
+//! - **Keys.** Every event gets a [`ProcessKey`] (pid + creation time) from a bounded pid map.
+//! - **File names.** `Kernel-File` write/rename events name a file object, not a path; a bounded
+//!   file-object → path map built from create events resolves them. A rename whose target name
+//!   is not in the event is resolved by a later write through the new name (same file key) or
+//!   counted as unresolved after a timeout.
+//! - **Registry names.** Relative key names are resolved through a bounded key-object map built
+//!   from `CreateKey`/`OpenKey` events.
+//!
+//! Every bound that drops information increments a counter in [`NormalizerStats`] — never silent.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::hash::Hash;
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use serde::Serialize;
+
+use crate::event::{Event, EventKind, EventSource, Integrity, ProcessKey, Transport};
+
+/// FILETIME ticks per second.
+pub const TICKS_PER_SEC: u64 = 10_000_000;
+
+/// Sensor configuration.
+#[derive(Debug, Clone)]
+pub struct EtwConfig {
+    /// Session name prefix. The manifest-provider session uses this name, the system-logger
+    /// session this name plus `-kernel`. A stale session with the same name is stopped first.
+    pub session_name: String,
+    /// Stop after this long (`None`: until the stop flag is set or the sink returns `false`).
+    pub max_duration: Option<Duration>,
+    /// Capacity of the queue between the ETW callback threads and the consumer; records that do
+    /// not fit are dropped and reported as `Lost`.
+    pub channel_capacity: usize,
+    /// How long records are held for reordering and start merging.
+    pub reorder_holdback: Duration,
+    /// Emit a `Snapshot` `ProcessStart` for every process running at start.
+    pub snapshot: bool,
+    /// Normalizer bounds.
+    pub limits: NormalizerLimits,
+}
+
+impl Default for EtwConfig {
+    fn default() -> Self {
+        Self {
+            session_name: "av-behavior-etw".to_owned(),
+            max_duration: None,
+            channel_capacity: 65_536,
+            reorder_holdback: Duration::from_secs(3),
+            snapshot: true,
+            limits: NormalizerLimits::default(),
+        }
+    }
+}
+
+/// Bounds of the normalizer's state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NormalizerLimits {
+    /// Records held in the reorder buffer before the oldest is released early.
+    pub max_buffered: usize,
+    /// Entries in the pid → creation-time map.
+    pub max_processes: usize,
+    /// Entries in the file-object → path map.
+    pub max_file_objects: usize,
+    /// Entries in the registry key-object → name map.
+    pub max_registry_keys: usize,
+    /// Renames waiting for their target name.
+    pub max_pending_renames: usize,
+    /// Seconds a rename may wait for its target name.
+    pub rename_timeout_secs: u64,
+}
+
+impl Default for NormalizerLimits {
+    fn default() -> Self {
+        Self {
+            max_buffered: 200_000,
+            max_processes: 65_536,
+            max_file_objects: 131_072,
+            max_registry_keys: 65_536,
+            max_pending_renames: 4096,
+            rename_timeout_secs: 30,
+        }
+    }
+}
+
+/// Normalizer counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct NormalizerStats {
+    /// Events emitted.
+    pub emitted: u64,
+    /// Process starts with both parts (kernel record and `Kernel-Process` event).
+    pub starts_merged: u64,
+    /// Process starts released with one part only (other part late or lost).
+    pub starts_partial: u64,
+    /// Process starts without a command line (kernel part missing).
+    pub starts_without_command_line: u64,
+    /// Start parts that arrived after their start was released (dropped).
+    pub start_parts_late: u64,
+    /// Starts whose creating process differs from the reported parent (PPID spoofing or
+    /// brokered launches such as `runas`/COM; informational).
+    pub parent_mismatch: u64,
+    /// File events dropped because the file object's name was unknown.
+    pub file_name_unknown: u64,
+    /// Renames whose target name arrived later than the rename.
+    pub renames_resolved_late: u64,
+    /// Renames whose target name never arrived (dropped after the timeout or eviction).
+    pub renames_unresolved: u64,
+    /// Registry events whose key name was relative and unresolved (reported as is).
+    pub registry_key_unresolved: u64,
+    /// Entries evicted from the bounded maps.
+    pub map_evictions: u64,
+    /// Records released early because the reorder buffer was full.
+    pub reorder_forced: u64,
+    /// Processes seeded from the start-up snapshot.
+    pub snapshot_processes: u64,
+}
+
+/// Sensor statistics returned by `run_etw_sensor`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct EtwStats {
+    /// ETW records seen by the callbacks.
+    pub records: u64,
+    /// Records ignored (providers/events the sensor does not map).
+    pub ignored: u64,
+    /// Records of a mapped event that could not be decoded (reported as `Lost`).
+    pub decode_failures: u64,
+    /// Records dropped because the consumer queue was full (reported as `Lost`).
+    pub queue_full: u64,
+    /// Panics caught in the ETW callback (reported as `Lost`).
+    pub callback_panics: u64,
+    /// `EventsLost` reported by the sessions.
+    pub etw_events_lost: u64,
+    /// Real-time buffers lost, as reported by the sessions.
+    pub realtime_buffers_lost: u64,
+    /// Lost-event notifications delivered in the real-time stream (`RTLostEvent`).
+    pub realtime_lost_notices: u64,
+    /// A session ended without being asked to (stopped by someone else).
+    pub session_stopped_externally: bool,
+    /// Normalizer counters.
+    pub normalizer: NormalizerStats,
+}
+
+impl EtwStats {
+    /// Whether any event may be missing (lost, dropped, undecodable, session stopped).
+    #[must_use]
+    pub fn lost_any(&self) -> bool {
+        self.decode_failures > 0
+            || self.queue_full > 0
+            || self.callback_panics > 0
+            || self.etw_events_lost > 0
+            || self.realtime_buffers_lost > 0
+            || self.realtime_lost_notices > 0
+            || self.session_stopped_externally
+            || self.normalizer.reorder_forced > 0
+    }
+}
+
+/// Sensor errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EtwError {
+    /// Real-time ETW sessions need an elevated administrator (or Performance Log Users).
+    NeedsAdministrator,
+    /// The platform has no ETW (non-Windows builds).
+    Unsupported,
+    /// Invalid configuration.
+    InvalidConfig(String),
+    /// A Win32/ETW call failed.
+    Win32 {
+        /// The failing call.
+        call: &'static str,
+        /// The Win32 error code.
+        code: u32,
+    },
+}
+
+impl std::fmt::Display for EtwError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NeedsAdministrator => f.write_str(
+                "access denied: the ETW behaviour sensor needs administrator rights (run from an elevated prompt)",
+            ),
+            Self::Unsupported => f.write_str("the ETW behaviour sensor is available on Windows only"),
+            Self::InvalidConfig(m) => write!(f, "invalid ETW sensor configuration: {m}"),
+            Self::Win32 { call, code } => write!(f, "{call} failed with Win32 error {code}"),
+        }
+    }
+}
+
+impl std::error::Error for EtwError {}
+
+/// Kernel system-logger `Process/Start` part (command line, SID).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelStart {
+    /// Reported parent pid.
+    pub parent_pid: u32,
+    /// Session id.
+    pub session_id: Option<u32>,
+    /// Short image name (`EPROCESS.ImageFileName`, at most 15 bytes).
+    pub image_file_name: String,
+    /// Command line (bounded).
+    pub command_line: String,
+    /// Whether the command line was cut.
+    pub command_line_truncated: bool,
+    /// User SID string.
+    pub user_sid: Option<String>,
+}
+
+/// `Microsoft-Windows-Kernel-Process` event 1 part (full image, creation time, label).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcStart {
+    /// Reported parent pid.
+    pub parent_pid: u32,
+    /// Creating process (the event header's process; differs from the parent when spoofed).
+    pub creator_pid: u32,
+    /// Creation time (FILETIME ticks), 0 if unknown.
+    pub create_time: u64,
+    /// Session id.
+    pub session_id: Option<u32>,
+    /// Full image path (NT form).
+    pub image: String,
+    /// Integrity from the mandatory label, if present.
+    pub integrity: Option<Integrity>,
+}
+
+/// One decoded ETW record (before keys and names are resolved).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RawKind {
+    /// Kernel `Process/Start` part.
+    KernelStart(KernelStart),
+    /// `Kernel-Process` start part.
+    ProcStart(ProcStart),
+    /// A process that was running when the sensor started.
+    Snapshot {
+        /// Parent pid.
+        parent_pid: u32,
+        /// Creation time (0 unknown).
+        create_time: u64,
+        /// Image path or name.
+        image: String,
+        /// Session id.
+        session_id: Option<u32>,
+    },
+    /// Process exit.
+    ProcStop {
+        /// Exit code.
+        exit_code: Option<u32>,
+    },
+    /// Image load.
+    ImageLoad {
+        /// Image path.
+        path: String,
+    },
+    /// File create/open (`Create`, `CreateNewFile`): binds a file object to a path.
+    FileCreate {
+        /// File object.
+        file_object: u64,
+        /// Path.
+        path: String,
+        /// Whether a new file was created (`CreateNewFile`).
+        new_file: bool,
+    },
+    /// File write.
+    FileWrite {
+        /// File object.
+        file_object: u64,
+        /// File key (stable across renames).
+        file_key: u64,
+    },
+    /// `RenamePath`.
+    FileRename {
+        /// File object.
+        file_object: u64,
+        /// File key.
+        file_key: u64,
+        /// The path in the event.
+        path: String,
+    },
+    /// `DeletePath`.
+    FileDelete {
+        /// Path.
+        path: String,
+    },
+    /// `CreateKey` / `OpenKey`.
+    RegistryOpen {
+        /// Key object.
+        key_object: u64,
+        /// Base key name.
+        base: String,
+        /// Relative name.
+        relative: String,
+        /// NTSTATUS.
+        status: u32,
+        /// `CreateKey` with disposition "created new key".
+        created_new: bool,
+    },
+    /// `SetValueKey`.
+    RegistrySetValue {
+        /// Key object.
+        key_object: u64,
+        /// Key name as reported.
+        key_name: String,
+        /// Value name.
+        value: String,
+        /// Bounded preview.
+        data_preview: Option<String>,
+    },
+    /// `DeleteKey` / `DeleteValueKey`.
+    RegistryDelete {
+        /// Key object.
+        key_object: u64,
+        /// Key name as reported.
+        key_name: String,
+        /// Value name for `DeleteValueKey`.
+        value: Option<String>,
+    },
+    /// TCP connect attempt.
+    NetworkConnect {
+        /// Transport.
+        transport: Transport,
+        /// Local address.
+        local: SocketAddr,
+        /// Remote address.
+        remote: SocketAddr,
+    },
+    /// DNS query.
+    Dns {
+        /// Name.
+        name: String,
+    },
+    /// Lost records (session-wide).
+    Lost {
+        /// Count (0 unknown).
+        count: u64,
+        /// Reason.
+        reason: String,
+    },
+}
+
+/// A decoded record with header data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawEvent {
+    /// Timestamp (FILETIME ticks).
+    pub time: u64,
+    /// Acting process id (for starts: the new process).
+    pub pid: u32,
+    /// Thread id.
+    pub thread_id: Option<u32>,
+    /// Source.
+    pub source: EventSource,
+    /// Payload.
+    pub kind: RawKind,
+}
+
+/// Insertion-ordered map with a fixed capacity; the oldest entry is evicted first.
+#[derive(Debug)]
+struct BoundedMap<K, V> {
+    map: HashMap<K, (V, u64)>,
+    order: VecDeque<(K, u64)>,
+    next: u64,
+    cap: usize,
+}
+
+impl<K: Hash + Eq + Clone, V> BoundedMap<K, V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            next: 0,
+            cap: cap.max(1),
+        }
+    }
+
+    /// Inserts; returns the number of evicted entries.
+    fn insert(&mut self, k: K, v: V) -> u64 {
+        let generation = self.next;
+        self.next = self.next.wrapping_add(1);
+        self.map.insert(k.clone(), (v, generation));
+        self.order.push_back((k, generation));
+        let mut evicted = 0u64;
+        while self.map.len() > self.cap {
+            let Some((old, g)) = self.order.pop_front() else {
+                break;
+            };
+            if self.map.get(&old).is_some_and(|(_, cur)| *cur == g) {
+                self.map.remove(&old);
+                evicted = evicted.saturating_add(1);
+            }
+        }
+        // Drop stale order entries so the deque stays bounded under repeated updates.
+        if self.order.len() > self.cap.saturating_mul(2) {
+            let map = &self.map;
+            self.order
+                .retain(|(k, g)| map.get(k).is_some_and(|(_, cur)| cur == g));
+        }
+        evicted
+    }
+
+    fn get(&self, k: &K) -> Option<&V> {
+        self.map.get(k).map(|(v, _)| v)
+    }
+
+    fn remove(&mut self, k: &K) -> Option<V> {
+        self.map.remove(k).map(|(v, _)| v)
+    }
+
+    fn drain_where(&mut self, mut pred: impl FnMut(&V) -> bool) -> u64 {
+        let before = self.map.len();
+        self.map.retain(|_, (v, _)| !pred(v));
+        u64::try_from(before.saturating_sub(self.map.len())).unwrap_or(u64::MAX)
+    }
+}
+
+#[derive(Debug)]
+enum Slot {
+    Start {
+        pid: u32,
+        thread_id: Option<u32>,
+        kernel: Option<KernelStart>,
+        proc_part: Option<ProcStart>,
+    },
+    Other(RawEvent),
+}
+
+#[derive(Debug)]
+struct PendingRename {
+    process: ProcessKey,
+    thread_id: Option<u32>,
+    from: String,
+    time: u64,
+}
+
+/// Turns [`RawEvent`]s into ordered, keyed contract [`Event`]s (see the module docs).
+#[derive(Debug)]
+pub struct Normalizer {
+    limits: NormalizerLimits,
+    holdback: u64,
+    buffer: BTreeMap<(u64, u64), Slot>,
+    seq: u64,
+    open_starts: HashMap<u32, (u64, u64)>,
+    /// Recently released starts: pid → (time, had kernel part, had proc part).
+    released_starts: BoundedMap<u32, (u64, bool, bool)>,
+    pids: BoundedMap<u32, u64>,
+    files: BoundedMap<u64, String>,
+    keys: BoundedMap<u64, String>,
+    renames: BoundedMap<u64, PendingRename>,
+    stats: NormalizerStats,
+}
+
+/// Two start parts belong together when their timestamps are this close.
+const MERGE_WINDOW: u64 = 2 * TICKS_PER_SEC;
+
+impl Normalizer {
+    /// A normalizer with the given bounds and reorder holdback.
+    #[must_use]
+    pub fn new(limits: NormalizerLimits, holdback: Duration) -> Self {
+        let holdback = u64::try_from(holdback.as_micros())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(10);
+        Self {
+            limits,
+            holdback,
+            buffer: BTreeMap::new(),
+            seq: 0,
+            open_starts: HashMap::new(),
+            released_starts: BoundedMap::new(4096),
+            pids: BoundedMap::new(limits.max_processes),
+            files: BoundedMap::new(limits.max_file_objects),
+            keys: BoundedMap::new(limits.max_registry_keys),
+            renames: BoundedMap::new(limits.max_pending_renames),
+            stats: NormalizerStats::default(),
+        }
+    }
+
+    /// Counters so far.
+    #[must_use]
+    pub fn stats(&self) -> NormalizerStats {
+        self.stats
+    }
+
+    /// Number of records waiting in the reorder buffer.
+    #[must_use]
+    pub fn buffered(&self) -> usize {
+        self.buffer.len()
+    }
+
+    /// Adds a record. Releases the oldest records early (counted) if the buffer is full.
+    pub fn push(&mut self, raw: RawEvent, out: &mut Vec<Event>) {
+        match raw.kind {
+            RawKind::KernelStart(k) => {
+                self.push_start(raw.time, raw.pid, raw.thread_id, Some(k), None);
+            }
+            RawKind::ProcStart(p) => {
+                self.push_start(raw.time, raw.pid, raw.thread_id, None, Some(p));
+            }
+            kind => {
+                let key = self.next_key(raw.time);
+                self.buffer
+                    .insert(key, Slot::Other(RawEvent { kind, ..raw }));
+            }
+        }
+        while self.buffer.len() > self.limits.max_buffered {
+            self.stats.reorder_forced = self.stats.reorder_forced.saturating_add(1);
+            self.pop_first(out);
+        }
+    }
+
+    /// Releases every record older than `now - holdback` (FILETIME ticks) and expires renames
+    /// that waited too long.
+    pub fn drain(&mut self, now: u64, out: &mut Vec<Event>) {
+        while let Some(((t, _), _)) = self.buffer.first_key_value() {
+            if t.saturating_add(self.holdback) > now {
+                break;
+            }
+            self.pop_first(out);
+        }
+        let limit = self
+            .limits
+            .rename_timeout_secs
+            .saturating_mul(TICKS_PER_SEC);
+        let expired = self
+            .renames
+            .drain_where(|p| p.time.saturating_add(limit) < now);
+        self.stats.renames_unresolved = self.stats.renames_unresolved.saturating_add(expired);
+    }
+
+    /// Releases everything (end of session).
+    pub fn finish(&mut self, out: &mut Vec<Event>) {
+        while !self.buffer.is_empty() {
+            self.pop_first(out);
+        }
+        let left = self.renames.drain_where(|_| true);
+        self.stats.renames_unresolved = self.stats.renames_unresolved.saturating_add(left);
+    }
+
+    fn next_key(&mut self, time: u64) -> (u64, u64) {
+        self.seq = self.seq.wrapping_add(1);
+        (time, self.seq)
+    }
+
+    fn push_start(
+        &mut self,
+        time: u64,
+        pid: u32,
+        thread_id: Option<u32>,
+        kernel: Option<KernelStart>,
+        proc_part: Option<ProcStart>,
+    ) {
+        // Merge with an open start of the same pid that lacks this part.
+        if let Some(key) = self.open_starts.get(&pid).copied()
+            && key.0.abs_diff(time) <= MERGE_WINDOW
+            && let Some(Slot::Start {
+                kernel: k,
+                proc_part: p,
+                ..
+            }) = self.buffer.get_mut(&key)
+        {
+            if kernel.is_some() && k.is_none() {
+                *k = kernel;
+                self.open_starts.remove(&pid);
+                return;
+            }
+            if proc_part.is_some() && p.is_none() {
+                *p = proc_part;
+                self.open_starts.remove(&pid);
+                return;
+            }
+        }
+        // A part whose start was already released alone: late, drop it (counted).
+        if let Some((t, had_k, had_p)) = self.released_starts.get(&pid).copied()
+            && t.abs_diff(time) <= MERGE_WINDOW
+            && ((kernel.is_some() && !had_k) || (proc_part.is_some() && !had_p))
+        {
+            self.released_starts.remove(&pid);
+            self.stats.start_parts_late = self.stats.start_parts_late.saturating_add(1);
+            return;
+        }
+        let key = self.next_key(time);
+        self.buffer.insert(
+            key,
+            Slot::Start {
+                pid,
+                thread_id,
+                kernel,
+                proc_part,
+            },
+        );
+        self.open_starts.insert(pid, key);
+    }
+
+    fn pop_first(&mut self, out: &mut Vec<Event>) {
+        let Some(((time, seq), slot)) = self.buffer.pop_first() else {
+            return;
+        };
+        match slot {
+            Slot::Start {
+                pid,
+                thread_id,
+                kernel,
+                proc_part,
+            } => {
+                if self.open_starts.get(&pid) == Some(&(time, seq)) {
+                    self.open_starts.remove(&pid);
+                }
+                self.emit_start(time, pid, thread_id, kernel, proc_part, out);
+            }
+            Slot::Other(raw) => self.emit_other(raw, out),
+        }
+    }
+
+    fn key_of(&self, pid: u32) -> ProcessKey {
+        ProcessKey {
+            pid,
+            start_time: self.pids.get(&pid).copied().unwrap_or(0),
+        }
+    }
+
+    fn remember_pid(&mut self, pid: u32, start_time: u64) {
+        let ev = self.pids.insert(pid, start_time);
+        self.stats.map_evictions = self.stats.map_evictions.saturating_add(ev);
+    }
+
+    fn emit(&mut self, out: &mut Vec<Event>, event: Event) {
+        self.stats.emitted = self.stats.emitted.saturating_add(1);
+        out.push(event);
+    }
+
+    fn emit_start(
+        &mut self,
+        time: u64,
+        pid: u32,
+        thread_id: Option<u32>,
+        kernel: Option<KernelStart>,
+        proc_part: Option<ProcStart>,
+        out: &mut Vec<Event>,
+    ) {
+        let had = (kernel.is_some(), proc_part.is_some());
+        if had.0 && had.1 {
+            self.stats.starts_merged = self.stats.starts_merged.saturating_add(1);
+        } else {
+            self.stats.starts_partial = self.stats.starts_partial.saturating_add(1);
+            let ev = self.released_starts.insert(pid, (time, had.0, had.1));
+            self.stats.map_evictions = self.stats.map_evictions.saturating_add(ev);
+        }
+        let start_time = proc_part
+            .as_ref()
+            .map(|p| p.create_time)
+            .filter(|t| *t != 0)
+            .unwrap_or(time);
+        let parent_pid = kernel
+            .as_ref()
+            .map(|k| k.parent_pid)
+            .or(proc_part.as_ref().map(|p| p.parent_pid))
+            .unwrap_or(0);
+        if let Some(p) = &proc_part
+            && p.creator_pid != 0
+            && p.creator_pid != parent_pid
+        {
+            self.stats.parent_mismatch = self.stats.parent_mismatch.saturating_add(1);
+        }
+        let mut parent = self.key_of(parent_pid);
+        if parent.start_time > start_time {
+            // The pid now belongs to a newer process: the real parent is gone.
+            parent.start_time = 0;
+        }
+        let image = match (&proc_part, &kernel) {
+            (Some(p), _) if !p.image.is_empty() => p.image.clone(),
+            (_, Some(k)) => k.image_file_name.clone(),
+            _ => String::new(),
+        };
+        let (command_line, command_line_truncated, user_sid) = match &kernel {
+            Some(k) => (
+                k.command_line.clone(),
+                k.command_line_truncated,
+                k.user_sid.clone(),
+            ),
+            None => {
+                self.stats.starts_without_command_line =
+                    self.stats.starts_without_command_line.saturating_add(1);
+                (String::new(), false, None)
+            }
+        };
+        let session_id = kernel
+            .as_ref()
+            .and_then(|k| k.session_id)
+            .or(proc_part.as_ref().and_then(|p| p.session_id));
+        let integrity = proc_part.as_ref().and_then(|p| p.integrity);
+        self.remember_pid(pid, start_time);
+        let event = Event {
+            time,
+            process: ProcessKey { pid, start_time },
+            thread_id,
+            kind: EventKind::ProcessStart {
+                parent,
+                image,
+                command_line,
+                command_line_truncated,
+                integrity,
+                session_id,
+                user_sid,
+            },
+            source: EventSource::Etw,
+        };
+        self.emit(out, event);
+    }
+
+    fn resolve_key(&mut self, key_object: u64, key_name: String) -> String {
+        if key_name.starts_with('\\') {
+            return key_name;
+        }
+        if let Some(full) = self.keys.get(&key_object) {
+            return full.clone();
+        }
+        self.stats.registry_key_unresolved = self.stats.registry_key_unresolved.saturating_add(1);
+        key_name
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn emit_other(&mut self, raw: RawEvent, out: &mut Vec<Event>) {
+        let RawEvent {
+            time,
+            pid,
+            thread_id,
+            source,
+            kind,
+        } = raw;
+        let process = self.key_of(pid);
+        let kind = match kind {
+            RawKind::KernelStart(_) | RawKind::ProcStart(_) => return,
+            RawKind::Snapshot {
+                parent_pid,
+                create_time,
+                image,
+                session_id,
+            } => {
+                self.stats.snapshot_processes = self.stats.snapshot_processes.saturating_add(1);
+                let mut parent = self.key_of(parent_pid);
+                if parent.start_time > create_time {
+                    parent.start_time = 0;
+                }
+                self.remember_pid(pid, create_time);
+                let event = Event {
+                    time,
+                    process: ProcessKey {
+                        pid,
+                        start_time: create_time,
+                    },
+                    thread_id,
+                    kind: EventKind::ProcessStart {
+                        parent,
+                        image,
+                        command_line: String::new(),
+                        command_line_truncated: false,
+                        integrity: None,
+                        session_id,
+                        user_sid: None,
+                    },
+                    source,
+                };
+                self.emit(out, event);
+                return;
+            }
+            RawKind::ProcStop { exit_code } => {
+                self.pids.remove(&pid);
+                EventKind::ProcessStop { exit_code }
+            }
+            RawKind::ImageLoad { path } => EventKind::ImageLoad { path },
+            RawKind::FileCreate {
+                file_object,
+                path,
+                new_file,
+            } => {
+                let ev = self.files.insert(file_object, path.clone());
+                self.stats.map_evictions = self.stats.map_evictions.saturating_add(ev);
+                if !new_file {
+                    return;
+                }
+                EventKind::FileCreate { path }
+            }
+            RawKind::FileWrite {
+                file_object,
+                file_key,
+            } => {
+                let Some(path) = self.files.get(&file_object).cloned() else {
+                    self.stats.file_name_unknown = self.stats.file_name_unknown.saturating_add(1);
+                    return;
+                };
+                let resolves = self
+                    .renames
+                    .get(&file_key)
+                    .is_some_and(|p| !p.from.eq_ignore_ascii_case(&path));
+                if resolves && let Some(p) = self.renames.remove(&file_key) {
+                    self.stats.renames_resolved_late =
+                        self.stats.renames_resolved_late.saturating_add(1);
+                    let event = Event {
+                        time,
+                        process: p.process,
+                        thread_id: p.thread_id,
+                        kind: EventKind::FileRename {
+                            from: p.from,
+                            to: path.clone(),
+                        },
+                        source,
+                    };
+                    self.emit(out, event);
+                }
+                EventKind::FileWrite { path }
+            }
+            RawKind::FileRename {
+                file_object,
+                file_key,
+                path,
+            } => {
+                match self.files.get(&file_object).cloned() {
+                    Some(from) if !from.eq_ignore_ascii_case(&path) => {
+                        // The event names the new path; the file object now has that name.
+                        let ev = self.files.insert(file_object, path.clone());
+                        self.stats.map_evictions = self.stats.map_evictions.saturating_add(ev);
+                        EventKind::FileRename { from, to: path }
+                    }
+                    _ => {
+                        // The event names the old path: wait for the new one (same file key).
+                        let ev = self.renames.insert(
+                            file_key,
+                            PendingRename {
+                                process,
+                                thread_id,
+                                from: path,
+                                time,
+                            },
+                        );
+                        self.stats.renames_unresolved =
+                            self.stats.renames_unresolved.saturating_add(ev);
+                        return;
+                    }
+                }
+            }
+            RawKind::FileDelete { path } => EventKind::FileDelete { path },
+            RawKind::RegistryOpen {
+                key_object,
+                base,
+                relative,
+                status,
+                created_new,
+            } => {
+                if status != 0 {
+                    return;
+                }
+                let key = crate::etw_decode::join_registry_key(&base, &relative);
+                if key_object != 0 {
+                    let ev = self.keys.insert(key_object, key.clone());
+                    self.stats.map_evictions = self.stats.map_evictions.saturating_add(ev);
+                }
+                if !created_new {
+                    return;
+                }
+                EventKind::RegistryCreateKey { key }
+            }
+            RawKind::RegistrySetValue {
+                key_object,
+                key_name,
+                value,
+                data_preview,
+            } => EventKind::RegistrySetValue {
+                key: self.resolve_key(key_object, key_name),
+                value,
+                data_preview,
+            },
+            RawKind::RegistryDelete {
+                key_object,
+                key_name,
+                value,
+            } => EventKind::RegistryDelete {
+                key: self.resolve_key(key_object, key_name),
+                value,
+            },
+            RawKind::NetworkConnect {
+                transport,
+                local,
+                remote,
+            } => EventKind::NetworkConnect {
+                transport,
+                local,
+                remote,
+            },
+            RawKind::Dns { name } => EventKind::DnsQuery { name },
+            RawKind::Lost { count, reason } => {
+                let event = Event {
+                    time,
+                    process: ProcessKey::NONE,
+                    thread_id: None,
+                    kind: EventKind::Lost { count, reason },
+                    source,
+                };
+                self.emit(out, event);
+                return;
+            }
+        };
+        let event = Event {
+            time,
+            process,
+            thread_id,
+            kind,
+            source,
+        };
+        self.emit(out, event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const S: u64 = TICKS_PER_SEC;
+
+    fn raw(time: u64, pid: u32, kind: RawKind) -> RawEvent {
+        RawEvent {
+            time,
+            pid,
+            thread_id: Some(1),
+            source: EventSource::Etw,
+            kind,
+        }
+    }
+
+    fn kstart(ppid: u32, name: &str, cl: &str) -> RawKind {
+        RawKind::KernelStart(KernelStart {
+            parent_pid: ppid,
+            session_id: Some(1),
+            image_file_name: name.to_owned(),
+            command_line: cl.to_owned(),
+            command_line_truncated: false,
+            user_sid: Some("S-1-5-18".to_owned()),
+        })
+    }
+
+    fn pstart(ppid: u32, creator: u32, create_time: u64, image: &str) -> RawKind {
+        RawKind::ProcStart(ProcStart {
+            parent_pid: ppid,
+            creator_pid: creator,
+            create_time,
+            session_id: Some(1),
+            image: image.to_owned(),
+            integrity: Some(Integrity::Medium),
+        })
+    }
+
+    fn norm() -> Normalizer {
+        Normalizer::new(NormalizerLimits::default(), Duration::from_secs(3))
+    }
+
+    fn run(n: &mut Normalizer, raws: Vec<RawEvent>) -> Vec<Event> {
+        let mut out = Vec::new();
+        for r in raws {
+            n.push(r, &mut out);
+        }
+        n.finish(&mut out);
+        out
+    }
+
+    #[test]
+    fn start_parts_merge_in_either_order_and_events_are_reordered() {
+        let mut n = norm();
+        let out = run(
+            &mut n,
+            vec![
+                raw(
+                    100 * S + 5,
+                    20,
+                    pstart(10, 10, 100 * S, r"\Device\HarddiskVolume3\x\WINWORD.EXE"),
+                ),
+                raw(
+                    101 * S,
+                    20,
+                    RawKind::ImageLoad {
+                        path: "a.dll".to_owned(),
+                    },
+                ),
+                raw(100 * S + 7, 20, kstart(10, "WINWORD.EXE", "winword /x")),
+                raw(102 * S, 30, kstart(20, "cmd.exe", "cmd /c echo av-sim")),
+                raw(
+                    102 * S + 1,
+                    30,
+                    pstart(
+                        20,
+                        20,
+                        102 * S,
+                        r"\Device\HarddiskVolume3\Windows\System32\cmd.exe",
+                    ),
+                ),
+            ],
+        );
+        assert_eq!(out.len(), 3, "{out:#?}");
+        let EventKind::ProcessStart {
+            image,
+            command_line,
+            integrity,
+            parent,
+            user_sid,
+            ..
+        } = &out[0].kind
+        else {
+            panic!("{out:?}")
+        };
+        assert!(image.ends_with("WINWORD.EXE"));
+        assert_eq!(command_line, "winword /x");
+        assert_eq!(*integrity, Some(Integrity::Medium));
+        assert_eq!(user_sid.as_deref(), Some("S-1-5-18"));
+        assert_eq!(parent.pid, 10);
+        assert_eq!(
+            out[0].process,
+            ProcessKey {
+                pid: 20,
+                start_time: 100 * S
+            }
+        );
+        assert_eq!(out[1].kind.name(), "image_load");
+        assert_eq!(
+            out[1].process,
+            ProcessKey {
+                pid: 20,
+                start_time: 100 * S
+            }
+        );
+        let EventKind::ProcessStart {
+            parent,
+            command_line,
+            ..
+        } = &out[2].kind
+        else {
+            panic!()
+        };
+        assert_eq!(
+            *parent,
+            ProcessKey {
+                pid: 20,
+                start_time: 100 * S
+            }
+        );
+        assert_eq!(command_line, "cmd /c echo av-sim");
+        let s = n.stats();
+        assert_eq!(
+            (s.starts_merged, s.starts_partial, s.parent_mismatch),
+            (2, 0, 0)
+        );
+    }
+
+    #[test]
+    fn lone_parts_are_released_and_late_partners_dropped() {
+        let mut n = norm();
+        let mut out = Vec::new();
+        n.push(raw(10 * S, 5, pstart(4, 99, 10 * S, "a.exe")), &mut out);
+        n.drain(20 * S, &mut out);
+        assert_eq!(out.len(), 1);
+        n.push(raw(10 * S + 3, 5, kstart(4, "a.exe", "a")), &mut out);
+        n.finish(&mut out);
+        assert_eq!(out.len(), 1, "late part dropped");
+        let s = n.stats();
+        assert_eq!(
+            (
+                s.starts_partial,
+                s.start_parts_late,
+                s.starts_without_command_line,
+                s.parent_mismatch
+            ),
+            (1, 1, 1, 1)
+        );
+    }
+
+    #[test]
+    fn holdback_keeps_recent_records() {
+        let mut n = norm();
+        let mut out = Vec::new();
+        n.push(
+            raw(
+                10 * S,
+                5,
+                RawKind::Dns {
+                    name: "x".to_owned(),
+                },
+            ),
+            &mut out,
+        );
+        n.drain(12 * S, &mut out);
+        assert!(out.is_empty());
+        n.drain(13 * S, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(n.buffered(), 0);
+    }
+
+    #[test]
+    fn full_buffer_releases_early_and_counts() {
+        let limits = NormalizerLimits {
+            max_buffered: 2,
+            ..NormalizerLimits::default()
+        };
+        let mut n = Normalizer::new(limits, Duration::from_secs(3));
+        let mut out = Vec::new();
+        for i in 0..5 {
+            n.push(
+                raw(
+                    i,
+                    1,
+                    RawKind::Dns {
+                        name: "x".to_owned(),
+                    },
+                ),
+                &mut out,
+            );
+        }
+        assert_eq!(out.len(), 3);
+        assert_eq!(n.stats().reorder_forced, 3);
+    }
+
+    fn create(fo: u64, path: &str, new_file: bool) -> RawKind {
+        RawKind::FileCreate {
+            file_object: fo,
+            path: path.to_owned(),
+            new_file,
+        }
+    }
+
+    #[test]
+    fn rename_with_new_path_in_event() {
+        let mut n = norm();
+        let out = run(
+            &mut n,
+            vec![
+                raw(1, 7, create(0xA, r"\Device\HarddiskVolume3\t\f.txt", false)),
+                raw(
+                    2,
+                    7,
+                    RawKind::FileRename {
+                        file_object: 0xA,
+                        file_key: 0xF,
+                        path: r"\Device\HarddiskVolume3\t\f.txt.locked".to_owned(),
+                    },
+                ),
+                raw(
+                    3,
+                    7,
+                    RawKind::FileWrite {
+                        file_object: 0xA,
+                        file_key: 0xF,
+                    },
+                ),
+            ],
+        );
+        assert_eq!(
+            out[0].kind,
+            EventKind::FileRename {
+                from: r"\Device\HarddiskVolume3\t\f.txt".to_owned(),
+                to: r"\Device\HarddiskVolume3\t\f.txt.locked".to_owned()
+            }
+        );
+        assert_eq!(
+            out[1].kind,
+            EventKind::FileWrite {
+                path: r"\Device\HarddiskVolume3\t\f.txt.locked".to_owned()
+            }
+        );
+        assert_eq!(out.len(), 2, "plain create emits nothing");
+    }
+
+    #[test]
+    fn rename_with_old_path_resolves_through_later_write() {
+        let mut n = norm();
+        let out = run(
+            &mut n,
+            vec![
+                raw(1, 7, create(0xA, r"C:\t\f.txt", false)),
+                raw(
+                    2,
+                    7,
+                    RawKind::FileRename {
+                        file_object: 0xA,
+                        file_key: 0xF,
+                        path: r"C:\t\f.txt".to_owned(),
+                    },
+                ),
+                raw(3, 7, create(0xB, r"C:\t\f.txt.locked", false)),
+                raw(
+                    4,
+                    7,
+                    RawKind::FileWrite {
+                        file_object: 0xB,
+                        file_key: 0xF,
+                    },
+                ),
+                raw(
+                    5,
+                    7,
+                    RawKind::FileRename {
+                        file_object: 0xC,
+                        file_key: 0xE,
+                        path: r"C:\t\g.txt".to_owned(),
+                    },
+                ),
+            ],
+        );
+        assert_eq!(out.len(), 2, "{out:#?}");
+        assert_eq!(
+            out[0].kind,
+            EventKind::FileRename {
+                from: r"C:\t\f.txt".to_owned(),
+                to: r"C:\t\f.txt.locked".to_owned()
+            }
+        );
+        assert_eq!(out[1].kind.name(), "file_write");
+        let s = n.stats();
+        assert_eq!((s.renames_resolved_late, s.renames_unresolved), (1, 1));
+    }
+
+    #[test]
+    fn unknown_file_objects_are_counted_and_new_files_reported() {
+        let mut n = norm();
+        let out = run(
+            &mut n,
+            vec![
+                raw(
+                    1,
+                    7,
+                    RawKind::FileWrite {
+                        file_object: 1,
+                        file_key: 2,
+                    },
+                ),
+                raw(2, 7, create(3, r"C:\n.txt", true)),
+                raw(
+                    3,
+                    7,
+                    RawKind::FileDelete {
+                        path: r"C:\n.txt".to_owned(),
+                    },
+                ),
+            ],
+        );
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].kind.name(), "file_create");
+        assert_eq!(out[1].kind.name(), "file_delete");
+        assert_eq!(n.stats().file_name_unknown, 1);
+    }
+
+    #[test]
+    fn registry_relative_names_resolve_through_key_objects() {
+        let mut n = norm();
+        let out = run(
+            &mut n,
+            vec![
+                raw(
+                    1,
+                    7,
+                    RawKind::RegistryOpen {
+                        key_object: 9,
+                        base: r"\REGISTRY\USER\S-1".to_owned(),
+                        relative: r"Software\Microsoft\Windows\CurrentVersion\Run".to_owned(),
+                        status: 0,
+                        created_new: false,
+                    },
+                ),
+                raw(
+                    2,
+                    7,
+                    RawKind::RegistrySetValue {
+                        key_object: 9,
+                        key_name: String::new(),
+                        value: "AvSimTest".to_owned(),
+                        data_preview: None,
+                    },
+                ),
+                raw(
+                    3,
+                    7,
+                    RawKind::RegistrySetValue {
+                        key_object: 8,
+                        key_name: r"\REGISTRY\MACHINE\X".to_owned(),
+                        value: "v".to_owned(),
+                        data_preview: None,
+                    },
+                ),
+                raw(
+                    4,
+                    7,
+                    RawKind::RegistryDelete {
+                        key_object: 77,
+                        key_name: "rel".to_owned(),
+                        value: None,
+                    },
+                ),
+                raw(
+                    5,
+                    7,
+                    RawKind::RegistryOpen {
+                        key_object: 10,
+                        base: String::new(),
+                        relative: r"\REGISTRY\MACHINE\New".to_owned(),
+                        status: 0,
+                        created_new: true,
+                    },
+                ),
+                raw(
+                    6,
+                    7,
+                    RawKind::RegistryOpen {
+                        key_object: 11,
+                        base: String::new(),
+                        relative: r"\REGISTRY\MACHINE\Fail".to_owned(),
+                        status: 0xC000_0022,
+                        created_new: true,
+                    },
+                ),
+            ],
+        );
+        assert_eq!(out.len(), 4, "{out:#?}");
+        let EventKind::RegistrySetValue { key, value, .. } = &out[0].kind else {
+            panic!()
+        };
+        assert_eq!(
+            key,
+            r"\REGISTRY\USER\S-1\Software\Microsoft\Windows\CurrentVersion\Run"
+        );
+        assert_eq!(value, "AvSimTest");
+        let EventKind::RegistrySetValue { key, .. } = &out[1].kind else {
+            panic!()
+        };
+        assert_eq!(key, r"\REGISTRY\MACHINE\X");
+        assert_eq!(
+            out[2].kind,
+            EventKind::RegistryDelete {
+                key: "rel".to_owned(),
+                value: None
+            }
+        );
+        assert_eq!(
+            out[3].kind,
+            EventKind::RegistryCreateKey {
+                key: r"\REGISTRY\MACHINE\New".to_owned()
+            }
+        );
+        assert_eq!(n.stats().registry_key_unresolved, 1);
+    }
+
+    #[test]
+    fn snapshot_seeds_keys_stop_forgets_and_lost_is_session_wide() {
+        let mut n = norm();
+        let out = run(
+            &mut n,
+            vec![
+                RawEvent {
+                    time: 5,
+                    pid: 40,
+                    thread_id: None,
+                    source: EventSource::Snapshot,
+                    kind: RawKind::Snapshot {
+                        parent_pid: 4,
+                        create_time: 5,
+                        image: "svc.exe".to_owned(),
+                        session_id: Some(0),
+                    },
+                },
+                raw(
+                    10,
+                    40,
+                    RawKind::Dns {
+                        name: "example.org".to_owned(),
+                    },
+                ),
+                raw(11, 40, RawKind::ProcStop { exit_code: Some(0) }),
+                raw(
+                    12,
+                    40,
+                    RawKind::Dns {
+                        name: "after".to_owned(),
+                    },
+                ),
+                raw(
+                    13,
+                    0,
+                    RawKind::Lost {
+                        count: 3,
+                        reason: "test".to_owned(),
+                    },
+                ),
+            ],
+        );
+        assert_eq!(out[0].source, EventSource::Snapshot);
+        assert_eq!(
+            out[1].process,
+            ProcessKey {
+                pid: 40,
+                start_time: 5
+            }
+        );
+        assert_eq!(
+            out[2].process,
+            ProcessKey {
+                pid: 40,
+                start_time: 5
+            }
+        );
+        assert_eq!(
+            out[3].process,
+            ProcessKey {
+                pid: 40,
+                start_time: 0
+            }
+        );
+        assert_eq!(out[4].process, ProcessKey::NONE);
+        assert_eq!(n.stats().snapshot_processes, 1);
+    }
+
+    #[test]
+    fn bounded_map_evicts_oldest_and_stays_bounded() {
+        let mut m = BoundedMap::new(2);
+        assert_eq!(m.insert(1, "a"), 0);
+        assert_eq!(m.insert(2, "b"), 0);
+        assert_eq!(m.insert(1, "a2"), 0);
+        assert_eq!(m.insert(3, "c"), 1, "2 is the oldest live entry");
+        assert_eq!(m.get(&2), None);
+        assert_eq!(m.get(&1), Some(&"a2"));
+        for i in 0..100 {
+            m.insert(1, "x");
+            m.insert(i, "y");
+        }
+        assert!(m.order.len() <= 4 + 2);
+    }
+
+    #[test]
+    fn stats_report_losses() {
+        let mut s = EtwStats::default();
+        assert!(!s.lost_any());
+        s.queue_full = 1;
+        assert!(s.lost_any());
+        assert!(
+            EtwError::NeedsAdministrator
+                .to_string()
+                .contains("administrator")
+        );
+    }
+}

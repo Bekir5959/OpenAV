@@ -21,7 +21,11 @@ fn walk_usn(records: UsnRecords<'_>, len: usize) {
                 assert!(record.major == 3 || record.parent <= u128::from(u64::MAX));
                 // The name lies inside the record, and the record inside the buffer.
                 assert!(record.name.len() * 2 <= len);
-                let _ = (record.name_lossy(), record.is_directory(), map_reason(record.reason));
+                let _ = (
+                    record.name_lossy(),
+                    record.is_directory(),
+                    map_reason(record.reason),
+                );
             }
             Ok(UsnItem::Skipped { major }) => assert!(!matches!(major, 2 | 3)),
             Err(_) => failed = true,

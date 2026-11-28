@@ -255,6 +255,7 @@ dependencies = [
  "serde",
  "serde_json",
  "toml",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -398,6 +399,14 @@ dependencies = [
  "spki 0.7.3",
  "windows-sys 0.61.2",
  "x509-cert",
+]
+
+[[package]]
+name = "av-sim"
+version = "0.0.1"
+dependencies = [
+ "av-behavior",
+ "tempfile",
 ]
 
 [[package]]

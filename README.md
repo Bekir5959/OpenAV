@@ -26,6 +26,8 @@ target/release/av-cli quarantine add <file>             # scan, then move into t
 target/release/av-cli quarantine list | restore <id> | purge <id> | audit
 target/release/av-cli watch <dir>...                    # real-time: scan files as they are written
 target/release/av-cli watch --initial-scan --for-secs 60 --format jsonl <dir>
+target/release/av-cli behave --for-secs 60              # Windows, elevated: live behaviour alerts (ETW)
+target/release/av-cli behave --format jsonl --events    # also every normalized event as JSON Lines
 ```
 
 Exit codes: `0` clean, `1` suspicious found, `2` malicious found, `3` errors only. Symlinks and

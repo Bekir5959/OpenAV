@@ -8,9 +8,13 @@ use libfuzzer_sys::fuzz_target;
 fuzz_target!(|data: &[u8]| {
     let motw = parse_motw(data);
     assert_eq!(motw.truncated, data.len() > MAX_MOTW_BYTES);
-    for value in [&motw.host_url, &motw.referrer_url, &motw.last_writer_package]
-        .into_iter()
-        .flatten()
+    for value in [
+        &motw.host_url,
+        &motw.referrer_url,
+        &motw.last_writer_package,
+    ]
+    .into_iter()
+    .flatten()
     {
         assert!(value.chars().count() <= MAX_VALUE_CHARS);
         assert!(!value.chars().any(char::is_control));

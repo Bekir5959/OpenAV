@@ -25,7 +25,10 @@ fuzz_target!(|data: &[u8]| {
                     let name = record.name_lossy();
                     assert!(!name.is_empty() && !name.starts_with('\\') && !name.contains(':'));
                     assert!(!name.contains('/') && !name.contains('\0'));
-                    assert!(name.split('\\').all(|c| !c.is_empty() && c != "." && c != ".."));
+                    assert!(
+                        name.split('\\')
+                            .all(|c| !c.is_empty() && c != "." && c != "..")
+                    );
                 }
             }
             Err(_) => failed = true,

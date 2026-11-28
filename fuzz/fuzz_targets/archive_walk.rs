@@ -37,8 +37,12 @@ fn rar_path() -> PathBuf {
 }
 
 fuzz_target!(|data: &[u8]| {
-    let Some((&selector, rest)) = data.split_first() else { return };
-    let Some((&stop_after, body)) = rest.split_first() else { return };
+    let Some((&selector, rest)) = data.split_first() else {
+        return;
+    };
+    let Some((&stop_after, body)) = rest.split_first() else {
+        return;
+    };
     let kind = KINDS[usize::from(selector) % KINDS.len()];
     let limits = ScanLimits {
         max_file_size: 1 << 20,
@@ -50,8 +54,11 @@ fuzz_target!(|data: &[u8]| {
         ratio_floor: 64 << 10,
         max_duration: Duration::from_secs(5),
     };
-    let (max_total, max_entry, max_entries) =
-        (limits.max_total_unpacked, limits.max_entry_size, limits.max_entries);
+    let (max_total, max_entry, max_entries) = (
+        limits.max_total_unpacked,
+        limits.max_entry_size,
+        limits.max_entries,
+    );
 
     let by_path = selector & 0x80 == 0;
     let path = (by_path && matches!(kind, FileType::Rar4 | FileType::Rar5)).then(|| {
@@ -63,33 +70,61 @@ fuzz_target!(|data: &[u8]| {
     let mut budget = Budget::new(limits);
     let calls = Cell::new(0u64);
     let any_hit = Cell::new(false);
-    let outcome = walk(kind, body, path.as_deref(), &mut budget, &mut |meta, read, _budget| {
-        calls.set(calls.get() + 1);
-        assert!(!meta.is_dir, "sink must not receive directories");
-        assert!(read.data.len() as u64 <= max_entry, "entry exceeds max_entry_size");
-        if read.hit.is_some() || read.error.is_some() {
-            any_hit.set(true);
-        }
-        if stop_after != 0 && calls.get() >= u64::from(stop_after) { Flow::Stop } else { Flow::Continue }
-    });
+    let outcome = walk(
+        kind,
+        body,
+        path.as_deref(),
+        &mut budget,
+        &mut |meta, read, _budget| {
+            calls.set(calls.get() + 1);
+            assert!(!meta.is_dir, "sink must not receive directories");
+            assert!(
+                read.data.len() as u64 <= max_entry,
+                "entry exceeds max_entry_size"
+            );
+            if read.hit.is_some() || read.error.is_some() {
+                any_hit.set(true);
+            }
+            if stop_after != 0 && calls.get() >= u64::from(stop_after) {
+                Flow::Stop
+            } else {
+                Flow::Continue
+            }
+        },
+    );
 
     assert!(budget.unpacked() <= max_total, "total budget exceeded");
-    assert!(calls.get() <= max_entries, "sink called more often than max_entries");
+    assert!(
+        calls.get() <= max_entries,
+        "sink called more often than max_entries"
+    );
     if any_hit.get() {
-        assert!(!matches!(outcome.status, ScanStatus::Complete), "limit hit reported as complete");
+        assert!(
+            !matches!(outcome.status, ScanStatus::Complete),
+            "limit hit reported as complete"
+        );
     }
-    assert!(budget.entries() <= max_entries + 1, "entries charged past the limit");
+    assert!(
+        budget.entries() <= max_entries + 1,
+        "entries charged past the limit"
+    );
     if matches!(outcome.status, ScanStatus::Unscanned { .. }) {
         assert_eq!(calls.get(), 0, "unscanned container delivered entries");
     }
-    assert!(outcome.status.reasons().len() <= 32, "status reasons are not capped");
+    assert!(
+        outcome.status.reasons().len() <= 32,
+        "status reasons are not capped"
+    );
     for (i, s) in outcome.signals.iter().enumerate() {
         assert!(
             s.id.starts_with("ARCHIVE-") || s.id.starts_with("LIMIT-"),
             "unexpected signal id {}",
             s.id
         );
-        assert!(s.score > 0, "archive signals are suspicious, never benign/info");
+        assert!(
+            s.score > 0,
+            "archive signals are suspicious, never benign/info"
+        );
         assert!(
             outcome.signals[..i].iter().all(|o| o.id != s.id),
             "signal id {} emitted twice",

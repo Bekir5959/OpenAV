@@ -69,7 +69,7 @@ Which language lives where in this repository:
 | `av-sig` | lib | **Implemented:** pure-Rust embedded Authenticode inspection (`authenticode` + `object` + `cms`), Windows `verify_os` (WinVerifyTrust + catalogs + Microsoft-root chain policy), `to_signals` | win + pure | `authenticode`, `object`, `cms`, `der`, `sha1`/`sha2` 0.10, `windows-sys` |
 | `av-ml` | lib | EMBER v3-compatible feature extraction, flat-array tree evaluator, calibration table, signed model format | pure | — (dependency-free evaluator) |
 | `av-train` | bin | EMBER2024 JSONL reading, vectorization, GBDT training, calibration, metrics, model conversion | runs on Linux | `perpetual`, `forust-ml`, optional `lightgbm3` (C++, training only), `serde_json`, `rayon`, `memmap2` |
-| `av-behavior` | lib | **Engine implemented (Phase 4 WP1, platform-neutral):** normalized event contract (`event`), matchers (`matcher`), bounded PID-reuse-safe process tree (`tree`), TOML rule loader/validator (`rules`, `docs/RULES.md` §2), rule evaluation with bounded partial-match state, alerts, per-process scoring and verdicts via `av_core::decide` (`engine`); rule pack `rules/behavior/`. **Planned:** Windows ETW consumer (WP2) | win + pure | `av-core`, `serde`, `toml`; planned `windows-sys` |
+| `av-behavior` | lib | **Engine implemented (Phase 4 WP1, platform-neutral):** normalized event contract (`event`), matchers (`matcher`), bounded PID-reuse-safe process tree (`tree`), TOML rule loader/validator (`rules`, `docs/RULES.md` §2), rule evaluation with bounded partial-match state, alerts, per-process scoring and verdicts via `av_core::decide` (`engine`); rule pack `rules/behavior/`. built-in pack embedded (`builtin`). **WP2 (Windows paths type-checked, run by the CI acceptance step):** ETW real-time sensor `win` (two sessions: manifest providers + private system logger for command lines; TDH property-by-name decoding; Toolhelp32 snapshot; `QueryDosDevice` device map), platform-neutral `etw` normalizer (reorder, start merge, pid/file/registry maps, never-silent `Lost`) and fuzzed `etw_decode` | win + pure | `av-core`, `serde`, `toml`, `windows-sys` |
 | `av-memscan` | lib | `VirtualQueryEx`/`ReadProcessMemory` + YARA-X, image-vs-memory comparison (pe-sieve logic) | win | `windows-sys`, `yara-x` |
 | `av-amsi` | cdylib | `IAntimalwareProvider(2)` COM server | win | `windows` (`implement`) |
 | `av-ransom` | lib | canary files, entropy/magic corruption counters, pre-write backup, rollback, SMB monitoring | win + pure | — |
@@ -121,10 +121,25 @@ elevated service (Phase 9). Response policy: report only (passive mode).
 ### 4.3 Behavior (Phase 4)
 
 ```
-ETW (Kernel-Process/File/Registry/Network, DNS-Client, PowerShell, WMI, TaskScheduler)
-+ Security event log (EvtSubscribe) → normalized Event → process tree → rule engine
-→ cumulative risk per process → threshold → Suspicious/Block → response
+ETW session <name>:        Kernel-Process (start/stop/image) · Kernel-File · Kernel-Registry ·
+                           Kernel-Network · DNS-Client ──┐   (ProcessTrace thread, TDH by name)
+ETW session <name>-kernel: system logger Process/Start ──┤   (ProcessTrace thread; command line, SID)
+Toolhelp32 snapshot (at start) ──────────────────────────┤
+                                                         ▼  bounded queue (overflow → Lost)
+              av_behavior::etw::Normalizer: 3 s reorder · start merge · pid→creation time ·
+              file-object / key-object names · Lost for every loss
+                                                         ▼  contract Event (av_behavior::event)
+              Engine: process tree → rules → per-process score → av_core::decide
+                                                         ▼
+              av-cli behave: alerts (human / JSONL), --events, summary, exit 2/1/3/0 (passive)
 ```
+
+Implemented in Phase 4 WP2 (D-47). Planned later: PowerShell/WMI/TaskScheduler providers,
+Security event log, response actions (`--terminate`, explicit opt-in only).
+
+`simulators/av-sim` (workspace member, `publish = false`, **never shipped**) holds one harmless
+simulator per behaviour rule; the Windows CI step `av-sim` acceptance test runs them against the
+live sensor.
 
 ---
 

@@ -1,0 +1,19 @@
+[package]
+name = "av-sim"
+description = "Harmless behaviour simulators for the Phase 4 acceptance test (never shipped)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "av-sim"
+path = "src/main.rs"
+
+[dev-dependencies]
+av-behavior = { path = "../../crates/av-behavior" }
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

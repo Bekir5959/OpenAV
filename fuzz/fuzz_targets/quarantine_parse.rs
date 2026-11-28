@@ -56,7 +56,10 @@ fuzz_target!(|data: &[u8]| {
     let Ok(sealed) = format::seal_raw(&KEY, &SALT, &NONCE, data) else {
         return;
     };
-    assert_eq!(sealed.len(), data.len() + format::HEADER_LEN + format::TAG_LEN);
+    assert_eq!(
+        sealed.len(),
+        data.len() + format::HEADER_LEN + format::TAG_LEN
+    );
     match (format::open(&KEY, sealed), direct) {
         (Ok(unsealed), Ok((metadata, payload))) => {
             assert_eq!(unsealed.metadata, metadata);

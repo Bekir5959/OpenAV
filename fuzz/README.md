@@ -16,6 +16,7 @@ docs/DECISIONS.md D-25). This crate is a separate Cargo workspace (it needs nigh
 | `usn_parse` | `av_device::usn` (USN_RECORD_V2/V3 framing, other versions stepped over, `USN_JOURNAL_DATA`) | no panic; the iterator stops after an error and always consumes input; V2 ids fit in 64 bits |
 | `dirwatch_parse` | `av_device::notify` (`FILE_NOTIFY_INFORMATION`), `av_device::volume` (storage descriptor, device-notification event data) | no panic; the iterator stops after an error and always consumes input; accepted relative names cannot escape the watched directory |
 | `behavior_rules_parse` | `av_behavior::parse_rules_bytes` (behaviour rule TOML) and `av_behavior::Engine` over a fixed event stream | no panic; accepted rules satisfy the schema (`B-` id, non-empty attack / false_positives / tests, score in 1..=90, allow-list scores below the rule score); alerts carry a capped `Behavior` signal |
+| `etw_decode` | `av_behavior::etw_decode` (ETW property bytes: integers, UTF-16/ANSI strings, SIDs, WBEM SIDs, IP addresses/ports, registry previews, key joins) and `av_behavior::etw::Normalizer` over a byte-coded record stream with tiny bounds | no panic; string/preview caps respected, previews printable; the normalizer never exceeds its buffer bound after a push, drains completely and counts every emitted event |
 
 ```sh
 cargo +nightly fuzz list
