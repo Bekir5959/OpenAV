@@ -9,6 +9,11 @@
 //! per root plus, with `--devices`, device arrival (both from `av-device`; type-checked, not yet
 //! run on Windows). The volume-wide USN journal sensor needs elevation and is left to the
 //! service (Phase 9). Mark-of-the-Web raises a file's scan priority.
+//!
+//! With `--devices`, the root of every arrived volume is also listed once and checked for the
+//! USB-worm layouts of [`crate::volume`] (`USB-AUTORUN-INF`, `USB-HIDDEN-FOLDER-DECOY`, ATT&CK
+//! T1091). Each finding is a [`WatchRecord::Volume`], counted in [`WatchSummary::volumes`], and
+//! makes the run exit 1 like a suspicious file. The volume is only listed, never changed.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,7 +29,17 @@ use av_rt::{
 use av_scan::engine::Engine;
 use serde::Serialize;
 
+use crate::volume::{VolumeCounts, VolumeFindingRecord, VolumeNote};
 use crate::{FileRecord, Summary, Target, display_safe, scan_target};
+
+/// One output record of a watch run, handed to the caller's callback in arrival order.
+#[derive(Debug, Clone, Copy)]
+pub enum WatchRecord<'a> {
+    /// A scanned file or alternate data stream (same format as `av-cli scan`).
+    File(&'a FileRecord),
+    /// A suspicious layout in the root of an arrived volume (`--devices`).
+    Volume(&'a VolumeFindingRecord),
+}
 
 /// Records buffered between the scan workers and the consumer.
 const RECORD_BUFFER: usize = 1024;
@@ -57,14 +72,21 @@ pub struct WatchSummary {
     /// Directories the sensor could not watch (inotify watch limit, access denied): scanned
     /// once when found, blind afterwards.
     pub unwatched_dirs: u64,
+    /// Volume-root heuristics (`--devices`): volumes inspected, findings, listing errors.
+    pub volumes: VolumeCounts,
 }
 
 impl WatchSummary {
-    /// Exit code: as for `av-cli scan`, and additionally 3 (incomplete) if the pipeline lost or
-    /// abandoned work or had blind spots — a dropped event must never look like a clean run.
+    /// Exit code: as for `av-cli scan`; a volume finding counts like a suspicious file (1 unless
+    /// something is malicious). Additionally 3 (incomplete) if the pipeline lost or abandoned
+    /// work or had blind spots (including a volume root that could not be listed) — a dropped
+    /// event must never look like a clean run.
     #[must_use]
     pub fn exit_code(&self) -> u8 {
-        let code = self.summary.exit_code();
+        let code = match self.summary.exit_code() {
+            0 | 3 if self.volumes.findings > 0 => 1,
+            code => code,
+        };
         let m = &self.metrics;
         let lost = m.rescans_lost > 0
             || m.abandoned > 0
@@ -73,7 +95,8 @@ impl WatchSummary {
             || m.sensor_errors > 0
             || m.scan_panics > 0
             || m.walk_errors > 0
-            || self.unwatched_dirs > 0;
+            || self.unwatched_dirs > 0
+            || self.volumes.list_errors > 0;
         if code == 0 && lost { 3 } else { code }
     }
 }
@@ -163,14 +186,17 @@ impl Observer for NoticePrinter {
     }
 }
 
-/// Checks a watch root: it must be an existing directory reachable without links.
+/// Checks a watch root: it must be an existing directory reachable without links. Returns the
+/// absolute path; on Windows its verbatim form (resolved once as typed, then never normalised
+/// again, so names below it keep trailing dots and spaces, THREAT_MODEL T-68).
 fn check_root(root: &Path) -> Result<PathBuf, String> {
     let abs = std::path::absolute(root)
         .map_err(|e| format!("{}: {e}", display_safe(&root.display().to_string())))?;
+    let abs = av_fs::verbatim_exact(&abs);
     av_fs::open_dir_no_follow(&abs).map_err(|e| {
         format!(
             "cannot watch {}: {e}",
-            display_safe(&abs.display().to_string())
+            display_safe(&av_fs::display_path(&abs))
         )
     })?;
     Ok(abs)
@@ -180,7 +206,11 @@ fn check_root(root: &Path) -> Result<PathBuf, String> {
 type Sensors = (Vec<Box<dyn av_rt::Sensor>>, Option<Arc<AtomicU64>>);
 
 #[cfg(target_os = "linux")]
-fn platform_sensors(roots: &[PathBuf], devices: bool) -> Result<Sensors, String> {
+fn platform_sensors(
+    roots: &[PathBuf],
+    devices: bool,
+    _volume_notes: &mpsc::Sender<VolumeNote>,
+) -> Result<Sensors, String> {
     if devices {
         eprintln!("warning: --devices has no effect on this platform (Windows only)");
     }
@@ -191,7 +221,11 @@ fn platform_sensors(roots: &[PathBuf], devices: bool) -> Result<Sensors, String>
 }
 
 #[cfg(windows)]
-fn platform_sensors(roots: &[PathBuf], devices: bool) -> Result<Sensors, String> {
+fn platform_sensors(
+    roots: &[PathBuf],
+    devices: bool,
+    volume_notes: &mpsc::Sender<VolumeNote>,
+) -> Result<Sensors, String> {
     let mut sensors: Vec<Box<dyn av_rt::Sensor>> = Vec::new();
     for root in roots {
         let cfg = av_device::DirWatchConfig::new(root.clone());
@@ -201,15 +235,32 @@ fn platform_sensors(roots: &[PathBuf], devices: bool) -> Result<Sensors, String>
     }
     if devices {
         let cfg = av_device::ArrivalConfig::default();
+        let inspector =
+            crate::volume::VolumeInspector::new(av_device::list_volume_root, volume_notes.clone());
         sensors.push(Box::new(win::DeviceSensor::new(move |sink, stop| {
-            av_device::run_device_arrival(&cfg, sink, stop).map(|_| ())
+            // Every arrival goes to the pipeline first (it walks the volume), then its root is
+            // listed for the USB heuristics on this sensor thread. Listing only reads.
+            let mut tee = av_device::FnSink(|event: av_core::ChangeEvent| {
+                let arrived =
+                    (event.reason == av_core::ChangeReason::VolumeArrived).then(|| event.clone());
+                let delivered = sink.emit(event);
+                if let Some(event) = arrived {
+                    inspector.observe(&event);
+                }
+                delivered
+            });
+            av_device::run_device_arrival(&cfg, &mut tee, stop).map(|_| ())
         })));
     }
     Ok((sensors, None))
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
-fn platform_sensors(_roots: &[PathBuf], _devices: bool) -> Result<Sensors, String> {
+fn platform_sensors(
+    _roots: &[PathBuf],
+    _devices: bool,
+    _volume_notes: &mpsc::Sender<VolumeNote>,
+) -> Result<Sensors, String> {
     Err("real-time watching is not available on this platform".to_string())
 }
 
@@ -290,14 +341,15 @@ impl av_rt::OriginProbe for MotwProbe {
 }
 
 /// Watches `opts.roots` until `opts.duration` elapses (or forever), calling `on_record` on the
-/// calling thread for every scanned file or stream. Returns the final statistics.
+/// calling thread for every scanned file or stream and every volume finding. Returns the final
+/// statistics.
 ///
 /// # Errors
 /// Invalid roots, or a sensor/pipeline that cannot start.
 pub fn run_watch(
     engine: Engine,
     opts: &WatchOptions,
-    on_record: &mut dyn FnMut(&FileRecord),
+    on_record: &mut dyn FnMut(WatchRecord<'_>),
 ) -> Result<WatchSummary, String> {
     if opts.roots.is_empty() {
         return Err("no directory to watch".to_string());
@@ -315,7 +367,18 @@ pub fn run_watch(
         roots: roots.clone(),
         ..PipelineConfig::default()
     };
-    let (sensors, unwatched) = platform_sensors(&roots, opts.devices)?;
+    let (volume_tx, volume_rx) = mpsc::channel::<VolumeNote>();
+    let mut volumes = VolumeCounts::default();
+    let mut drain_volumes = |on_record: &mut dyn FnMut(WatchRecord<'_>)| {
+        for note in volume_rx.try_iter() {
+            if let Some(record) = volumes.add(note) {
+                on_record(WatchRecord::Volume(&record));
+            }
+        }
+    };
+    let (sensors, unwatched) = platform_sensors(&roots, opts.devices, &volume_tx)?;
+    // Only the sensors hold senders from here on.
+    drop(volume_tx);
     let target = Arc::new(EngineTarget::new(Arc::clone(&engine), tx));
     let mut builder = Pipeline::builder(target)
         .config(config)
@@ -345,11 +408,12 @@ pub fn run_watch(
         match rx.recv_timeout(wait) {
             Ok(record) => {
                 summary.add(&record);
-                on_record(&record);
+                on_record(WatchRecord::File(&record));
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
+        drain_volumes(on_record);
     }
     // Shut down on another thread and keep consuming meanwhile: the record channel is bounded,
     // so draining workers would otherwise block on it forever.
@@ -365,22 +429,25 @@ pub fn run_watch(
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(record) => {
                 summary.add(&record);
-                on_record(&record);
+                on_record(WatchRecord::File(&record));
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) if shutdown.is_finished() => {
                 for record in rx.try_iter() {
                     summary.add(&record);
-                    on_record(&record);
+                    on_record(WatchRecord::File(&record));
                 }
                 break;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
+        drain_volumes(on_record);
     }
     let metrics = shutdown
         .join()
         .map_err(|_| "the pipeline shutdown panicked".to_string())?;
+    // The sensors have stopped: every note they sent is in the channel now.
+    drain_volumes(on_record);
     let unwatched_dirs = unwatched.map_or(0, |u| u.load(Ordering::Relaxed));
     if unwatched_dirs > 0 {
         eprintln!(
@@ -392,6 +459,7 @@ pub fn run_watch(
         summary,
         metrics,
         unwatched_dirs,
+        volumes,
     })
 }
 
@@ -414,6 +482,34 @@ mod tests {
         let o = outcome_of(&[err_record("a")]);
         assert_eq!(o.verdict, Verdict::Clean);
         assert!(matches!(o.status, ScanStatus::Unscanned { .. }));
+    }
+
+    #[test]
+    fn volume_findings_count_as_suspicious_and_list_errors_as_incomplete() {
+        let engine = crate::build_engine(&crate::EngineOptions::default()).unwrap();
+        let mut ws = WatchSummary {
+            kind: "watch_summary",
+            summary: Summary::new(&engine),
+            metrics: Metrics::default(),
+            unwatched_dirs: 0,
+            volumes: VolumeCounts::default(),
+        };
+        assert_eq!(ws.exit_code(), 0);
+        ws.volumes.inspected = 2;
+        assert_eq!(ws.exit_code(), 0);
+        ws.volumes.list_errors = 1;
+        assert_eq!(ws.exit_code(), 3);
+        ws.volumes.findings = 1;
+        assert_eq!(ws.exit_code(), 1);
+        ws.volumes.list_errors = 0;
+        assert_eq!(ws.exit_code(), 1);
+        ws.summary.malicious = 1;
+        assert_eq!(ws.exit_code(), 2);
+        let v = serde_json::to_value(&ws).unwrap();
+        assert_eq!(
+            v["volumes"],
+            serde_json::json!({"inspected": 2, "findings": 1, "list_errors": 0})
+        );
     }
 
     #[test]

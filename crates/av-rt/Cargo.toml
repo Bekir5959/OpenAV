@@ -12,6 +12,8 @@ workspace = true
 
 [dependencies]
 av-core.workspace = true
+# Verbatim path conversion on Windows (T-68); no other use.
+av-fs = { path = "../av-fs" }
 serde.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]

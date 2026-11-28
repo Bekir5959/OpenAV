@@ -73,6 +73,67 @@ pub(crate) fn to_verbatim(abs: &[u16]) -> Option<Vec<u16>> {
     None
 }
 
+/// Like [`to_verbatim`], but for paths whose components are exact on-disk names (a directory
+/// listing or a change notification joined to an absolute directory): the result must name
+/// exactly those components. Verbatim paths are not normalised by Win32, so a path that still
+/// needs normalising — a `.` or `..` component, an empty component (doubled separator) — cannot
+/// be converted and yields `None`. A single trailing separator is kept (`C:\` is a root).
+///
+/// The caller must not have passed the path through `GetFullPathNameW`
+/// (`std::path::absolute`) after the names were joined: that call strips trailing dots and
+/// spaces (T-68).
+pub(crate) fn to_verbatim_exact(abs: &[u16]) -> Option<Vec<u16>> {
+    if abs.starts_with(&wide(r"\\?\")) {
+        return (!abs.contains(&0)).then(|| abs.to_vec());
+    }
+    let out = to_verbatim(abs)?;
+    let dot = u16::from(b'.');
+    let mut components = out.get(4..)?.split(|&u| u == BACKSLASH).peekable();
+    while let Some(component) = components.next() {
+        let last = components.peek().is_none();
+        let relative = component == [dot] || component == [dot, dot];
+        if relative || (component.is_empty() && !last) {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// Removes the verbatim prefix for display: `\\?\C:\a` → `C:\a`, `\\?\UNC\srv\share\a` →
+/// `\\srv\share\a`. Everything else (including `\\?\Volume{guid}\…`, which has no shorter
+/// form) is returned unchanged. For reports only: the result may not name the same file when
+/// it is passed back to a Win32 API (trailing dots and spaces).
+pub(crate) fn strip_verbatim(p: &str) -> String {
+    let Some(rest) = p.strip_prefix(r"\\?\") else {
+        return p.to_string();
+    };
+    if let Some(unc) = rest
+        .get(..4)
+        .filter(|head| head.eq_ignore_ascii_case(r"UNC\"))
+        .and_then(|_| rest.get(4..))
+    {
+        return format!(r"\\{unc}");
+    }
+    let mut chars = rest.chars();
+    let drive = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.next() == Some(':')
+        && matches!(chars.next(), Some('\\') | None);
+    if drive {
+        rest.to_string()
+    } else {
+        p.to_string()
+    }
+}
+
+/// The parent directory and the final component of a verbatim path (`None` for a root or a
+/// path without a separator). Used to expand 8.3 names in the parent while keeping the final
+/// component exactly as requested.
+pub(crate) fn split_last(p: &[u16]) -> Option<(&[u16], &[u16])> {
+    let at = p.iter().rposition(|&u| u == BACKSLASH)?;
+    let (parent, name) = (p.get(..at)?, p.get(at.checked_add(1)?..)?);
+    (!parent.is_empty() && !name.is_empty()).then_some((parent, name))
+}
+
 /// Canonical form for comparing two absolute paths: no verbatim prefix, backslashes only, no
 /// trailing separator, lowercase.
 pub(crate) fn normalize(p: &[u16]) -> Vec<u16> {
@@ -143,6 +204,81 @@ mod tests {
         assert!(to_verbatim(&wide(r"\\")).is_none());
         assert!(to_verbatim(&[u16::from(b'C'), u16::from(b':'), BACKSLASH, 0]).is_none());
         assert!(to_verbatim(&[]).is_none());
+    }
+
+    #[test]
+    fn exact_verbatim_keeps_trailing_dots_and_spaces() {
+        let exact = |p: &str| to_verbatim_exact(&wide(p)).map(|v| s(&v));
+        assert_eq!(exact(r"C:\w\evil.exe.").unwrap(), r"\\?\C:\w\evil.exe.");
+        assert_eq!(exact(r"C:\w\name ").unwrap(), r"\\?\C:\w\name ");
+        assert_eq!(exact(r"C:\dir. \a..").unwrap(), r"\\?\C:\dir. \a..");
+        // Names Win32 would turn into a DOS device or collapse are ordinary names here.
+        assert_eq!(exact(r"C:\w\nul").unwrap(), r"\\?\C:\w\nul");
+        assert_eq!(exact(r"C:\w\...").unwrap(), r"\\?\C:\w\...");
+        assert_eq!(exact(r"E:\").unwrap(), r"\\?\E:\");
+        assert_eq!(exact(r"C:\dir\").unwrap(), r"\\?\C:\dir\");
+        assert_eq!(exact("C:/w/evil.exe.").unwrap(), r"\\?\C:\w\evil.exe.");
+        assert_eq!(exact(r"\\srv\share\x.").unwrap(), r"\\?\UNC\srv\share\x.");
+        // Already verbatim: unchanged, whatever it contains.
+        assert_eq!(exact(r"\\?\C:\a\.\b.").unwrap(), r"\\?\C:\a\.\b.");
+        assert_eq!(exact(r"\\?\Volume{0-1}\x ").unwrap(), r"\\?\Volume{0-1}\x ");
+    }
+
+    #[test]
+    fn exact_verbatim_refuses_paths_that_need_normalising() {
+        for bad in [
+            r"C:\a\..\b",
+            r"C:\a\.\b",
+            r"C:\a\\b",
+            r"C:\a\..",
+            r"C:\.",
+            r"a\b",
+            r"\a",
+            r"C:a",
+            r"\\.\C:\a",
+            "",
+        ] {
+            assert!(to_verbatim_exact(&wide(bad)).is_none(), "{bad}");
+        }
+        assert!(to_verbatim_exact(&[u16::from(b'C'), u16::from(b':'), BACKSLASH, 0]).is_none());
+        let mut nul = wide(r"\\?\C:\a");
+        nul.push(0);
+        assert!(to_verbatim_exact(&nul).is_none());
+    }
+
+    #[test]
+    fn strip_verbatim_for_display() {
+        assert_eq!(strip_verbatim(r"\\?\C:\w\evil.exe."), r"C:\w\evil.exe.");
+        assert_eq!(strip_verbatim(r"\\?\c:\"), r"c:\");
+        assert_eq!(strip_verbatim(r"\\?\C:"), "C:");
+        assert_eq!(strip_verbatim(r"\\?\UNC\srv\share\x "), r"\\srv\share\x ");
+        assert_eq!(strip_verbatim(r"\\?\unc\srv\share"), r"\\srv\share");
+        for same in [
+            r"C:\a",
+            r"\\srv\share\a",
+            r"\\?\Volume{0-1}\a",
+            r"\\?\GLOBALROOT\Device\x",
+            r"\\?\C:evil",
+            r"\\?\",
+            r"\\?\UNC",
+            "/tmp/a",
+            "",
+        ] {
+            assert_eq!(strip_verbatim(same), same);
+        }
+    }
+
+    #[test]
+    fn split_last_component() {
+        let split = |p: &str| split_last(&wide(p)).map(|(a, b)| (s(a), s(b)));
+        assert_eq!(
+            split(r"\\?\C:\w\evil.exe."),
+            Some((r"\\?\C:\w".to_string(), "evil.exe.".to_string()))
+        );
+        assert_eq!(split(r"\\?\C:\"), None);
+        assert_eq!(split("name"), None);
+        assert_eq!(split(r"\name"), None);
+        assert_eq!(split(""), None);
     }
 
     #[test]

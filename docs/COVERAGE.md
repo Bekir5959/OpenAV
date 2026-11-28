@@ -10,7 +10,7 @@
 |---|---|---|---|---|
 | TA0043 Reconnaissance | 0 | 0 | 0 | all (pre-endpoint) |
 | TA0042 Resource Development | 0 | 0 | 0 | all (pre-endpoint) |
-| TA0001 Initial Access | 0 | 1 | 4 | 0 |
+| TA0001 Initial Access | 0 | 2 | 3 | 0 |
 | TA0002 Execution | 0 | 2 | 7 | 0 |
 | TA0003 Persistence | 0 | 2 | 9 | 0 |
 | TA0004 Privilege Escalation | 0 | 0 | 4 | 0 |
@@ -31,7 +31,7 @@
 |---|---|---|---|---|---|---|---|
 | T1566.001 | Phishing: attachment | 🟡 | scan (archive, yara, filetype) | ARCHIVE-*, YARA | `eicar_matrix.rs`, `archive/tests.rs` | P1/P3 | zip/7z/rar/tar/gz recursively scanned; password-protected archives flagged (`ARCHIVE-ENCRYPTED`). Office/OneNote/LNK/CHM/HTA parsing still missing |
 | T1566.004 | Phishing: voice (vishing) | ❌ | behavior | — | — | P4 | T-23 Quick Assist |
-| T1091 | Replication through removable media | ❌ | device | — | `usbtrick` unit tests | P3 | `usb_root_findings` (autorun.inf, hidden folder + same-name LNK) implemented and tested, **not yet wired** into `watch`; new volumes are scanned with `watch --devices` (Windows, unexecuted) |
+| T1091 | Replication through removable media | 🟡 | device | — | `usbtrick` and `av-cli` `volume` unit tests | P3 | `watch --devices` (Windows, unexecuted) lists the root of every arrived volume: `USB-AUTORUN-INF` (autorun.inf) and `USB-HIDDEN-FOLDER-DECOY` (hidden folder + same-name runnable decoy) are Suspicious records counted in the watch summary (exit 1); new volumes are also walked and scanned. Passive: the volume is never changed |
 | T1195.002 | Software supply chain | ❌ | behavior | — | — | P4 | T-32 Shai-Hulud |
 | T1200 | Hardware additions (BadUSB) | ❌ | device, agent | — | — | P3 | HID keystroke timing |
 

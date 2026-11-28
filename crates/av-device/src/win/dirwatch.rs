@@ -83,6 +83,11 @@ pub struct DirWatchStats {
 /// appears below `dir` (created, or moved/renamed in) is reported as `Overflow` with the path of
 /// that directory, because the files it brings along produce no events of their own.
 ///
+/// Every event path is **verbatim** (`\\?\…`): `dir` is resolved once
+/// (`av_fs::verbatim_path`) and the reported names are joined to that, so a name that only a
+/// verbatim path can express (`evil.exe.`, `name ` — THREAT_MODEL T-68) names exactly the file
+/// that changed, not its dot-less neighbour. Use `av_fs::display_path` to show such a path.
+///
 /// # Errors
 /// [`SensorError::Io`] when the directory cannot be opened or watched (for example the stick was
 /// pulled out: the handle becomes invalid and the watcher ends with the OS error).
@@ -91,11 +96,14 @@ pub fn run_dir_watch(
     sink: &mut dyn EventSink,
     stop: &AtomicBool,
 ) -> Result<DirWatchStats, SensorError> {
+    // The configured directory is a path as typed (Win32 semantics, resolved once here); the
+    // names the kernel reports are exact and must never be normalised again (T-68).
+    let base = av_fs::verbatim_path(&cfg.dir);
     let dir = OpenOptions::new()
         .access_mode(FILE_LIST_DIRECTORY)
         .share_mode(SHARE_ALL)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED)
-        .open(&cfg.dir)?;
+        .open(&base)?;
     let mut io = OverlappedIo::new()?;
     let words = cfg.buffer_bytes.clamp(4096, MAX_BUFFER_BYTES) / 4; // u32 words
     let mut buffer = vec![0u32; words];
@@ -144,7 +152,7 @@ pub fn run_dir_watch(
                     lost = true;
                     continue;
                 }
-                let path = cfg.dir.join(OsString::from_wide(&record.name));
+                let path = base.join(OsString::from_wide(&record.name));
                 // Directories are not scan targets; changes inside them are reported on the
                 // files themselves — except for a directory that *appears* (created, or moved or
                 // renamed in with its content): no event is reported for the files it already
@@ -168,7 +176,7 @@ pub fn run_dir_watch(
         }
         if lost {
             stats.overflows = stats.overflows.saturating_add(1);
-            if !sink.emit(event(cfg.dir.clone(), ChangeReason::Overflow)) {
+            if !sink.emit(event(base.clone(), ChangeReason::Overflow)) {
                 return Ok(stats);
             }
             stats.emitted = stats.emitted.saturating_add(1);
@@ -203,7 +211,11 @@ mod tests {
         });
         std::thread::sleep(Duration::from_millis(300));
         std::fs::create_dir(dir.path().join("sub")).unwrap();
-        let path = dir.path().join("sub").join("new.bin");
+        // Event paths are the verbatim form of the watched directory joined with the reported
+        // name (T-68).
+        let base = av_fs::verbatim_path(dir.path());
+        assert!(base.as_os_str().to_string_lossy().starts_with(r"\\?\"));
+        let path = base.join("sub").join("new.bin");
         std::fs::write(&path, b"hello").unwrap();
 
         // The new directory is reported as `Overflow` for itself (rescan its content, review
@@ -211,7 +223,7 @@ mod tests {
         let (mut seen_file, mut seen_dir_rescan) = (false, false);
         while let Ok(event) = rx.recv_timeout(Duration::from_secs(5)) {
             assert_eq!(event.sensor, Sensor::DirectoryWatch);
-            if event.path == dir.path().join("sub") {
+            if event.path == base.join("sub") {
                 assert_eq!(
                     event.reason,
                     ChangeReason::Overflow,
@@ -231,6 +243,62 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         let stats = sensor.join().unwrap().unwrap();
         assert!(stats.emitted >= 2 && stats.overflows == 0 && stats.directory_rescans >= 1);
+    }
+
+    /// T-68: names that only a verbatim path can express are reported with a path that opens
+    /// exactly that file — also inside a directory with such a name — and never its dot-less
+    /// neighbour.
+    #[test]
+    fn names_ending_in_a_dot_or_space_are_reported_with_a_path_that_opens_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = av_fs::verbatim_path(dir.path());
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        // The watcher is configured with the ordinary spelling of the directory.
+        let (stop2, cfg) = (Arc::clone(&stop), DirWatchConfig::new(dir.path()));
+        let sensor = std::thread::spawn(move || {
+            let mut tx = tx;
+            run_dir_watch(&cfg, &mut tx, &stop2)
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        std::fs::create_dir(base.join("dir. ")).unwrap();
+        let expected = [
+            (base.join("evil.exe"), "plain"),
+            (base.join("evil.exe."), "dot"),
+            (base.join("name "), "space"),
+            (base.join("dir. ").join("inner.exe."), "inner"),
+        ];
+        for (path, content) in &expected {
+            std::fs::write(path, content).unwrap();
+        }
+
+        let mut reported = std::collections::BTreeSet::new();
+        while let Ok(event) = rx.recv_timeout(Duration::from_secs(5)) {
+            reported.insert(event.path.into_os_string());
+            if expected
+                .iter()
+                .all(|(path, _)| reported.contains(path.as_os_str()))
+            {
+                break;
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        sensor.join().unwrap().unwrap();
+        for (path, content) in &expected {
+            // Exact spelling (an `OsString` comparison, not a component-wise one).
+            assert!(reported.contains(path.as_os_str()), "no event for {path:?}");
+            let event_path = PathBuf::from(reported.get(path.as_os_str()).unwrap());
+            assert_eq!(
+                std::fs::read_to_string(&event_path).unwrap(),
+                *content,
+                "{event_path:?} does not open the file that changed"
+            );
+        }
+        // The ordinary spelling would have reached the neighbour (or nothing).
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("evil.exe.")).unwrap(),
+            "plain"
+        );
     }
 
     #[test]

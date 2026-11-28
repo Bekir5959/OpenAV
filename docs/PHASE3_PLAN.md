@@ -6,7 +6,7 @@
 > from the draft below: the cache key has no content hash (the pipeline never opens files; T-38
 > is handled by invalidation, D-41); the CLI uses `ReadDirectoryChangesW`, the USN sensor is left
 > to the elevated service; MotW is used for priority, not yet as a detection signal; USB
-> heuristics (`usb_root_findings`) are implemented but not yet wired into `watch`.
+> heuristics (`usb_root_findings`) run on every volume arrival in `watch --devices` (findings `USB-AUTORUN-INF`, `USB-HIDDEN-FOLDER-DECOY`; Windows, unexecuted).
 
 > Acceptance criterion (`docs/PROJECT_BRIEF.md` §8): a newly downloaded/copied EICAR is caught
 > within seconds. Passive mode: detect and report (optional auto-quarantine only with explicit

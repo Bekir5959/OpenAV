@@ -172,3 +172,23 @@ pub fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
         std::thread::sleep(Duration::from_millis(5));
     }
 }
+
+/// A temporary directory whose [`TestDir::path`] is spelled the way the pipeline reports paths
+/// ([`av_rt::normalize_path`]: unchanged on Unix, the verbatim `\\?\` form on Windows), so the
+/// tests can compare job paths with the paths they created exactly.
+pub struct TestDir {
+    _tmp: tempfile::TempDir,
+    path: PathBuf,
+}
+
+impl TestDir {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+pub fn tempdir() -> TestDir {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = av_rt::normalize_path(tmp.path());
+    TestDir { _tmp: tmp, path }
+}

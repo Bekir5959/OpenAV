@@ -221,6 +221,7 @@ fn check_final(file: &File, expected: &[u16]) -> Result<PathBuf, OpenError> {
     let actual_w = to_wide(actual.as_os_str());
     if winpath::same_path(&actual_w, expected)
         || long_path(expected).is_some_and(|long| winpath::same_path(&actual_w, &long))
+        || long_parent(expected).is_some_and(|long| winpath::same_path(&actual_w, &long))
     {
         Ok(actual)
     } else {
@@ -250,6 +251,18 @@ fn long_path(path: &[u16]) -> Option<Vec<u16>> {
     }
     buf.truncate(usize::try_from(n).ok()?);
     (buf.as_slice() != path).then_some(buf)
+}
+
+/// `path` with 8.3 names expanded in its parent directory only; the final component is kept
+/// exactly as requested. For names that only a verbatim path can express (a trailing dot or
+/// space, T-68) this does not depend on how the name lookup of `GetLongPathNameW` treats them.
+/// Like [`long_path`], it translates names and resolves no links.
+fn long_parent(path: &[u16]) -> Option<Vec<u16>> {
+    let (parent, name) = winpath::split_last(path)?;
+    let mut out = long_path(parent)?;
+    out.push(u16::from(b'\\'));
+    out.extend_from_slice(name);
+    Some(out)
 }
 
 /// Whether anything (file, directory, link) has this name. `GetFileAttributesW` does not follow

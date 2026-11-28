@@ -18,6 +18,7 @@ use av_scan::yara::{RuleSet, builtin_sources, load_dir};
 use serde::Serialize;
 
 pub mod quarantine;
+pub mod volume;
 pub mod watch;
 
 /// JSON report schema version.
@@ -283,7 +284,8 @@ pub struct Collected {
     pub targets: Vec<Target>,
     /// Walk errors and inputs that cannot be scanned (e.g. an input that is a symlink).
     pub errors: Vec<FileRecord>,
-    /// Symlinks, junctions and special files inside the trees that were not followed.
+    /// Symlinks, junctions, other reparse points (Windows) and special files inside the trees
+    /// that were not followed.
     pub skipped: u64,
 }
 
@@ -291,34 +293,74 @@ pub struct Collected {
 /// input (a scanner that follows links can be steered outside the requested tree). An input that
 /// is not a regular file or directory becomes an error record; links inside a tree are counted
 /// as skipped.
+///
+/// On Windows every input is resolved once (as typed, Win32 semantics) and walked through its
+/// verbatim `\\?\` form ([`av_fs::verbatim_path`]), so the target paths carry the exact on-disk
+/// names: a file called `evil.exe.` or `name ` is scanned itself, not its dot-less neighbour
+/// (THREAT_MODEL T-68). Records show the readable form ([`av_fs::display_path`]), which is
+/// absolute on Windows.
+///
+/// On Windows every entry inside a tree whose attributes carry `FILE_ATTRIBUTE_REPARSE_POINT` is
+/// skipped as a link, also when it is not a symlink or junction (for example a Microsoft Store
+/// app-execution alias under `WindowsApps`, which cannot be opened at all, OS error 1920): the
+/// safe open refuses every reparse point anyway ([`av_fs::open_file_no_follow`]), so scanning
+/// it could only produce an error record. The attributes come from the directory listing; the
+/// entry is not opened.
 #[must_use]
 pub fn collect_targets(inputs: &[PathBuf]) -> Collected {
     let mut out = Collected::default();
     for input in inputs {
-        let walker = walkdir::WalkDir::new(input)
+        let mut walker = walkdir::WalkDir::new(av_fs::verbatim_path(input))
             .follow_links(false)
-            .follow_root_links(false);
-        for entry in walker {
+            .follow_root_links(false)
+            .into_iter();
+        while let Some(entry) = walker.next() {
             match entry {
+                Ok(e) if e.depth() > 0 && is_reparse_point(&e) => {
+                    if e.file_type().is_dir() {
+                        walker.skip_current_dir();
+                    }
+                    out.skipped = out.skipped.saturating_add(1);
+                }
                 Ok(e) if e.file_type().is_file() => out.targets.push(Target {
                     path: e.into_path(),
                 }),
                 Ok(e) if e.file_type().is_dir() => {}
                 Ok(e) if e.depth() == 0 => out.errors.push(error_record(
-                    e.path().display().to_string(),
+                    av_fs::display_path(e.path()),
                     "not a regular file or directory (symlinks and junctions are not followed)"
                         .to_string(),
                 )),
                 Ok(_) => out.skipped = out.skipped.saturating_add(1),
                 Err(e) => out.errors.push(error_record(
                     e.path()
-                        .map_or_else(|| input.display().to_string(), |p| p.display().to_string()),
+                        .map_or_else(|| input.display().to_string(), av_fs::display_path),
                     e.to_string(),
                 )),
             }
         }
     }
     out
+}
+
+/// Whether a listed entry is a reparse point of any kind (Windows; never elsewhere: Unix links
+/// are already reported as such by the file type).
+fn is_reparse_point(entry: &walkdir::DirEntry) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        /// `FILE_ATTRIBUTE_REPARSE_POINT`.
+        const REPARSE_POINT: u32 = 0x400;
+        // walkdir keeps the attributes of the directory listing for entries below the root.
+        entry
+            .metadata()
+            .is_ok_and(|m| m.file_attributes() & REPARSE_POINT != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = entry;
+        false
+    }
 }
 
 fn error_record(path: String, error: String) -> FileRecord {
@@ -404,7 +446,7 @@ pub(crate) fn scan_target(
     out: &mpsc::Sender<FileRecord>,
     no_follow: bool,
 ) {
-    let display = target.path.display().to_string();
+    let display = av_fs::display_path(&target.path);
     // A closed receiver means the consumer is gone; nothing useful left to do.
     let _ = out.send(scan_path(
         engine,
@@ -436,11 +478,20 @@ pub(crate) fn scan_target(
                     ),
                 ));
             }
-            // Absolute base path: a relative `a:stream` would mean "drive A:".
-            let base = std::path::absolute(&target.path).unwrap_or_else(|_| target.path.clone());
+            // Absolute base path: a relative `a:stream` would mean "drive A:". An absolute path
+            // holds exact on-disk names and must not be normalised again (T-68).
+            let base = if target.path.is_absolute() {
+                av_fs::verbatim_exact(&target.path)
+            } else {
+                std::path::absolute(&target.path).unwrap_or_else(|_| target.path.clone())
+            };
+            let base_display = av_fs::display_path(&base);
             for s in list.streams {
-                let stream_display = format!("{}:{}", base.display(), s.name);
-                let stream_path = PathBuf::from(&stream_display);
+                let stream_display = format!("{base_display}:{}", s.name);
+                let mut stream_path = base.clone().into_os_string();
+                stream_path.push(":");
+                stream_path.push(&s.name);
+                let stream_path = PathBuf::from(stream_path);
                 let _ = out.send(scan_path(
                     engine,
                     scanner,
@@ -586,6 +637,60 @@ mod tests {
         let mut records = Vec::new();
         let s = run_scan(&engine, &collected, 2, &mut |r| records.push(r.clone()));
         (s, records)
+    }
+
+    /// T-68: a file whose name ends in a dot or a space (created through a verbatim path) is
+    /// scanned itself — found by the directory walk and given directly as a verbatim input —
+    /// and never confused with its dot-less clean neighbour.
+    #[cfg(windows)]
+    #[test]
+    fn names_ending_in_a_dot_or_space_are_scanned_themselves() {
+        let typed = temp_dir("t68");
+        let d = av_fs::verbatim_path(&typed);
+        assert!(d.as_os_str().to_string_lossy().starts_with(r"\\?\"));
+        std::fs::write(d.join("evil.exe"), b"hello").unwrap();
+        std::fs::write(d.join("evil.exe."), av_testkit::eicar()).unwrap();
+        std::fs::write(d.join("name "), av_testkit::eicar()).unwrap();
+
+        let verdict_by_name = |records: &[FileRecord]| {
+            records
+                .iter()
+                .map(|r| {
+                    let name = r.path.rsplit('\\').next().unwrap().to_string();
+                    assert!(!r.path.starts_with(r"\\?\"), "report shows {}", r.path);
+                    (name, r.verdict())
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        // The directory as a user types it.
+        let (s, records) = scan_dir(&typed);
+        assert_eq!(
+            verdict_by_name(&records),
+            [
+                ("evil.exe".to_string(), Some(Verdict::Clean)),
+                ("evil.exe.".to_string(), Some(Verdict::Malicious)),
+                ("name ".to_string(), Some(Verdict::Malicious)),
+            ]
+            .into_iter()
+            .collect()
+        );
+        assert_eq!((s.scanned, s.malicious, s.errors), (3, 2, 0));
+
+        // Each file given directly as a verbatim input.
+        for name in ["evil.exe.", "name "] {
+            let (s, records) = scan_dir(&d.join(name));
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].verdict(), Some(Verdict::Malicious), "{name:?}");
+            assert!(records[0].path.ends_with(&format!(r"\{name}")));
+            assert_eq!((s.malicious, s.errors), (1, 0));
+        }
+        // Typed without the prefix, Win32 semantics apply: the trailing dot is not part of the
+        // name, so this is the clean neighbour.
+        let (_, records) = scan_dir(&typed.join("evil.exe."));
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].verdict(), Some(Verdict::Clean));
+        assert!(records[0].path.ends_with(r"\evil.exe"));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

@@ -53,7 +53,7 @@ fn make_files(dir: &Path, n: usize, ext: &str) -> Vec<PathBuf> {
 
 #[test]
 fn burst_from_a_sensor_is_scanned_exactly_once() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = common::tempdir();
     let file = tmp.path().join("download.exe");
     fs::write(&file, b"filler").unwrap();
     let mut events = vec![event(&file, ChangeReason::Created)];
@@ -84,7 +84,7 @@ fn burst_from_a_sensor_is_scanned_exactly_once() {
 
 #[test]
 fn quiet_period_triggers_without_close() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = common::tempdir();
     let file = tmp.path().join("log.txt");
     fs::write(&file, b"filler").unwrap();
     let target = RecordingTarget::new();
@@ -110,7 +110,7 @@ fn quiet_period_triggers_without_close() {
 
 #[test]
 fn vanished_files_and_directories_are_noise_not_scans() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = common::tempdir();
     let target = RecordingTarget::new();
     let pipeline = Pipeline::builder(target.clone())
         .config(fast())
@@ -130,7 +130,7 @@ fn vanished_files_and_directories_are_noise_not_scans() {
 
 #[test]
 fn jobs_are_scanned_in_priority_order() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = common::tempdir();
     let names = [
         "block.txt",
         "notes.txt",
@@ -207,7 +207,7 @@ fn jobs_are_scanned_in_priority_order() {
 
 #[test]
 fn full_queue_is_counted_and_rescanned_never_silent() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = common::tempdir();
     let files = make_files(tmp.path(), 300, "bin");
     let target = RecordingTarget::slow(Duration::from_millis(1));
     let observer = RecordingObserver::new();
@@ -253,7 +253,7 @@ fn full_queue_is_counted_and_rescanned_never_silent() {
 
 #[test]
 fn verdict_cache_hits_and_invalidation() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = common::tempdir();
     fs::create_dir(tmp.path().join("sub")).unwrap();
     let mut files = make_files(tmp.path(), 5, "dat");
     files.extend(make_files(&tmp.path().join("sub"), 3, "dat"));
@@ -328,7 +328,7 @@ fn verdict_cache_hits_and_invalidation() {
 
 #[test]
 fn cache_ttl_expires() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = common::tempdir();
     make_files(tmp.path(), 2, "dat");
     let target = RecordingTarget::new();
     let pipeline = Pipeline::builder(target.clone())
@@ -349,10 +349,14 @@ fn cache_ttl_expires() {
 
 #[test]
 fn volume_arrival_walks_the_volume() {
-    let tmp = tempfile::tempdir().unwrap();
-    fs::create_dir_all(tmp.path().join("a/b")).unwrap();
+    let tmp = common::tempdir();
+    fs::create_dir_all(tmp.path().join("a").join("b")).unwrap();
     fs::write(tmp.path().join("autorun.inf"), b"filler").unwrap();
-    fs::write(tmp.path().join("a/b/payload.exe"), b"filler").unwrap();
+    fs::write(
+        tmp.path().join("a").join("b").join("payload.exe"),
+        b"filler",
+    )
+    .unwrap();
     let target = RecordingTarget::new();
     let observer = RecordingObserver::new();
     let pipeline = Pipeline::builder(target.clone())
@@ -383,7 +387,7 @@ fn volume_arrival_walks_the_volume() {
 
 #[test]
 fn walk_limits_are_reported() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = common::tempdir();
     make_files(tmp.path(), 20, "dat");
     let target = RecordingTarget::new();
     let observer = RecordingObserver::new();
@@ -409,7 +413,7 @@ fn walk_limits_are_reported() {
 
 #[test]
 fn rate_limit_caps_scans_per_second() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = common::tempdir();
     let files = make_files(tmp.path(), 10, "dat");
     let target = RecordingTarget::new();
     let pipeline = Pipeline::builder(target.clone())
@@ -440,7 +444,7 @@ fn rate_limit_caps_scans_per_second() {
 
 #[test]
 fn concurrency_is_capped_by_workers() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = common::tempdir();
     let files = make_files(tmp.path(), 12, "dat");
     let target = RecordingTarget::slow(Duration::from_millis(15));
     let pipeline = Pipeline::builder(target.clone())
@@ -462,7 +466,7 @@ fn concurrency_is_capped_by_workers() {
 
 #[test]
 fn failing_sensor_and_panicking_target_are_isolated_and_reported() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = common::tempdir();
     let bad = tmp.path().join("panic-me.bin");
     let good = tmp.path().join("fine.bin");
     fs::write(&bad, b"filler").unwrap();
@@ -504,7 +508,7 @@ fn failing_sensor_and_panicking_target_are_isolated_and_reported() {
 
 #[test]
 fn shutdown_finish_drains_the_backlog() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = common::tempdir();
     let files = make_files(tmp.path(), 40, "dat");
     let target = RecordingTarget::slow(Duration::from_millis(2));
     let pipeline = Pipeline::builder(target.clone())
@@ -541,7 +545,7 @@ fn shutdown_abandon_and_drain_timeout_count_what_was_not_scanned() {
             timeout: Duration::from_millis(30),
         },
     ] {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = common::tempdir();
         let files = make_files(tmp.path(), 200, "dat");
         let target = RecordingTarget::slow(Duration::from_millis(5));
         let pipeline = Pipeline::builder(target.clone())
@@ -598,4 +602,59 @@ fn metrics_serialize_for_reports() {
         assert!(json.get(key).is_some(), "missing {key}");
     }
     assert_eq!(serde_json::from_value::<av_rt::Metrics>(json).unwrap(), m);
+}
+
+/// T-68 (Windows): names that only a verbatim path can express (`evil.exe.`, `name `) are walked
+/// and reported with paths that open exactly those files, never their dot-less neighbour —
+/// whether the walk root or the event path is spelled the ordinary way.
+#[cfg(windows)]
+#[test]
+fn names_ending_in_a_dot_or_space_are_walked_and_opened_exactly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = av_rt::normalize_path(tmp.path());
+    assert!(base.as_os_str().to_string_lossy().starts_with(r"\\?\"));
+    let mut expected = vec![
+        (base.join("evil.exe"), "plain"),
+        (base.join("evil.exe."), "dot"),
+        (base.join("name "), "space"),
+    ];
+    for (path, content) in &expected {
+        fs::write(path, content).unwrap();
+    }
+    let target = RecordingTarget::new();
+    let pipeline = Pipeline::builder(target.clone())
+        .config(fast())
+        .start()
+        .unwrap();
+    // The walk root as a user configures it (ordinary spelling).
+    pipeline.request_walk(tmp.path(), true, VolumeKind::default());
+    assert!(wait_until(LONG, || pipeline.wait_idle(LONG) && target.count() == 3));
+    // An event whose ordinary absolute path ends in the exact listed name.
+    let late = base.join("late.txt.");
+    fs::write(&late, "late").unwrap();
+    expected.push((late, "late"));
+    pipeline
+        .sender()
+        .send(event(&tmp.path().join("late.txt."), ChangeReason::Created))
+        .unwrap();
+    assert!(wait_until(LONG, || pipeline.wait_idle(LONG) && target.count() == 4));
+    pipeline.shutdown(DrainPolicy::Abandon);
+
+    let mut seen: Vec<(std::ffi::OsString, String)> = target
+        .paths()
+        .into_iter()
+        .map(|p| {
+            let content = fs::read_to_string(&p).unwrap();
+            (p.into_os_string(), content)
+        })
+        .collect();
+    seen.sort();
+    let mut want: Vec<(std::ffi::OsString, String)> = expected
+        .into_iter()
+        .map(|(p, c)| (p.into_os_string(), c.to_string()))
+        .collect();
+    want.sort();
+    // Exact spelling (`OsString`, not a component-wise `Path` comparison) and exact content.
+    assert_eq!(seen, want);
+    fs::remove_dir_all(&base).unwrap();
 }

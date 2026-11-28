@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use av_cli::quarantine;
-use av_cli::watch::{WatchOptions, run_watch};
+use av_cli::watch::{WatchOptions, WatchRecord, run_watch};
 use av_cli::{
     EngineOptions, build_engine, collect_targets, display_safe, explain, label, run_scan,
 };
@@ -226,7 +226,11 @@ fn main() -> ExitCode {
             };
             let mut output_failures: u64 = 0;
             let result = run_watch(engine, &wopts, &mut |record| {
-                if !write_record(&mut out, format, verbose, record) {
+                let written = match record {
+                    WatchRecord::File(record) => write_record(&mut out, format, verbose, record),
+                    WatchRecord::Volume(record) => write_volume_record(&mut out, format, record),
+                };
+                if !written {
                     output_failures = output_failures.saturating_add(1);
                 }
             });
@@ -245,10 +249,12 @@ fn main() -> ExitCode {
                 Format::Human => {
                     let s = &ws.summary;
                     let m = &ws.metrics;
+                    let v = &ws.volumes;
                     writeln!(
                         out,
                         "\nscanned {} | clean {} | suspicious {} | malicious {} | incomplete {} | errors {}\n\
-                         events {} | dropped {} | rescans {} | lost rescans {} | abandoned {}",
+                         events {} | dropped {} | rescans {} | lost rescans {} | abandoned {}\n\
+                         volumes inspected {} | volume findings {} | volume list errors {}",
                         s.scanned,
                         s.clean,
                         s.suspicious,
@@ -259,7 +265,10 @@ fn main() -> ExitCode {
                         m.dropped,
                         m.rescans,
                         m.rescans_lost,
-                        m.abandoned
+                        m.abandoned,
+                        v.inspected,
+                        v.findings,
+                        v.list_errors
                     )
                     .and_then(|()| out.flush())
                     .is_ok()
@@ -391,6 +400,25 @@ fn write_record(
             }
         },
     }
+}
+
+/// Writes one volume finding of `watch --devices` (always shown: it is suspicious).
+fn write_volume_record(
+    out: &mut impl Write,
+    format: Format,
+    record: &av_cli::volume::VolumeFindingRecord,
+) -> bool {
+    let line = match format {
+        Format::Jsonl => match serde_json::to_string(record) {
+            Ok(line) => line,
+            Err(e) => {
+                eprintln!("cannot serialize volume finding {}: {e}", record.id);
+                return false;
+            }
+        },
+        Format::Human => record.human_line(),
+    };
+    writeln!(out, "{line}").and_then(|()| out.flush()).is_ok()
 }
 
 fn run_quarantine(

@@ -29,9 +29,20 @@ impl FileKey {
 /// Lexical normalization: drops `.` components and redundant separators. The file system is
 /// deliberately **not** consulted (no symlink resolution): the path is only a hint and a
 /// debounce key, never the basis of a destructive action.
+///
+/// On Windows an absolute path is additionally converted to its verbatim `\\?\` form
+/// (`av_fs::verbatim_exact`), **without** Win32 normalisation: every component is taken as the
+/// exact on-disk name, so a file called `evil.exe.` or `name ` (reachable only through a
+/// verbatim path) is the file that is stat'ed, walked and handed to the scan target, and the
+/// verbatim and the ordinary spelling of one file share a key (THREAT_MODEL T-68). Every event
+/// path and walk root passes through here, so all job paths below an absolute root are
+/// verbatim; show them with `av_fs::display_path`. Relative paths and paths with `..` are left
+/// as they are. Sensors must therefore report names exactly as the file system does and must
+/// not pass them through `GetFullPathNameW` (`std::path::absolute`).
 #[must_use]
 pub fn normalize_path(path: &Path) -> PathBuf {
-    path.components().collect()
+    let lexical: PathBuf = path.components().collect();
+    av_fs::verbatim_exact(&lexical)
 }
 
 /// Provenance of a file as reported by an [`OriginProbe`].
@@ -339,6 +350,39 @@ mod tests {
         assert_eq!(
             FileKey::new(None, Path::new("/a/./b//c")),
             FileKey::Path(PathBuf::from("/a/b/c"))
+        );
+    }
+
+    /// T-68: absolute Windows paths become verbatim without losing trailing dots or spaces.
+    #[cfg(windows)]
+    #[test]
+    fn windows_paths_become_verbatim_and_keep_their_exact_names() {
+        for (input, expected) in [
+            (r"C:\w\evil.exe.", r"\\?\C:\w\evil.exe."),
+            (r"C:\w\.\name ", r"\\?\C:\w\name "),
+            (r"C:/w/dir. /a.txt", r"\\?\C:\w\dir. \a.txt"),
+            (r"E:\", r"\\?\E:\"),
+            (r"\\srv\share\x.", r"\\?\UNC\srv\share\x."),
+            (r"\\?\C:\w\evil.exe.", r"\\?\C:\w\evil.exe."),
+            // Not absolute, or not expressible without resolving `..`: unchanged.
+            (r"w\evil.exe.", r"w\evil.exe."),
+            (r"C:\w\..\x", r"C:\w\..\x"),
+            ("", ""),
+        ] {
+            assert_eq!(
+                normalize_path(Path::new(input)).as_os_str(),
+                std::ffi::OsStr::new(expected),
+                "{input}"
+            );
+        }
+        // Both spellings of one file are one key; a trailing dot is another file.
+        assert_eq!(
+            FileKey::new(None, Path::new(r"C:\w\a.exe")),
+            FileKey::new(None, Path::new(r"\\?\C:\w\a.exe"))
+        );
+        assert_ne!(
+            FileKey::new(None, Path::new(r"C:\w\a.exe.")),
+            FileKey::new(None, Path::new(r"C:\w\a.exe"))
         );
     }
 

@@ -23,6 +23,7 @@
 pub mod handle;
 mod safe;
 pub mod streams;
+mod verbatim;
 #[cfg(any(windows, test))]
 mod winpath;
 
@@ -38,3 +39,4 @@ pub use safe::{
     FileId, FileLock, LockMode, OpenError, SafeDir, SafeFile, file_id, open_dir_no_follow,
     open_file_for_delete, open_file_no_follow, protected_system_roots,
 };
+pub use verbatim::{display_path, verbatim_exact, verbatim_path};
