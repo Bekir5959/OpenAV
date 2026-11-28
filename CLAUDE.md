@@ -203,7 +203,9 @@ inside the sandboxed worker with the D-19 limits.
   in chat, or session links into any file, code comment, commit message or PR text. Describe
   decisions as project decisions.
 - CI (`.github/workflows/ci.yml`) runs **only when triggered manually** (`workflow_dispatch`);
-  do not add push/PR triggers.
+  do not add push/PR triggers. Trigger it after meaningful code changes (new features, fixes that
+  need a Windows run, dependency or toolchain changes) or before a merge — not for documentation
+  or other trivial commits.
 
 - Work on feature branches; never push to a branch you were not asked to use.
 - Commit messages and PR descriptions in English. Do not commit secrets, datasets or samples.
