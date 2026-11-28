@@ -247,6 +247,27 @@ Modules `av-rt`, `av-device`, `av-cli watch`. Four questions per module: **E**va
 | T-67 | **Windows sensor code never executed** (USN loop, RDCW, `CM_Register_Notification`, `OpenFileById`, ADS read). | F | Type-checked and clippy-clean for `x86_64-pc-windows-msvc`; unsafe blocks reviewed (SAFETY comments, overlapped I/O drained/cancelled before return, callback context freed only after unregister). Needs a Windows run. |
 | T-68 | **Win32 name normalisation** (names ending in a dot or space, e.g. `evil.exe.` created via `\\?\`): the non-verbatim path names another file or none, so the job is counted as vanished or the wrong file is scanned. Also affects the Phase 1 walker. | E | Open (review M-3): build `\\?\` verbatim paths for event and walk paths on Windows. |
 
+## 3.9 Phase 4 engine findings (behaviour engine, 2026-11-28)
+
+Module `av-behavior` (process tree, rule loader, engine) and the rule pack `rules/behavior/`
+(B-0001…B-0006). Platform-neutral; the Windows ETW sensor is work package 2. Four questions:
+**E**vasion · **W**eaponization · **F**ailure · **B**lind spot.
+
+| # | Scenario | Q | Status / mitigation |
+|---|---|---|---|
+| T-69 | **Actions split across processes or over time** (each step below a rule, or spaced beyond its window). | E | Scopes `child` / `descendant` / `parent` / `ancestor` follow the process tree; windows up to one day; the cumulative score is per process (sliding window, default 10 min). Cross-process aggregation beyond one rule's scope is not done yet (residual). |
+| T-70 | **Renamed or copied LOLBins** (`powershell.exe` copied to `notepad.exe`) evade image-name matchers. | E | Open: the sensor must supply the PE original file name (version info) as an additional attribute (work package 2). Rules that do not depend on the image (B-0003, B-0005) are unaffected. |
+| T-71 | **Command-line obfuscation** (carets, quotes, case, Unicode dashes, abbreviations such as `-e`/`-enc`). | E | Values and patterns are normalized identically (`matcher`: case, `^`, `"`, dash look-alikes, whitespace; pattern boundary spaces kept so `-e` does not match `-executionpolicy`); B-0004 lists all accepted abbreviations. Residual: environment-variable expansion, string concatenation inside the script, PEB command-line rewrite after start. |
+| T-72 | **Parent-PID spoofing** (`PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`) breaks parent/child rules such as B-0001. | E | Open: the sensor records the creating process where ETW provides it (work package 2). |
+| T-73 | **Event flood to evict partial matches or exhaust memory.** | W, F | Every structure is bounded: tree 16 Ki processes (exited evicted first), 1024 partial matches per rule, 4096 scored processes, 64 scope subjects, 16 matched events per alert. Every eviction/truncation is a `Metrics` counter (never silent); an attacker can evict its own partial match, but not without being counted. |
+| T-74 | **Crafted strings** (huge paths/command lines, control characters, terminal escapes) slowing matching or corrupting output. | W | Values are cut to 32 Ki characters before matching; globs are linear (≤ 16 `*`, patterns ≤ 512 bytes); alert summaries are bounded and control characters replaced. |
+| T-75 | **Malicious rule file** (later delivered by updates). | W | Untrusted-input parser: 256 KiB per file, 256 rules per file, 1024 rules, 16 conditions, 16 fields, 64 patterns per list; unknown keys rejected; TOML recursion limit; fuzz target `behavior_rules_parse`. Signed rule updates are Phase 9. |
+| T-76 | **False positives** from installers (Run keys), management agents (encoded PowerShell), bulk renamers. | F | Mandatory `false_positives` notes and negative tests per rule; one rule scores at most 90 (< Malicious, D-46); passive mode; the allow-list can only lower a named rule's score for a named image. |
+| T-77 | **Lost events and processes that started before the sensor.** | F, B | `Lost` marks the affected process (or all) incomplete; unknown processes get incomplete placeholders without attributes (attribute matchers do not match them); alerts carry `subject_incomplete`; counters for lost events and incomplete processes. The start-up snapshot is work package 2. |
+| T-78 | **Allow-list abuse** (malware named like an allow-listed image to lower a score). | E | Allow entries match the basename only and lower one rule's score — they never disable monitoring (P-HD-6); the shipped pack has no allow entries. |
+| T-79 | **Out-of-order events** (per-CPU ETW buffers). | F | Evaluated at the latest time seen and counted (`out_of_order`); windows can be off by the reorder distance. |
+| T-80 | **Ransomware with a random extension per file, or in-place encryption** evades B-0005 (`group_by = "to_extension"`). | B | Residual; Phase 8 (`av-ransom`: canaries, entropy/magic counters) covers in-place and random-extension encryption. |
+
 ## 4. Cross-cutting design decisions (derived from this model)
 
 1. **Liveness ≠ health.** T-01, T-02, T-04, T-05, T-06 and T-13 leave the agent "running". An independent component generates and verifies a **canary event** that must pass through the sensor → engine → log → UI pipeline within N seconds.

@@ -1,0 +1,20 @@
+# A value written under a Run/RunOnce key starts a program at every logon (T1547.001).
+[[rule]]
+id = "B-0003"
+name = "Run key persistence"
+description = "A process set a value under a Run or RunOnce key (machine, user or WOW64 view)."
+attack = ["T1547.001"]
+false_positives = [
+    "Installers and updaters registering autostart entries (expected after a software install).",
+]
+severity = "medium"
+score = 40
+
+[[rule.condition]]
+name = "run_key_value_set"
+event = "registry_set_value"
+match.key = { suffix = ['\microsoft\windows\currentversion\run', '\microsoft\windows\currentversion\runonce'] }
+
+[rule.tests]
+positive = ["run-key-write-hkcu", "runonce-key-write-hklm"]
+negative = ["run-key-lookalike-write", "unrelated-key-write"]

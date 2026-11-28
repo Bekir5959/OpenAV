@@ -16,6 +16,7 @@
 //! | `SIG-` | Authenticode |
 //! | `NAME-` | file name tricks |
 //! | `LIMIT-` | scan limits |
+//! | `B-` | behaviour rules (`av-behavior`) |
 //!
 //! Platform-independent.
 

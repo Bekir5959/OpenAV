@@ -24,6 +24,8 @@ pub enum SignalSource {
     Limits,
     /// Static ML model.
     Ml,
+    /// Behaviour rule engine (`av-behavior`): a rule matched the runtime activity of a process.
+    Behavior,
 }
 
 /// Direction of a signal.

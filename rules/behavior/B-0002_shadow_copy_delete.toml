@@ -1,0 +1,27 @@
+# Volume shadow copies deleted: ransomware removes them before encrypting (T1490).
+[[rule]]
+id = "B-0002"
+name = "Volume shadow copies deleted"
+description = "vssadmin or wmic was used to delete volume shadow copies; listing them is not matched."
+attack = ["T1490"]
+false_positives = [
+    "Administrators or backup software cleaning up shadow storage (rare outside maintenance windows).",
+]
+severity = "critical"
+score = 70
+
+[[rule.condition]]
+name = "vssadmin_delete"
+event = "process_start"
+match.image_name = "vssadmin.exe"
+match.command_line = { contains_all = ["delete", "shadows"] }
+
+[[rule.condition]]
+name = "wmic_shadowcopy_delete"
+event = "process_start"
+match.image_name = "wmic.exe"
+match.command_line = { contains_all = ["shadowcopy", "delete"] }
+
+[rule.tests]
+positive = ["vssadmin-delete-shadows", "wmic-shadowcopy-delete"]
+negative = ["vssadmin-list-shadows", "wmic-shadowcopy-list"]

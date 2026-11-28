@@ -1,0 +1,24 @@
+# Office application starts a script host: typical of malicious macros and exploit documents.
+[[rule]]
+id = "B-0001"
+name = "Office application started a script host"
+description = "A Word/Excel/PowerPoint/Outlook-like process started a command interpreter or script host."
+attack = ["T1204.002", "T1059"]
+false_positives = [
+    "Business macros or add-ins that legitimately shell out (rare; review the parent document).",
+]
+severity = "high"
+score = 60
+
+[[rule.condition]]
+name = "script_host_from_office"
+event = "process_start"
+match.image_name = ["powershell.exe", "pwsh.exe", "cmd.exe", "wscript.exe", "cscript.exe", "mshta.exe"]
+parent.image_name = [
+    "winword.exe", "excel.exe", "powerpnt.exe", "outlook.exe", "onenote.exe",
+    "msaccess.exe", "mspub.exe", "visio.exe",
+]
+
+[rule.tests]
+positive = ["office-spawns-powershell", "office-spawns-wscript"]
+negative = ["office-spawns-splwow64", "explorer-spawns-powershell"]

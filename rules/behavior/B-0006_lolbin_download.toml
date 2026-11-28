@@ -1,0 +1,27 @@
+# Built-in Windows binaries used to download files (ingress tool transfer).
+[[rule]]
+id = "B-0006"
+name = "LOLBin file download"
+description = "certutil -urlcache with a URL or bitsadmin /transfer was used to download a file."
+attack = ["T1105", "T1197"]
+false_positives = [
+    "Administrative scripts that fetch files with certutil or bitsadmin (legacy deployment).",
+]
+severity = "high"
+score = 50
+
+[[rule.condition]]
+name = "certutil_urlcache"
+event = "process_start"
+match.image_name = "certutil.exe"
+match.command_line = { contains_all = ["urlcache"], contains = ["http://", "https://", "ftp://"] }
+
+[[rule.condition]]
+name = "bitsadmin_transfer"
+event = "process_start"
+match.image_name = "bitsadmin.exe"
+match.command_line = { contains = ["/transfer", "-transfer"] }
+
+[rule.tests]
+positive = ["certutil-urlcache-download", "bitsadmin-transfer-download"]
+negative = ["certutil-hashfile", "bitsadmin-list"]

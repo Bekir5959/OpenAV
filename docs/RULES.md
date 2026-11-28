@@ -1,6 +1,4 @@
-# Rule Authoring Guide (SKELETON)
-
-> To be filled in with Phase 1 (YARA) and Phase 4 (behavior).
+# Rule Authoring Guide
 
 ## 1. YARA-X rules (`rules/yara/`)
 
@@ -16,26 +14,98 @@
 
 ## 2. Behavior rules (`rules/behavior/*.toml`)
 
-Draft schema (to be finalized in Phase 4):
+Final schema (Phase 4, decision D-46). Loaded and validated by `av_behavior::RuleSet::load_dir`
+and `av-cli rules check <dir>` (checks `*.toml` in `<dir>` and in `<dir>/behavior`). Example
+(`rules/behavior/B-0001_office_script_host.toml`):
 
 ```toml
 [[rule]]
-id = "B-0001"
-name = "Office application spawned a script host"
-attack = ["T1204.002", "T1059.001"]
-severity = "high"          # low | medium | high | critical
-score = 60                 # contribution to the cumulative per-process risk
-action = "alert"           # alert | block (in passive mode block → alert)
+id = "B-0001"                        # mandatory, `B-` + letters/digits/`-`, unique; the signal id
+name = "Office application started a script host"     # mandatory
+description = "..."                  # optional
+attack = ["T1204.002", "T1059"]      # mandatory, non-empty, T1234 or T1234.567
+false_positives = ["Business macros that legitimately shell out (rare)."]  # mandatory, non-empty
+severity = "high"                    # low | medium | high | critical (sets signal confidence 40/60/75/90)
+score = 60                           # 1..=90: one rule alone never reaches Malicious (100)
+# logic = "any"                      # any (default) | all | sequence | at_least
+# window_secs = 60                   # required for all / sequence / at_least (1..=86400), invalid for any
+# count = 20                         # at_least only (2..=1024)
+# group_by = "to_extension"          # at_least only: the counted events share this field's value
 
-[rule.match]
-event = "process_start"
-parent.image_name = ["winword.exe", "excel.exe", "powerpnt.exe", "onenote.exe"]
-image_name = ["powershell.exe", "pwsh.exe", "cmd.exe", "wscript.exe", "cscript.exe", "mshta.exe"]
+[[rule.condition]]
+name = "script_host_from_office"     # mandatory, unique in the rule, [a-z0-9_-]
+event = "process_start"              # event kind (see the table below; `lost` is not matchable)
+scope = "self"                       # self (default) | parent | ancestor | child | descendant
+match.image_name = ["powershell.exe", "pwsh.exe", "cmd.exe"]          # event fields
+parent.image_name = ["winword.exe", "excel.exe"]                       # acting process's parent
+# process.command_line = { contains = "..." }                          # acting process attributes
 
 [rule.tests]
-positive = ["sim-office-macro"]
-negative = ["clean-office-print"]
+positive = ["office-spawns-powershell"]   # mandatory, non-empty: scenarios that must raise it
+negative = ["office-spawns-splwow64"]     # mandatory, non-empty: scenarios that must not
+
+# [[rule.allow]]                     # optional: lowers THIS rule's score for named images
+# image_name = ["backup-agent.exe"]  # plain basenames only
+# score = 10                         # lower than the rule's score; the rule still fires
+# reason = "Vendor backup agent renames files in bulk"
 ```
 
-- Every rule is tied to at least one positive and one negative test; a rule without tests is rejected in CI.
-- Every rule is recorded under the relevant technique in COVERAGE.md.
+**Matchers.** A field takes a string (= `exact`), an array (= `any_of`), a boolean (= `exact`
+`"true"`/`"false"`, for `extension_changed`) or a table with one or more of `exact`, `any_of`,
+`suffix`, `contains` (string or array: any), `contains_all` (array: every) and `glob` (`*` any
+run, `?` one character; at most 16 `*`). Different kinds in one table must all match (AND).
+Matching is case-insensitive; values and patterns are normalized the same way:
+
+| Class | Fields | Normalization |
+|---|---|---|
+| path | `image`, `path`, `from`, `to` | lower case, `/` → `\`, `\\?\` / `\??\` stripped, NT device prefix → drive letter (sensor-supplied map) |
+| name | `image_name`, `file_name`, `to_name` | basename, lower case |
+| extension | `extension`, `from_extension`, `to_extension` | lower case, no leading dot |
+| command line | `command_line` | lower case, `^` and `"` removed, Unicode dashes → `-`, whitespace collapsed; a pattern's leading/trailing space is kept as a token boundary (`" -e "` does not match `-executionpolicy`) |
+| registry key | `key` | lower case, `HKLM\` / `HKEY_LOCAL_MACHINE\` → `\registry\machine\`, `HKU\` → `\registry\user\` (sensors report native `\REGISTRY\…` paths) |
+| DNS | `name` | lower case, trailing dot removed |
+| text | everything else | lower case |
+
+| Event | Fields |
+|---|---|
+| `process_start` | `image`, `image_name`, `command_line`, `integrity`, `user_sid`, `session_id` |
+| `process_stop` | `exit_code` |
+| `image_load`, `file_create`, `file_write`, `file_delete` | `path`, `file_name`, `extension` |
+| `file_rename` | `from`, `to`, `to_name`, `from_extension`, `to_extension`, `extension_changed` |
+| `registry_create_key` | `key` |
+| `registry_set_value` | `key`, `value`, `data` (bounded preview) |
+| `registry_delete` | `key`, `value` |
+| `network_connect` | `transport`, `remote_ip`, `remote_port` |
+| `dns_query` | `name` |
+
+`process` / `parent` tables match attributes from the process tree (`image`, `image_name`,
+`command_line`, `integrity`, `user_sid`) of the acting process / its parent. Processes the tree
+never saw start (placeholders) have no attributes, so such matchers do not match them.
+
+**Scope** names the acting process relative to the rule's *subject* (the process the alert and
+score belong to): `self` — the subject acted; `child` — a direct child of the subject acted (for
+`process_start`: the subject started it); `descendant` — any descendant; `parent` / `ancestor` —
+the subject's parent / an ancestor acted (the subjects are the acting process's known children /
+descendants at that moment).
+
+**Logic.** `any`: one matching event. `all`: every condition within `window_secs`, any order.
+`sequence`: conditions in file order within `window_secs` (one step per event). `at_least`:
+`count` matching events within `window_secs`, grouped by `group_by` if set. State is per rule and
+subject (and group), bounded; evictions are counted, never silent.
+
+**Scoring.** A hit emits an `av_core::Signal` (source `Behavior`, the rule's score after the
+allow-list, ATT&CK tags). Each rule counts once per process within the score window (default
+10 minutes); the process verdict is `av_core::decide` over those signals. The `Behavior` source
+is capped at 130 and is not decisive (D-46), so two corroborating rules are needed for Malicious.
+
+**Rules for authors.**
+
+- Every rule names at least one positive and one negative scenario; each scenario is a synthetic
+  event stream in `crates/av-behavior/tests/rule_pack.rs` (the test fails if a named scenario is
+  missing or unused). Simulators for the Windows acceptance run follow in Phase 4 work package 2.
+- Every rule is recorded under its techniques in `docs/COVERAGE.md`.
+- Prefer negative tests for the closest benign variant (e.g. `vssadmin list shadows` for B-0002).
+- Do not use the allow-list to silence noisy rules: it lowers one rule's score for named images
+  only and is a bypass for anything that can choose its own file name (THREAT_MODEL T-78).
+- Limits: 256 KiB per file, 256 rules per file, 1024 rules in a set, 16 conditions per rule, 16
+  fields per section, 64 patterns per list, 512 bytes per pattern; unknown keys are errors.

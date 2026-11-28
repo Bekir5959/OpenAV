@@ -17,6 +17,7 @@ av-scan = { path = "../crates/av-scan" }
 av-sig = { path = "../crates/av-sig" }
 av-quarantine = { path = "../crates/av-quarantine" }
 av-device = { path = "../crates/av-device" }
+av-behavior = { path = "../crates/av-behavior" }
 
 # Standalone workspace so the root workspace does not try to include this crate.
 [workspace]
@@ -91,6 +92,13 @@ bench = false
 [[bin]]
 name = "dirwatch_parse"
 path = "fuzz_targets/dirwatch_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "behavior_rules_parse"
+path = "fuzz_targets/behavior_rules_parse.rs"
 test = false
 doc = false
 bench = false

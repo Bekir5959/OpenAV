@@ -85,6 +85,69 @@ pub fn build_engine(opts: &EngineOptions) -> Result<Engine, String> {
     Engine::new(config, rules, hashdb).map_err(|e| e.to_string())
 }
 
+fn has_ext(dir: &Path, exts: &[&str]) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|rd| {
+        rd.flatten().any(|e| {
+            e.file_type().is_ok_and(|t| t.is_file())
+                && e.path()
+                    .extension()
+                    .and_then(|x| x.to_str())
+                    .is_some_and(|x| exts.iter().any(|w| x.eq_ignore_ascii_case(w)))
+        })
+    })
+}
+
+/// `av-cli rules check DIR`: validates every rule file found in `DIR`.
+///
+/// - `*.yar` / `*.yara` directly in `DIR` (or in `DIR/yara`) are compiled with full meta
+///   validation, as for a scan.
+/// - `*.toml` behaviour rules directly in `DIR` (or in `DIR/behavior`) are loaded and validated
+///   (`av_behavior::RuleSet::load_dir`: mandatory `attack`, `false_positives`, tests, …).
+///
+/// Returns one `OK: …` line per validated rule directory.
+///
+/// # Errors
+/// The first invalid rule file, or no rule files at all.
+pub fn check_rules(dir: &Path) -> Result<Vec<String>, String> {
+    let mut lines = Vec::new();
+    let mut yara_dirs = Vec::new();
+    let mut behavior_dirs = Vec::new();
+    for d in [dir.to_path_buf(), dir.join("yara")] {
+        if has_ext(&d, &["yar", "yara"]) {
+            yara_dirs.push(d);
+        }
+    }
+    for d in [dir.to_path_buf(), dir.join("behavior")] {
+        if has_ext(&d, &["toml"]) {
+            behavior_dirs.push(d);
+        }
+    }
+    if yara_dirs.is_empty() && behavior_dirs.is_empty() {
+        return Err(format!(
+            "no *.yar / *.yara rule files and no behaviour rule files (*.toml) in {}",
+            dir.display()
+        ));
+    }
+    if !yara_dirs.is_empty() {
+        let opts = EngineOptions {
+            builtin_rules: false,
+            rule_dirs: yara_dirs,
+            ..EngineOptions::default()
+        };
+        let engine = build_engine(&opts)?;
+        lines.push(format!("OK: {} rules", engine.rules().len()));
+    }
+    for d in behavior_dirs {
+        let set = av_behavior::RuleSet::load_dir(&d).map_err(|e| e.to_string())?;
+        lines.push(format!(
+            "OK: {} behavior rules in {}",
+            set.len(),
+            d.display()
+        ));
+    }
+    Ok(lines)
+}
+
 /// One thing to scan: a regular file found while walking the inputs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
@@ -601,6 +664,44 @@ mod tests {
         );
         assert_eq!(s.exit_code(), 3);
         assert_eq!(label(&records[0], false), Some("PARTIAL   "));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rules_check_covers_yara_and_behavior() {
+        let repo_rules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rules");
+        // The repository's rule tree: YARA and the behaviour pack.
+        let lines = check_rules(&repo_rules).unwrap();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].starts_with("OK: ") && lines[0].ends_with(" rules"));
+        assert!(lines[1].starts_with("OK: 6 behavior rules"), "{lines:?}");
+        // A YARA-only directory behaves as before.
+        let lines = check_rules(&repo_rules.join("yara")).unwrap();
+        assert_eq!(lines.len(), 1);
+        let lines = check_rules(&repo_rules.join("behavior")).unwrap();
+        assert_eq!(lines.len(), 1);
+
+        let d = temp_dir("rulescheck");
+        assert!(check_rules(&d).unwrap_err().contains("no *.yar"));
+        let good = std::fs::read_to_string(
+            repo_rules
+                .join("behavior")
+                .join("B-0002_shadow_copy_delete.toml"),
+        )
+        .unwrap();
+        std::fs::write(d.join("r.toml"), &good).unwrap();
+        assert_eq!(check_rules(&d).unwrap().len(), 1);
+        // A behaviour rule without ATT&CK tags or without tests is rejected.
+        let no_attack = good.replace("attack = [\"T1490\"]\n", "");
+        std::fs::write(d.join("r.toml"), &no_attack).unwrap();
+        assert!(check_rules(&d).unwrap_err().contains("attack"));
+        let start = good.find("[rule.tests]").unwrap();
+        std::fs::write(d.join("r.toml"), &good[..start]).unwrap();
+        assert!(check_rules(&d).unwrap_err().contains("tests"));
+        // A bad YARA file next to good behaviour rules still fails.
+        std::fs::write(d.join("r.toml"), &good).unwrap();
+        std::fs::write(d.join("bad.yar"), "rule x { condition: true }").unwrap();
+        assert!(check_rules(&d).is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
 

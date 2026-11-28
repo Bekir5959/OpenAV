@@ -175,6 +175,29 @@ pub struct Event {
     pub source: EventSource,
 }
 
+impl EventKind {
+    /// The snake-case name of the variant, as used in the JSON `kind` tag and in behaviour rule
+    /// files (`event = "process_start"`).
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::ProcessStart { .. } => "process_start",
+            Self::ProcessStop { .. } => "process_stop",
+            Self::ImageLoad { .. } => "image_load",
+            Self::FileCreate { .. } => "file_create",
+            Self::FileWrite { .. } => "file_write",
+            Self::FileRename { .. } => "file_rename",
+            Self::FileDelete { .. } => "file_delete",
+            Self::RegistryCreateKey { .. } => "registry_create_key",
+            Self::RegistrySetValue { .. } => "registry_set_value",
+            Self::RegistryDelete { .. } => "registry_delete",
+            Self::NetworkConnect { .. } => "network_connect",
+            Self::DnsQuery { .. } => "dns_query",
+            Self::Lost { .. } => "lost",
+        }
+    }
+}
+
 impl ProcessKey {
     /// The key used for events that concern no particular process (for example `Lost` for the
     /// whole session).
@@ -213,6 +236,7 @@ mod tests {
         };
         let json = serde_json::to_string(&e).unwrap();
         assert!(json.contains("\"kind\":\"process_start\""), "{json}");
+        assert_eq!(e.kind.name(), "process_start");
         assert_eq!(serde_json::from_str::<Event>(&json).unwrap(), e);
     }
 }

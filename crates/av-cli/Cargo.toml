@@ -18,6 +18,7 @@ av-fs = { path = "../av-fs" }
 av-quarantine = { path = "../av-quarantine" }
 av-rt = { path = "../av-rt" }
 av-device = { path = "../av-device" }
+av-behavior = { path = "../av-behavior" }
 serde.workspace = true
 serde_json.workspace = true
 clap = { version = "4.5", features = ["derive"] }

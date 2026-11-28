@@ -1,0 +1,26 @@
+# PowerShell started with an encoded command: hides the script from casual inspection.
+[[rule]]
+id = "B-0004"
+name = "Encoded PowerShell command"
+description = "powershell/pwsh started with -EncodedCommand or one of its accepted abbreviations."
+attack = ["T1059.001", "T1027"]
+false_positives = [
+    "Management agents and deployment tools that pass scripts as encoded commands.",
+]
+severity = "high"
+score = 50
+
+[[rule.condition]]
+name = "encoded_command"
+event = "process_start"
+match.image_name = ["powershell.exe", "pwsh.exe"]
+# PowerShell accepts any unambiguous prefix of -EncodedCommand (-e, -en, -enc, ...) and -ec,
+# with `-` or `/`. The command line is normalized first (case, quotes, carets, dashes).
+match.command_line = { contains = [
+    " -e ", " -ec ", " -en ", " -enc ", " -enco",
+    " /e ", " /ec ", " /en ", " /enc ", " /enco",
+] }
+
+[rule.tests]
+positive = ["powershell-encodedcommand", "pwsh-enc-abbreviation"]
+negative = ["powershell-plain-command", "powershell-execution-policy"]

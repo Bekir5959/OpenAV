@@ -7,7 +7,7 @@
 //! av-cli quarantine [--store DIR] list | restore <ID> [--to PATH] | purge <ID> | audit
 //! av-cli watch [--format human|jsonl] [--initial-scan] [--for-secs N] [--workers N]
 //!             [--devices] <DIR>...
-//! av-cli rules check <DIR>
+//! av-cli rules check <DIR>      (YARA *.yar and behaviour *.toml; also DIR/yara, DIR/behavior)
 //! av-cli version
 //! ```
 //!
@@ -122,7 +122,8 @@ enum Command {
 
 #[derive(Subcommand)]
 enum RulesCommand {
-    /// Compile and validate every rule file in a directory (meta fields included).
+    /// Validate every rule file in a directory: YARA (`*.yar`, also in `DIR/yara`) and behaviour
+    /// rules (`*.toml`, also in `DIR/behavior`), meta fields included.
     Check {
         /// Rule directory.
         dir: PathBuf,
@@ -272,20 +273,15 @@ fn main() -> ExitCode {
         }
         Command::Rules {
             command: RulesCommand::Check { dir },
-        } => {
-            let opts = EngineOptions {
-                builtin_rules: false,
-                rule_dirs: vec![dir],
-                ..EngineOptions::default()
-            };
-            match build_engine(&opts) {
-                Ok(engine) => {
-                    let _ = writeln!(out, "OK: {} rules", engine.rules().len());
-                    ExitCode::SUCCESS
+        } => match av_cli::check_rules(&dir) {
+            Ok(lines) => {
+                for line in lines {
+                    let _ = writeln!(out, "{line}");
                 }
-                Err(e) => fail(&e),
+                ExitCode::SUCCESS
             }
-        }
+            Err(e) => fail(&e),
+        },
         Command::Scan {
             paths,
             format,

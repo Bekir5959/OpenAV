@@ -55,6 +55,13 @@ impl Default for Policy {
                 (SignalSource::Signature, 60),
                 (SignalSource::Limits, 30),
                 (SignalSource::Ml, 60),
+                // Behaviour (D-46): 130 = malicious_threshold (100) + max_benign_reduction (30).
+                // A single behaviour rule is capped at 90 points by the rule loader, so one rule
+                // alone never reaches `Malicious`; two or more corroborating rules on the same
+                // process can, even when a benign signal (e.g. a valid signature) applies — a
+                // trusted image stays monitored (P-HD-6) because hollowed/injected trusted
+                // binaries are a common disguise. The cap still bounds a flood of rule hits.
+                (SignalSource::Behavior, 130),
             ],
         }
     }
@@ -446,6 +453,44 @@ mod tests {
         );
         assert_eq!(d.verdict, Verdict::Clean);
         assert_eq!(d.reasons, vec!["Y-LOW".to_string()]);
+    }
+
+    #[test]
+    fn behavior_source_is_capped_and_not_decisive() {
+        let p = Policy::default();
+        assert!(p.validate().is_ok());
+        // One behaviour rule (loader maximum 90 points) cannot convict on its own…
+        let one = decide(&[sig_src(SignalSource::Behavior, 90, "B-0001")], &p);
+        assert_eq!((one.verdict, one.score), (Verdict::Suspicious, 90));
+        // …and a Malicious-direction behaviour signal is not decisive either.
+        let m = decide(
+            &[sig_full(
+                SignalSource::Behavior,
+                Direction::Malicious,
+                100,
+                90,
+                "B-0001",
+            )],
+            &p,
+        );
+        assert_eq!(m.verdict, Verdict::Suspicious);
+        // Two corroborating rules reach Malicious; a flood is capped at 130.
+        let many: Vec<_> = (0..10)
+            .map(|i| sig_src(SignalSource::Behavior, 90, &format!("B-{i:04}")))
+            .collect();
+        let d = decide(&many, &p);
+        assert_eq!((d.verdict, d.score), (Verdict::Malicious, 130));
+        // The cap leaves room for the maximum benign reduction: still Malicious.
+        let mut with_benign = many;
+        with_benign.push(sig_full(
+            SignalSource::Signature,
+            Direction::Benign,
+            100,
+            -1000,
+            "SIG-MS",
+        ));
+        let d = decide(&with_benign, &p);
+        assert_eq!((d.verdict, d.score), (Verdict::Malicious, 100));
     }
 
     #[test]

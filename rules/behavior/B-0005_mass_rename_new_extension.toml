@@ -1,0 +1,24 @@
+# Many files renamed to one new extension by one process within seconds: ransomware-like (T1486).
+[[rule]]
+id = "B-0005"
+name = "Many files renamed to one new extension"
+description = "One process renamed at least 20 files to the same new extension within 30 seconds."
+attack = ["T1486"]
+false_positives = [
+    "Bulk-rename utilities, archivers and build tools that rename many files at once.",
+]
+severity = "critical"
+score = 70
+logic = "at_least"
+count = 20
+window_secs = 30
+group_by = "to_extension"
+
+[[rule.condition]]
+name = "rename_changes_extension"
+event = "file_rename"
+match.extension_changed = true
+
+[rule.tests]
+positive = ["rename-burst-new-extension"]
+negative = ["rename-burst-same-extension", "rename-few-new-extension", "rename-burst-mixed-extensions", "rename-burst-too-slow"]

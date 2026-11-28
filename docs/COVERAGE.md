@@ -2,7 +2,7 @@
 
 > Status key: ✅ present · 🟡 partial · ❌ absent · ⛔ out of scope (with rationale)
 > Every row: technique, status, module, rule ID, test ID, related threat scenario (THREAT_MODEL T-xx).
-> Updated at the end of Phase 1 (static scanner); Phase 3 update (2026-11-28): real-time `av-cli watch` re-runs the same static detections when files are written (Linux verified, Windows unexecuted), so rows marked P1/P3 now also apply on write. The "Plan" column shows the target phase (P1 = Phase 1, etc.). Phase 1 detections are static (file content and names), so most are 🟡: they catch the artifact, not the behavior.
+> Updated at the end of Phase 1 (static scanner); Phase 3 update (2026-11-28): real-time `av-cli watch` re-runs the same static detections when files are written (Linux verified, Windows unexecuted), so rows marked P1/P3 now also apply on write. Phase 4 engine update (2026-11-28): the platform-neutral behaviour engine and rule pack `rules/behavior/` (B-0001…B-0006) are implemented and tested with synthetic event streams; the Windows ETW sensor is pending, so these rows are 🟡. The "Plan" column shows the target phase (P1 = Phase 1, etc.). Phase 1 detections are static (file content and names), so most are 🟡: they catch the artifact, not the behavior.
 
 ## Summary
 
@@ -11,17 +11,17 @@
 | TA0043 Reconnaissance | 0 | 0 | 0 | all (pre-endpoint) |
 | TA0042 Resource Development | 0 | 0 | 0 | all (pre-endpoint) |
 | TA0001 Initial Access | 0 | 1 | 4 | 0 |
-| TA0002 Execution | 0 | 0 | 9 | 0 |
-| TA0003 Persistence | 0 | 0 | 11 | 0 |
+| TA0002 Execution | 0 | 2 | 7 | 0 |
+| TA0003 Persistence | 0 | 2 | 9 | 0 |
 | TA0004 Privilege Escalation | 0 | 0 | 4 | 0 |
-| TA0005 Defense Evasion | 3 | 5 | 14 | 0 |
+| TA0005 Defense Evasion | 3 | 6 | 14 | 0 |
 | TA0006 Credential Access | 0 | 0 | 4 | 0 |
 | TA0007 Discovery | 0 | 0 | 1 | 0 |
 | TA0008 Lateral Movement | 0 | 0 | 2 | 0 |
 | TA0009 Collection | 0 | 0 | 4 | 0 |
-| TA0011 Command and Control | 0 | 0 | 4 | 0 |
+| TA0011 Command and Control | 0 | 1 | 3 | 0 |
 | TA0010 Exfiltration | 0 | 0 | 2 | 0 |
-| TA0040 Impact | 0 | 0 | 5 | 0 |
+| TA0040 Impact | 0 | 2 | 3 | 0 |
 
 ## Detail
 
@@ -39,13 +39,13 @@
 
 | Technique | Name | Status | Module | Rule | Test | Plan | Note / T-xx |
 |---|---|---|---|---|---|---|---|
-| T1059.001 | PowerShell | ❌ | amsi, behavior | — | — | P4/P5 | |
+| T1059.001 | PowerShell | 🟡 | behavior (amsi P5) | B-0004, B-0001 | `rule_pack.rs` (synthetic positive/negative streams) | P4/P5 | engine + synthetic tests; Windows sensor pending |
 | T1059.003 | Windows command shell | ❌ | behavior | — | — | P4 | |
 | T1059.005 | Visual Basic | ❌ | amsi, scan | — | — | P5 | |
 | T1059.007 | JavaScript | ❌ | amsi, behavior | — | — | P5 | Bun/Deno/Node are outside AMSI (T-32) |
 | T1047 | WMI | ❌ | behavior | — | — | P4 | |
 | T1053.005 | Scheduled task | ❌ | behavior | — | — | P4 | |
-| T1204.002 | User execution: file | ❌ | scan, behavior | — | — | P1/P4 | T-24 MSIX |
+| T1204.002 | User execution: file | 🟡 | behavior, scan | B-0001 | `rule_pack.rs` (synthetic positive/negative streams) | P1/P4 | engine + synthetic tests; Windows sensor pending; T-24 MSIX |
 | T1204.004 | User execution: malicious copy and paste | ❌ | behavior | — | — | P4 | T-18 ClickFix |
 | T1203 | Exploitation for client execution | ❌ | behavior | — | — | P4 | T-15 (against us) |
 
@@ -53,14 +53,14 @@
 
 | Technique | Name | Status | Module | Rule | Test | Plan | Note / T-xx |
 |---|---|---|---|---|---|---|---|
-| T1547.001 | Run keys / Startup folder | ❌ | behavior | — | — | P4 | fake persistence simulator |
+| T1547.001 | Run keys / Startup folder | 🟡 | behavior | B-0003 | `rule_pack.rs` (synthetic positive/negative streams) | P4 | engine + synthetic tests; Windows sensor pending; Startup folder not yet covered |
 | T1547.004 | Winlogon helper DLL | ❌ | behavior | — | — | P4 | |
 | T1543.003 | Windows service | ❌ | behavior | — | — | P4 | T-10 new driver service |
 | T1546.003 | WMI event subscription | ❌ | behavior | — | — | P4 | |
 | T1546.010 | AppInit DLLs | ❌ | behavior | — | — | P4 | |
 | T1546.012 | IFEO injection | ❌ | behavior | — | — | P4 | |
 | T1546.015 | COM hijacking | ❌ | behavior | — | — | P4 | |
-| T1197 | BITS jobs | ❌ | behavior | — | — | P4 | |
+| T1197 | BITS jobs | 🟡 | behavior | B-0006 | `rule_pack.rs` (synthetic positive/negative streams) | P4 | engine + synthetic tests; Windows sensor pending; `bitsadmin /transfer` only (no BITS COM/PowerShell) |
 | T1176 | Browser extensions | ❌ | behavior, scan | — | — | P4 | |
 | T1137 | Office add-ins | ❌ | behavior | — | — | P4 | |
 | T1574.014 | AppDomainManager | ❌ | scan, behavior | — | — | P4 | T-20 |
@@ -95,6 +95,7 @@
 | T1564.004 | NTFS ADS | 🟡 | fs (streams), cli | — | `av-fs` `finds_named_stream` (Windows-only, not yet run) | P1 | every named `$DATA` stream is scanned as its own record |
 | T1564.006 | Run virtual instance | ❌ | behavior | — | — | P4 | T-29, T-30 |
 | T1027.002 | Software packing | 🟡 | scan (pe) | PE-PACKER-SECTION, PE-HIGH-ENTROPY-CODE, PE-FEW-IMPORTS | `pe.rs` tests | P1/P6/P7 | indicators only (capped at 35); UPX unpacker, memory scan and ML pending |
+| T1027.010 | Command obfuscation (encoded PowerShell) | 🟡 | behavior | B-0004 | `rule_pack.rs` (synthetic positive/negative streams) | P4 | engine + synthetic tests; Windows sensor pending |
 | T1027.013 | Encrypted/encoded file | 🟡 | scan (archive) | ARCHIVE-ENCRYPTED | `archive/tests.rs`, `eicar_matrix.rs` | P1 | flagged + Partial status (D-21) |
 | T1553.002 | Code signing abuse | 🟡 | sig | SIG-HASH-MISMATCH, SIG-INVALID, SIG-MALFORMED | `av-sig` tests (Windows OS-trust tests not yet run) | P1 | SigThief / tampered files via digest mismatch; stolen-but-valid certificates not detectable statically |
 | T1553.005 | MotW bypass | ❌ | scan, device | — | `motw` tests, `motw_parse` fuzz | P3 | MotW parsed and used to raise scan priority only (T-64); no detection of MotW removal yet |
@@ -139,7 +140,7 @@
 | T1071.001 | Web protocols | ❌ | behavior | — | — | P4 | including LLM APIs |
 | T1071.004 | DNS (tunneling) | ❌ | behavior | — | — | P4 | |
 | T1102 | Web service (Telegram/Discord) | ❌ | behavior | — | — | P4 | |
-| T1105 | Ingress tool transfer | ❌ | behavior | — | — | P4 | |
+| T1105 | Ingress tool transfer | 🟡 | behavior | B-0006 | `rule_pack.rs` (synthetic positive/negative streams) | P4 | engine + synthetic tests; Windows sensor pending; certutil/bitsadmin only |
 
 ### TA0010 Exfiltration
 
@@ -152,8 +153,8 @@
 
 | Technique | Name | Status | Module | Rule | Test | Plan | Note / T-xx |
 |---|---|---|---|---|---|---|---|
-| T1486 | Data encrypted for impact | ❌ | ransom | — | — | P8 | fake ransomware simulator |
-| T1490 | Inhibit system recovery (vssadmin) | ❌ | behavior | — | — | P4 | |
+| T1486 | Data encrypted for impact | 🟡 | behavior (ransom P8) | B-0005 | `rule_pack.rs` (synthetic positive/negative streams) | P4/P8 | engine + synthetic tests; Windows sensor pending; rename-to-new-extension burst only |
+| T1490 | Inhibit system recovery (vssadmin) | 🟡 | behavior | B-0002 | `rule_pack.rs` (synthetic positive/negative streams) | P4 | engine + synthetic tests; Windows sensor pending; `vssadmin list shadows` is a negative test |
 | T1485 | Data destruction | ❌ | ransom | — | — | P8 | T-12 (against us) |
 | T1496 | Resource hijacking (miner) | ❌ | behavior | — | — | P4 | |
 | T1499 | Endpoint DoS | ❌ | service | — | — | P9 | T-37 |
