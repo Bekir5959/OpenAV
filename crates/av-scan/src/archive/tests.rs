@@ -274,7 +274,8 @@ fn assert_encrypted_only(r: &Run) {
     let s = &r.outcome.signals[0];
     assert_eq!(s.source, SignalSource::Archive);
     assert_eq!(s.direction, av_core::Direction::Suspicious);
-    assert_eq!((s.confidence.get(), s.score), (60, 25));
+    // D-44: exactly the Suspicious threshold (was 25 under D-33).
+    assert_eq!((s.confidence.get(), s.score), (60, 40));
     assert_eq!(s.attack, ["T1027.013"]);
     assert_eq!(r.budget.unpacked(), 0);
 }

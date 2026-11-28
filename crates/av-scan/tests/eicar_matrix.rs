@@ -195,18 +195,18 @@ fn depth_limit_is_flagged() {
 }
 
 #[test]
-fn encrypted_7z_is_flagged_and_incomplete() {
-    // D-33 / D-43: a password-protected archive alone is an evasion indicator (ARCHIVE-ENCRYPTED,
-    // exactly 25 points) that stays below the Suspicious threshold (40), but it must never look
-    // completely scanned (D-21): the archive's own bytes are scanned, its content is not, so the
-    // object is Partial and the CLI reports PARTIAL / exit 3. Every value is asserted exactly so
-    // that a policy change has to change this test visibly (CLAUDE.md §5, test integrity).
+fn encrypted_7z_is_suspicious_and_incomplete() {
+    // D-44 (supersedes the "stays below Suspicious" part of D-33/D-43): a password-protected
+    // archive is Suspicious on its own — ARCHIVE-ENCRYPTED scores exactly the Suspicious
+    // threshold (40) — and it must never look completely scanned (D-21): the archive's own bytes
+    // are scanned, its content is not, so the object is Partial. Every value is asserted exactly
+    // so that a policy change has to change this test visibly (CLAUDE.md §5, test integrity).
     let r = scan(
         "enc.7z",
         &tk::sevenz(&[("eicar.com", &tk::eicar())], Some("pw")),
     );
-    assert_eq!(r.verdict, Verdict::Clean, "{r:#?}");
-    assert_eq!(r.score, 25, "{r:#?}");
+    assert_eq!(r.verdict, Verdict::Suspicious, "{r:#?}");
+    assert_eq!(r.score, 40, "{r:#?}");
     assert_eq!(r.reasons, ["ARCHIVE-ENCRYPTED"], "{r:#?}");
     let enc: Vec<_> = r
         .signals
@@ -216,7 +216,7 @@ fn encrypted_7z_is_flagged_and_incomplete() {
     assert_eq!(enc.len(), 1, "{r:#?}");
     let sig = enc.first().copied().expect("one signal");
     assert_eq!(sig.source, SignalSource::Archive);
-    assert_eq!(sig.score, 25);
+    assert_eq!(sig.score, 40);
     assert_eq!(sig.direction, Direction::Suspicious);
     match &r.status {
         ScanStatus::Partial { reasons } => assert!(

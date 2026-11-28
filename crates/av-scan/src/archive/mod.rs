@@ -45,7 +45,7 @@
 //!
 //! | ID | Confidence | Score | ATT&CK | Meaning |
 //! |---|---|---|---|---|
-//! | `ARCHIVE-ENCRYPTED` | 60 | 25 | T1027.013 | password-protected entries or headers |
+//! | `ARCHIVE-ENCRYPTED` | 60 | 40 | T1027.013 | password-protected entries or headers |
 //! | `ARCHIVE-PATH-TRAVERSAL` | 60 | 20 | T1203 | entry name escapes the extraction directory |
 //! | `ARCHIVE-MALFORMED` | 40 | 10 | T1027 | corrupt headers/streams, lying sizes |
 //! | `ARCHIVE-OVERLAP` | 70 | 20 | T1027 | zip entries share compressed data (bomb layout) |
@@ -269,7 +269,9 @@ impl Walker<'_> {
             Signal::suspicious(
                 SignalSource::Archive,
                 60,
-                25,
+                // D-44: exactly the Suspicious threshold — a password-protected archive is
+                // Suspicious on its own (its content cannot be checked).
+                40,
                 ID_ENCRYPTED,
                 "archive is password-protected; its content could not be scanned",
             )
