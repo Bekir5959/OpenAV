@@ -250,6 +250,10 @@ version = "0.0.1"
 [[package]]
 name = "av-behavior"
 version = "0.0.1"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "av-cli"
