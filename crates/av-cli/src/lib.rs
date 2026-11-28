@@ -793,11 +793,15 @@ mod tests {
                 .join("behavior")
                 .join("B-0002_shadow_copy_delete.toml"),
         )
-        .unwrap();
+        .unwrap()
+        // A Windows checkout may have CRLF line endings; the edits below match on "\n" and
+        // must really change the rule (asserted), or this test would check nothing.
+        .replace("\r\n", "\n");
         std::fs::write(d.join("r.toml"), &good).unwrap();
         assert_eq!(check_rules(&d).unwrap().len(), 1);
         // A behaviour rule without ATT&CK tags or without tests is rejected.
         let no_attack = good.replace("attack = [\"T1490\"]\n", "");
+        assert_ne!(no_attack, good, "the attack line must have been removed");
         std::fs::write(d.join("r.toml"), &no_attack).unwrap();
         assert!(check_rules(&d).unwrap_err().contains("attack"));
         let start = good.find("[rule.tests]").unwrap();
