@@ -1,0 +1,440 @@
+# Third-party components
+
+Everything in this repository that comes from somewhere else: code, data, standards, tools and
+ideas. First-party source code (`crates/`, `fuzz/fuzz_targets/`, `rules/`, `docs/`) is original
+work under the project licence (MIT OR Apache-2.0); **no third-party source code is copied into
+it**. Licence policy and its enforcement: `deny.toml` (cargo-deny) and `docs/DECISIONS.md` D-04.
+
+Last updated: 2026-11-28 (from `Cargo.lock` / `fuzz/Cargo.lock`).
+
+## 1. Native code built from source
+
+| Component | Version | Arrives via | Licence | Notes |
+|---|---|---|---|---|
+| **UnRAR** (C++, Alexander Roshal) | 7.1 | the `unrar_sys` 0.5.8 crate, which vendors 83 `.cpp` / 64 `.hpp` files and compiles them with the `cc` crate | **UnRAR licence** (freeware, not OSI) — full text in [`licenses/UnRAR-license.txt`](licenses/UnRAR-license.txt) | Used only to *read* RAR archives (D-19, D-20). The licence forbids using the source to build a RAR-compatible archiver or re-create the RAR compression algorithm; the project contains no such code (the test kit only writes uncompressed RAR5 headers). `unrar_sys` declares `MIT OR Apache-2.0` for its Rust code, which cargo-deny sees; the UnRAR licence is tracked here manually. Not patched by this project. |
+
+## 2. Rust crates (Cargo dependencies)
+
+Fetched by Cargo from crates.io at build time; not stored in this repository, but linked into the
+binaries. Licences are as declared by each crate; where a crate offers a choice, the project uses
+it under a permissive option (for `r-efi`, MIT OR Apache-2.0 — never the LGPL option). Notable
+licences beyond MIT/Apache-2.0: `Apache-2.0 WITH LLVM-exception` (wasmtime/cranelift, via
+`yara-x`), `BSD-3-Clause`, `Zlib`, `Unicode-3.0`, `bzip2-1.0.6` (`libbz2-rs-sys`, D-28), and
+`CC0`/`Unlicense`/`0BSD` options. GPL/AGPL/LGPL-only crates are not allowed (D-04).
+
+"Used for": *product / build* = in the normal or build dependency graph for at least one target
+platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --format-version 1` (or
+`cargo deny list`) when `Cargo.lock` changes.
+
+| Crate | Version | Licence (as declared) | Used for | Source |
+|---|---|---|---|---|
+| `addr2line` | 0.26.1 | Apache-2.0 OR MIT | tests only | https://github.com/gimli-rs/addr2line |
+| `adler2` | 2.0.1 | 0BSD OR MIT OR Apache-2.0 | product / build | https://github.com/oyvindln/adler2 |
+| `aead` | 0.5.2 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/traits |
+| `aes` | 0.8.4 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/block-ciphers |
+| `aes` | 0.9.4 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/block-ciphers |
+| `aes-gcm` | 0.10.3 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/AEADs |
+| `aho-corasick` | 1.1.5 | Unlicense OR MIT | product / build | https://github.com/BurntSushi/aho-corasick |
+| `allocator-api2` | 0.2.22 | MIT OR Apache-2.0 | product / build | https://github.com/zakarumych/allocator-api2 |
+| `android_system_properties` | 0.1.6 | MIT OR Apache-2.0 | product / build | https://github.com/nical/android_system_properties |
+| `annotate-snippets` | 0.12.18 | MIT OR Apache-2.0 | product / build | https://github.com/rust-lang/annotate-snippets-rs |
+| `anstream` | 1.0.0 | MIT OR Apache-2.0 | product / build | https://github.com/rust-cli/anstyle.git |
+| `anstyle` | 1.0.14 | MIT OR Apache-2.0 | product / build | https://github.com/rust-cli/anstyle.git |
+| `anstyle-parse` | 1.0.0 | MIT OR Apache-2.0 | product / build | https://github.com/rust-cli/anstyle.git |
+| `anstyle-query` | 1.1.5 | MIT OR Apache-2.0 | product / build | https://github.com/rust-cli/anstyle.git |
+| `anstyle-wincon` | 3.0.11 | MIT OR Apache-2.0 | product / build | https://github.com/rust-cli/anstyle.git |
+| `anyhow` | 1.0.105 | MIT OR Apache-2.0 | product / build | https://github.com/dtolnay/anyhow |
+| `arbitrary` | 1.5.0 | MIT OR Apache-2.0 | product / build | https://github.com/rust-fuzz/arbitrary/ |
+| `ascii_tree` | 0.1.1 | MIT | product / build | https://github.com/bpressure/ascii_tree |
+| `asn1-rs` | 0.7.2 | MIT OR Apache-2.0 | product / build | https://github.com/rusticata/asn1-rs.git |
+| `asn1-rs-derive` | 0.6.0 | MIT OR Apache-2.0 | product / build | https://github.com/rusticata/asn1-rs.git |
+| `asn1-rs-impl` | 0.2.0 | MIT/Apache-2.0 | product / build | https://github.com/rusticata/asn1-rs.git |
+| `async-trait` | 0.1.92 | MIT OR Apache-2.0 | product / build | https://github.com/dtolnay/async-trait |
+| `authenticode` | 0.6.0 | MIT OR Apache-2.0 | product / build | https://github.com/google/authenticode-rs |
+| `autocfg` | 1.5.1 | Apache-2.0 OR MIT | product / build | https://github.com/cuviper/autocfg |
+| `base16ct` | 1.0.0 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/formats |
+| `base64` | 0.23.1 | MIT OR Apache-2.0 | product / build | https://github.com/marshallpierce/rust-base64 |
+| `base64ct` | 1.8.3 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/formats |
+| `bitflags` | 2.13.2 | MIT OR Apache-2.0 | product / build | https://github.com/bitflags/bitflags |
+| `bitvec` | 1.1.1 | MIT | product / build | https://github.com/bitvecto-rs/bitvec |
+| `block-buffer` | 0.10.4 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/utils |
+| `block-buffer` | 0.12.1 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/utils |
+| `block-padding` | 0.4.2 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/utils |
+| `bstr` | 1.14.0 | MIT OR Apache-2.0 | product / build | https://github.com/BurntSushi/bstr |
+| `bumpalo` | 3.20.4 | MIT OR Apache-2.0 | product / build | https://github.com/fitzgen/bumpalo |
+| `bzip2` | 0.6.1 | MIT OR Apache-2.0 | product / build | https://github.com/trifectatechfoundation/bzip2-rs |
+| `cbc` | 0.2.1 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/block-modes |
+| `cc` | 1.12.0 | MIT OR Apache-2.0 | product / build | https://github.com/rust-lang/cc-rs |
+| `cfg-if` | 1.0.5 | MIT OR Apache-2.0 | product / build | https://github.com/rust-lang/cfg-if |
+| `cfg_aliases` | 0.2.2 | MIT | product / build | https://github.com/katharostech/cfg_aliases |
+| `chrono` | 0.4.45 | MIT OR Apache-2.0 | product / build | https://github.com/chronotope/chrono |
+| `cipher` | 0.4.4 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/traits |
+| `cipher` | 0.5.2 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/traits |
+| `clap` | 4.6.10 | MIT OR Apache-2.0 | product / build | https://github.com/clap-rs/clap |
+| `clap_builder` | 4.6.10 | MIT OR Apache-2.0 | product / build | https://github.com/clap-rs/clap |
+| `clap_derive` | 4.6.9 | MIT OR Apache-2.0 | product / build | https://github.com/clap-rs/clap |
+| `clap_lex` | 1.1.2 | MIT OR Apache-2.0 | product / build | https://github.com/clap-rs/clap |
+| `cmov` | 0.5.4 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/utils |
+| `cms` | 0.2.3 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/formats/tree/master/cms |
+| `cobs` | 0.3.0 | MIT OR Apache-2.0 | product / build | https://github.com/jamesmunns/cobs.rs |
+| `colorchoice` | 1.0.5 | MIT OR Apache-2.0 | product / build | https://github.com/rust-cli/anstyle.git |
+| `const-oid` | 0.10.3 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/formats |
+| `const-oid` | 0.9.6 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/formats/tree/master/const-oid |
+| `constant_time_eq` | 0.6.2 | CC0-1.0 OR MIT-0 OR Apache-2.0 | product / build | https://codeberg.org/cesarb/constant_time_eq |
+| `core-foundation-sys` | 0.8.7 | MIT OR Apache-2.0 | product / build | https://github.com/servo/core-foundation-rs |
+| `countme` | 3.0.1 | MIT OR Apache-2.0 | product / build | https://github.com/matklad/countme |
+| `cpp_demangle` | 0.5.1 | MIT OR Apache-2.0 | tests only | https://github.com/gimli-rs/cpp_demangle |
+| `cpubits` | 0.1.1 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/utils |
+| `cpufeatures` | 0.2.17 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/utils |
+| `cpufeatures` | 0.3.1 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/utils |
+| `cranelift-assembler-x64` | 0.135.10 | Apache-2.0 WITH LLVM-exception | product / build |  |
+| `cranelift-assembler-x64-meta` | 0.135.10 | Apache-2.0 WITH LLVM-exception | product / build |  |
+| `cranelift-bforest` | 0.135.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
+| `cranelift-bitset` | 0.135.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
+| `cranelift-codegen` | 0.135.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
+| `cranelift-codegen-meta` | 0.135.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
+| `cranelift-codegen-shared` | 0.135.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
+| `cranelift-control` | 0.135.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
+| `cranelift-entity` | 0.135.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
+| `cranelift-frontend` | 0.135.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
+| `cranelift-isle` | 0.135.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime/tree/main/cranelift/isle |
+| `cranelift-native` | 0.135.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
+| `cranelift-srcgen` | 0.135.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
+| `crc32fast` | 1.5.6 | MIT OR Apache-2.0 | product / build | https://github.com/srijs/rust-crc32fast |
+| `crossbeam-deque` | 0.8.8 | MIT OR Apache-2.0 | product / build | https://github.com/crossbeam-rs/crossbeam |
+| `crossbeam-epoch` | 0.9.21 | MIT OR Apache-2.0 | product / build | https://github.com/crossbeam-rs/crossbeam |
+| `crossbeam-utils` | 0.8.23 | MIT OR Apache-2.0 | product / build | https://github.com/crossbeam-rs/crossbeam |
+| `crypto-bigint` | 0.7.11 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/crypto-bigint |
+| `crypto-common` | 0.1.7 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/traits |
+| `crypto-common` | 0.2.2 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/traits |
+| `crypto-primes` | 0.7.2 | Apache-2.0 OR MIT | product / build | https://github.com/entropyxyz/crypto-primes |
+| `ctr` | 0.9.2 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/block-modes |
+| `ctutils` | 0.4.8 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/utils |
+| `daachorse` | 5.1.0 | MIT OR Apache-2.0 | product / build | https://github.com/daac-tools/daachorse |
+| `darling` | 0.24.1 | MIT | product / build | https://github.com/TedDriggs/darling |
+| `darling_core` | 0.24.1 | MIT | product / build | https://github.com/TedDriggs/darling |
+| `darling_macro` | 0.24.1 | MIT | product / build | https://github.com/TedDriggs/darling |
+| `data-encoding` | 2.11.1 | MIT | product / build | https://github.com/ia0/data-encoding |
+| `der` | 0.7.10 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/formats/tree/master/der |
+| `der` | 0.8.3 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/formats |
+| `der-parser` | 10.0.0 | MIT OR Apache-2.0 | product / build | https://github.com/rusticata/der-parser.git |
+| `der_derive` | 0.7.3 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/formats/tree/master/der/derive |
+| `deranged` | 0.5.9 | MIT OR Apache-2.0 | product / build | https://github.com/jhpratt/deranged |
+| `digest` | 0.10.7 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/traits |
+| `digest` | 0.11.3 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/traits |
+| `displaydoc` | 0.2.7 | MIT OR Apache-2.0 | product / build | https://github.com/yaahc/displaydoc |
+| `dsa` | 0.7.0 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/signatures |
+| `ecdsa` | 0.17.0 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/signatures |
+| `either` | 1.19.0 | MIT OR Apache-2.0 | product / build | https://github.com/rayon-rs/either |
+| `elliptic-curve` | 0.14.3 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/traits |
+| `embedded-io` | 0.4.0 | MIT OR Apache-2.0 | tests only | https://github.com/embassy-rs/embedded-io |
+| `embedded-io` | 0.6.1 | MIT OR Apache-2.0 | tests only | https://github.com/rust-embedded/embedded-hal |
+| `equivalent` | 1.0.3 | Apache-2.0 OR MIT | product / build | https://github.com/indexmap-rs/equivalent |
+| `errno` | 0.3.15 | MIT OR Apache-2.0 | product / build | https://github.com/lambda-fairy/rust-errno |
+| `fastrand` | 2.5.0 | Apache-2.0 OR MIT | product / build | https://github.com/smol-rs/fastrand |
+| `ff` | 0.14.0 | MIT/Apache-2.0 | product / build | https://github.com/zkcrypto/ff |
+| `fiat-crypto` | 0.3.0 | MIT OR Apache-2.0 OR BSD-1-Clause | product / build | https://github.com/mit-plv/fiat-crypto |
+| `filetime` | 0.2.30 | MIT/Apache-2.0 | product / build | https://github.com/alexcrichton/filetime |
+| `find-msvc-tools` | 0.1.16 | MIT OR Apache-2.0 | product / build | https://github.com/rust-lang/cc-rs |
+| `flagset` | 0.4.7 | Apache-2.0 | product / build | https://github.com/enarx/flagset |
+| `flate2` | 1.1.11 | MIT OR Apache-2.0 | product / build | https://github.com/rust-lang/flate2-rs |
+| `fnv` | 1.0.7 | Apache-2.0 / MIT | product / build | https://github.com/servo/rust-fnv |
+| `foldhash` | 0.2.0 | Zlib | product / build | https://github.com/orlp/foldhash |
+| `funty` | 2.0.0 | MIT | product / build | https://github.com/myrrlyn/funty |
+| `futures` | 0.3.34 | MIT OR Apache-2.0 | tests only | https://github.com/rust-lang/futures-rs |
+| `futures-channel` | 0.3.34 | MIT OR Apache-2.0 | tests only | https://github.com/rust-lang/futures-rs |
+| `futures-core` | 0.3.34 | MIT OR Apache-2.0 | product / build | https://github.com/rust-lang/futures-rs |
+| `futures-io` | 0.3.34 | MIT OR Apache-2.0 | tests only | https://github.com/rust-lang/futures-rs |
+| `futures-sink` | 0.3.34 | MIT OR Apache-2.0 | tests only | https://github.com/rust-lang/futures-rs |
+| `futures-task` | 0.3.34 | MIT OR Apache-2.0 | product / build | https://github.com/rust-lang/futures-rs |
+| `futures-util` | 0.3.34 | MIT OR Apache-2.0 | product / build | https://github.com/rust-lang/futures-rs |
+| `generic-array` | 0.14.7 | MIT | product / build | https://github.com/fizyk20/generic-array.git |
+| `getrandom` | 0.4.3 | MIT OR Apache-2.0 | product / build | https://github.com/rust-random/getrandom |
+| `ghash` | 0.5.1 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/universal-hashes |
+| `gimli` | 0.33.0 | MIT OR Apache-2.0 | product / build | https://github.com/gimli-rs/gimli |
+| `gimli` | 0.34.0 | MIT OR Apache-2.0 | product / build | https://github.com/gimli-rs/gimli |
+| `globset` | 0.4.22 | Unlicense OR MIT | product / build | https://github.com/BurntSushi/ripgrep/tree/master/crates/globset |
+| `globwalk` | 0.9.1 | MIT | product / build | https://github.com/gilnaa/globwalk |
+| `goblin` | 0.10.7 | MIT | product / build | https://github.com/m4b/goblin |
+| `group` | 0.14.0 | MIT/Apache-2.0 | product / build | https://github.com/zkcrypto/group |
+| `hashbrown` | 0.14.5 | MIT OR Apache-2.0 | product / build | https://github.com/rust-lang/hashbrown |
+| `hashbrown` | 0.16.1 | MIT OR Apache-2.0 | product / build | https://github.com/rust-lang/hashbrown |
+| `hashbrown` | 0.17.2 | MIT OR Apache-2.0 | product / build | https://github.com/rust-lang/hashbrown |
+| `heck` | 0.5.0 | MIT OR Apache-2.0 | product / build | https://github.com/withoutboats/heck |
+| `hex` | 0.4.3 | MIT OR Apache-2.0 | product / build | https://github.com/KokaKiwi/rust-hex |
+| `hkdf` | 0.12.4 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/KDFs/ |
+| `hmac` | 0.12.1 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/MACs |
+| `hmac` | 0.13.0 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/MACs |
+| `home` | 0.5.12 | MIT OR Apache-2.0 | product / build | https://github.com/rust-lang/cargo |
+| `hybrid-array` | 0.4.15 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/hybrid-array |
+| `iana-time-zone` | 0.1.65 | MIT OR Apache-2.0 | product / build | https://github.com/strawlab/iana-time-zone |
+| `iana-time-zone-haiku` | 0.1.2 | MIT OR Apache-2.0 | product / build | https://github.com/strawlab/iana-time-zone |
+| `id-arena` | 2.3.0 | MIT/Apache-2.0 | product / build | https://github.com/fitzgen/id-arena |
+| `ident_case` | 1.0.1 | MIT/Apache-2.0 | product / build | https://github.com/TedDriggs/ident_case |
+| `ignore` | 0.4.35 | Unlicense OR MIT | product / build | https://github.com/BurntSushi/ripgrep/tree/master/crates/ignore |
+| `indexmap` | 2.14.2 | Apache-2.0 OR MIT | product / build | https://github.com/indexmap-rs/indexmap |
+| `inout` | 0.1.4 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/utils |
+| `inout` | 0.2.6 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/utils |
+| `intaglio` | 1.15.1 | Apache-2.0 OR MIT | product / build | https://github.com/artichoke/intaglio |
+| `inventory` | 0.3.25 | MIT OR Apache-2.0 | product / build | https://github.com/dtolnay/inventory |
+| `ipnet` | 2.12.2 | MIT OR Apache-2.0 | product / build | https://github.com/krisprice/ipnet |
+| `is_terminal_polyfill` | 1.70.2 | MIT OR Apache-2.0 | product / build | https://github.com/polyfill-rs/is_terminal_polyfill |
+| `itertools` | 0.14.0 | MIT OR Apache-2.0 | product / build | https://github.com/rust-itertools/itertools |
+| `itertools` | 0.15.0 | MIT OR Apache-2.0 | product / build | https://github.com/rust-itertools/itertools |
+| `itoa` | 1.0.19 | MIT OR Apache-2.0 | product / build | https://github.com/dtolnay/itoa |
+| `js-sys` | 0.3.107 | MIT OR Apache-2.0 | product / build | https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/js-sys |
+| `lazy_static` | 1.5.1 | MIT OR Apache-2.0 | product / build | https://github.com/rust-lang-nursery/lazy-static.rs |
+| `leb128fmt` | 0.1.0 | MIT OR Apache-2.0 | product / build | https://github.com/bluk/leb128fmt |
+| `libbz2-rs-sys` | 0.2.7 | bzip2-1.0.6 | product / build | https://github.com/trifectatechfoundation/libbzip2-rs |
+| `libc` | 0.2.191 | MIT OR Apache-2.0 | product / build | https://github.com/rust-lang/libc |
+| `libm` | 0.2.16 | MIT | product / build | https://github.com/rust-lang/compiler-builtins |
+| `linux-raw-sys` | 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | product / build | https://github.com/sunfishcode/linux-raw-sys |
+| `linux-raw-sys` | 0.4.15 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | product / build | https://github.com/sunfishcode/linux-raw-sys |
+| `log` | 0.4.35 | MIT OR Apache-2.0 | product / build | https://github.com/rust-lang/log |
+| `logos` | 0.16.1 | MIT OR Apache-2.0 | product / build | https://github.com/maciejhirsz/logos |
+| `logos-codegen` | 0.16.1 | MIT OR Apache-2.0 | product / build | https://github.com/maciejhirsz/logos |
+| `logos-derive` | 0.16.1 | MIT OR Apache-2.0 | product / build | https://github.com/maciejhirsz/logos |
+| `lzma-rust2` | 0.25.0 | Apache-2.0 | product / build | https://github.com/hasenbanck/lzma-rust2/ |
+| `lzma-rust2` | 0.26.0 | Apache-2.0 | product / build | https://github.com/hasenbanck/lzma-rust2/ |
+| `mach2` | 0.6.0 | BSD-2-Clause OR MIT OR Apache-2.0 | product / build | https://github.com/JohnTitor/mach2 |
+| `md-5` | 0.11.0 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/hashes |
+| `md2` | 0.11.0 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/hashes |
+| `memchr` | 2.8.3 | Unlicense OR MIT | product / build | https://github.com/BurntSushi/memchr |
+| `memfd` | 0.6.6 | MIT OR Apache-2.0 | product / build | https://github.com/lucab/memfd-rs |
+| `memmap2` | 0.9.12 | MIT OR Apache-2.0 | product / build | https://github.com/RazrFalcon/memmap2-rs |
+| `memoffset` | 0.9.1 | MIT | product / build | https://github.com/Gilnaa/memoffset |
+| `minimal-lexical` | 0.2.1 | MIT/Apache-2.0 | product / build | https://github.com/Alexhuszagh/minimal-lexical |
+| `miniz_oxide` | 0.9.1 | MIT OR Zlib OR Apache-2.0 | product / build | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide |
+| `nix` | 0.32.0 | MIT | product / build | https://github.com/nix-rust/nix |
+| `nom` | 7.1.3 | MIT | product / build | https://github.com/Geal/nom |
+| `nom` | 8.0.0 | MIT | product / build | https://github.com/rust-bakery/nom |
+| `num-bigint` | 0.4.8 | MIT OR Apache-2.0 | product / build | https://github.com/rust-num/num-bigint |
+| `num-conv` | 0.2.2 | MIT OR Apache-2.0 | product / build | https://github.com/jhpratt/num-conv |
+| `num-derive` | 0.5.1 | MIT OR Apache-2.0 | product / build | https://github.com/rust-num/num-derive |
+| `num-integer` | 0.1.47 | MIT OR Apache-2.0 | product / build | https://github.com/rust-num/num-integer |
+| `num-traits` | 0.2.19 | MIT OR Apache-2.0 | product / build | https://github.com/rust-num/num-traits |
+| `object` | 0.39.1 | Apache-2.0 OR MIT | product / build | https://github.com/gimli-rs/object |
+| `oid-registry` | 0.8.1 | MIT OR Apache-2.0 | product / build | https://github.com/rusticata/oid-registry.git |
+| `once_cell` | 1.21.4 | MIT OR Apache-2.0 | product / build | https://github.com/matklad/once_cell |
+| `once_cell_polyfill` | 1.70.2 | MIT OR Apache-2.0 | product / build | https://github.com/polyfill-rs/once_cell_polyfill |
+| `opaque-debug` | 0.3.1 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/utils |
+| `p256` | 0.14.0 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/elliptic-curves |
+| `p384` | 0.14.0 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/elliptic-curves |
+| `pbkdf2` | 0.13.0 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/password-hashes |
+| `pem-rfc7468` | 0.7.0 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/formats/tree/master/pem-rfc7468 |
+| `pem-rfc7468` | 1.0.0 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/formats |
+| `pin-project-lite` | 0.2.18 | Apache-2.0 OR MIT | product / build | https://github.com/taiki-e/pin-project-lite |
+| `pkcs1` | 0.8.0 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/formats |
+| `pkcs8` | 0.11.0 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/formats |
+| `plain` | 0.2.3 | MIT/Apache-2.0 | product / build | https://github.com/randomites/plain |
+| `polyval` | 0.6.2 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/universal-hashes |
+| `postcard` | 1.2.0 | MIT OR Apache-2.0 | product / build | https://github.com/jamesmunns/postcard |
+| `powerfmt` | 0.2.1 | MIT OR Apache-2.0 | product / build | https://github.com/jhpratt/powerfmt |
+| `ppmd-rust` | 1.5.2 | CC0-1.0 OR MIT-0 | product / build | https://github.com/hasenbanck/ppmd-rust |
+| `primefield` | 0.14.0 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/elliptic-curves |
+| `primeorder` | 0.14.0 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/elliptic-curves |
+| `proc-macro2` | 1.0.107 | MIT OR Apache-2.0 | product / build | https://github.com/dtolnay/proc-macro2 |
+| `protobuf` | 3.7.2 | MIT | product / build | https://github.com/stepancheg/rust-protobuf/ |
+| `protobuf-codegen` | 3.7.2 | MIT | product / build | https://github.com/stepancheg/rust-protobuf/ |
+| `protobuf-parse` | 3.7.2 | MIT | product / build | https://github.com/stepancheg/rust-protobuf/tree/master/protobuf-parse/ |
+| `protobuf-support` | 3.7.2 | MIT | product / build | https://github.com/stepancheg/rust-protobuf/ |
+| `psl` | 2.1.266 | MIT/Apache-2.0 | product / build | https://github.com/addr-rs/psl |
+| `psl-types` | 2.0.11 | MIT/Apache-2.0 | product / build | https://github.com/addr-rs/psl-types |
+| `pulley-interpreter` | 48.0.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime/tree/main/pulley |
+| `pulley-macros` | 48.0.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime/tree/main/pulley/macros |
+| `quote` | 1.0.47 | MIT OR Apache-2.0 | product / build | https://github.com/dtolnay/quote |
+| `r-efi` | 6.0.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | product / build | https://github.com/r-efi/r-efi |
+| `radium` | 0.7.0 | MIT | product / build | https://github.com/bitvecto-rs/radium |
+| `rand_core` | 0.10.1 | MIT OR Apache-2.0 | product / build | https://github.com/rust-random/rand_core |
+| `regalloc2` | 0.15.3 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/regalloc2 |
+| `regex` | 1.13.2 | MIT OR Apache-2.0 | product / build | https://github.com/rust-lang/regex |
+| `regex-automata` | 0.4.19 | MIT OR Apache-2.0 | product / build | https://github.com/rust-lang/regex |
+| `regex-syntax` | 0.8.12 | MIT OR Apache-2.0 | product / build | https://github.com/rust-lang/regex |
+| `rfc6979` | 0.6.0 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/signatures |
+| `rowan` | 0.17.0 | MIT OR Apache-2.0 | product / build | https://github.com/rust-analyzer/rowan |
+| `roxmltree` | 0.21.2 | MIT OR Apache-2.0 | product / build | https://github.com/RazrFalcon/roxmltree |
+| `rsa` | 0.10.0 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/RSA |
+| `rustc-demangle` | 0.1.28 | MIT/Apache-2.0 | product / build | https://github.com/rust-lang/rustc-demangle |
+| `rustc-hash` | 1.1.0 | Apache-2.0/MIT | product / build | https://github.com/rust-lang-nursery/rustc-hash |
+| `rustc-hash` | 2.1.3 | Apache-2.0 OR MIT | product / build | https://github.com/rust-lang/rustc-hash |
+| `rustc_version` | 0.4.1 | MIT OR Apache-2.0 | product / build | https://github.com/djc/rustc-version-rs |
+| `rusticata-macros` | 4.1.0 | MIT/Apache-2.0 | product / build | https://github.com/rusticata/rusticata-macros.git |
+| `rustix` | 0.38.44 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | product / build | https://github.com/bytecodealliance/rustix |
+| `rustix` | 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | product / build | https://github.com/bytecodealliance/rustix |
+| `rustversion` | 1.0.23 | MIT OR Apache-2.0 | product / build | https://github.com/dtolnay/rustversion |
+| `same-file` | 1.0.6 | Unlicense/MIT | product / build | https://github.com/BurntSushi/same-file |
+| `scroll` | 0.13.0 | MIT | product / build | https://github.com/m4b/scroll |
+| `scroll_derive` | 0.13.2 | MIT | product / build | https://github.com/m4b/scroll |
+| `sec1` | 0.8.1 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/formats |
+| `semver` | 1.0.28 | MIT OR Apache-2.0 | product / build | https://github.com/dtolnay/semver |
+| `serde` | 1.0.229 | MIT OR Apache-2.0 | product / build | https://github.com/serde-rs/serde |
+| `serde_core` | 1.0.229 | MIT OR Apache-2.0 | product / build | https://github.com/serde-rs/serde |
+| `serde_derive` | 1.0.229 | MIT OR Apache-2.0 | product / build | https://github.com/serde-rs/serde |
+| `serde_json` | 1.0.154 | MIT OR Apache-2.0 | product / build | https://github.com/serde-rs/json |
+| `serdect` | 0.4.3 | Apache-2.0 OR MIT | tests only | https://github.com/RustCrypto/formats |
+| `sevenz-rust2` | 0.27.0 | Apache-2.0 | product / build | https://github.com/hasenbanck/sevenz-rust |
+| `sha1` | 0.10.7 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/hashes |
+| `sha1` | 0.11.0 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/hashes |
+| `sha2` | 0.10.9 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/hashes |
+| `sha2` | 0.11.2 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/hashes |
+| `shlex` | 2.0.1 | MIT OR Apache-2.0 | product / build | https://github.com/comex/rust-shlex |
+| `signature` | 3.0.0 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/traits |
+| `simd-adler32` | 0.3.10 | MIT | product / build | https://github.com/mcountryman/simd-adler32 |
+| `simd_cesu8` | 1.2.0 | Apache-2.0 OR MIT | product / build | https://github.com/seancroach/simd_cesu8 |
+| `simdutf8` | 0.1.5 | MIT OR Apache-2.0 | product / build | https://github.com/rusticstuff/simdutf8 |
+| `slab` | 0.4.12 | MIT | product / build | https://github.com/tokio-rs/slab |
+| `smallvec` | 1.16.6 | MIT OR Apache-2.0 | product / build | https://github.com/smallvec/smallvec |
+| `spki` | 0.7.3 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/formats/tree/master/spki |
+| `spki` | 0.8.1 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/formats |
+| `stable_deref_trait` | 1.2.1 | MIT OR Apache-2.0 | product / build | https://github.com/storyyeller/stable_deref_trait |
+| `strsim` | 0.11.1 | MIT | product / build | https://github.com/rapidfuzz/strsim-rs |
+| `strum_macros` | 0.28.0 | MIT | product / build | https://github.com/Peternator7/strum |
+| `subtle` | 2.6.1 | BSD-3-Clause | product / build | https://github.com/dalek-cryptography/subtle |
+| `syn` | 2.0.119 | MIT OR Apache-2.0 | product / build | https://github.com/dtolnay/syn |
+| `syn` | 3.0.10 | MIT OR Apache-2.0 | product / build | https://github.com/dtolnay/syn |
+| `synstructure` | 0.13.2 | MIT | product / build | https://github.com/mystor/synstructure |
+| `tap` | 1.0.1 | MIT | product / build | https://github.com/myrrlyn/tap |
+| `tar` | 0.4.46 | MIT OR Apache-2.0 | product / build | https://github.com/composefs/tar-rs |
+| `target-lexicon` | 0.13.6 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/target-lexicon |
+| `tempfile` | 3.27.0 | MIT OR Apache-2.0 | product / build | https://github.com/Stebalien/tempfile |
+| `termcolor` | 1.4.1 | Unlicense OR MIT | product / build | https://github.com/BurntSushi/termcolor |
+| `text-size` | 1.1.1 | MIT OR Apache-2.0 | product / build | https://github.com/rust-analyzer/text-size |
+| `thiserror` | 1.0.69 | MIT OR Apache-2.0 | product / build | https://github.com/dtolnay/thiserror |
+| `thiserror` | 2.0.21 | MIT OR Apache-2.0 | product / build | https://github.com/dtolnay/thiserror |
+| `thiserror-impl` | 1.0.69 | MIT OR Apache-2.0 | product / build | https://github.com/dtolnay/thiserror |
+| `thiserror-impl` | 2.0.21 | MIT OR Apache-2.0 | product / build | https://github.com/dtolnay/thiserror |
+| `time` | 0.3.55 | MIT OR Apache-2.0 | product / build | https://github.com/time-rs/time |
+| `time-core` | 0.1.9 | MIT OR Apache-2.0 | product / build | https://github.com/time-rs/time |
+| `time-macros` | 0.2.32 | MIT OR Apache-2.0 | product / build | https://github.com/time-rs/time |
+| `tinyzip` | 0.4.0 | MIT | product / build | https://github.com/lovasoa/tinyzip |
+| `typed-path` | 0.13.0 | MIT OR Apache-2.0 | product / build | https://github.com/chipsenkbeil/typed-path |
+| `typenum` | 1.20.1 | MIT OR Apache-2.0 | product / build | https://github.com/paholg/typenum |
+| `unicode-ident` | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 | product / build | https://github.com/dtolnay/unicode-ident |
+| `unicode-width` | 0.2.3 | MIT OR Apache-2.0 | product / build | https://github.com/unicode-rs/unicode-width |
+| `universal-hash` | 0.5.1 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/traits |
+| `unrar_sys` | 0.5.8 | MIT OR Apache-2.0 | product / build | https://github.com/muja/unrar.rs |
+| `utf8parse` | 0.2.2 | Apache-2.0 OR MIT | product / build | https://github.com/alacritty/vte |
+| `uuid` | 1.29.3 | Apache-2.0 OR MIT | product / build | https://github.com/uuid-rs/uuid |
+| `version_check` | 0.9.5 | MIT/Apache-2.0 | product / build | https://github.com/SergioBenitez/version_check |
+| `walkdir` | 2.5.1 | Unlicense/MIT | product / build | https://github.com/BurntSushi/walkdir |
+| `walrus` | 0.29.0 | MIT/Apache-2.0 | product / build | https://github.com/rustwasm/walrus |
+| `walrus-macro` | 0.26.1 | MIT/Apache-2.0 | product / build | https://github.com/rustwasm/walrus/tree/crates/macro |
+| `wasm-bindgen` | 0.2.130 | MIT OR Apache-2.0 | product / build | https://github.com/wasm-bindgen/wasm-bindgen |
+| `wasm-bindgen-macro` | 0.2.130 | MIT OR Apache-2.0 | product / build | https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/macro |
+| `wasm-bindgen-macro-support` | 0.2.130 | MIT OR Apache-2.0 | product / build | https://github.com/wasm-bindgen/wasm-bindgen/tree/main/crates/macro-support |
+| `wasm-bindgen-shared` | 0.2.130 | MIT OR Apache-2.0 | product / build | https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/shared |
+| `wasm-encoder` | 0.245.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | product / build | https://github.com/bytecodealliance/wasm-tools/tree/main/crates/wasm-encoder |
+| `wasm-encoder` | 0.254.2 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | product / build | https://github.com/bytecodealliance/wasm-tools/tree/main/crates/wasm-encoder |
+| `wasmparser` | 0.245.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | product / build | https://github.com/bytecodealliance/wasm-tools/tree/main/crates/wasmparser |
+| `wasmparser` | 0.254.2 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | product / build | https://github.com/bytecodealliance/wasm-tools/tree/main/crates/wasmparser |
+| `wasmprinter` | 0.254.2 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | product / build | https://github.com/bytecodealliance/wasm-tools/tree/main/crates/wasmprinter |
+| `wasmtime` | 48.0.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
+| `wasmtime-environ` | 48.0.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
+| `wasmtime-internal-component-util` | 48.0.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
+| `wasmtime-internal-core` | 48.0.10 | Apache-2.0 WITH LLVM-exception | product / build |  |
+| `wasmtime-internal-cranelift` | 48.0.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
+| `wasmtime-internal-fiber` | 48.0.10 | Apache-2.0 WITH LLVM-exception | tests only | https://github.com/bytecodealliance/wasmtime |
+| `wasmtime-internal-jit-debug` | 48.0.10 | Apache-2.0 WITH LLVM-exception | tests only | https://github.com/bytecodealliance/wasmtime |
+| `wasmtime-internal-jit-icache-coherence` | 48.0.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
+| `wasmtime-internal-unwinder` | 48.0.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
+| `wasmtime-internal-versioned-export-macros` | 48.0.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
+| `which` | 4.4.2 | MIT | product / build | https://github.com/harryfei/which-rs.git |
+| `winapi` | 0.3.9 | MIT/Apache-2.0 | product / build | https://github.com/retep998/winapi-rs |
+| `winapi-i686-pc-windows-gnu` | 0.4.0 | MIT/Apache-2.0 | product / build | https://github.com/retep998/winapi-rs |
+| `winapi-util` | 0.1.11 | Unlicense OR MIT | product / build | https://github.com/BurntSushi/winapi-util |
+| `winapi-x86_64-pc-windows-gnu` | 0.4.0 | MIT/Apache-2.0 | product / build | https://github.com/retep998/winapi-rs |
+| `windows-core` | 0.62.2 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
+| `windows-implement` | 0.60.2 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
+| `windows-interface` | 0.59.3 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
+| `windows-link` | 0.2.1 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
+| `windows-result` | 0.4.1 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
+| `windows-strings` | 0.5.1 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
+| `windows-sys` | 0.59.0 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
+| `windows-sys` | 0.61.2 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
+| `windows-targets` | 0.52.6 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
+| `windows_aarch64_gnullvm` | 0.52.6 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
+| `windows_aarch64_msvc` | 0.52.6 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
+| `windows_i686_gnu` | 0.52.6 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
+| `windows_i686_gnullvm` | 0.52.6 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
+| `windows_i686_msvc` | 0.52.6 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
+| `windows_x86_64_gnu` | 0.52.6 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
+| `windows_x86_64_gnullvm` | 0.52.6 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
+| `windows_x86_64_msvc` | 0.52.6 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
+| `wnaf` | 0.14.1 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/elliptic-curves |
+| `wyz` | 0.5.1 | MIT | product / build | https://github.com/myrrlyn/wyz |
+| `x509-cert` | 0.2.5 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/formats/tree/master/x509-cert |
+| `x509-parser` | 0.18.1 | MIT OR Apache-2.0 | product / build | https://github.com/rusticata/x509-parser.git |
+| `xattr` | 1.7.0 | MIT OR Apache-2.0 | product / build | https://github.com/Stebalien/xattr |
+| `yansi` | 1.0.1 | MIT OR Apache-2.0 | product / build | https://github.com/SergioBenitez/yansi |
+| `yara-x` | 1.25.0 | BSD-3-Clause | product / build | https://github.com/VirusTotal/yara-x |
+| `yara-x-macros` | 1.25.0 | BSD-3-Clause | product / build | https://github.com/VirusTotal/yara-x |
+| `yara-x-parser` | 1.25.0 | BSD-3-Clause | product / build | https://github.com/VirusTotal/yara-x |
+| `yara-x-proto` | 1.25.0 | BSD-3-Clause | product / build | https://github.com/VirusTotal/yara-x |
+| `zeroize` | 1.9.2 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/utils |
+| `zeroize_derive` | 1.5.0 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/utils |
+| `zip` | 9.9.0 | MIT | product / build | https://github.com/zip-rs/zip2 |
+| `zlib-rs` | 0.6.9 | Zlib | product / build | https://github.com/trifectatechfoundation/zlib-rs |
+| `zmij` | 1.0.23 | MIT | product / build | https://github.com/dtolnay/zmij |
+| `zopfli` | 0.8.4 | Apache-2.0 | product / build | https://github.com/zopfli-rs/zopfli |
+
+### Fuzzing workspace only (`fuzz/Cargo.lock`, never shipped)
+
+| Crate | Version | Licence (as declared) | Used for | Source |
+|---|---|---|---|---|
+| `av-core` | 0.0.1 | MIT OR Apache-2.0 | fuzzing |  |
+| `av-device` | 0.0.1 | MIT OR Apache-2.0 | fuzzing |  |
+| `av-fs` | 0.0.1 | MIT OR Apache-2.0 | fuzzing |  |
+| `av-quarantine` | 0.0.1 | MIT OR Apache-2.0 | fuzzing |  |
+| `av-scan` | 0.0.1 | MIT OR Apache-2.0 | fuzzing |  |
+| `av-sig` | 0.0.1 | MIT OR Apache-2.0 | fuzzing |  |
+| `jobserver` | 0.1.35 | MIT OR Apache-2.0 | fuzzing | https://github.com/rust-lang/jobserver-rs |
+| `libfuzzer-sys` | 0.4.13 | (MIT OR Apache-2.0) AND NCSA | fuzzing | https://github.com/rust-fuzz/libfuzzer |
+
+## 3. Claude Code skills, agents and commands
+
+Imported into `.claude/` (development tooling, not part of the product). Sources, pinned commits,
+licences and the vetting notes are in [`.claude/THIRD_PARTY.md`](.claude/THIRD_PARTY.md); licence texts
+are in [`.claude/licenses/`](.claude/licenses/).
+
+| Source | Licence | What |
+|---|---|---|
+| `obra/superpowers` | MIT | workflow skills (brainstorming, plans, TDD, debugging, code review, worktrees, verification) |
+| `actionbook/rust-skills` | MIT | Rust skills (router, error handling, concurrency, performance, unsafe checker) |
+| `anthropics/claude-plugins-official` (`pr-review-toolkit`) | Apache-2.0 | review agents and the `review-pr` command |
+
+The project's own skills (`.claude/skills/audit`, `.claude/skills/docs`, `.claude/skills/c-cpp-safety`)
+are first-party.
+
+## 4. CI services and GitHub Actions
+
+Used only by `.github/workflows/ci.yml`; not distributed with the software.
+
+| Action | Licence |
+|---|---|
+| `actions/checkout@v4`, `actions/upload-artifact@v4` | MIT |
+| `Swatinem/rust-cache@v2` | LGPL-3.0 (runs in CI only; not linked or distributed) |
+| `EmbarkStudios/cargo-deny-action@v2` | MIT OR Apache-2.0 |
+| `taiki-e/install-action@v2` | Apache-2.0 OR MIT |
+
+Tools run in CI or audits (not distributed): rustup/Cargo toolchain, cargo-deny, cargo-audit
+(RustSec advisory database, CC0-1.0), cargo-fuzz/libFuzzer, clang-tidy, cppcheck.
+
+## 5. Data, standards and specifications
+
+| Item | Use | Terms |
+|---|---|---|
+| **EICAR anti-malware test file** | The 68-byte test string, assembled at run time by `av_testkit::eicar()` and matched by `rules/yara/` (hex-encoded); never stored in one piece | Published by EICAR for testing anti-malware products |
+| **MITRE ATT&CK®** | Technique IDs and names in `docs/COVERAGE.md`, rule `attack` metadata | © The MITRE Corporation. This work is reproduced and distributed with the permission of The MITRE Corporation (ATT&CK Terms of Use). |
+| Microsoft Authenticode / PE-COFF, Win32 API documentation | Specifications implemented in `av-sig`, `av-scan::pe`, `av-fs`, `av-device` | Specifications only; bindings come from the `windows-sys` crate |
+| International standards (NIST SP 800-38D / 800-56C, ISO/IEC 29147 / 30111, CVSS, CWE, …) | Cited in `docs/STANDARDS.md`, `docs/CRYPTO_POLICY.md`, `SECURITY.md` | Referenced, not reproduced |
+
+Planned, not yet used (see `docs/RESEARCH.md`): EMBER2024 dataset (training only, never
+committed), Public Suffix List (MPL-2.0), abuse.ch SSLBL (CC0).
+
+## 6. Ideas and references (no code taken)
+
+| Source | Licence | What was taken |
+|---|---|---|
+| HydraDragonAntivirus | GPL-2.0 / AGPL-3.0 | Ideas only, from a written review (`docs/PLAN_ADDENDUM_HYDRADRAGON.md`); its source was not copied or read-and-rewritten (D-04, clean room) |
+| pe-sieve (hasherezade) | BSD-2-Clause | Approach for comparing loaded images with files on disk (planned, Phase 6) |
+| Published research cited in `docs/RESEARCH.md` and `docs/THREAT_MODEL.md` (EMBER papers, monotonic classifiers, confident learning, vendor and CVE write-ups) | various | Ideas and threat scenarios; cited with links |

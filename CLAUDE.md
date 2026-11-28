@@ -21,6 +21,7 @@ undecided; the temporary crate prefix is `av-` ("Kalkan" was a placeholder and i
 | `docs/COVERAGE.md` | MITRE ATT&CK coverage map; update when detections change |
 | `docs/RESEARCH.md` | Crate and platform research with sources |
 | `docs/TESTING.md`, `docs/RULES.md` | Test strategy, rule-writing guide |
+| `THIRD_PARTY.md` | All third-party components: crates, UnRAR (licence in `licenses/`), tooling, data, ideas — update when dependencies change |
 | `.claude/THIRD_PARTY.md` | Imported skills/agents, their sources and licenses |
 | `docs/audits/` | Audit reports produced by the `audit` skill (open findings to fix) |
 | `docs/STANDARDS.md` | International standards alignment ("aligned, not certified") and claims we must never make |

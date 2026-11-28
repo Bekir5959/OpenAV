@@ -72,3 +72,5 @@ Real malware never enters this repository and is never run on the host machine. 
 ## License
 
 MIT or Apache-2.0, at your option ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)).
+Third-party components (Rust crates, the vendored UnRAR C++ code and its licence, imported
+tooling, data and references) are listed in [THIRD_PARTY.md](THIRD_PARTY.md).
