@@ -171,6 +171,11 @@ if have markdownlint; then run md-markdownlint markdownlint '**/*.md' --ignore t
     | awk '/^@@COMMIT /{c=substr($0,10); next}
            /^-[^-]/ && /(#\[test\]|#\[ignore|assert|fn [a-z0-9_]+\(\)|continue-on-error)/ {
              if (c != last) { print "== " c; last = c } print }' || true
+  echo "# merge commits: lines changed while resolving (combined diff; plain git log -p hides these)"
+  git log -p --merges --diff-merges=dense-combined --reverse --format='@@COMMIT %h %s' "$base"..HEAD -- crates fuzz .github \
+    | awk '/^@@COMMIT /{c=substr($0,10); next}
+           /^(- |-\+| -|\+-|--)/ && !/^(--- |-- )/ && /(#\[test\]|#\[ignore|assert|fn [a-z0-9_]+\(\)|continue-on-error)/ {
+             if (c != last) { print "== " c; last = c } print }' || true
 } > "$OUT/test-integrity.txt" 2>&1
 printf 'test-integrity\tINFO (review manually)\t%s\n' "$OUT/test-integrity.txt" >> "$SUMMARY"
 

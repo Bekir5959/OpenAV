@@ -931,6 +931,7 @@ fn rar_bad_crc_entries_do_not_hide_what_follows() {
         let opened = super::rar::take_opened_paths();
         assert_eq!(opened.len(), 1, "{opened:?}");
         assert_ne!(opened[0], file.path(), "D-35: never the caller's path");
+        assert!(!opened[0].exists(), "D-35: spool copy removed afterwards");
     }
 }
 
@@ -1058,10 +1059,15 @@ fn rar_split_entry_moves_the_walk_to_a_private_copy() {
     let _ = super::rar::take_opened_paths();
     let r = run_full(FileType::Rar5, &rar, Some(&path), small_limits(), 0);
     let opened = super::rar::take_opened_paths();
-    assert!(!opened.is_empty());
-    // D-35: never the caller's path or anything next to it.
+    // D-35: only the private spool copy is opened — once for the walk and once more when the
+    // split entry ends the first pass and the (non-solid) archive is reopened to continue — never
+    // the caller's path or anything next to it, and the copy is gone afterwards.
+    assert_eq!(opened.len(), 2, "{opened:?}");
+    assert_eq!(opened.first(), opened.last(), "same spool copy: {opened:?}");
     for p in &opened {
+        assert_ne!(p.as_path(), path.as_path(), "{opened:?}");
         assert_ne!(p.parent(), Some(dir.path()), "{opened:?}");
+        assert!(!p.exists(), "spool copy removed: {opened:?}");
     }
     // The entry before the split one is delivered exactly once (not again after the switch).
     assert_eq!(

@@ -191,16 +191,18 @@ mod tests {
         let f = dir.join("host.txt");
         std::fs::write(&f, b"host").unwrap();
         let ads = format!("{}:hidden.bin", f.display());
-        // If the temp dir is on a file system without ADS support there is nothing to test.
-        if std::fs::write(&ads, b"payload").is_ok() {
-            let s = alternate_streams(&f).unwrap();
-            assert!(!s.truncated);
-            assert!(
-                s.streams
-                    .iter()
-                    .any(|s| s.name == "hidden.bin" && s.size == 7)
-            );
-        }
+        // The temp directory is NTFS on every supported setup (and in CI); a failed stream write
+        // is a test failure, not a reason to silently pass without checking anything.
+        std::fs::write(&ads, b"payload")
+            .unwrap_or_else(|e| panic!("cannot create an alternate data stream in {dir:?}: {e}"));
+        let s = alternate_streams(&f).unwrap();
+        assert!(!s.truncated);
+        assert!(
+            s.streams
+                .iter()
+                .any(|s| s.name == "hidden.bin" && s.size == 7),
+            "{s:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

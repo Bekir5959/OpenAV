@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use av_core::{ScanLimits, ScanStatus, Verdict};
+use av_core::{Direction, ScanLimits, ScanStatus, SignalSource, Verdict};
 use av_scan::engine::{Engine, EngineConfig, ObjectReport, Origin};
 use av_scan::hashdb::HashDb;
 use av_scan::yara::RuleSet;
@@ -196,19 +196,36 @@ fn depth_limit_is_flagged() {
 
 #[test]
 fn encrypted_7z_is_flagged_and_incomplete() {
-    // A password-protected archive alone is an evasion indicator (ARCHIVE-ENCRYPTED, 25 points)
-    // but not enough to call it Suspicious; it must however never look completely scanned
-    // (D-21). The CLI reports it as PARTIAL.
+    // D-33 / D-43: a password-protected archive alone is an evasion indicator (ARCHIVE-ENCRYPTED,
+    // exactly 25 points) that stays below the Suspicious threshold (40), but it must never look
+    // completely scanned (D-21): the archive's own bytes are scanned, its content is not, so the
+    // object is Partial and the CLI reports PARTIAL / exit 3. Every value is asserted exactly so
+    // that a policy change has to change this test visibly (CLAUDE.md §5, test integrity).
     let r = scan(
         "enc.7z",
         &tk::sevenz(&[("eicar.com", &tk::eicar())], Some("pw")),
     );
-    assert!(
-        r.reasons.iter().any(|id| id == "ARCHIVE-ENCRYPTED"),
-        "{r:#?}"
-    );
+    assert_eq!(r.verdict, Verdict::Clean, "{r:#?}");
+    assert_eq!(r.score, 25, "{r:#?}");
+    assert_eq!(r.reasons, ["ARCHIVE-ENCRYPTED"], "{r:#?}");
+    let enc: Vec<_> = r
+        .signals
+        .iter()
+        .filter(|s| s.id == "ARCHIVE-ENCRYPTED")
+        .collect();
+    assert_eq!(enc.len(), 1, "{r:#?}");
+    let sig = enc.first().copied().expect("one signal");
+    assert_eq!(sig.source, SignalSource::Archive);
+    assert_eq!(sig.score, 25);
+    assert_eq!(sig.direction, Direction::Suspicious);
+    match &r.status {
+        ScanStatus::Partial { reasons } => assert!(
+            reasons.iter().any(|x| x.contains("encrypted")),
+            "{reasons:?}"
+        ),
+        other => panic!("expected Partial, got {other:?}"),
+    }
     assert!(r.incomplete());
-    assert_ne!(r.verdict, Verdict::Malicious);
 }
 
 #[test]

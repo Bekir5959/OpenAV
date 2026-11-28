@@ -66,7 +66,7 @@ Decision rules (deterministic, tested):
   - zip (`zip`), 7z (`sevenz-rust2`), tar (`tar`), gzip (`flate2`), rar (`unrar` — C++).
   - Every entry is extracted **into memory**, not written to disk (D-03). Because unrar wants a file path: RAR → not into a temporary directory; if `unrar` has no memory/stream API the processor is forced to use a temporary file → **open question (for the advisor)**.
   - `Budget`: total unpacked bytes, entry count, depth, ratio (unpacked/compressed), single entry size, time. Overrun → `ARCHIVE-LIMIT` signal (Suspicious, +20) and scanning of that branch stops.
-  - Password-protected/encrypted → `ARCHIVE-ENCRYPTED` (Suspicious, +25; a common technique in e-mail attachments).
+  - Password-protected/encrypted → `ARCHIVE-ENCRYPTED` (+25; a common technique in e-mail attachments). *Superseded by D-33/D-43: alone it stays below Suspicious, but the result is never complete.*
   - Entry names are for the report only; `..`, absolute paths, ADS and device names produce a signal.
 - `yara`: `rules/yara/*.yar` is compiled (`yara_x::Compiler`), `Scanner::set_timeout`. Rule `meta.confidence` → Signal confidence. Default package: `eicar.yar` (+ community rules later, with a license check).
 - `pe`: goblin + our own robustness checks. Signals: W+X section, entry point in the last section / in a writable section / outside any section, high-entropy section (>7.2), known packer section names (UPX0/1, .aspack, .MPRESS…), very few imports (<5) + high entropy, overlay size/entropy, fake/future timestamp, TLS callback, .NET. Parse error → `PE-MALFORMED` (+15). goblin calls are wrapped in `catch_unwind`.
@@ -94,7 +94,7 @@ av-cli version
 ## 3. Test plan
 
 - EICAR is **generated at runtime** (the string is split into two parts in the repository and joined; to avoid Defender/GitHub scanning).
-- Variants (automated tests, Linux): plain, zip, zip-in-zip (3 levels), 7z, tar.gz, rar (we cannot produce RARs for the tests → **open question**: there is no rar binary; can a RAR fixture be committed to the repository as a small file we produced ourselves?), password-protected zip (cannot be caught → `ARCHIVE-ENCRYPTED` Suspicious expected), Unicode name, RTLO name, long path, EICAR with junk appended/prepended (the EICAR standard's 128-byte limit — decide whether our YARA rule also catches the extended variant).
+- Variants (automated tests, Linux): plain, zip, zip-in-zip (3 levels), 7z, tar.gz, rar (we cannot produce RARs for the tests → **open question**: there is no rar binary; can a RAR fixture be committed to the repository as a small file we produced ourselves?), password-protected zip (cannot be caught → `ARCHIVE-ENCRYPTED`; per D-33/D-43 Clean + incomplete, exit 3), Unicode name, RTLO name, long path, EICAR with junk appended/prepended (the EICAR standard's 128-byte limit — decide whether our YARA rule also catches the extended variant).
 - Windows-only tests (`#[cfg(windows)]`): EICAR inside an ADS, catalog-signed `notepad.exe` → Benign, WinVerifyTrust.
 - Zip bomb: a generator test for a 42.zip-like nested bomb + a single high-ratio entry → budget overrun signal, the memory ceiling is not exceeded.
 - Unit tests: `decide` table tests, filetype, names, hashdb parsing, budget.
