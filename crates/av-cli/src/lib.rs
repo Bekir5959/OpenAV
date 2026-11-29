@@ -943,6 +943,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// Report schema 2 additions of D-59/D-60 (additive; schema number and exit codes
+    /// unchanged): `stats` on the top-level object, `duplicate_of` on a duplicate,
+    /// `file_offset` on objects with a position in the file, `evidence` on signals.
+    #[test]
+    fn schema_2_reports_duplicates_stats_and_evidence() {
+        let d = temp_dir("schema2-wpb");
+        let eicar = av_testkit::eicar();
+        std::fs::write(
+            d.join("a.zip"),
+            av_testkit::zip(&[("one.com", &eicar), ("two.com", &eicar)]),
+        )
+        .unwrap();
+        std::fs::write(d.join("b.com"), &eicar).unwrap();
+        let (s, mut records) = scan_dir(&d);
+        assert_eq!(SCHEMA_VERSION, 2);
+        assert_eq!((s.scanned, s.malicious), (2, 2));
+        assert_eq!(s.exit_code(), 2);
+        records.sort_by(|a, b| a.path.cmp(&b.path));
+        let json: Vec<serde_json::Value> = records
+            .iter()
+            .map(|r| serde_json::from_str(&serde_json::to_string(r).unwrap()).unwrap())
+            .collect();
+
+        let zip = &json[0]["report"];
+        assert_eq!(zip["stats"]["yara_scans"], 2);
+        assert_eq!(zip["stats"]["duplicates"], 1);
+        assert_eq!(zip["stats"]["dedup_rescans"], 0);
+        assert_eq!(zip["stats"]["dedup_uncached"], 0);
+        assert_eq!(zip["file_offset"], 0);
+        let (one, two) = (&zip["children"][0], &zip["children"][1]);
+        assert!(one.get("duplicate_of").is_none());
+        assert!(
+            one.get("file_offset").is_none(),
+            "archive members have no file offset"
+        );
+        assert!(
+            one.get("stats").is_none(),
+            "stats only on the top-level object"
+        );
+        assert_eq!(two["duplicate_of"], serde_json::json!(["a.zip", "one.com"]));
+        assert_eq!(two["verdict"], "malicious");
+        assert!(two.get("children").is_none());
+
+        let bare = &json[1]["report"];
+        let ev = &bare["signals"][0]["evidence"];
+        assert_eq!(
+            *ev,
+            serde_json::json!([{"offset": 0, "length": 68, "pattern_id": "$eicar"}])
+        );
+        assert!(bare["signals"][0].get("evidence_truncated").is_none());
+        assert_eq!(bare["stats"]["duplicates"], 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn explain_lists_reasons() {
         let d = temp_dir("explain");

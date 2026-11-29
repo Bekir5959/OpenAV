@@ -6,12 +6,19 @@
 //! Every rule must carry the meta fields documented in `rules/yara/eicar.yar` (`id`, `verdict`,
 //! `confidence`, `score`, `attack`, `description`); [`RuleSet::compile`] rejects rule sets that
 //! do not. The signal id of a match is the rule's `id` meta.
+//!
+//! Every signal carries the byte ranges of its pattern matches as [`av_core::Evidence`]
+//! (`offset`, `length`, `pattern_id`; never the matched bytes, D-60): at most
+//! [`av_core::MAX_EVIDENCE_PER_SIGNAL`] entries, the rest counted in `evidence_truncated`.
+//! Offsets are relative to the scanned data. The work per rule is bounded by the cap (the
+//! number of matches is read from yara-x's exact-size iterators, never by walking them), and
+//! yara-x itself keeps at most 1,000 matches per pattern.
 
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use av_core::{ScanStatus, Signal, SignalSource};
+use av_core::{Evidence, MAX_EVIDENCE_PER_SIGNAL, ScanStatus, Signal, SignalSource};
 
 use crate::hashdb::{sha256, to_hex};
 
@@ -320,7 +327,7 @@ impl YaraScanner<'_> {
                         ),
                         Verdict::Info => Signal::info(SignalSource::Yara, m.id, m.description),
                     };
-                    signals.push(s.with_attack(m.attack));
+                    signals.push(with_match_evidence(s.with_attack(m.attack), &rule));
                 }
                 // Validated at compile time; keep going if it ever happens.
                 Err(e) => status = status.with_partial(e),
@@ -328,6 +335,30 @@ impl YaraScanner<'_> {
         }
         (signals, status)
     }
+}
+
+/// Attaches the match ranges of `rule` to `signal` (bounded, see the module docs).
+fn with_match_evidence(mut signal: Signal, rule: &yara_x::Rule<'_, '_>) -> Signal {
+    let mut total: u64 = 0;
+    let mut kept: u64 = 0;
+    for pattern in rule.patterns().include_private(true) {
+        let matches = pattern.matches();
+        total = total.saturating_add(matches.len() as u64);
+        let room = MAX_EVIDENCE_PER_SIGNAL.saturating_sub(signal.evidence.len());
+        for m in matches.take(room) {
+            let range = m.range();
+            signal.push_evidence(Evidence::pattern(
+                range.start as u64,
+                range.len() as u64,
+                pattern.identifier(),
+            ));
+            kept = kept.saturating_add(1);
+        }
+    }
+    signal.evidence_truncated = signal
+        .evidence_truncated
+        .saturating_add(total.saturating_sub(kept));
+    signal
 }
 
 #[cfg(test)]
@@ -412,6 +443,47 @@ mod tests {
         assert!(!strict(&v), "must start at offset 0");
         // Truncated string is nothing at all.
         assert!(scan(e.get(..67).unwrap()).is_empty());
+    }
+
+    /// H-11 acceptance: the bare EICAR file reports its match at offset 0, length 68, with the
+    /// pattern identifier; the matched bytes are never part of the signal.
+    #[test]
+    fn eicar_evidence_is_offset_0_length_68() {
+        let s = scan(&av_testkit::eicar());
+        assert_eq!(
+            s[0].evidence,
+            vec![Evidence::pattern(0, 68, "$eicar")],
+            "{:?}",
+            s[0]
+        );
+        assert_eq!(s[0].evidence_truncated, 0);
+        let json = serde_json::to_string(&s[0]).unwrap();
+        let head = String::from_utf8(av_testkit::eicar()[..16].to_vec()).unwrap();
+        assert!(!json.contains(&head), "matched bytes leaked: {json}");
+
+        let mut prefixed = vec![b'.'; 300];
+        prefixed.extend_from_slice(&av_testkit::eicar());
+        let s = scan(&prefixed);
+        assert_eq!(s[0].id, "EICAR_EMBEDDED");
+        assert_eq!(s[0].evidence, vec![Evidence::pattern(300, 68, "$eicar")]);
+    }
+
+    /// Evidence per signal is capped; every dropped match is counted.
+    #[test]
+    fn evidence_cap_counts_truncated_matches() {
+        let rules = RuleSet::compile(&[RuleSource {
+            origin: "t.yar".into(),
+            text: r#"rule many { meta: id = "MANY" verdict = "info" confidence = 1 score = 0 attack = "" description = "" strings: $a = "ab" $b = "cd" condition: $a or $b }"#.into(),
+        }])
+        .unwrap();
+        let mut sc = rules.scanner();
+        let data = "ab".repeat(30) + &"cd".repeat(5);
+        let (s, status) = sc.scan(data.as_bytes(), Duration::from_secs(5));
+        assert!(status.is_complete());
+        assert_eq!(s[0].evidence.len(), MAX_EVIDENCE_PER_SIGNAL);
+        assert_eq!(s[0].evidence_truncated, 35 - MAX_EVIDENCE_PER_SIGNAL as u64);
+        assert!(s[0].evidence.iter().all(|e| e.length == 2));
+        assert_eq!(s[0].evidence[1].offset, 2);
     }
 
     #[test]

@@ -10,13 +10,16 @@
 //! Invariants: never panics; at most `max_objects` carved objects and `max_bytes` carved bytes
 //! per file; every carved child lies inside its parent; no parent has two identical carved
 //! children; the object count is bounded; `hashed_bytes` never exceeds the object size; a scan
-//! stopped by a carving cap is reported as incomplete.
+//! stopped by a carving cap is reported as incomplete. Phase 1.5 WP B (D-59, D-60): evidence
+//! stays within the per-signal and per-object caps and inside its object; a duplicate has no
+//! children, names an earlier object with the same SHA-256, and is incomplete whenever that
+//! object (or anything below it) is.
 #![no_main]
 
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use av_core::ScanLimits;
+use av_core::{MAX_EVIDENCE_PER_OBJECT, MAX_EVIDENCE_PER_SIGNAL, ScanLimits};
 use av_scan::carve::{CarveKind, CarveLimits};
 use av_scan::engine::{Engine, EngineConfig, ObjectReport, Origin};
 use av_scan::hashdb::HashDb;
@@ -102,6 +105,21 @@ fn check(node: &ObjectReport, carved: &mut (u32, u64), objects: &mut usize) {
     if let Some(hashed) = node.hashed_bytes {
         assert!(hashed <= node.size);
     }
+    let mut evidence = 0usize;
+    for s in &node.signals {
+        assert!(s.evidence.len() <= MAX_EVIDENCE_PER_SIGNAL);
+        evidence += s.evidence.len();
+        for e in &s.evidence {
+            assert!(
+                e.offset.saturating_add(e.length) <= node.size,
+                "evidence outside its object"
+            );
+        }
+    }
+    assert!(evidence <= MAX_EVIDENCE_PER_OBJECT);
+    if node.duplicate_of.is_some() {
+        assert!(node.children.is_empty(), "a duplicate lists no children");
+    }
     let mut seen = Vec::new();
     for child in &node.children {
         if let Some(c) = child.carved {
@@ -174,4 +192,27 @@ fuzz_target!(|data: &[u8]| {
     if mentions(&report, "overlay carving stopped") {
         assert!(report.incomplete());
     }
+    check_duplicates(&report);
 });
+
+/// Every duplicate names an object visited before it with the same content (names can repeat
+/// inside an archive, so the SHA-256 picks the object), and is incomplete whenever anything
+/// below that object is. (The first object's own status may also carry its archive entry's
+/// read status, which belongs to that entry, not to the content.)
+fn check_duplicates(report: &ObjectReport) {
+    let mut seen: Vec<(Vec<String>, String, bool)> = Vec::new();
+    report.walk(&mut |path, node| {
+        if let Some(first) = &node.duplicate_of {
+            let (_, _, incomplete) = seen
+                .iter()
+                .find(|(p, sha, _)| p == first && *sha == node.sha256)
+                .expect("duplicate_of names an earlier object with the same content");
+            if *incomplete {
+                assert!(node.incomplete(), "duplicate of an incomplete subtree looks complete");
+            }
+        }
+        let path: Vec<String> = path.iter().map(|s| (*s).to_string()).collect();
+        let below = node.children.iter().any(ObjectReport::incomplete);
+        seen.push((path, node.sha256.clone(), below));
+    });
+}

@@ -11,6 +11,12 @@
 - Overly generic rules are forbidden (e.g. just `MZ` + a single short string). Before release every rule passes an FP test on the clean set (THREAT_MODEL T-36).
 - A raw byte match in data containers (DB, log, VHDX, mailbox) does not lead to automatic deletion (T-12).
 - The `magic` module is not used (it requires libmagic).
+- **Pattern identifiers appear in reports** (D-60): every match signal carries `evidence`
+  entries `{offset, length, pattern_id}` (offset relative to the scanned object, at most 16 per
+  signal, 64 per object; the rest is counted in `evidence_truncated`; never the matched bytes).
+  Give patterns meaningful names (`$cfg_marker`, not `$a`) so a report says what matched;
+  private patterns are reported too. Rules whose condition has no pattern (pure `filesize` /
+  module conditions) produce a signal without evidence.
 
 ## 2. Behavior rules (`rules/behavior/*.toml`)
 

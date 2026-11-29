@@ -18,6 +18,9 @@
 //! | `LIMIT-` | scan limits |
 //! | `B-` | behaviour rules (`av-behavior`) |
 //!
+//! Signals may carry bounded [`Evidence`] (byte ranges relative to the scanned object, never the
+//! bytes; D-60); [`decide`] ignores it.
+//!
 //! Platform-independent.
 
 mod decision;
@@ -32,5 +35,8 @@ pub use limits::{
     BoundedRead, Budget, BudgetReader, LIMIT_ID_PREFIX, LimitHit, ScanLimits, limit_signal,
     read_bounded,
 };
-pub use signal::{Confidence, ConfidenceOutOfRange, Direction, Signal, SignalSource};
+pub use signal::{
+    Confidence, ConfidenceOutOfRange, Direction, Evidence, MAX_EVIDENCE_LABEL,
+    MAX_EVIDENCE_PER_OBJECT, MAX_EVIDENCE_PER_SIGNAL, Signal, SignalSource, cap_object_evidence,
+};
 pub use status::ScanStatus;

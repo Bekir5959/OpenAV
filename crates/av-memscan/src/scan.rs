@@ -331,12 +331,6 @@ fn run_matcher(
     matcher.scan(data, timeout)
 }
 
-fn has_signal(signals: &[Signal], s: &Signal) -> bool {
-    signals
-        .iter()
-        .any(|have| have.source == s.source && have.id == s.id)
-}
-
 /// Scans one opened process.
 #[allow(clippy::too_many_lines)]
 pub fn scan_process(
@@ -503,9 +497,7 @@ pub fn scan_process(
                 }
                 for s in signals {
                     chunk_ids.push((s.source, s.id.clone()));
-                    if !has_signal(&rr.signals, &s) {
-                        rr.signals.push(at(s, &path));
-                    }
+                    add_match(&mut rr.signals, s, &path, run_start);
                 }
             }
             // Rule strings that start in the previous, adjacent region and end in this one.
@@ -532,8 +524,21 @@ pub fn scan_process(
                         .ids
                         .iter()
                         .any(|(src, id)| *src == s.source && *id == s.id);
-                    if !known && !has_signal(&rr.signals, &s) {
-                        rr.signals.push(at(s, &seam_path));
+                    if !known {
+                        let mut s = s;
+                        let in_region = rr.signals.iter().any(|have| {
+                            have.source == s.source
+                                && have.id == s.id
+                                && have.path.iter().map(String::as_str).eq([path.as_str()])
+                        });
+                        if in_region {
+                            // Already found in this region: express the seam's evidence
+                            // relative to the region before merging it.
+                            seam_to_region(&mut s, carry.bytes.len() as u64);
+                            add_match(&mut rr.signals, s, &path, 0);
+                        } else {
+                            add_match(&mut rr.signals, s, &seam_path, 0);
+                        }
                     }
                 }
             }
@@ -614,6 +619,43 @@ pub fn scan_process(
     report.reasons = d.reasons;
     report.duration_ms = elapsed_ms(started);
     report
+}
+
+/// Adds a matcher signal found `delta` bytes into the address range named by `path`. Its
+/// evidence offsets (relative to the scanned chunk) are moved onto that range. A signal with the
+/// same source and id that is already present stays the only one (signals are de-duplicated
+/// per region) and takes over the evidence when it names the same range; evidence it cannot
+/// take (another range) is counted as truncated — never dropped silently (D-60).
+fn add_match(signals: &mut Vec<Signal>, mut signal: Signal, path: &str, delta: u64) {
+    signal.rebase_evidence(delta);
+    if let Some(have) = signals
+        .iter_mut()
+        .find(|have| have.source == signal.source && have.id == signal.id)
+    {
+        if have.path.iter().map(String::as_str).eq([path]) {
+            have.merge_evidence(&signal);
+        } else {
+            have.evidence_truncated = have
+                .evidence_truncated
+                .saturating_add(signal.evidence.len() as u64)
+                .saturating_add(signal.evidence_truncated);
+        }
+    } else {
+        signals.push(at(signal, path));
+    }
+}
+
+/// Moves the evidence of a seam match (relative to the seam, which starts `carry` bytes before
+/// the region) onto the region. An entry that starts in the previous region has no
+/// region-relative offset and is counted as truncated.
+fn seam_to_region(signal: &mut Signal, carry: u64) {
+    let before = signal.evidence.len();
+    signal.evidence.retain(|e| e.offset >= carry);
+    let dropped = before.saturating_sub(signal.evidence.len()) as u64;
+    signal.evidence_truncated = signal.evidence_truncated.saturating_add(dropped);
+    for e in &mut signal.evidence {
+        e.offset = e.offset.saturating_sub(carry);
+    }
 }
 
 /// Attaches the region location to a signal.
@@ -884,7 +926,7 @@ fn image_check(
 mod tests {
     use super::*;
     use crate::region::{ID_PRIVATE_EXEC, Protection, RegionKind};
-    use av_core::Verdict;
+    use av_core::{Evidence, Verdict};
 
     const NEEDLE: &[u8] = b"TEST-NEEDLE-0123456789";
 
@@ -1180,6 +1222,56 @@ mod tests {
             reasons.contains("region enumeration ended early (VirtualQueryEx failed at 0x5000"),
             "{reasons}"
         );
+    }
+
+    /// D-60: matcher evidence (offsets relative to the scanned chunk) is moved onto the region,
+    /// merged across chunks without duplicates (chunks overlap) and never carries memory bytes.
+    #[test]
+    fn matcher_evidence_is_relative_to_the_region_and_merged() {
+        let mut mem = vec![0u8; 0x400];
+        let at = [0x200 + 10, 0x200 + 50, 0x200 + 0xC0];
+        for a in at {
+            mem[a..a + NEEDLE.len()].copy_from_slice(NEEDLE);
+        }
+        let mut src = fake(
+            mem,
+            vec![
+                region(0, 0x200, "rw-", RegionKind::Private),
+                region(0x200, 0x100, "rw-", RegionKind::Private),
+            ],
+        );
+        let mut with_evidence = |data: &[u8], _t: Duration| {
+            let hits: Vec<Evidence> = data
+                .windows(NEEDLE.len())
+                .enumerate()
+                .filter(|(_, w)| *w == NEEDLE)
+                .map(|(i, _)| Evidence::pattern(i as u64, NEEDLE.len() as u64, "$n"))
+                .collect();
+            let s = (!hits.is_empty()).then(|| {
+                Signal::malicious(SignalSource::Yara, 100, 100, "NEEDLE", "needle")
+                    .with_evidence(hits)
+            });
+            (s.into_iter().collect(), ScanStatus::Complete)
+        };
+        let r = scan_process(
+            1,
+            &mut src,
+            &mut with_evidence,
+            &small_limits(),
+            &Policy::default(),
+        );
+        assert_eq!(r.regions.len(), 1);
+        let sigs: Vec<&Signal> = r.regions[0]
+            .signals
+            .iter()
+            .filter(|s| s.id == "NEEDLE")
+            .collect();
+        assert_eq!(sigs.len(), 1, "still one signal per region");
+        let mut offsets: Vec<u64> = sigs[0].evidence.iter().map(|e| e.offset).collect();
+        offsets.sort_unstable();
+        assert_eq!(offsets, [10, 50, 0xC0], "region-relative, each once");
+        assert_eq!(sigs[0].path, ["mem:0x200-0x300"]);
+        assert_eq!(sigs[0].evidence_truncated, 0);
     }
 
     #[test]

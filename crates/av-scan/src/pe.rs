@@ -41,7 +41,7 @@ use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use crate::carve::CarveKind;
-use av_core::{ScanLimits, ScanStatus, Signal, SignalSource};
+use av_core::{Evidence, ScanLimits, ScanStatus, Signal, SignalSource};
 use goblin::options::ParseMode;
 use goblin::pe::PE;
 use goblin::pe::options::ParseOptions;
@@ -320,6 +320,23 @@ fn to_usize(v: u32) -> usize {
     usize::try_from(v).unwrap_or(usize::MAX)
 }
 
+/// Evidence (D-60): the raw data range of section `s`, clamped to `data` like [`clamped`].
+fn section_evidence(data: &[u8], s: &Section) -> Evidence {
+    let start = to_usize(s.raw_offset).min(data.len());
+    let end = start.saturating_add(to_usize(s.raw_size)).min(data.len());
+    Evidence::range(
+        start as u64,
+        end.saturating_sub(start) as u64,
+        &format!("section {}", s.name),
+    )
+}
+
+/// Evidence (D-60): a byte range of the object with a label (`overlay`, `slack`, `padding`).
+#[must_use]
+pub fn range_evidence(range: &Range<usize>, label: &str) -> Evidence {
+    Evidence::range(range.start as u64, range.len() as u64, label)
+}
+
 /// Overlay range: from the end of the last section's raw data to the end of the file, with the
 /// certificate table cut out. Pushes a reason to `partial` for out-of-bounds structures.
 fn overlay_range(data: &[u8], parsed: &Parsed, partial: &mut Vec<String>) -> Option<Range<usize>> {
@@ -371,24 +388,27 @@ fn evaluate(data: &[u8], parsed: &Parsed, partial: &mut Vec<String>) -> (PeFacts
     }
 
     // Writable + executable. Drivers routinely ship a discardable RWX `INIT` section.
-    let wx: Vec<&str> = parsed
+    let wx: Vec<&Section> = parsed
         .sections
         .iter()
         .filter(|s| s.has(SCN_MEM_WRITE) && s.has(SCN_MEM_EXECUTE))
         .filter(|s| !(is_driver && s.has(SCN_MEM_DISCARDABLE)))
-        .map(|s| s.name.as_str())
         .collect();
     if let Some(first) = wx.first() {
-        signals.push(Signal::suspicious(
-            SignalSource::Pe,
-            60,
-            20,
-            WX_SECTION_ID,
-            format!(
-                "{} writable and executable section(s), e.g. {first:?}",
-                wx.len()
-            ),
-        ));
+        signals.push(
+            Signal::suspicious(
+                SignalSource::Pe,
+                60,
+                20,
+                WX_SECTION_ID,
+                format!(
+                    "{} writable and executable section(s), e.g. {:?}",
+                    wx.len(),
+                    first.name
+                ),
+            )
+            .with_evidence(wx.iter().map(|s| section_evidence(data, s))),
+        );
     }
 
     // Entry point. Zero means "no entry point" (resource-only DLLs, some drivers).
@@ -402,13 +422,16 @@ fn evaluate(data: &[u8], parsed: &Parsed, partial: &mut Vec<String>) -> (PeFacts
             Some(s) => {
                 entry_section = Some(s.name.clone());
                 if s.has(SCN_MEM_WRITE) && !s.has(SCN_MEM_EXECUTE) && !s.has(SCN_CNT_CODE) {
-                    signals.push(Signal::suspicious(
-                        SignalSource::Pe,
-                        60,
-                        20,
-                        ENTRY_OUTSIDE_ID,
-                        format!("entry point is in the writable data section {:?}", s.name),
-                    ));
+                    signals.push(
+                        Signal::suspicious(
+                            SignalSource::Pe,
+                            60,
+                            20,
+                            ENTRY_OUTSIDE_ID,
+                            format!("entry point is in the writable data section {:?}", s.name),
+                        )
+                        .with_evidence([section_evidence(data, s)]),
+                    );
                 }
             }
             None => signals.push(Signal::suspicious(
@@ -435,7 +458,8 @@ fn evaluate(data: &[u8], parsed: &Parsed, partial: &mut Vec<String>) -> (PeFacts
                 PACKER_SECTION_ID,
                 format!("section name {:?} belongs to a known packer", s.name),
             )
-            .with_attack(["T1027.002"]),
+            .with_attack(["T1027.002"])
+            .with_evidence([section_evidence(data, s)]),
         );
     }
 
@@ -443,7 +467,7 @@ fn evaluate(data: &[u8], parsed: &Parsed, partial: &mut Vec<String>) -> (PeFacts
     // many sections overlap the same data.
     let mut entropy_budget = data.len();
     let mut budget_hit = false;
-    let mut high_entropy: Option<(&str, f64)> = None;
+    let mut high_entropy: Option<(&Section, f64)> = None;
     for s in parsed
         .sections
         .iter()
@@ -460,14 +484,14 @@ fn evaluate(data: &[u8], parsed: &Parsed, partial: &mut Vec<String>) -> (PeFacts
         entropy_budget = rest;
         let e = entropy(raw);
         if e > CODE_ENTROPY_THRESHOLD && high_entropy.is_none_or(|(_, best)| e > best) {
-            high_entropy = Some((&s.name, e));
+            high_entropy = Some((s, e));
         }
     }
     if budget_hit {
         partial
             .push("overlapping executable sections; entropy was not computed for all".to_owned());
     }
-    if let Some((name, e)) = high_entropy {
+    if let Some((section, e)) = high_entropy {
         signals.push(
             Signal::suspicious(
                 SignalSource::Pe,
@@ -475,10 +499,12 @@ fn evaluate(data: &[u8], parsed: &Parsed, partial: &mut Vec<String>) -> (PeFacts
                 15,
                 HIGH_ENTROPY_CODE_ID,
                 format!(
-                    "executable section {name:?} has entropy {e:.2} (packed or encrypted code)"
+                    "executable section {:?} has entropy {e:.2} (packed or encrypted code)",
+                    section.name
                 ),
             )
-            .with_attack(["T1027.002"]),
+            .with_attack(["T1027.002"])
+            .with_evidence([section_evidence(data, section)]),
         );
     }
 
@@ -503,21 +529,27 @@ fn evaluate(data: &[u8], parsed: &Parsed, partial: &mut Vec<String>) -> (PeFacts
     let overlay = overlay_range(data, parsed, partial);
     if let Some(range) = &overlay {
         let bytes = data.get(range.clone()).unwrap_or_default();
-        signals.push(Signal::info(
-            SignalSource::Pe,
-            OVERLAY_ID,
-            format!("{} bytes of overlay after the last section", bytes.len()),
-        ));
+        signals.push(
+            Signal::info(
+                SignalSource::Pe,
+                OVERLAY_ID,
+                format!("{} bytes of overlay after the last section", bytes.len()),
+            )
+            .with_evidence([range_evidence(range, "overlay")]),
+        );
         if bytes.len() >= OVERLAY_ENTROPY_MIN_LEN {
             let e = entropy(bytes);
             if e > OVERLAY_ENTROPY_THRESHOLD {
-                signals.push(Signal::suspicious(
-                    SignalSource::Pe,
-                    40,
-                    10,
-                    OVERLAY_HIGH_ENTROPY_ID,
-                    format!("{} byte overlay with entropy {e:.2}", bytes.len()),
-                ));
+                signals.push(
+                    Signal::suspicious(
+                        SignalSource::Pe,
+                        40,
+                        10,
+                        OVERLAY_HIGH_ENTROPY_ID,
+                        format!("{} byte overlay with entropy {e:.2}", bytes.len()),
+                    )
+                    .with_evidence([range_evidence(range, "overlay")]),
+                );
             }
         }
     }
@@ -1500,6 +1532,37 @@ mod tests {
         pe.sections
             .push(("INIT".into(), code_bytes(0x200), 0xE200_0020));
         assert_eq!(suspicious_ids(&analyze(&pe.build())), [WX_SECTION_ID]);
+    }
+
+    /// D-60: section heuristics point at the section's raw data, overlay heuristics at the
+    /// overlay; never at bytes outside the image.
+    #[test]
+    fn heuristics_carry_section_and_overlay_ranges() {
+        let mut pe = TestPe::new(false);
+        let wx_bytes = noise(0x400, 9);
+        pe.sections
+            .push((".wx".into(), wx_bytes.clone(), 0xE000_0020));
+        pe.overlay = noise(OVERLAY_ENTROPY_MIN_LEN, 4);
+        let layout = pe.layout();
+        let report = analyze(&layout.bytes);
+        let at = |e: &Evidence| {
+            let start = e.offset as usize;
+            &layout.bytes[start..start + e.length as usize]
+        };
+        let wx = &signal(&report, WX_SECTION_ID).evidence;
+        assert_eq!(wx.len(), 1);
+        assert_eq!(wx[0].label.as_deref(), Some("section .wx"));
+        assert_eq!(at(&wx[0]), &wx_bytes[..]);
+        let entropy = &signal(&report, HIGH_ENTROPY_CODE_ID).evidence;
+        assert_eq!(entropy, wx, "the high-entropy section is the same section");
+        let overlay = layout.sections_end..layout.bytes.len();
+        for id in [OVERLAY_ID, OVERLAY_HIGH_ENTROPY_ID] {
+            assert_eq!(
+                signal(&report, id).evidence,
+                vec![range_evidence(&overlay, "overlay")],
+                "{id}"
+            );
+        }
     }
 
     #[test]

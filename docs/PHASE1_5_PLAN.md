@@ -13,7 +13,14 @@ independent audit's findings (H-1..H-3, M-1..M-4, L-1..L-5, P-2, P-3) are fixed 
 slack, certificate-table validation, exact object extents, quarantine of bloated files, fuzz
 target `engine_carve`; threat model T-105, T-106). Open for WP A: the Windows CI run (System32
 calibration must stay 0/0) and the audit report.
-WP B–E not started.
+**WP B** (H-10 identical objects scanned once, H-11 match byte ranges) is implemented —
+decisions D-59 (per-scan duplicate cache: SHA-256 key, bounded, status inheritance, depth-aware
+reuse, `duplicate_of`, `stats`), D-60 (`Evidence` on signals, caps, `file_offset`), D-61 (report
+schema stays 2, additive); tests `crates/av-scan/tests/dedup_evidence.rs` (incl. the 1,000
+identical members acceptance) and the schema test in `av-cli` pass on Linux; fuzz target
+`engine_carve` extended with duplicate and evidence invariants; threat model T-107–T-110. Open
+for WP B: independent audit, Windows CI run, audit report.
+WP C–E not started.
 
 ## 1. Scope (work packages, in order)
 

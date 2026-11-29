@@ -37,8 +37,31 @@
 //! larger than `max_file_size` was read, or a streaming hash was cut short), the report says so
 //! in [`ObjectReport::hashed_bytes`] and the hash database is not consulted for that object.
 //!
+//! **Identical objects are scanned once** (H-10, D-59). Within one top-level scan, the result of
+//! every archive member, carved object and `<trimmed>` child whose bytes are the whole object is
+//! remembered under its SHA-256 (plus whether its container walk was enabled). A later object
+//! with the same key skips the content stages (YARA, PE analysis, signature, carving, padding
+//! removal, container walk): it gets its own identity signals (hash DB, extension, name
+//! checks — they depend on the name), a copy of the first object's content signals, the first
+//! object's status (and a `Partial` reason when the first object's descendants were not all
+//! scanned completely), the worst verdict of the first object's children, and
+//! [`ObjectReport::duplicate_of`] naming the first object; it has no children of its own. An
+//! incomplete result is reused only at the same or a greater depth: a copy higher up in the
+//! tree, where the depth budget may let its walk go further, is scanned again
+//! ([`ScanStats::dedup_rescans`]). The cache holds no object bytes and is bounded
+//! ([`DedupLimits`]); an object whose result does not fit is scanned normally and counted
+//! ([`ScanStats::dedup_uncached`]). The top-level object is never taken from the cache.
+//!
+//! **Evidence** (H-11, D-60). YARA signals carry the byte ranges of their matches and PE
+//! heuristics the ranges of the sections, overlay, slack or padding they are about
+//! ([`av_core::Evidence`]), at most [`av_core::MAX_EVIDENCE_PER_SIGNAL`] per signal and
+//! [`av_core::MAX_EVIDENCE_PER_OBJECT`] per object (dropped entries are counted). Offsets are
+//! relative to the object; [`ObjectReport::file_offset`] gives the object's own start inside
+//! the top-level file when it has one, so `file_offset + offset` is the absolute position.
+//!
 //! The engine is `Send + Sync`; YARA scanners are per thread ([`Engine::scanner`]).
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
@@ -46,7 +69,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use av_core::{
-    Budget, Policy, PolicyError, ScanLimits, ScanStatus, Signal, Verdict, decide, limit_signal,
+    Budget, Evidence, MAX_EVIDENCE_PER_OBJECT, Policy, PolicyError, ScanLimits, ScanStatus, Signal,
+    Verdict, cap_object_evidence, decide, limit_signal,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -95,6 +119,8 @@ pub struct EngineConfig {
     pub yara_timeout: Duration,
     /// Overlay carving and padding removal limits (D-55, D-57).
     pub carve: CarveLimits,
+    /// Bounds of the cache of identical objects (H-10, D-59).
+    pub dedup: DedupLimits,
 }
 
 impl Default for EngineConfig {
@@ -104,8 +130,46 @@ impl Default for EngineConfig {
             policy: Policy::default(),
             yara_timeout: Duration::from_secs(10),
             carve: CarveLimits::default(),
+            dedup: DedupLimits::default(),
         }
     }
+}
+
+/// Bounds of the per-scan cache of identical objects (H-10, D-59). The cache holds results
+/// (signals, status, the first object's path), never object bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DedupLimits {
+    /// Most distinct objects remembered per top-level scan (0 disables the cache).
+    pub max_entries: usize,
+    /// Most bytes of remembered results per top-level scan (estimated from the sizes of the
+    /// stored signals, reasons and paths).
+    pub max_bytes: usize,
+}
+
+impl Default for DedupLimits {
+    fn default() -> Self {
+        Self {
+            max_entries: 4096,
+            max_bytes: 8 * 1024 * 1024,
+        }
+    }
+}
+
+/// Counters of one top-level scan (report schema 2, D-59). Only the top-level report carries
+/// them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ScanStats {
+    /// YARA scans that were run (one per object whose content was scanned).
+    pub yara_scans: u64,
+    /// Objects whose content results were taken from an identical earlier object
+    /// ([`ObjectReport::duplicate_of`]).
+    pub duplicates: u64,
+    /// Copies of an incompletely scanned object found higher up in the tree, scanned again
+    /// because the depth budget may let them get further.
+    pub dedup_rescans: u64,
+    /// Objects whose result could not be remembered because the cache was full; they (and
+    /// their later copies) were scanned normally.
+    pub dedup_uncached: u64,
 }
 
 /// Report for one scanned object (file, archive entry or carved object).
@@ -147,6 +211,22 @@ pub struct ObjectReport {
     /// Report schema 2.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trim: Option<PaddingTrim>,
+    /// Start of this object inside the top-level file, when its bytes are one contiguous range
+    /// of that file: 0 for the top-level object, the sum of the `carved.offset` chain for
+    /// carved and `<trimmed>` objects. Absent for archive members and everything below them
+    /// (decompressed bytes have no file offset). The absolute file position of an evidence
+    /// entry is `file_offset + evidence.offset`. Report schema 2 (D-60).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_offset: Option<u64>,
+    /// Names (from the top-level object down) of the first object in this scan with the same
+    /// content. Set on a duplicate: its content stages were not run again, its content signals,
+    /// status and children's worst verdict are the first object's, and its children are
+    /// listed only under the first object. Report schema 2 (D-59).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duplicate_of: Option<Vec<String>>,
+    /// Counters of the whole scan; top-level object only. Report schema 2 (D-59).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stats: Option<ScanStats>,
     /// Archive entries and carved objects, recursively.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<ObjectReport>,
@@ -197,11 +277,134 @@ struct CarveState {
     bytes: u64,
 }
 
+/// Key of the cache of identical objects: the content's SHA-256 and whether the object's
+/// container walk was enabled (a region object whose leading archive is carved separately is
+/// scanned without it, [`Scope::walk_container`]).
+type DedupKey = (Sha256Digest, bool);
+
+/// What a duplicate takes over from the first object with the same content (D-59).
+#[derive(Debug)]
+struct CachedResult {
+    /// Names of the first object, from the top-level object down.
+    path: Vec<String>,
+    /// Depth at which the first object was scanned.
+    depth: u32,
+    /// The first object's signals without its identity signals (hash DB, extension, names).
+    content_signals: Vec<Signal>,
+    /// The first object's own status.
+    status: ScanStatus,
+    /// Whether any descendant of the first object was not completely scanned.
+    subtree_incomplete: bool,
+    /// Worst verdict of the first object's children.
+    children_verdict: Verdict,
+    trim: Option<PaddingTrim>,
+    /// Estimated memory held by this entry.
+    cost: usize,
+}
+
+impl CachedResult {
+    /// Whether the result can stand in for a copy at `depth`: always when it is complete;
+    /// an incomplete one only at the same or a greater depth, where the copy's own walk could
+    /// not get further (every other budget only shrinks as the scan goes on).
+    fn reusable_at(&self, depth: u32) -> bool {
+        (self.status.is_complete() && !self.subtree_incomplete) || depth >= self.depth
+    }
+
+    /// Estimated memory of the strings and vectors held by an entry (no object bytes).
+    fn estimate(path: &[String], signals: &[Signal], status: &ScanStatus) -> usize {
+        let strings = |v: &[String]| {
+            v.iter()
+                .map(|s| s.len().saturating_add(size_of::<String>()))
+                .fold(0usize, usize::saturating_add)
+        };
+        let signal_cost = |s: &Signal| {
+            let evidence = s
+                .evidence
+                .iter()
+                .map(|e| {
+                    size_of::<Evidence>()
+                        .saturating_add(e.pattern_id.as_ref().map_or(0, String::len))
+                        .saturating_add(e.label.as_ref().map_or(0, String::len))
+                })
+                .fold(0usize, usize::saturating_add);
+            size_of::<Signal>()
+                .saturating_add(s.id.len())
+                .saturating_add(s.reason.len())
+                .saturating_add(strings(&s.attack))
+                .saturating_add(strings(&s.path))
+                .saturating_add(evidence)
+        };
+        size_of::<Self>()
+            .saturating_add(size_of::<DedupKey>())
+            .saturating_add(strings(path))
+            .saturating_add(strings(status.reasons()))
+            .saturating_add(
+                signals
+                    .iter()
+                    .map(signal_cost)
+                    .fold(0usize, usize::saturating_add),
+            )
+    }
+}
+
+/// The bounded cache of identical objects of one top-level scan (D-59).
+#[derive(Debug)]
+struct DedupCache {
+    limits: DedupLimits,
+    entries: HashMap<DedupKey, CachedResult>,
+    bytes: usize,
+}
+
+impl DedupCache {
+    fn new(limits: DedupLimits) -> Self {
+        Self {
+            limits,
+            entries: HashMap::new(),
+            bytes: 0,
+        }
+    }
+
+    /// Stores `entry` (replacing an earlier result for the same key). Returns `false`, storing
+    /// nothing, when it does not fit into the limits.
+    fn insert(&mut self, key: DedupKey, entry: CachedResult) -> bool {
+        let old = self.entries.get(&key).map_or(0, |e| e.cost);
+        let count = self.entries.len().saturating_add(usize::from(old == 0));
+        let bytes = self.bytes.saturating_sub(old).saturating_add(entry.cost);
+        if count > self.limits.max_entries || bytes > self.limits.max_bytes {
+            return false;
+        }
+        self.bytes = bytes;
+        self.entries.insert(key, entry);
+        true
+    }
+}
+
+/// Mutable state of one top-level scan besides the budget, shared across the recursion.
+#[derive(Debug)]
+struct ScanState {
+    carve: CarveState,
+    dedup: DedupCache,
+    stats: ScanStats,
+    /// Names of the objects being scanned, from the top-level object down to the current one.
+    path: Vec<String>,
+}
+
+impl ScanState {
+    fn new(limits: DedupLimits) -> Self {
+        Self {
+            carve: CarveState::default(),
+            dedup: DedupCache::new(limits),
+            stats: ScanStats::default(),
+            path: Vec::new(),
+        }
+    }
+}
+
 /// Mutable state of one top-level scan, handed down the recursion.
 struct Walk<'w, 'r> {
     scanner: &'w mut YaraScanner<'r>,
     budget: &'w mut Budget,
-    carve: &'w mut CarveState,
+    state: &'w mut ScanState,
 }
 
 /// How much of an object [`Engine::scan_object`] sees and may do.
@@ -213,16 +416,28 @@ struct Scope {
     /// Walk the object as a container if its type is one. `false` for a region object whose
     /// leading archive is carved as its own child ([`carve::Head`]).
     walk_container: bool,
+    /// Start of the object inside the top-level file ([`ObjectReport::file_offset`]).
+    file_offset: Option<u64>,
 }
 
 impl Scope {
-    const WHOLE: Self = Self {
+    /// A top-level object.
+    const TOP: Self = Self {
         whole: true,
         walk_container: true,
+        file_offset: Some(0),
     };
+    /// The first `max_file_size` bytes of a larger top-level object.
     const PREFIX: Self = Self {
         whole: false,
         walk_container: true,
+        file_offset: Some(0),
+    };
+    /// An archive member (decompressed: no file offset).
+    const MEMBER: Self = Self {
+        whole: true,
+        walk_container: true,
+        file_offset: None,
     };
 }
 
@@ -236,6 +451,7 @@ struct Node<'n> {
     signals: Vec<Signal>,
     status: ScanStatus,
     children: Vec<ObjectReport>,
+    file_offset: Option<u64>,
 }
 
 impl Node<'_> {
@@ -324,22 +540,25 @@ impl Engine {
         origin: Origin<'_>,
     ) -> ObjectReport {
         let mut budget = Budget::new(self.config.limits.clone());
-        let mut carve = CarveState::default();
+        let mut state = ScanState::new(self.config.dedup);
         let mut walk = Walk {
             scanner,
             budget: &mut budget,
-            carve: &mut carve,
+            state: &mut state,
         };
         let max = usize::try_from(self.config.limits.max_file_size).unwrap_or(usize::MAX);
         let trim_fits = || {
             self.padding(data, filetype::detect(data))
                 .is_some_and(|run| (data.len() as u64).saturating_sub(run.len) <= max as u64)
         };
-        if data.len() <= max || trim_fits() {
-            return self.scan_object(&mut walk, name, data, 0, origin, Scope::WHOLE);
-        }
-        let prefix = data.get(..max).unwrap_or(data);
-        self.scan_prefix(&mut walk, name, prefix, origin)
+        let mut report = if data.len() <= max || trim_fits() {
+            self.scan_object(&mut walk, name, data, 0, origin, Scope::TOP)
+        } else {
+            let prefix = data.get(..max).unwrap_or(data);
+            self.scan_prefix(&mut walk, name, prefix, origin)
+        };
+        report.stats = Some(state.stats);
+        report
     }
 
     /// Scans a file through its open handle with a fresh budget.
@@ -396,13 +615,15 @@ impl Engine {
             // Only a prefix of the file is in memory: never trim it as if it were the whole file.
             Some(prefix) if data.len() > max => {
                 let mut budget = Budget::new(self.config.limits.clone());
-                let mut carve = CarveState::default();
+                let mut state = ScanState::new(self.config.dedup);
                 let mut walk = Walk {
                     scanner,
                     budget: &mut budget,
-                    carve: &mut carve,
+                    state: &mut state,
                 };
-                self.scan_prefix(&mut walk, name, prefix, origin)
+                let mut report = self.scan_prefix(&mut walk, name, prefix, origin);
+                report.stats = Some(state.stats);
+                report
             }
             _ => self.scan_bytes(scanner, name, &data, origin),
         };
@@ -496,21 +717,18 @@ impl Engine {
             signals,
             status: read.status,
             children: Vec::new(),
+            file_offset: Some(0),
         };
-        let mut carve = CarveState::default();
+        let mut state = ScanState::new(self.config.dedup);
+        state.path.push(name.to_owned());
         let mut walk = Walk {
             scanner,
             budget: &mut budget,
-            carve: &mut carve,
+            state: &mut state,
         };
-        Padded::Report(Box::new(self.scan_trimmed(
-            &mut walk,
-            node,
-            &read.content,
-            content_size,
-            run,
-            0,
-        )))
+        let mut report = self.scan_trimmed(&mut walk, node, &read.content, content_size, run, 0);
+        report.stats = Some(state.stats);
+        Padded::Report(Box::new(report))
     }
 
     /// Forward pass over a padded file: hashes every byte, keeps the content (at most
@@ -628,7 +846,24 @@ impl Engine {
         signals
     }
 
+    /// Scans one object (and its children). Keeps [`ScanState::path`] in step with the
+    /// recursion.
     fn scan_object(
+        &self,
+        walk: &mut Walk<'_, '_>,
+        name: &str,
+        data: &[u8],
+        depth: u32,
+        origin: Origin<'_>,
+        scope: Scope,
+    ) -> ObjectReport {
+        walk.state.path.push(name.to_owned());
+        let report = self.scan_object_at(walk, name, data, depth, origin, scope);
+        walk.state.path.pop();
+        report
+    }
+
+    fn scan_object_at(
         &self,
         walk: &mut Walk<'_, '_>,
         name: &str,
@@ -640,6 +875,128 @@ impl Engine {
         let digest = sha256(data);
         let file_type = filetype::detect(data);
         let signals = self.identity_signals(name, &digest, file_type, origin, scope.whole);
+        let identity_len = signals.len();
+        // D-59: only whole objects below the top level take part (children carry no origin, so
+        // their content results depend on their bytes alone).
+        let key = (depth > 0 && scope.whole).then_some((digest, scope.walk_container));
+        if let Some(key) = &key
+            && let Some(first) = walk.state.dedup.entries.get(key)
+        {
+            if first.reusable_at(depth) {
+                walk.state.stats.duplicates = walk.state.stats.duplicates.saturating_add(1);
+                return self.duplicate(
+                    name,
+                    data.len() as u64,
+                    digest,
+                    file_type,
+                    signals,
+                    first,
+                    scope,
+                );
+            }
+            walk.state.stats.dedup_rescans = walk.state.stats.dedup_rescans.saturating_add(1);
+        }
+        let report = self.scan_content(
+            walk, name, data, depth, origin, scope, digest, file_type, signals,
+        );
+        if let Some(key) = key {
+            self.remember(walk.state, key, depth, &report, identity_len);
+        }
+        report
+    }
+
+    /// The report of a duplicate (D-59): its own identity signals plus the first object's
+    /// content results.
+    #[allow(clippy::too_many_arguments)]
+    fn duplicate(
+        &self,
+        name: &str,
+        size: u64,
+        digest: Sha256Digest,
+        file_type: FileType,
+        mut signals: Vec<Signal>,
+        first: &CachedResult,
+        scope: Scope,
+    ) -> ObjectReport {
+        signals.extend(first.content_signals.iter().cloned());
+        let decision = decide(&signals, &self.config.policy);
+        let mut status = first.status.clone();
+        if first.subtree_incomplete {
+            status = status.with_partial(format!(
+                "identical to {}, whose contents were not completely scanned",
+                first.path.join(" / ")
+            ));
+        }
+        ObjectReport {
+            name: name.to_string(),
+            size,
+            sha256: to_hex(&digest),
+            hashed_bytes: None,
+            file_type,
+            verdict: decision.verdict.max(first.children_verdict),
+            score: decision.score,
+            reasons: decision.reasons,
+            signals,
+            status,
+            carved: None,
+            trim: first.trim,
+            file_offset: scope.file_offset,
+            duplicate_of: Some(first.path.clone()),
+            stats: None,
+            children: Vec::new(),
+        }
+    }
+
+    /// Remembers the content results of `report` for later identical objects; counts a result
+    /// that does not fit into the cache.
+    fn remember(
+        &self,
+        state: &mut ScanState,
+        key: DedupKey,
+        depth: u32,
+        report: &ObjectReport,
+        identity_len: usize,
+    ) {
+        let content_signals = report
+            .signals
+            .get(identity_len..)
+            .unwrap_or_default()
+            .to_vec();
+        let cost = CachedResult::estimate(&state.path, &content_signals, &report.status);
+        let entry = CachedResult {
+            path: state.path.clone(),
+            depth,
+            content_signals,
+            status: report.status.clone(),
+            subtree_incomplete: report.children.iter().any(ObjectReport::incomplete),
+            children_verdict: report
+                .children
+                .iter()
+                .map(|c| c.verdict)
+                .fold(Verdict::Clean, Verdict::max),
+            trim: report.trim,
+            cost,
+        };
+        if !state.dedup.insert(key, entry) {
+            state.stats.dedup_uncached = state.stats.dedup_uncached.saturating_add(1);
+        }
+    }
+
+    /// The content stages of one object: padding removal, YARA, PE analysis, signature,
+    /// carving and the container walk.
+    #[allow(clippy::too_many_arguments)]
+    fn scan_content(
+        &self,
+        walk: &mut Walk<'_, '_>,
+        name: &str,
+        data: &[u8],
+        depth: u32,
+        origin: Origin<'_>,
+        scope: Scope,
+        digest: Sha256Digest,
+        file_type: FileType,
+        signals: Vec<Signal>,
+    ) -> ObjectReport {
         let mut node = Node {
             name,
             size: data.len() as u64,
@@ -649,6 +1006,7 @@ impl Engine {
             signals,
             status: ScanStatus::Complete,
             children: Vec::new(),
+            file_offset: scope.file_offset,
         };
 
         if scope.whole
@@ -670,6 +1028,7 @@ impl Engine {
                 .map_or(self.config.yara_timeout, |left| {
                     left.min(self.config.yara_timeout)
                 });
+            walk.state.stats.yara_scans = walk.state.stats.yara_scans.saturating_add(1);
             let (yara_signals, yara_status) = walk.scanner.scan(data, timeout);
             node.signals.extend(yara_signals);
             node.status = node.status.merge(yara_status);
@@ -703,7 +1062,9 @@ impl Engine {
                 }
                 let slack = layout.slack_len();
                 if slack > 0 {
-                    node.signals.push(pe::slack_signal(slack));
+                    node.signals.push(pe::slack_signal(slack).with_evidence(
+                        layout.slack.iter().map(|r| pe::range_evidence(r, "slack")),
+                    ));
                 }
                 self.carve_regions(walk, data, &layout.carve_regions(), depth, &mut node);
             }
@@ -770,7 +1131,7 @@ impl Engine {
                 let mut inner = Walk {
                     scanner: &mut *walk.scanner,
                     budget: b,
-                    carve: &mut *walk.carve,
+                    state: &mut *walk.state,
                 };
                 let mut child = self.scan_object(
                     &mut inner,
@@ -778,7 +1139,7 @@ impl Engine {
                     &read.data,
                     child_depth,
                     Origin::default(),
-                    Scope::WHOLE,
+                    Scope::MEMBER,
                 );
                 child.status = child.status.merge(read_status);
                 children.push(child);
@@ -803,7 +1164,13 @@ impl Engine {
         run: TrailingRun,
         depth: u32,
     ) -> ObjectReport {
-        node.signals.push(pe::bloat_signal(run.byte, run.len));
+        node.signals.push(
+            pe::bloat_signal(run.byte, run.len).with_evidence([Evidence::range(
+                content_size,
+                run.len,
+                "padding",
+            )]),
+        );
         let child_depth = depth.saturating_add(1);
         match walk.budget.check_depth(child_depth) {
             Err(hit) => {
@@ -812,7 +1179,11 @@ impl Engine {
             }
             Ok(()) => {
                 let whole = content.len() as u64 >= content_size;
-                let scope = if whole { Scope::WHOLE } else { Scope::PREFIX };
+                let scope = Scope {
+                    whole,
+                    walk_container: true,
+                    file_offset: node.file_offset,
+                };
                 let mut child = self.scan_object(
                     walk,
                     TRIMMED_NAME,
@@ -929,12 +1300,13 @@ impl Engine {
     ) -> bool {
         let limits = &self.config.carve;
         let len = bytes.len() as u64;
-        let stop = if walk.carve.objects >= limits.max_objects {
+        let carve = &mut walk.state.carve;
+        let stop = if carve.objects >= limits.max_objects {
             Some(format!(
                 "limit of {} carved objects per file reached",
                 limits.max_objects
             ))
-        } else if walk.carve.bytes.saturating_add(len) > limits.max_bytes {
+        } else if carve.bytes.saturating_add(len) > limits.max_bytes {
             Some(format!(
                 "limit of {} carved bytes per file reached",
                 limits.max_bytes
@@ -953,12 +1325,16 @@ impl Engine {
             ));
             return false;
         }
-        walk.carve.objects = walk.carve.objects.saturating_add(1);
-        walk.carve.bytes = walk.carve.bytes.saturating_add(len);
+        let carve = &mut walk.state.carve;
+        carve.objects = carve.objects.saturating_add(1);
+        carve.bytes = carve.bytes.saturating_add(len);
         let name = carved_name(kind, offset);
         let scope = Scope {
             whole: true,
             walk_container,
+            file_offset: node
+                .file_offset
+                .and_then(|base| base.checked_add(offset as u64)),
         };
         let mut child = self.scan_object(walk, &name, bytes, depth, Origin::default(), scope);
         child.carved = Some(Carved {
@@ -970,8 +1346,9 @@ impl Engine {
         true
     }
 
-    /// Decides `node` and turns it into a report.
-    fn finish(&self, node: Node<'_>) -> ObjectReport {
+    /// Decides `node` and turns it into a report (evidence capped per object, D-60).
+    fn finish(&self, mut node: Node<'_>) -> ObjectReport {
+        cap_object_evidence(&mut node.signals, MAX_EVIDENCE_PER_OBJECT);
         let decision = decide(&node.signals, &self.config.policy);
         let verdict = node
             .children
@@ -991,6 +1368,9 @@ impl Engine {
             status: node.status,
             carved: None,
             trim: None,
+            file_offset: node.file_offset,
+            duplicate_of: None,
+            stats: None,
             children: node.children,
         }
     }

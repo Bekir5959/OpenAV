@@ -257,6 +257,24 @@ mod tests {
         sig_full(src, Direction::Suspicious, 50, score, id)
     }
 
+    /// D-60: evidence is report data only; `decide` ignores it.
+    #[test]
+    fn evidence_does_not_change_the_decision() {
+        let plain = [
+            sig(Direction::Suspicious, 60, 30, "A"),
+            sig_src(SignalSource::Pe, 20, "B"),
+        ];
+        let mut with = plain.clone();
+        for s in &mut with {
+            s.push_evidence(crate::Evidence::pattern(0, 68, "$a"));
+            s.evidence_truncated = 7;
+        }
+        assert_eq!(
+            decide(&plain, &Policy::default()),
+            decide(&with, &Policy::default())
+        );
+    }
+
     #[test]
     fn empty_is_clean() {
         let d = decide(&[], &Policy::default());

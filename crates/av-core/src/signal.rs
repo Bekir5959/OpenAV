@@ -121,6 +121,95 @@ pub struct Signal {
     /// Location inside containers (outermost first). Empty for the top-level file.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub path: Vec<String>,
+    /// Where in the object the indicator was found (D-60): at most
+    /// [`MAX_EVIDENCE_PER_SIGNAL`] byte ranges, never the bytes themselves. Offsets are relative
+    /// to the start of the object the signal belongs to. [`crate::decide`] ignores evidence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<Evidence>,
+    /// Number of evidence entries dropped by the per-signal or the per-object cap (never
+    /// silent).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub evidence_truncated: u64,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's `skip_serializing_if` passes a reference
+const fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// Most evidence entries one signal carries; further entries are counted in
+/// [`Signal::evidence_truncated`].
+pub const MAX_EVIDENCE_PER_SIGNAL: usize = 16;
+/// Most evidence entries all signals of one object carry together ([`cap_object_evidence`]).
+pub const MAX_EVIDENCE_PER_OBJECT: usize = 64;
+/// Longest [`Evidence::pattern_id`] / [`Evidence::label`] kept, in bytes (longer ones are cut
+/// at a character boundary).
+pub const MAX_EVIDENCE_LABEL: usize = 64;
+
+/// A byte range inside the scanned object that supports a signal (D-60). It never contains
+/// the matched bytes, so a report can be shared without leaking the content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Evidence {
+    /// Start of the range, relative to the start of the object the signal belongs to (for a
+    /// memory region: relative to the start of the address range named in the signal's
+    /// `path`).
+    pub offset: u64,
+    /// Length of the range in bytes.
+    pub length: u64,
+    /// Identifier of the rule pattern that matched (YARA: `$name`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern_id: Option<String>,
+    /// What the range is when it is not a pattern match (e.g. `overlay`, `section .text`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+impl Evidence {
+    /// A pattern match at `offset` of `length` bytes.
+    #[must_use]
+    pub fn pattern(offset: u64, length: u64, pattern_id: &str) -> Self {
+        Self {
+            offset,
+            length,
+            pattern_id: Some(bounded_label(pattern_id)),
+            label: None,
+        }
+    }
+
+    /// A described range (a section, the overlay, padding).
+    #[must_use]
+    pub fn range(offset: u64, length: u64, label: &str) -> Self {
+        Self {
+            offset,
+            length,
+            pattern_id: None,
+            label: Some(bounded_label(label)),
+        }
+    }
+}
+
+fn bounded_label(s: &str) -> String {
+    let mut end = s.len().min(MAX_EVIDENCE_LABEL);
+    while !s.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    s.get(..end).unwrap_or_default().to_owned()
+}
+
+/// Caps the evidence of all `signals` of one object at `max` entries in total, keeping the
+/// first entries in signal order; every dropped entry is counted in that signal's
+/// [`Signal::evidence_truncated`].
+pub fn cap_object_evidence(signals: &mut [Signal], max: usize) {
+    let mut left = max;
+    for s in signals {
+        let keep = s.evidence.len().min(left);
+        left = left.saturating_sub(keep);
+        let dropped = s.evidence.len().saturating_sub(keep);
+        if dropped > 0 {
+            s.evidence.truncate(keep);
+            s.evidence_truncated = s.evidence_truncated.saturating_add(dropped as u64);
+        }
+    }
 }
 
 impl Signal {
@@ -152,6 +241,8 @@ impl Signal {
             reason: reason.into(),
             attack: Vec::new(),
             path: Vec::new(),
+            evidence: Vec::new(),
+            evidence_truncated: 0,
         }
     }
 
@@ -234,6 +325,48 @@ impl Signal {
     pub fn push_parent(&mut self, parent: impl Into<String>) {
         self.path.insert(0, parent.into());
     }
+
+    /// Adds one evidence entry. An identical entry is not added twice; beyond
+    /// [`MAX_EVIDENCE_PER_SIGNAL`] entries the entry is only counted in
+    /// [`Signal::evidence_truncated`].
+    pub fn push_evidence(&mut self, evidence: Evidence) {
+        if self.evidence.contains(&evidence) {
+            return;
+        }
+        if self.evidence.len() >= MAX_EVIDENCE_PER_SIGNAL {
+            self.evidence_truncated = self.evidence_truncated.saturating_add(1);
+        } else {
+            self.evidence.push(evidence);
+        }
+    }
+
+    /// Adds evidence entries ([`Signal::push_evidence`] for each).
+    #[must_use]
+    pub fn with_evidence<I: IntoIterator<Item = Evidence>>(mut self, evidence: I) -> Self {
+        for e in evidence {
+            self.push_evidence(e);
+        }
+        self
+    }
+
+    /// Takes over the evidence of `other` (the same indicator found again, e.g. in another
+    /// chunk): its entries are added within the cap and its truncation count is kept, so
+    /// de-duplicating signals by `(source, id)` never loses evidence silently.
+    pub fn merge_evidence(&mut self, other: &Self) {
+        for e in &other.evidence {
+            self.push_evidence(e.clone());
+        }
+        self.evidence_truncated = self
+            .evidence_truncated
+            .saturating_add(other.evidence_truncated);
+    }
+
+    /// Moves every evidence offset by `delta` (e.g. from a chunk to its region).
+    pub fn rebase_evidence(&mut self, delta: u64) {
+        for e in &mut self.evidence {
+            e.offset = e.offset.saturating_add(delta);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -279,6 +412,65 @@ mod tests {
             .score,
             i32::MAX
         );
+    }
+
+    #[test]
+    fn evidence_is_capped_deduplicated_and_merged() {
+        let mut s = Signal::info(SignalSource::Yara, "R", "x");
+        for i in 0..20u64 {
+            s.push_evidence(Evidence::pattern(i, 4, "$a"));
+        }
+        s.push_evidence(Evidence::pattern(0, 4, "$a")); // identical to a kept entry
+        assert_eq!(s.evidence.len(), MAX_EVIDENCE_PER_SIGNAL);
+        assert_eq!(s.evidence_truncated, 4);
+
+        let mut t = Signal::info(SignalSource::Yara, "R", "x")
+            .with_evidence([Evidence::pattern(100, 4, "$a")]);
+        t.evidence_truncated = 2;
+        let mut u = Signal::info(SignalSource::Yara, "R", "x");
+        u.merge_evidence(&t);
+        u.merge_evidence(&t);
+        assert_eq!(u.evidence, t.evidence, "identical entries are kept once");
+        assert_eq!(u.evidence_truncated, 4, "truncation counts add up");
+        u.rebase_evidence(10);
+        assert_eq!(u.evidence[0].offset, 110);
+    }
+
+    #[test]
+    fn object_cap_counts_dropped_entries() {
+        let mut a = Signal::info(SignalSource::Yara, "A", "x");
+        let mut b = Signal::info(SignalSource::Pe, "B", "x");
+        for i in 0..10u64 {
+            a.push_evidence(Evidence::pattern(i, 1, "$a"));
+            b.push_evidence(Evidence::range(i, 1, "overlay"));
+        }
+        let mut signals = [a, b];
+        cap_object_evidence(&mut signals, 12);
+        assert_eq!(signals[0].evidence.len(), 10);
+        assert_eq!(signals[0].evidence_truncated, 0);
+        assert_eq!(signals[1].evidence.len(), 2);
+        assert_eq!(signals[1].evidence_truncated, 8);
+    }
+
+    #[test]
+    fn evidence_serialization_is_additive_and_bounded() {
+        let plain = Signal::info(SignalSource::Pe, "PE-OVERLAY", "x");
+        let json = serde_json::to_value(&plain).unwrap();
+        assert!(json.get("evidence").is_none());
+        assert!(json.get("evidence_truncated").is_none());
+        let back: Signal = serde_json::from_value(json).unwrap();
+        assert_eq!(back, plain, "reports without evidence still deserialize");
+
+        let long = "é".repeat(100); // 200 bytes, two per character
+        let s = plain.with_evidence([Evidence::range(7, 3, &long)]);
+        let json = serde_json::to_value(&s).unwrap();
+        assert_eq!(json["evidence"][0]["offset"], 7);
+        assert_eq!(json["evidence"][0]["length"], 3);
+        assert_eq!(
+            json["evidence"][0]["label"].as_str().unwrap().len(),
+            MAX_EVIDENCE_LABEL
+        );
+        assert!(json["evidence"][0].get("pattern_id").is_none());
     }
 
     #[test]
