@@ -4,6 +4,12 @@
 >
 > Numbering note: D-67, D-68 and D-69 were never assigned (no entry, no reference); the numbers are not reused.
 
+## 2026-11-29 (r) — Audit schedule and agent setup
+
+| # | Decision | Rationale |
+|---|---|---|
+| D-95 | **Audit every third phase, at the end, and on request; supersedes the per-phase audit rule.** An independent audit (the `audit` skill plus one read-only, diff-scoped review by the `fable-auditor` agent on a different model) runs after every third completed phase, at the end of the work (fewer than three remaining phases go into the final audit), and immediately for a phase the maintainer marks "audit now". It covers all phases since the previous audit, from the commit before the first of them to HEAD; CRITICAL/IMPORTANT findings are fixed before the next phase, MINOR ones go to the maintainer. Every phase still needs its own acceptance criterion and Windows CI. The six-agent parallel pr-review-toolkit review is no longer used. The Phase 1.5 audit (already run) is finished under the old rule; the next audit follows Phase 8. The project versions its agent definitions (`.claude/agents/explore.md`, `researcher.md`, `fable-solver.md`, `fable-auditor.md`) and `.claude/settings.json` (model `opus`, at most two concurrent agents, no nested agents, no agent teams). D-88..D-94 are left for the pending Phase 1.5 audit fixes. | Maintainer decision: fewer, broader audits save usage while every phase keeps its acceptance test and CI; versioned settings survive ephemeral cloud sessions |
+
 ## 2026-11-29 (q) — Phase 1.5 WP D part 2 (cost-ordered stages, allow-only early exit)
 
 | # | Decision | Rationale |

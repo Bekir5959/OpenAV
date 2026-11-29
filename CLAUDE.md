@@ -57,14 +57,13 @@ implemented; its acceptance test (payload decrypted in memory caught by YARA) pa
 Windows CI runner and on Linux via the `/proc` development backend (audit fixes D-53, kernel guard
 pages D-54, report `docs/audits/2026-11-29-phase6.md`).
 Phase 1.5 (static depth, D-50, plan `docs/PHASE1_5_PLAN.md`, design `docs/PHASE1_5_DESIGN_CDE.md`)
-is implemented and awaits its phase-end audit: WP A (overlay/slack/certificate carving,
-installer payloads, padding removal; D-55..D-58, report `docs/audits/2026-11-29-phase1_5-wpA.md`),
-WP B (identical objects scanned once, match evidence; D-59..D-62) and WP C (reputation axis,
-signer lists; D-64..D-66) are done with Windows CI green; WP D (hash DB v2, D-72..D-74; cost-ordered
-stages with allow-only early exit, D-84..D-87) and WP E (TLSH, icon pHash; D-75..D-79) are
-implemented, their Windows CI run is still to do; then the one phase-end audit. Since D-63 the project is licensed AGPL-3.0-or-later (with the `LICENSE-EXCEPTION`
+is implemented with Windows CI green for every work package (WP A carving/padding D-55..D-58,
+WP B dedup/evidence D-59..D-62, WP C reputation/signer lists D-64..D-66, WP D hash DB v2 D-72..D-74
+and early exit D-84..D-87, WP E TLSH/icon pHash D-75..D-79); its phase-end audit has run and the
+fixes for its findings (padding vs. signature stage, RAR spool cleanup, seven minor items) are in
+progress, then the report `docs/audits/2026-11-29-phase1_5.md`. Since D-63 the project is licensed AGPL-3.0-or-later (with the `LICENSE-EXCEPTION`
 §7 permission); UnRAR lives only in the separate permissive program `av-rar-worker` (D-80..D-83,
-`docs/RAR_WORKER_PLAN.md`), whose Windows CI run is still to do. The VIRUSKOV addendum is accepted (D-71).
+`docs/RAR_WORKER_PLAN.md`), whose Windows CI runs are green. The VIRUSKOV addendum is accepted (D-71).
 Next (D-50 order): finish Phase 1.5, then Phase 6.5, then Phase 7 per `docs/PROJECT_BRIEF.md` §8.
 
 ## 2. Language map
@@ -259,18 +258,24 @@ Phase 9).
 - Passive mode first (detect and report; do not fight Windows Defender).
 - Privacy: no file or content leaves the machine (cloud/LLM) without explicit consent.
 - Record decisions in `docs/DECISIONS.md` (append; never rewrite history).
-- **Every phase ends with one independent audit** before it counts as done: the `audit` skill
-  plus a read-only review agent running on a different model than the one that wrote the code
-  (currently Fable), including the test-integrity check; findings are fixed, the Windows CI
-  acceptance passes, and the result is written to `docs/audits/`. Work packages inside a phase
-  (e.g. Phase 1.5 WP C–E) do not get separate audits: the phase-end audit covers all of them
-  together. The review model may also be used for research and planning. No phase is shortened
-  or skipped to save time. (This per-phase audit is stricter than a generic "every three phases"
-  cadence and takes precedence in this repository.)
+- **Audit schedule (D-95):** an independent audit runs **after every third completed phase and at
+  the end of the work** (remaining phases fewer than three go into the final audit), and
+  **immediately** for any phase the maintainer explicitly marks "audit now". Each audit covers all
+  phases (and their work packages) since the previous audit: the `audit` skill plus one read-only
+  review on a different model than the one that wrote the code (the `fable-auditor` agent,
+  currently Fable), scoped to `git diff <base>..HEAD` where `<base>` is the commit before the first
+  audited phase, including the test-integrity check. CRITICAL/IMPORTANT findings are fixed before
+  the next phase starts, the Windows CI acceptance passes, the result is written to
+  `docs/audits/`, and the last audited commit is recorded there. Every phase still meets its own
+  acceptance criterion and Windows CI before it counts as done. The old six-agent parallel review
+  is not used. The review model may also be used for research and planning. No phase is shortened
+  or skipped to save time. Phases since the last audit (Phase 1.5): Phase 6.5, 7, 8 → next audit
+  after Phase 8 unless one is marked "audit now".
 - **Agents:** do small things yourself (reading, grep, edits, running tests, short research);
   delegate only broad code searches, long background research, escalations and audits. At most
   two agents run at a time, agents never start agents, and never two Fable agents at once. The
-  phase-end review uses the `fable-auditor` agent when available (see the `audit` skill).
+  scheduled review uses the `fable-auditor` agent (`.claude/agents/`, see the `audit` skill); the
+  project's agent definitions and `.claude/settings.json` (model, agent limits) are versioned.
 - **Escalation:** if the same error comes back twice, or two different approaches fail, do not try
   a third time: write `.claude/escalations/<date>-<topic>.md` (goal, error output, what was tried
   and why it failed, relevant files) and hand it to the `fable-solver` agent (or a Fable agent

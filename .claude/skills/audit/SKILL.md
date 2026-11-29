@@ -14,7 +14,10 @@ All output (report, agent prompts, summary) is in **English**; summarize for the
 ## Scope
 
 - Default: whole repository.
-- `audit diff <base>` / phase-end audits: the review stage looks only at `git diff <base>..HEAD`
+- **When:** after every third completed phase, at the end of the work, and immediately for a phase
+  the maintainer marks "audit now" (CLAUDE.md §5, D-95). One audit covers all phases since the
+  previous one.
+- `audit diff <base>` / scheduled audits: the review stage looks only at `git diff <base>..HEAD`
   and the code it touches, where `<base>` is the commit before the first audited change (record it
   in the audit report); the tool stage still runs on the whole workspace (tools are cheap,
   regressions hide anywhere).
@@ -93,14 +96,13 @@ are done by you, not delegated.
 
 Run **one** read-only review on a different model than the one that wrote the code:
 
-1. If the `fable-auditor` agent is available (user-level `~/.claude/agents/fable-auditor.md`),
-   call it with: the base commit, the phases / work packages covered, the relevant section of the
+1. Call the `fable-auditor` agent (`.claude/agents/fable-auditor.md`) with: the base commit, the phases / work packages covered, the relevant section of the
    phase plan (`docs/PHASE*_PLAN.md` or `.claude/plan.md`), this project's rules (`CLAUDE.md` §5,
    `docs/DECISIONS.md`), and the Stage 1 tool results. Ask for its standard format
    `[CRITICAL/IMPORTANT/MINOR] file:line — problem — why it is wrong — proposed fix`, with unsure
    items marked "suspected", and "clean" if there is nothing.
-2. Otherwise call `general-purpose` with `model: fable` and the same brief, read-only (no edits,
-   commits or pushes; scratch `CARGO_TARGET_DIR` under the scratchpad).
+2. Only if that agent cannot be loaded, call `general-purpose` with `model: fable` and the same
+   brief, read-only (no edits, commits or pushes; scratch `CARGO_TARGET_DIR` under the scratchpad).
 
 The brief always includes these checks: tests weakened, deleted, skipped or hard-coded to pass
 (CLAUDE.md §5 "Test integrity" — report as High/IMPORTANT), leftover placeholders/TODO/fake code,
@@ -108,10 +110,10 @@ swallowed errors and fail-open paths, never-silent gaps (Clean + Complete withou
 attacker-controlled input that crashes, hangs or bypasses detection, licence boundary (AGPL vs the
 permissive RAR crates), and inconsistencies between phases. Do not pass it your own conclusions.
 
-The imported pr-review-toolkit agents (`code-reviewer`, `silent-failure-hunter`,
-`type-design-analyzer`, `pr-test-analyzer`, `comment-analyzer`, `code-simplifier`) are optional
-extras for a narrow question, used one at a time within the 2-agent limit — not a parallel fan-out.
-They carry TypeScript-flavoured examples; tell them the codebase is Rust.
+**Never** run the old parallel review with the six imported pr-review-toolkit agents
+(`code-reviewer`, `silent-failure-hunter`, `type-design-analyzer`, `pr-test-analyzer`,
+`comment-analyzer`, `code-simplifier`). They stay in `.claude/agents/` only for an explicit,
+narrow maintainer request, one at a time within the 2-agent limit.
 
 If a finding cannot be fixed after two different attempts, follow the escalation rule: write
 `.claude/escalations/<date>-<topic>.md` (goal, error output, what was tried and why it failed,
@@ -121,7 +123,7 @@ relevant files) and hand it to `fable-solver`.
 
 Verify every agent finding against the code before including it (agents can be wrong). Map
 CRITICAL/IMPORTANT/MINOR to the severities below. CRITICAL and IMPORTANT findings are fixed before
-the phase counts as done; MINOR ones are listed for the maintainer. Then write
+the next phase starts; MINOR ones are listed for the maintainer, who decides. Then write
 the report (default `target/audit/REPORT.md`; commit it to `docs/audits/<date>.md` only if the user
 asks) with this structure:
 
