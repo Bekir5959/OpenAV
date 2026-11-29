@@ -561,7 +561,7 @@ committed):
 | JA4+ fingerprints (beyond JA4 client) | FoxIO licence (restricts monetisation) | Not used; JA3 / JA4 client only (P-HD-10) |
 | Microsoft vulnerable driver blocklist | Microsoft-provided OS policy | Read on the system only; not redistributed |
 | Public stolen/abused code-signing certificate lists (Phase 1.5 signer lists) | Not yet verified | Verify the terms of each list before bundling any entry |
-| `libmwemu` (Phase 6.5 emulation) | Apache-2.0, crates.io 1.0.2 | Linked into the AGPL `av-emu-worker`; its Windows-DLL download path is never used (D-98, D-99) |
+| `libmwemu` (Phase 6.5 emulation) | Apache-2.0, crates.io 1.0.2 | Planned for the AGPL `av-emu-worker`; its Windows-DLL download path is never used (D-98, D-99). **Not yet a dependency:** 1.0.2 pulls `webpki-roots` (CDLA-Permissive-2.0, not on the allow list) through `ureq`, and `tempdir` → `remove_dir_all` 0.5.3 (RUSTSEC-2023-0018; `tempdir` unmaintained, RUSTSEC-2018-0017); on hold for a maintainer decision (D-104) |
 | Windows system DLLs needed by libmwemu | Microsoft software | Never bundled or downloaded by OpenAV; the host's own DLLs are read in place (D-99) |
 | Mandiant capa-rules | Apache-2.0 | Imported with attribution for an own capa-rule matcher (Phase 6.5 WP D); NOTICE/attribution kept |
 | Neo23x0 signature-base (YARA rules) | To be verified before import | Import only after recording the exact licence; keep author/reference metadata; calibration required |

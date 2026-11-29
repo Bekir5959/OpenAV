@@ -309,6 +309,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "av-emu-proto"
+version = "0.0.1"
+
+[[package]]
 name = "av-fs"
 version = "0.0.1"
 dependencies = [
@@ -397,6 +401,7 @@ name = "av-scan"
 version = "0.0.1"
 dependencies = [
  "av-core",
+ "av-emu-proto",
  "av-fs",
  "av-rar-proto",
  "av-sig",

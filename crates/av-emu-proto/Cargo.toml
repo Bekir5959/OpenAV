@@ -1,0 +1,17 @@
+[package]
+name = "av-emu-proto"
+description = "Pipe protocol between an emulation client and a separate emulator worker program (sample in, facts out)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# Deliberately not `license.workspace`: like `av-rar-proto`, this protocol stays permissive so a
+# worker under another licence can implement it, and it never depends on an AGPL crate, not even
+# as a dev-dependency (docs/PHASE6_5_PLAN.md, docs/DECISIONS.md D-98, D-102;
+# crates/av-rar-worker/tests/licence_boundary.rs checks it).
+license = "MIT OR Apache-2.0"
+publish.workspace = true
+
+# Standard library only: no dependencies, not even dev-dependencies.
+
+[lints]
+workspace = true

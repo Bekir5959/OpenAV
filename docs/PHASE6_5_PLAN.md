@@ -6,6 +6,15 @@
 > builds EICAR in memory is detected at `x.exe / <emu-dump:0x…>`; a missing or failing emulator
 > worker gives `Partial` ("emulation unavailable"), never Clean. Passive: emulation only produces
 > signals and dumps for scanning; it never executes anything on the host.
+>
+> **Status (2026-11-29):** WP A is implemented (`av-emu-proto`, D-102; fuzz target
+> `emu_proto_decode`). WP B part 1 — the scanner-side client `av-scan::emu` (launch, watchdog,
+> double enforcement, never-silent `Partial`; D-103) — is implemented and tested against scripted
+> workers. WP B part 2 — the `av-emu-worker` program with libmwemu, the testkit write→execute stub,
+> the `winver` pin, stdout isolation and the `emu_worker_run` fuzz target — is **on hold**:
+> `libmwemu` 1.0.2 fails `cargo deny` (`webpki-roots`, CDLA-Permissive-2.0) and `cargo audit`
+> (RUSTSEC-2023-0018 via `tempdir` → `remove_dir_all`; RUSTSEC-2018-0017), see D-104 for the
+> options. WP C–E have not started. The JSON frame encoding of WP A is dropped (D-102 (e)).
 
 ## 1. Engines (D-98, supersedes the engine part of D-97)
 

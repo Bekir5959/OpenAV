@@ -1,6 +1,6 @@
 # OpenAV — Threat Model (DRAFT v0.1)
 
-> Status: updated as each module is developed; last update 2026-11-29 (Phase 1.5 and the RAR worker separation). IDs T-01…T-139 are assigned in order of addition (T-129 is not assigned); proposals carry T-HD-* IDs (§6).
+> Status: updated as each module is developed; last update 2026-11-29 (Phase 1.5, the RAR worker separation and the Phase 6.5 emulation protocol and client). IDs T-01…T-143 are assigned in order of addition (T-129 is not assigned); proposals carry T-HD-* IDs (§6).
 > Source research date: 2026-11-28. Items tagged `[unverified]` must be re-confirmed against a primary source.
 
 ---
@@ -454,6 +454,21 @@ WP D, H-1; design `docs/PHASE1_5_DESIGN_CDE.md` §2.6). Four questions: **E**vas
 
 **Blind spots kept on purpose:** allow-listed objects get no fuzzy-family or icon-masquerade
 votes (T-139); carving and the container walk are never skipped in Phase 1.5.
+
+### 3.19 Phase 6.5 WP A/B findings (emulation protocol and client, 2026-11-29)
+
+Modules: `av-emu-proto` (pipe protocol, D-102) and the emulation client in `av-scan`
+(`emu.rs`: launch, watchdog, double enforcement, never-silent mapping; D-103). The emulator
+worker itself (`av-emu-worker` with libmwemu) is on hold (D-104); its rows below state what the
+worker must add when it lands (plan `docs/PHASE6_5_PLAN.md` §4). Four questions: **E**vasion ·
+**W**eaponization · **F**ailure · **B**lind spot.
+
+| # | Scenario | Q | Status / mitigation |
+|---|---|---|---|
+| T-140 | **Evading emulation**: anti-emulation tricks (rare or unimplemented instructions, `rdtsc`/CPUID/PEB checks, API hashing to unimplemented APIs, long sleeps or loops that burn the instruction budget, exceptions as control flow), a sample that crashes or hangs the worker, or deleting/renaming the worker program. | E | Every one of these ends `Partial`, never `Complete` or Clean: an unsupported instruction/API/system call/format/missing file, any exhausted budget, an unhandled exception or a failed emulator each give a reason; a dead worker gives "emulation worker ended unexpectedly", a hung one is killed at the wall-clock limit + 2 s ("time limit"), a missing one gives "emulation unavailable" (D-103 (d); tests in `av-scan/src/emu/tests.rs`). Emulation is never a decisive source (plan §1), so an evaded emulation removes one vote, the static stages still run. Residual: a sample that behaves benignly *and completely* under emulation (environment checks that the emulator answers like a real machine) is reported `Complete` without W→X; that is a detection gap of the engine, not a silent failure. |
+| T-141 | **Weaponizing the worker or its channel**: a planted fake `av-emu-worker` (on `PATH`, through an environment variable, in the working directory) feeding forged facts or a verdict; a hostile worker (compromised by the sample it emulates) sending giant frames, endless dumps or trace entries, more instructions than allowed, frames inside a dump, over-long or control/bidi text. | W | The worker is started only from an absolute path (default next to the scanner executable; never `PATH`, no environment variable; Phase 9: started by `av-sandbox` with AppContainer and job object). The protocol has no verdict message: facts only (D-102 (d)). Frames are capped at 1 MiB and checked for exactly one encoding; trace entries, dumps, dump bytes (checked on `DumpStart`, before any allocation), events (4,096) and the instruction count are re-checked against the request; any excess or misplaced frame kills the worker and records a protocol violation (D-103 (c); 14 violation tests; `emu_proto_decode` fuzzes the client against a replayed hostile worker). Worker text is capped and cleaned. Residual: a compromised worker can still forge *plausible* facts within the limits (a fake dump), as any parser can hide or invent content; the engine stage (WP C) keeps emulation non-decisive. |
+| T-142 | **Failure of the process boundary**: the worker program is not shipped or not built (the case today, D-104); pipe deadlock; leaked or zombie processes; the watchdog cannot be started; one process per emulation is slow on Windows; the worker's own clock starts later than the client's. | F | No worker → `Partial` "emulation unavailable" for every emulated object (never Clean, never silent). The client sends the whole sample before it reads, the worker reads it all before it answers (protocol order), so neither side writes while the other blocks writing; the watchdog bounds every blocking call; the worker is always killed and reaped (`KillOnDrop` also on unwinding). A watchdog that cannot start ends the emulation as unavailable without talking to the worker. The client's deadline is the request's wall-clock limit + `EMU_GRACE` (2 s) so a worker that honours its own limit is not killed while it sends its dumps. Process start-up cost is bounded by running emulation only on packer-flagged objects (WP C). |
+| T-143 | **Blind spots of emulation**: kernel-mode and multi-process behaviour, payloads fetched from the network, staged unpacking beyond the budgets, 16-bit and ARM code, PE emulation on non-Windows hosts (libmwemu needs the host's own DLLs; D-99), and everything libmwemu does not implement. | B | Accepted and reported: budget exhaustion and unsupported paths are `Partial` reasons, not silence; the protocol can only express what the worker reports (no way to say "nothing happened because of a gap" other than `Unsupported`), so the worker must report every unimplemented API/instruction it skips. Dynamic detonation of whole samples belongs to Phase 11 (CAPE, separate service). |
 
 ## 4. Cross-cutting design decisions (derived from this model)
 

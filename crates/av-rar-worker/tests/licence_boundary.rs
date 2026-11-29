@@ -3,7 +3,8 @@
 //! Licence boundary of the RAR worker (docs/RAR_WORKER_PLAN.md "Dependency rules", D-63, D-70,
 //! D-80).
 //!
-//! `av-rar-worker` and `av-rar-proto` must never depend — normally, as build dependency or as
+//! `av-rar-worker`, `av-rar-proto` and the emulation protocol `av-emu-proto` (D-102) must never
+//! depend — normally, as build dependency or as
 //! dev-dependency — on `av-core`, `av-scan` or any other first-party (AGPL) crate, and every
 //! package in their resolved graph must offer a permissive licence. The licence field is
 //! evaluated as an SPDX expression, not searched for "GPL": `OR` offers a choice (one permissive
@@ -46,8 +47,8 @@ const PERMISSIVE: &[&str] = &[
     "bzip2-1.0.6",
 ];
 
-/// The two crates on the permissive side of the boundary.
-const ROOTS: [&str; 2] = ["av-rar-worker", "av-rar-proto"];
+/// The crates on the permissive side of the boundary.
+const ROOTS: [&str; 3] = ["av-rar-worker", "av-rar-proto", "av-emu-proto"];
 
 /// Build-time tools that compile native code.
 const NATIVE_BUILD_TOOLS: [&str; 4] = ["cc", "cmake", "bindgen", "pkg-config"];
@@ -349,7 +350,7 @@ fn metadata_graph_is_permissive_and_free_of_first_party_crates() {
     assert_eq!(
         roots.len(),
         ROOTS.len(),
-        "both permissive crates are members"
+        "every permissive crate is a member"
     );
     for root in &roots {
         assert_eq!(

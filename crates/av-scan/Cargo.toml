@@ -24,6 +24,9 @@ tar = "0.4.46"
 # RAR is read by the separate `av-rar-worker` program (UnRAR, MIT OR Apache-2.0 glue) over this
 # permissive pipe protocol; nothing of UnRAR is linked into av-scan (D-63, D-80).
 av-rar-proto = { path = "../av-rar-proto" }
+# Emulation runs in the separate `av-emu-worker` program; this side only speaks the permissive
+# emulation protocol (Phase 6.5 WP B, D-102, D-103).
+av-emu-proto = { path = "../av-emu-proto" }
 # Detection
 yara-x = "1.25.0"
 sha2 = "0.11.2"

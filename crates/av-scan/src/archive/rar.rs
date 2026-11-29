@@ -181,7 +181,7 @@ pub trait WorkerControl: Send {
 }
 
 /// A plain child process.
-struct ChildControl(Child);
+pub(crate) struct ChildControl(pub(crate) Child);
 
 impl WorkerControl for ChildControl {
     fn try_wait(&mut self) -> Option<String> {
@@ -234,9 +234,9 @@ pub(super) fn launch_program(path: &Path, spool_dir: &Path) -> io::Result<Worker
     }
 }
 
-type SharedControl = Arc<Mutex<Box<dyn WorkerControl>>>;
+pub(crate) type SharedControl = Arc<Mutex<Box<dyn WorkerControl>>>;
 
-fn kill(control: &SharedControl) {
+pub(crate) fn kill(control: &SharedControl) {
     control
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -245,7 +245,7 @@ fn kill(control: &SharedControl) {
 
 /// Waits up to [`EXIT_GRACE`] for the worker to end by itself (both pipes are closed by now);
 /// returns how it ended, or `None` when it is still running.
-fn wait_for_exit(control: &SharedControl) -> Option<String> {
+pub(crate) fn wait_for_exit(control: &SharedControl) -> Option<String> {
     let start = std::time::Instant::now();
     loop {
         if let Some(status) = control
@@ -265,7 +265,7 @@ fn wait_for_exit(control: &SharedControl) -> Option<String> {
 /// Kills and reaps the worker when the walk unwinds (a panicking sink), so that the spool
 /// directory (dropped after this guard) can be removed; disarmed on the normal path, which ends
 /// the worker itself.
-struct KillOnDrop(Option<SharedControl>);
+pub(crate) struct KillOnDrop(pub(crate) Option<SharedControl>);
 
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
@@ -293,14 +293,14 @@ fn spool_dir() -> io::Result<tempfile::TempDir> {
 }
 
 /// Kills the worker once `limit` has passed, unless stopped first.
-struct Watchdog {
+pub(crate) struct Watchdog {
     stop: Option<mpsc::Sender<()>>,
     handle: Option<JoinHandle<()>>,
     fired: Arc<AtomicBool>,
 }
 
 impl Watchdog {
-    fn start(control: SharedControl, limit: Option<Duration>) -> io::Result<Self> {
+    pub(crate) fn start(control: SharedControl, limit: Option<Duration>) -> io::Result<Self> {
         let (stop, stopped) = mpsc::channel::<()>();
         let fired = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&fired);
@@ -330,7 +330,7 @@ impl Watchdog {
     }
 
     /// Stops the watchdog; returns whether it had already killed the worker.
-    fn stop(mut self) -> bool {
+    pub(crate) fn stop(mut self) -> bool {
         drop(self.stop.take());
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
@@ -779,7 +779,7 @@ fn limit_hit(limit: Limit) -> LimitHit {
 
 /// Worker text for a report: control and bidirectional-formatting characters are replaced (the
 /// protocol already bounds the length).
-fn clean(text: &str) -> String {
+pub(crate) fn clean(text: &str) -> String {
     text.chars()
         .map(|c| {
             let bidi = matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');

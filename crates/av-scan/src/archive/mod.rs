@@ -80,6 +80,10 @@ pub use rar::{
     EXIT_GRACE as RAR_WORKER_EXIT_GRACE, GRACE as RAR_WORKER_GRACE, RAR_WORKER_NAME, RarWorker,
     RarWorkerLauncher, SPOOL_DIR_PREFIX as RAR_SPOOL_DIR_PREFIX, WorkerConnection, WorkerControl,
 };
+// Process helpers shared with the emulation client (`crate::emu`, D-103).
+pub(crate) use rar::{
+    ChildControl, KillOnDrop, SharedControl, Watchdog, clean, kill, wait_for_exit,
+};
 mod sevenz;
 mod tar;
 mod zip;

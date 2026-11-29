@@ -166,3 +166,21 @@ The target CPU baseline is x86-64-v1 (SSE2). Release binaries must also run on o
   TLSH call panic inside its `catch_unwind`).
 - L-6 (D-94): `fuzzy_icon::decoy_large_image_does_not_hide_a_document_icon_at_shell_sizes`,
   `resources::tests::shell_size_entries`, `icon::tests::no_signal_for_dlls_or_without_hash`.
+
+## 11. Emulation protocol and client (Phase 6.5 WP A/B part 1, D-102–D-104)
+
+- `av-emu-proto` unit tests: every message round-trips (also at the caps and with 1 MiB data
+  frames), every strict prefix is incomplete, frames of the other direction are unknown types,
+  every enumeration code is unique, hostile headers and payloads (bad magic, the RAR magic,
+  over-long frames, unknown codes, values outside their ranges, invalid UTF-8, empty data,
+  trailing bytes) are rejected, and the encoder refuses what the decoder would reject.
+- `av-scan/src/emu/tests.rs`: the client against scripted in-process workers over
+  `std::io::pipe` — missing, relative and default program, refused launch and invalid requests
+  (`Partial`, no worker started), failed handshakes, every fact delivered intact (multi-frame
+  sample and dump), each budget kind, unsupported/faulted/failed, reason dedup and cap, a dying
+  and a torn worker, a hung worker killed at the deadline, 14 protocol violations, text cleaning.
+- Fuzz target `emu_proto_decode` (frame decoding in both directions, and the client against a
+  replayed hostile worker).
+- On hold with the worker (D-104): the testkit write→execute EICAR stub through the real worker,
+  the `winver` pin, the noisy-emulation frame-integrity test, Windows-only PE emulation tests and
+  the `emu_worker_run` fuzz target.

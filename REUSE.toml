@@ -27,12 +27,13 @@ SPDX-FileCopyrightText = "2026 Bekir <195922150+Bekir5959@users.noreply.github.c
 SPDX-License-Identifier = "AGPL-3.0-or-later"
 
 # ---------------------------------------------------------------- first-party (MIT OR Apache-2.0)
-# The RAR worker program and its protocol crate stay permissive (D-63, D-80): their sources carry
+# The RAR worker program and its protocol crate stay permissive (D-63, D-80), as does the emulation
+# protocol crate (D-102): their sources carry
 # their own MIT OR Apache-2.0 headers; this override also covers their manifests, the lock file
 # of the worker's fuzz workspace and anything else without comment syntax in those directories.
 
 [[annotations]]
-path = ["crates/av-rar-proto/**", "crates/av-rar-worker/**"]
+path = ["crates/av-rar-proto/**", "crates/av-rar-worker/**", "crates/av-emu-proto/**"]
 precedence = "override"
 SPDX-FileCopyrightText = "2026 Bekir <195922150+Bekir5959@users.noreply.github.com>"
 SPDX-License-Identifier = "MIT OR Apache-2.0"

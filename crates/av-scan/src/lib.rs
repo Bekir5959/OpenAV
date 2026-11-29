@@ -9,9 +9,12 @@
 //! `fuzzy`, `icon`) do not call each other (only `icon` uses the resource walker in `pe`);
 //! [`engine`] combines them into a per-object report tree. RAR archives are read through the
 //! separate `av-rar-worker` program over the `av-rar-proto` pipe protocol
-//! ([`archive::RarWorker`], D-80); this crate links no UnRAR code.
+//! ([`archive::RarWorker`], D-80); this crate links no UnRAR code. Emulation runs in the separate
+//! emulator worker program over the `av-emu-proto` pipe protocol ([`emu::emulate`], D-103); no
+//! emulator is linked either.
 //!
 //! Covered by the fuzz targets `filetype_detect`, `archive_walk`, `rar_proto_decode`,
+//! `emu_proto_decode`,
 //! `pe_analyze`, `overlay_carve`, `engine_carve`, `names_check`, `hashdb_parse`, `hashdb_v2_open`,
 //! `pe_icon_extract`, `icon_decode`, `fuzzy_lists_parse` and `tlsh_digest` (`fuzz/README.md`).
 //!
@@ -22,6 +25,7 @@
 
 pub mod archive;
 pub mod carve;
+pub mod emu;
 pub mod engine;
 pub mod filetype;
 pub mod fuzzy;
