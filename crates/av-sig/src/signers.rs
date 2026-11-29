@@ -27,6 +27,14 @@
 //! pure path does not verify the signature value, so a pure block-list hit means "this file
 //! carries a signature by that certificate over exactly these bytes"; forging it can only get
 //! the forger's own file detected. `trusted` needs the OS: an unverified signature can be forged.
+//!
+//! When several different certificates in a signature match its signer identifier (a decoy
+//! with the real signer's issuer and serial number, or SubjectKeyIdentifier;
+//! [`crate::SignerMeta::ambiguous_cert_sha256`], audit finding L-2, D-92), every one of them is
+//! checked against the list: any `pua` / `revoked-malicious` hit flags the object (no trust, no
+//! reputation), but none counts as bound on the pure path — a block-list hit there is
+//! `SIG-SIGNER-BLOCKLIST-CLAIMED`; the OS result, which names the verified signer, stays
+//! decisive.
 
 use std::collections::BTreeSet;
 
@@ -658,6 +666,15 @@ fn candidates(info: &SigInfo, trust: Option<&OsTrust>) -> Vec<Candidate> {
             if let Some(t) = signer.cert_sha256.as_deref().and_then(parse_hex::<32>) {
                 add(t, false, None, signer.digest_match == Some(true));
             }
+            // L-2 (D-92): several certificates match the signer identifier; each is checked,
+            // none is bound (the pure path cannot tell which one signed).
+            for t in signer
+                .ambiguous_cert_sha256
+                .iter()
+                .filter_map(|t| parse_hex::<32>(t))
+            {
+                add(t, false, None, false);
+            }
         }
     }
     out
@@ -884,10 +901,12 @@ mod tests {
                     issuer: "CN=y".into(),
                     serial_hex: "01".into(),
                     cert_sha256: Some((*t).to_owned()),
+                    ambiguous_cert_sha256: Vec::new(),
                     digest_match: *m,
                 })
                 .collect(),
             parse_error: None,
+            incomplete: None,
         }
     }
 
@@ -1418,6 +1437,50 @@ mod tests {
     }
 
     const SIG_PRESENT_ID: &str = crate::SIG_PRESENT;
+
+    /// L-2 (D-92): a decoy certificate with the block-listed signer's issuer and serial number
+    /// stored first no longer hides the listed certificate. The pure path cannot tell which of
+    /// the two signed, so the hit is a claim (not decisive) and trust is removed; the OS result
+    /// (which names the verified signer) is decisive.
+    #[test]
+    fn decoy_certificate_does_not_hide_a_listed_signer() {
+        let listed = SignerSpec::default();
+        let decoy = SignerSpec {
+            public_key: vec![0x01; 16],
+            ..SignerSpec::default()
+        };
+        let spec = SignerSpec {
+            decoys: vec![decoy.clone()],
+            ..listed.clone()
+        };
+        let (pe, _) = testpe::pe_authenticode(Bits::Pe64, &spec);
+        let info = inspect_embedded(&pe);
+        assert_eq!(info.signers[0].cert_sha256, None);
+        let l = list(&[entry(
+            "SL-B",
+            "revoked-malicious",
+            &listed.thumbprint_hex(),
+            "",
+        )]);
+        let out = signature_signals(&info, None, &l);
+        assert_eq!(
+            ids(&out.signals),
+            [SIG_PRESENT_ID, SIG_SIGNER_BLOCKLIST_CLAIMED]
+        );
+        assert!(out.signer.flagged);
+        assert_eq!(out.signer.hits.len(), 1);
+        assert!(!out.signer.hits[0].bound);
+        // The OS verified the listed certificate: decisive.
+        let os = signed_os(Some(&listed.thumbprint_hex()), None);
+        let out = signature_signals(&info, Some(&os), &l);
+        assert!(ids(&out.signals).contains(&SIG_SIGNER_BLOCKLIST));
+        assert_eq!(out.reputation_basis, None);
+        // A PUA entry on either certificate flags the object (no signal without a binding).
+        let l = list(&[entry("SL-P", "pua", &decoy.thumbprint_hex(), "")]);
+        let out = signature_signals(&info, None, &l);
+        assert!(out.signer.flagged);
+        assert!(!ids(&out.signals).contains(&SIG_SIGNER_PUA));
+    }
 
     #[test]
     fn every_signature_is_checked_and_each_entry_reported_once() {

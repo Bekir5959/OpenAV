@@ -1385,6 +1385,17 @@ impl Engine {
             content_gate: false,
             skipped_stages: Vec::new(),
         };
+        // H-1 (D-88): the padded file's own signature, before the trim (see
+        // `Engine::scan_content`). The file is not in memory: the embedded signature is
+        // inspected through the bounded reader path (headers, the certificate table entries by
+        // offset, a chunked digest pass stopped by the deadline); the OS decision uses the
+        // handle.
+        let mut node = node;
+        let info = {
+            let mut keep_going = || budget.check_deadline().map_err(|hit| hit.to_string());
+            av_sig::inspect_embedded_reader(reader, len, &mut keep_going)
+        };
+        self.signature_stage(info, origin, &mut node);
         let mut state = ScanState::new(self.config.dedup);
         state.path.push(name.to_owned());
         // The padded file itself is object 0 of the report; `<trimmed>` is 1.
@@ -1799,6 +1810,12 @@ impl Engine {
         if scope.whole
             && let Some(run) = self.padding(data, file_type)
         {
+            // H-1 (D-88): the signature belongs to the padded object itself. Padding inside
+            // the certificate table keeps the signature binding the whole object but cuts the
+            // table off the `<trimmed>` content, so the signer list (and the OS decision) must
+            // see the object as it is, before the trim.
+            let info = Self::inspect_signature(data, walk.budget);
+            self.signature_stage(info, origin, &mut node);
             let content_size = (data.len() as u64).saturating_sub(run.len);
             let content = data
                 .get(..usize::try_from(content_size).unwrap_or(0))
@@ -1843,7 +1860,8 @@ impl Engine {
             node.status = node
                 .status
                 .merge(component_status("PE analysis", report.status));
-            self.check_signature(data, origin, &mut node);
+            let info = Self::inspect_signature(data, walk.budget);
+            self.signature_stage(info, origin, &mut node);
             if let Some(layout) = layout {
                 if let Some(why) = &layout.cert_malformed {
                     node.partial(format!(
@@ -1886,7 +1904,8 @@ impl Engine {
     /// [`fuzzy::TLSH_MAX_SIZE`] bytes and its best family match (`FUZZY-TLSH-NEAR` /
     /// `FUZZY-TLSH-FAR`). An object outside the size range or without enough variation simply
     /// has no digest (documented bounds, not a failed scan); a deadline that stops the stage
-    /// before it runs makes the object `Partial`.
+    /// before it runs, or a failure of the TLSH library (a caught panic, D-93), makes the object
+    /// `Partial`.
     fn stage_fuzzy(&self, walk: &Walk<'_, '_>, data: &[u8], node: &mut Node<'_>) {
         if !(fuzzy::TLSH_MIN_SIZE..=fuzzy::TLSH_MAX_SIZE).contains(&data.len()) {
             return;
@@ -1895,8 +1914,18 @@ impl Engine {
             node.partial(format!("{hit} exceeded before the TLSH check"));
             return;
         }
-        let Some(digest) = TlshDigest::compute(data) else {
-            return;
+        let digest = match TlshDigest::compute_checked(data) {
+            fuzzy::TlshOutcome::Digest(digest) => digest,
+            fuzzy::TlshOutcome::NoDigest => return,
+            fuzzy::TlshOutcome::Failed => {
+                // L-5 (D-93): never silent — the family list was not consulted.
+                node.partial(
+                    "TLSH computation failed (internal error in the TLSH library); the object \
+                     was not compared with the fuzzy-hash family list"
+                        .to_owned(),
+                );
+                return;
+            }
         };
         if let Some(found) = self.config.fuzzy_families.best_match(&digest) {
             node.signals.push(found.signal());
@@ -1921,11 +1950,28 @@ impl Engine {
             .extend(icon::icon_signal(&scan, &self.config.icon_references));
     }
 
-    /// Embedded Authenticode (pure Rust) everywhere; the OS trust decision (the engine's
-    /// [`TrustProvider`]) only for objects read through a handle. Pure checks never produce
-    /// Benign signals or a reputation. The signer list is applied to both (D-64).
-    fn check_signature(&self, data: &[u8], origin: Origin<'_>, node: &mut Node<'_>) {
-        let info = av_sig::inspect_embedded(data);
+    /// The pure inspection of the embedded signature of `data`: in memory, or — for an object
+    /// larger than [`av_sig::MAX_INSPECT_SIZE`] (a padded object handed to
+    /// [`Engine::scan_bytes`]) — through the bounded reader path, stopped by the deadline
+    /// (D-88).
+    fn inspect_signature(data: &[u8], budget: &Budget) -> av_sig::SigInfo {
+        if data.len() <= av_sig::MAX_INSPECT_SIZE {
+            return av_sig::inspect_embedded(data);
+        }
+        let mut cursor = io::Cursor::new(data);
+        let mut keep_going = || budget.check_deadline().map_err(|hit| hit.to_string());
+        av_sig::inspect_embedded_reader(&mut cursor, data.len() as u64, &mut keep_going)
+    }
+
+    /// Embedded Authenticode (pure Rust, `info`) everywhere; the OS trust decision (the
+    /// engine's [`TrustProvider`]) only for objects read through a handle. Pure checks never
+    /// produce Benign signals or a reputation. The signer list is applied to both (D-64). An
+    /// inspection that stopped early ([`av_sig::SigInfo::incomplete`]) makes the object
+    /// `Partial` (D-88).
+    fn signature_stage(&self, info: av_sig::SigInfo, origin: Origin<'_>, node: &mut Node<'_>) {
+        if let Some(why) = info.incomplete.as_deref() {
+            node.partial(format!("signature: {why}"));
+        }
         if !info.present
             && let Some(err) = info.parse_error.as_deref()
             && err != "not a PE image"
@@ -2057,9 +2103,12 @@ impl Engine {
                         content.len()
                     ));
                 }
-                // The `<trimmed>` child is this object's own content (its signature is checked
-                // there): a flagged signer keeps the padded object from being `Known` through
-                // its clean-hash hit too (D-66). Nothing else is folded from children.
+                // The `<trimmed>` child is this object's own content. The padded object's own
+                // signature was checked before the trim (D-88); the child's check covers
+                // padding outside the certificate table, where the child is the originally
+                // signed image. A flagged signer on either keeps the padded object from being
+                // `Known` through its clean-hash hit too (D-66). Nothing else is folded from
+                // children.
                 node.signer_flagged |= child.signer_flagged;
                 node.children.push(child);
             }
@@ -2396,6 +2445,36 @@ mod tests {
         let r = scan(&e, "big.bin", &[0u8; 64]);
         assert_eq!(r.size, 16);
         assert!(matches!(r.status, ScanStatus::Partial { .. }));
+    }
+
+    /// L-5 (D-93): a failure of the TLSH library (a caught panic, injected through the test
+    /// hook) makes the object `Partial` with a reason instead of silently dropping the
+    /// fuzzy-hash comparison; nothing else changes.
+    #[test]
+    fn tlsh_library_failure_is_partial() {
+        let e = engine();
+        let overlay: Vec<u8> = (0..4096u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13).to_le_bytes()[0])
+            .collect();
+        let data = av_testkit::pe(&overlay);
+        let control = scan(&e, "tool.exe", &data);
+        assert!(control.tlsh.is_some(), "the fixture has a digest");
+        assert!(control.status.is_complete(), "{:?}", control.status);
+        fuzzy::panic_next_computation();
+        let r = scan(&e, "tool.exe", &data);
+        assert_eq!(r.tlsh, None);
+        assert!(
+            r.status
+                .reasons()
+                .iter()
+                .any(|why| why.contains("TLSH computation failed")),
+            "{:?}",
+            r.status
+        );
+        assert!(matches!(r.status, ScanStatus::Partial { .. }));
+        assert_eq!((r.verdict, r.score), (control.verdict, control.score));
+        // The hook fired once: the next scan is complete again.
+        assert!(scan(&e, "tool.exe", &data).status.is_complete());
     }
 
     #[test]

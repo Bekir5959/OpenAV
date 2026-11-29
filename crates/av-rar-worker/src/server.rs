@@ -7,6 +7,7 @@
 
 use std::fmt;
 use std::io::{self, BufWriter, Read, Write};
+use std::path::Path;
 
 use av_rar_proto::{
     FromWorker, Next, Open, ProtoError, ToWorker, VERSION, read_message, write_message,
@@ -85,11 +86,28 @@ fn to_io(e: ProtoError) -> io::Error {
 }
 
 /// Runs one session: reads the client's frames from `input`, writes the worker's frames to
-/// `output`. One archive per session (and per process).
+/// `output`. One archive per session (and per process). The container is spooled into the
+/// temporary directory; see [`serve_in`] for a client-provided spool directory.
 ///
 /// # Errors
 /// When the client breaks the protocol or the pipes fail; nothing more is sent then.
-pub fn serve<R: Read, W: Write>(mut input: R, output: W) -> Result<(), ServeError> {
+pub fn serve<R: Read, W: Write>(input: R, output: W) -> Result<(), ServeError> {
+    serve_in(input, output, None)
+}
+
+/// [`serve`] with the private spool file created in `spool_dir` when given (the program's
+/// `--spool-dir DIR` argument, D-89): the client creates that directory for this one worker,
+/// private to its user, and removes it after the worker has ended, so a spool file left behind
+/// by a worker that was killed (deadline, protocol violation, the client stopping early) never
+/// outlives the scan.
+///
+/// # Errors
+/// When the client breaks the protocol or the pipes fail; nothing more is sent then.
+pub fn serve_in<R: Read, W: Write>(
+    mut input: R,
+    output: W,
+    spool_dir: Option<&Path>,
+) -> Result<(), ServeError> {
     let mut output = BufWriter::new(output);
     let ToWorker::Hello { version } = read_message::<ToWorker, _>(&mut input)? else {
         return Err(ServeError::Unexpected("the session must start with Hello"));
@@ -110,7 +128,7 @@ pub fn serve<R: Read, W: Write>(mut input: R, output: W) -> Result<(), ServeErro
     // The container goes straight into the private spool file; it is never held in memory.
     // A spool that cannot be created or written is reported (`Unscanned`), but the container is
     // still read to its end so that the client is never left blocked on a full pipe.
-    let mut spool = rar::private_spool();
+    let mut spool = rar::private_spool(spool_dir);
     let mut received = 0u64;
     loop {
         match read_message::<ToWorker, _>(&mut input)? {

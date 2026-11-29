@@ -83,20 +83,70 @@ impl PartialEq for TlshDigest {
 
 impl Eq for TlshDigest {}
 
+/// Result of [`TlshDigest::compute_checked`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TlshOutcome {
+    /// The digest.
+    Digest(TlshDigest),
+    /// No digest by TLSH's documented bounds: outside [`TLSH_MIN_SIZE`] … [`TLSH_MAX_SIZE`] or
+    /// too little variation (not a failed scan).
+    NoDigest,
+    /// The TLSH library failed (a caught panic, or output that is not text): the object was
+    /// not compared with the family list, which the caller must report (audit finding L-5,
+    /// D-93).
+    Failed,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test hook: the next [`TlshDigest::compute_checked`] on this thread panics inside the
+    /// library call, as a defect of the third-party code would.
+    static PANIC_NEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test hook: makes the next TLSH computation on this thread panic (see [`TlshOutcome::Failed`]).
+#[cfg(test)]
+pub(crate) fn panic_next_computation() {
+    PANIC_NEXT.set(true);
+}
+
 impl TlshDigest {
     /// The digest of `data`, or `None` when `data` is outside [`TLSH_MIN_SIZE`] …
-    /// [`TLSH_MAX_SIZE`] or has too little variation for TLSH (e.g. one repeated byte).
+    /// [`TLSH_MAX_SIZE`] or has too little variation for TLSH (e.g. one repeated byte) — or
+    /// when the library failed; [`TlshDigest::compute_checked`] tells these apart.
     #[must_use]
     pub fn compute(data: &[u8]) -> Option<Self> {
+        match Self::compute_checked(data) {
+            TlshOutcome::Digest(digest) => Some(digest),
+            TlshOutcome::NoDigest | TlshOutcome::Failed => None,
+        }
+    }
+
+    /// The digest of `data`, telling "no digest by TLSH's bounds" apart from a failure of the
+    /// library (a caught panic).
+    #[must_use]
+    pub fn compute_checked(data: &[u8]) -> TlshOutcome {
         if !(TLSH_MIN_SIZE..=TLSH_MAX_SIZE).contains(&data.len()) {
-            return None;
+            return TlshOutcome::NoDigest;
         }
         // Defence in depth: third-party code on untrusted bytes. `&[u8]` is unwind-safe.
-        let parsed = catch_unwind(AssertUnwindSafe(|| TlshDefaultBuilder::build_from(data)))
-            .ok()
-            .flatten()?;
-        let text = String::from_utf8(parsed.hash().to_vec()).ok()?;
-        Some(Self { text, parsed })
+        let built = catch_unwind(AssertUnwindSafe(|| {
+            #[cfg(test)]
+            #[allow(clippy::panic)]
+            if PANIC_NEXT.take() {
+                panic!("injected TLSH failure");
+            }
+            TlshDefaultBuilder::build_from(data)
+        }));
+        let parsed = match built {
+            Ok(Some(parsed)) => parsed,
+            Ok(None) => return TlshOutcome::NoDigest,
+            Err(_) => return TlshOutcome::Failed,
+        };
+        match String::from_utf8(parsed.hash().to_vec()) {
+            Ok(text) => TlshOutcome::Digest(Self { text, parsed }),
+            Err(_) => TlshOutcome::Failed,
+        }
     }
 
     /// Parses `T1` + 70 hex digits (any case). Anything else, including surrounding

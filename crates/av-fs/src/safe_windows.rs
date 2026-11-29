@@ -158,6 +158,24 @@ fn open_raw(
     Ok(unsafe { File::from_raw_handle(handle) })
 }
 
+/// See [`crate::make_new_dir_private`].
+pub(crate) fn make_new_dir_private(path: &Path) -> io::Result<()> {
+    let dir = open_raw(
+        &to_wide(path.as_os_str()),
+        READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+    )?;
+    let tag = attr_tag(&dir)?;
+    if tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
+    {
+        return Err(io::Error::other("not a plain directory"));
+    }
+    security::set_private_dacl(&dir, true)
+}
+
 /// File attributes and reparse tag of an open handle (`FileAttributeTagInfo`).
 fn attr_tag(file: &File) -> io::Result<FILE_ATTRIBUTE_TAG_INFO> {
     let mut info = FILE_ATTRIBUTE_TAG_INFO::default();

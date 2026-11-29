@@ -26,7 +26,11 @@ mod signers;
 #[cfg(windows)]
 mod windows;
 
-pub use pure::{MAX_CERTIFICATE_BYTES, MAX_INSPECT_SIZE, SigInfo, SignerMeta, inspect_embedded};
+pub use pure::{
+    MAX_CERTIFICATE_BYTES, MAX_INSPECT_SIZE, MAX_READER_ENTRY_BYTES, MAX_READER_INSPECT_SIZE,
+    MAX_TABLE_WALK, READER_HEAD_BYTES, SigInfo, SignerMeta, inspect_embedded,
+    inspect_embedded_reader,
+};
 pub use signals::{
     OsTrust, SIG_HASH_MISMATCH, SIG_INVALID, SIG_MALFORMED, SIG_PRESENT, SIG_UNSIGNED, SIG_VALID,
     SIG_VALID_MICROSOFT, TRUST_E_BAD_DIGEST, is_certificate_status, is_trust_hresult, to_signals,

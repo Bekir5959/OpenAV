@@ -688,3 +688,220 @@ fn system32_binary_is_known_on_windows() {
         Some(ReputationBasis::OsSignature | ReputationBasis::TrustedSigner)
     ));
 }
+
+// ---------------------------------------------------------------------------------------------
+// Audit finding H-1 (D-88): padding removal must not skip the signature stage
+// ---------------------------------------------------------------------------------------------
+
+/// Padding added inside the certificate table in these tests (above `MIN_PADDING`).
+const PAD: usize = 256 * 1024;
+const MIN_PADDING: u64 = 64 * 1024;
+
+/// An engine with `signers`, a small padding threshold and optionally a small file size limit
+/// (which sends files through the large-file path, `Engine::scan_file` → padded reader).
+fn padding_engine(signers: SignerList, max_file_size: Option<u64>) -> Engine {
+    let mut limits = ScanLimits::default();
+    if let Some(max) = max_file_size {
+        limits.max_file_size = max;
+    }
+    Engine::new(
+        EngineConfig {
+            signers,
+            limits,
+            carve: av_scan::carve::CarveLimits {
+                min_padding: MIN_PADDING,
+                ..av_scan::carve::CarveLimits::default()
+            },
+            ..EngineConfig::default()
+        },
+        RuleSet::builtin().unwrap(),
+        HashDb::new(),
+    )
+    .unwrap()
+}
+
+/// `spec`'s signed low-entropy image and the same image with `PAD` zero bytes appended inside
+/// its certificate table (security directory size and `dwLength` enlarged): the Authenticode
+/// digest excludes the table, so the signature still binds the padded image.
+fn cert_padded(spec: &SignerSpec) -> (Vec<u8>, Vec<u8>) {
+    let unsigned = testpe::minimal_pe_low_entropy(Bits::Pe64);
+    let (signed, _) = testpe::sign_image(Bits::Pe64, &unsigned, std::slice::from_ref(spec));
+    let padded = testpe::pad_certificate_table(Bits::Pe64, &signed, PAD, 0);
+    let info = av_sig::inspect_embedded(&padded);
+    assert_eq!(info.digest_match, Some(true), "fixture: {info:?}");
+    (signed, padded)
+}
+
+fn assert_trimmed(r: &ObjectReport) {
+    assert!(r.trim.is_some(), "padding removed: {:?}", r.signals);
+    assert_eq!(r.children.len(), 1, "{:?}", r.children);
+    assert_eq!(r.children[0].name, "<trimmed>");
+}
+
+/// The audit's probe: a block-listed signer with padding inside the certificate table was
+/// Suspicious (PE-BLOAT only) instead of Malicious. Pure path: top level (bytes and file) and
+/// as an archive member; the unpadded image is the control.
+#[test]
+fn block_listed_signer_with_certificate_table_padding_is_malicious() {
+    let spec = SignerSpec::default();
+    let (signed, padded) = cert_padded(&spec);
+    let list = signer_list(&[("SL-B", "revoked-malicious", &spec.thumbprint_hex())]);
+    let e = padding_engine(list.clone(), None);
+
+    let control = scan(&e, "signed.exe", &signed);
+    assert_eq!(control.verdict, Verdict::Malicious, "{:?}", control.signals);
+    assert!(control.trim.is_none());
+
+    for r in [
+        scan(&e, "padded.exe", &padded),
+        scan_as_file(&e, "padded.exe", &padded),
+    ] {
+        assert_trimmed(&r);
+        assert_eq!(r.verdict, Verdict::Malicious, "{:?}", r.signals);
+        assert!(ids(&r).contains(&SIG_SIGNER_BLOCKLIST), "{:?}", r.signals);
+        assert!(r.reasons.contains(&SIG_SIGNER_BLOCKLIST.to_owned()));
+        assert_unknown(&r);
+    }
+
+    let zip = tk::zip(&[("inner/padded.exe", &padded)]);
+    let r = scan(&e, "bundle.zip", &zip);
+    assert_eq!(r.verdict, Verdict::Malicious, "{:?}", r.children);
+    let member = &r.children[0];
+    assert_trimmed(member);
+    assert!(ids(member).contains(&SIG_SIGNER_BLOCKLIST));
+
+    // The same padded image without a list entry is not Malicious (the trim adds PE-BLOAT).
+    let r = scan(
+        &padding_engine(SignerList::new(), None),
+        "padded.exe",
+        &padded,
+    );
+    assert_ne!(r.verdict, Verdict::Malicious, "{:?}", r.signals);
+}
+
+/// The same with a `pua` signer: Suspicious through SIG-SIGNER-PUA on the padded object, and
+/// the D-66 flag keeps a clean-hash hit from making it Known.
+#[test]
+fn pua_signer_with_certificate_table_padding_is_flagged() {
+    let spec = SignerSpec::default();
+    let (_, padded) = cert_padded(&spec);
+    let mut clean = HashDb::new();
+    clean.insert(sha256(&padded), "padded copy listed as clean");
+    let e = padding_engine(
+        signer_list(&[("SL-P", "pua", &spec.thumbprint_hex())]),
+        None,
+    )
+    .with_clean_hashdb(clean.clone());
+    for r in [
+        scan(&e, "adware.exe", &padded),
+        scan_as_file(&e, "adware.exe", &padded),
+    ] {
+        assert_trimmed(&r);
+        assert_eq!(r.verdict, Verdict::Suspicious, "{:?}", r.signals);
+        assert!(ids(&r).contains(&SIG_SIGNER_PUA), "{:?}", r.signals);
+        assert_unknown(&r);
+    }
+    // Control: without the entry the clean-hash hit makes the padded copy Known.
+    let e = padding_engine(SignerList::new(), None).with_clean_hashdb(clean);
+    let r = scan(&e, "adware.exe", &padded);
+    assert_eq!(r.reputation_basis, Some(ReputationBasis::CleanHash));
+}
+
+/// OS seam: the signature carries no certificate (the pure path has no thumbprint), the OS
+/// names the listed signer — the padded file is checked through its handle as well, in memory
+/// and on the large-file path.
+#[test]
+fn os_verified_listed_signer_of_a_padded_file_is_found() {
+    let spec = SignerSpec {
+        include_certificate: false,
+        ..SignerSpec::default()
+    };
+    let (_, padded) = cert_padded(&spec);
+    for (category, expected, id) in [
+        (
+            "revoked-malicious",
+            Verdict::Malicious,
+            SIG_SIGNER_BLOCKLIST,
+        ),
+        ("pua", Verdict::Suspicious, SIG_SIGNER_PUA),
+    ] {
+        let list = signer_list(&[("SL-X", category, &spec.thumbprint_hex())]);
+        let provider = Arc::new(Fixed(Ok(Some(os_signed(&spec.thumbprint_hex(), None)))));
+        let pure = scan(&padding_engine(list.clone(), None), "padded.exe", &padded);
+        assert!(!ids(&pure).contains(&id), "no thumbprint on the pure path");
+        for max in [None, Some(128 * 1024)] {
+            let e = padding_engine(list.clone(), max).with_trust_provider(provider.clone());
+            let r = scan_as_file(&e, "padded.exe", &padded);
+            assert_trimmed(&r);
+            assert_eq!(r.verdict, expected, "{category} {max:?}: {:?}", r.signals);
+            assert!(ids(&r).contains(&id), "{:?}", r.signals);
+            assert!(
+                !ids(&r)
+                    .iter()
+                    .any(|i| *i == SIG_VALID || *i == SIG_VALID_MICROSOFT)
+            );
+            assert_unknown(&r);
+        }
+    }
+    // Control: an OS-verified signer that is not listed makes the padded file Known.
+    let provider = Arc::new(Fixed(Ok(Some(os_signed(&spec.thumbprint_hex(), None)))));
+    let e = padding_engine(SignerList::new(), Some(128 * 1024)).with_trust_provider(provider);
+    let r = scan_as_file(&e, "padded.exe", &padded);
+    assert_trimmed(&r);
+    assert_eq!(r.reputation_basis, Some(ReputationBasis::OsSignature));
+}
+
+/// Large-file path (file larger than `max_file_size`, read backwards and trimmed without
+/// holding it in memory): the pure signature check reads the certificate table by offset.
+#[test]
+fn padded_file_larger_than_the_size_limit_keeps_its_signer() {
+    let spec = SignerSpec::default();
+    let (_, padded) = cert_padded(&spec);
+    let list = signer_list(&[("SL-B", "revoked-malicious", &spec.thumbprint_hex())]);
+    let max = 128 * 1024;
+    assert!(padded.len() as u64 > max);
+    let r = scan_as_file(&padding_engine(list, Some(max)), "big.exe", &padded);
+    assert_trimmed(&r);
+    assert_eq!(r.hashed_bytes, None, "the whole file was hashed");
+    assert_eq!(r.verdict, Verdict::Malicious, "{:?}", r.signals);
+    assert!(ids(&r).contains(&SIG_SIGNER_BLOCKLIST));
+    assert!(r.status.is_complete(), "{:?}", r.status);
+
+    // PUA on the same path.
+    let list = signer_list(&[("SL-P", "pua", &spec.thumbprint_hex())]);
+    let r = scan_as_file(&padding_engine(list, Some(max)), "big.exe", &padded);
+    assert_eq!(r.verdict, Verdict::Suspicious, "{:?}", r.signals);
+    assert!(ids(&r).contains(&SIG_SIGNER_PUA));
+}
+
+/// Classic overlay padding **after** a signed image (outside the certificate table): the
+/// signature no longer binds the padded file (pure: SIG-HASH-MISMATCH, the listed signer only
+/// claimed), but the `<trimmed>` content is the originally signed image, where it binds again
+/// and the block list decides. Documented outcome (D-88).
+#[test]
+fn padding_after_the_certificate_table_is_decided_on_the_trimmed_image() {
+    let spec = SignerSpec::default();
+    let unsigned = testpe::minimal_pe_low_entropy(Bits::Pe64);
+    let (signed, _) = testpe::sign_image(Bits::Pe64, &unsigned, std::slice::from_ref(&spec));
+    // 0xFF: the table ends in zero alignment bytes a zero run would swallow.
+    let mut padded = signed.clone();
+    padded.resize(signed.len() + PAD, 0xFF);
+    let list = signer_list(&[("SL-B", "revoked-malicious", &spec.thumbprint_hex())]);
+    for max in [None, Some(128 * 1024)] {
+        let e = padding_engine(list.clone(), max);
+        let r = scan_as_file(&e, "overlay.exe", &padded);
+        assert_trimmed(&r);
+        assert_eq!(r.verdict, Verdict::Malicious, "{max:?}: {:?}", r.signals);
+        assert!(ids(&r).contains(&SIG_HASH_MISMATCH), "{:?}", r.signals);
+        assert!(ids(&r).contains(&SIG_SIGNER_BLOCKLIST_CLAIMED));
+        assert!(!ids(&r).contains(&SIG_SIGNER_BLOCKLIST));
+        let trimmed = &r.children[0];
+        assert_eq!(trimmed.sha256, to_hex(&sha256(&signed)));
+        assert!(
+            ids(trimmed).contains(&SIG_SIGNER_BLOCKLIST),
+            "{:?}",
+            trimmed.signals
+        );
+        assert_eq!(trimmed.verdict, Verdict::Malicious);
+    }
+}

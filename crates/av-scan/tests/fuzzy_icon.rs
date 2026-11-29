@@ -486,6 +486,97 @@ fn largest_image_of_the_group_is_hashed() {
     assert_eq!(&exe[icon.data], &big[..]);
 }
 
+/// Audit finding L-6 (D-94): a 256 × 256 decoy image (the largest, so the main icon) no longer
+/// hides a document icon at the shell sizes Explorer shows (48 and 32 px): those images are
+/// hashed too, and a match on any of them is a masquerade. The report's `icon_phash` stays the
+/// main (largest) image's.
+#[test]
+fn decoy_large_image_does_not_hide_a_document_icon_at_shell_sizes() {
+    let e = engine(FamilyList::new(), pdf_references());
+    let decoy = ik::gear(256);
+    let reference = hash_of(&ik::pdf_like(48, RED));
+    assert!(
+        (hash_of(&decoy) ^ reference).count_ones() > MAX_HAMMING,
+        "the decoy alone does not match"
+    );
+    let decoy_png = png_rgba(&decoy);
+    for size in [32u32, 48] {
+        let doc = ik::dib(&ik::pdf_like(size, RED), 32);
+        let exe = ik::pe_with_resources(&[
+            Resource {
+                type_id: 3,
+                name: ResName::Id(1),
+                lang: 0x409,
+                data: decoy_png.clone(),
+            },
+            Resource {
+                type_id: 3,
+                name: ResName::Id(2),
+                lang: 0x409,
+                data: doc.clone(),
+            },
+            Resource {
+                type_id: 14,
+                name: ResName::Id(1),
+                lang: 0x409,
+                data: ik::group_icon(&[
+                    (256, 256, 32, decoy_png.len(), 1),
+                    (size, size, 32, doc.len(), 2),
+                ]),
+            },
+        ]);
+        let main = resources::main_icon(&exe).icon.unwrap();
+        assert_eq!(
+            (main.icon_id, main.width),
+            (1, 256),
+            "the decoy is the main image"
+        );
+        assert_eq!(main.alternates.len(), 1);
+        assert_eq!(&exe[main.alternates[0].data.clone()], &doc[..]);
+        let r = scan_with(&e, "report.exe", &exe);
+        let s = r
+            .signals
+            .iter()
+            .find(|s| s.id == ICON_MASQUERADE_ID)
+            .unwrap_or_else(|| panic!("{size} px: {:?}", r.signals));
+        let ev = &s.evidence[0];
+        let range = ev.offset as usize..(ev.offset + ev.length) as usize;
+        assert_eq!(&exe[range], &doc[..], "evidence is the matching image");
+        assert_eq!(
+            r.icon_phash.as_deref(),
+            Some(icon::phash_hex(hash_of(&decoy)).as_str()),
+            "the reported hash is the main image's"
+        );
+        assert_eq!(r.verdict, Verdict::Clean, "{:?}", r.signals);
+    }
+    // Control: the same decoy with a gear at 32 px is no masquerade.
+    let gear32 = ik::dib(&ik::gear(32), 32);
+    let exe = ik::pe_with_resources(&[
+        Resource {
+            type_id: 3,
+            name: ResName::Id(1),
+            lang: 0x409,
+            data: decoy_png.clone(),
+        },
+        Resource {
+            type_id: 3,
+            name: ResName::Id(2),
+            lang: 0x409,
+            data: gear32.clone(),
+        },
+        Resource {
+            type_id: 14,
+            name: ResName::Id(1),
+            lang: 0x409,
+            data: ik::group_icon(&[
+                (256, 256, 32, decoy_png.len(), 1),
+                (32, 32, 32, gear32.len(), 2),
+            ]),
+        },
+    ]);
+    assert!(!ids(&scan_with(&e, "tool.exe", &exe)).contains(&ICON_MASQUERADE_ID));
+}
+
 #[test]
 fn interlaced_png_icon_has_no_hash_and_no_signal() {
     let img = ik::pdf_like(48, RED);

@@ -730,6 +730,40 @@ fn links_are_refused() {
     ));
 }
 
+/// L-4 (D-93): an empty file and the start of a v2 file cut short are rejected instead of
+/// loading as an empty text database; a short text file that does not start like v2 still
+/// loads as text, and a comment-only text file loads (the CLI refuses it as empty).
+#[test]
+fn empty_and_truncated_database_files_are_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(dir.path()).unwrap();
+    let empty = dir.join("empty.txt");
+    std::fs::write(&empty, b"").unwrap();
+    for slot in [DbKind::Malicious, DbKind::Clean] {
+        match HashDb::open(&empty, slot) {
+            Err(LoadError::Truncated(why)) => assert!(why.contains("is empty"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+    }
+    for len in 1..8 {
+        let cut = dir.join(format!("cut{len}.avhashdb"));
+        std::fs::write(&cut, &b"AVHASHDB"[..len]).unwrap();
+        match HashDb::open(&cut, DbKind::Malicious) {
+            Err(LoadError::Truncated(why)) => {
+                assert!(why.contains("truncated hash database v2"), "{why}");
+            }
+            other => panic!("{len}: {other:?}"),
+        }
+    }
+    // Short, but not the start of the magic: text (an empty line is a valid empty list).
+    let short = dir.join("short.txt");
+    std::fs::write(&short, b"\n").unwrap();
+    assert_eq!(HashDb::open(&short, DbKind::Malicious).unwrap().len(), 0);
+    let comments = dir.join("comments.txt");
+    std::fs::write(&comments, b"# nothing listed yet\n").unwrap();
+    assert!(HashDb::open(&comments, DbKind::Clean).unwrap().is_empty());
+}
+
 #[test]
 fn bad_input_line_rejects_the_whole_build() {
     let dir = tempfile::tempdir().unwrap();

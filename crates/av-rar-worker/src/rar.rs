@@ -146,9 +146,12 @@ pub(crate) fn walk(w: &mut Walker<'_>, spool: &Path) {
     }
 }
 
-/// An empty private spool file: random 16-character name in the temporary directory, `0600` on
-/// Unix, deleted when dropped.
-pub(crate) fn private_spool() -> std::io::Result<tempfile::NamedTempFile> {
+/// An empty private spool file: random 16-character name in `dir` (the client's private spool
+/// directory, D-89) or, without one, in the temporary directory; `0600` on Unix; deleted when
+/// dropped. Windows: not opened with delete-on-close — UnRAR opens the path again without
+/// `FILE_SHARE_DELETE`, which a delete-on-close handle would refuse; the client removes its
+/// spool directory after reaping the worker instead.
+pub(crate) fn private_spool(dir: Option<&Path>) -> std::io::Result<tempfile::NamedTempFile> {
     let mut builder = tempfile::Builder::new();
     builder.prefix("av-spool-").suffix(".bin").rand_bytes(16);
     #[cfg(unix)]
@@ -156,12 +159,15 @@ pub(crate) fn private_spool() -> std::io::Result<tempfile::NamedTempFile> {
         use std::os::unix::fs::PermissionsExt;
         builder.permissions(std::fs::Permissions::from_mode(0o600));
     }
-    builder.tempfile()
+    match dir {
+        Some(dir) => builder.tempfile_in(dir),
+        None => builder.tempfile(),
+    }
 }
 
 /// Writes the compressed container to a private temporary file (see [`private_spool`]).
 pub(crate) fn spool_container(data: &[u8]) -> std::io::Result<tempfile::NamedTempFile> {
-    let mut file = private_spool()?;
+    let mut file = private_spool(None)?;
     file.as_file_mut().write_all(data)?;
     file.as_file_mut().flush()?;
     Ok(file)

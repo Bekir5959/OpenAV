@@ -196,6 +196,16 @@ pub(crate) fn open_dir(path: &Path) -> Result<Dir, OpenError> {
     Ok(Dir { fd, path: abs })
 }
 
+/// See [`crate::make_new_dir_private`].
+pub(crate) fn make_new_dir_private(path: &Path) -> io::Result<()> {
+    let fd = rfs::open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    Ok(rfs::fchmod(&fd, Mode::RWXU)?)
+}
+
 impl Dir {
     pub(crate) fn path(&self) -> &Path {
         &self.path

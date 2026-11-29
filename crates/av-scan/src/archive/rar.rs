@@ -5,8 +5,19 @@
 //! UnRAR is not linked into this crate. For every RAR container a worker process is started
 //! (one archive per process), the compressed container is sent to it over its stdin
 //! (`av-rar-proto` frames, "archive in, entries out") and the entries come back over its stdout.
-//! The worker spools the container to its own private, randomly named file (D-19, D-35) and
-//! enforces the limits sent in `Open`; extracted content never touches the disk.
+//! The worker spools the container to a private, randomly named file (D-19, D-35) and enforces
+//! the limits sent in `Open`; extracted content never touches the disk.
+//!
+//! **Spool cleanup (audit finding M-1, D-89).** The spool is a full copy of the container, so
+//! it must never outlive the scan, also when the worker is killed. Before the worker starts,
+//! this side creates a private spool directory for it alone (random name in the temporary
+//! directory, `0700` on Unix, an owner-only protected DACL on Windows via
+//! [`av_fs::make_new_dir_private`]) and passes it as `--spool-dir` (a launcher gets it as an
+//! argument). When the conversation ends, both pipes are closed and the worker gets
+//! [`EXIT_GRACE`] to end by itself (it removes its spool file then); only after that is it
+//! killed and reaped, and the directory is removed on **every** path — done, stopped by this
+//! side, deadline, protocol violation, lost worker, and unwinding (a panicking sink). A
+//! directory that cannot be removed is reported as a `Partial` reason, never silently.
 //!
 //! The worker reports facts; everything it sends is treated as hostile here:
 //! - **Double enforcement.** `Open` carries what is left of the shared [`Budget`]; every entry
@@ -56,6 +67,16 @@ pub const RAR_WORKER_NAME: &str = "av-rar-worker";
 
 /// Time the worker gets after the deadline to report it itself before it is killed.
 pub const GRACE: Duration = Duration::from_secs(1);
+
+/// Time the worker gets to end by itself once both pipes are closed, before it is killed
+/// (D-89): enough for a worker blocked on a pipe to notice and remove its spool file.
+pub const EXIT_GRACE: Duration = Duration::from_millis(500);
+
+/// Poll interval while waiting [`EXIT_GRACE`] for the worker to end.
+const EXIT_POLL: Duration = Duration::from_millis(5);
+
+/// Prefix of the private per-worker spool directory (D-89).
+pub const SPOOL_DIR_PREFIX: &str = "av-rar-";
 
 /// Where the RAR worker comes from (`EngineConfig::rar_worker`, [`super::walk_with`]).
 #[derive(Clone)]
@@ -119,11 +140,14 @@ impl Eq for RarWorker {}
 /// Starts a worker and hands back its pipes. Implemented by the sandbox launcher (Phase 9) and by
 /// tests; [`RarWorker::Program`] uses a plain child process.
 pub trait RarWorkerLauncher: Send + Sync + fmt::Debug {
-    /// Starts one worker for one container.
+    /// Starts one worker for one container. `spool_dir` is the private directory created for
+    /// this worker alone (D-89); the worker must spool the container there (the program's
+    /// `--spool-dir` argument; a sandbox must grant the worker access to it). The caller
+    /// removes the directory after the worker has been reaped.
     ///
     /// # Errors
     /// When the worker cannot be started (the container is then `Unscanned`).
-    fn launch(&self) -> io::Result<WorkerConnection>;
+    fn launch(&self, spool_dir: &Path) -> io::Result<WorkerConnection>;
 }
 
 /// The pipes and the controller of one started worker.
@@ -144,6 +168,10 @@ impl fmt::Debug for WorkerConnection {
 
 /// Controls a started worker.
 pub trait WorkerControl: Send {
+    /// Whether the worker has ended, without blocking: `Some(how it ended)` once it has (and
+    /// then it is reaped), `None` while it runs. Used to give the worker [`EXIT_GRACE`] to end
+    /// by itself before it is killed (D-89).
+    fn try_wait(&mut self) -> Option<String>;
     /// Terminates the worker; its pipes then report end-of-file or a broken pipe. Must return
     /// promptly and may be called more than once, also after the worker has exited.
     fn kill(&mut self);
@@ -156,6 +184,14 @@ pub trait WorkerControl: Send {
 struct ChildControl(Child);
 
 impl WorkerControl for ChildControl {
+    fn try_wait(&mut self) -> Option<String> {
+        match self.0.try_wait() {
+            Ok(Some(status)) => Some(status.to_string()),
+            Ok(None) => None,
+            Err(e) => Some(format!("exit status unknown: {e}")),
+        }
+    }
+
     fn kill(&mut self) {
         // An error means the process has already exited.
         let _ = self.0.kill();
@@ -169,7 +205,7 @@ impl WorkerControl for ChildControl {
     }
 }
 
-fn launch_program(path: &Path) -> io::Result<WorkerConnection> {
+pub(super) fn launch_program(path: &Path, spool_dir: &Path) -> io::Result<WorkerConnection> {
     if !path.is_absolute() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -177,6 +213,8 @@ fn launch_program(path: &Path) -> io::Result<WorkerConnection> {
         ));
     }
     let mut child = Command::new(path)
+        .arg("--spool-dir")
+        .arg(spool_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -205,16 +243,53 @@ fn kill(control: &SharedControl) {
         .kill();
 }
 
-/// Kills the worker when the walk unwinds (a panicking sink); disarmed on the normal path, which
-/// kills and reaps the worker itself.
+/// Waits up to [`EXIT_GRACE`] for the worker to end by itself (both pipes are closed by now);
+/// returns how it ended, or `None` when it is still running.
+fn wait_for_exit(control: &SharedControl) -> Option<String> {
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(status) = control
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .try_wait()
+        {
+            return Some(status);
+        }
+        if start.elapsed() >= EXIT_GRACE {
+            return None;
+        }
+        std::thread::sleep(EXIT_POLL);
+    }
+}
+
+/// Kills and reaps the worker when the walk unwinds (a panicking sink), so that the spool
+/// directory (dropped after this guard) can be removed; disarmed on the normal path, which ends
+/// the worker itself.
 struct KillOnDrop(Option<SharedControl>);
 
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
         if let Some(control) = self.0.take() {
-            kill(&control);
+            let mut control = control.lock().unwrap_or_else(PoisonError::into_inner);
+            control.kill();
+            let _ = control.wait();
         }
     }
+}
+
+/// Creates the private spool directory for one worker (D-89): a random name in the temporary
+/// directory, made private to the current user ([`av_fs::make_new_dir_private`]).
+fn spool_dir() -> io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(SPOOL_DIR_PREFIX).rand_bytes(16);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let dir = builder.tempdir()?;
+    av_fs::make_new_dir_private(dir.path())?;
+    Ok(dir)
 }
 
 /// Kills the worker once `limit` has passed, unless stopped first.
@@ -282,19 +357,34 @@ enum End {
 
 /// Walks a RAR container through the worker. `data` is the compressed container.
 pub(super) fn walk(w: &mut Walker<'_>, data: &[u8], worker: &RarWorker) {
+    if let RarWorker::Unavailable(reason) = worker {
+        w.unscanned(format!("RAR worker unavailable: {reason}"));
+        return;
+    }
+    // Declared before the worker's guard: dropped (removed) only after the worker was reaped,
+    // also when the walk unwinds.
+    let spool = match spool_dir() {
+        Ok(spool) => spool,
+        Err(e) => {
+            w.unscanned(format!(
+                "RAR worker unavailable: cannot create its private spool directory: {e}"
+            ));
+            return;
+        }
+    };
     let launched = match worker {
         RarWorker::Unavailable(reason) => Err(reason.clone()),
-        RarWorker::Program(path) => {
-            launch_program(path).map_err(|e| format!("cannot start {}: {e}", path.display()))
-        }
+        RarWorker::Program(path) => launch_program(path, spool.path())
+            .map_err(|e| format!("cannot start {}: {e}", path.display())),
         RarWorker::Launcher(launcher) => launcher
-            .launch()
+            .launch(spool.path())
             .map_err(|e| format!("cannot start the worker: {e}")),
     };
     let connection = match launched {
         Ok(connection) => connection,
         Err(reason) => {
             w.unscanned(format!("RAR worker unavailable: {reason}"));
+            remove_spool(w, spool);
             return;
         }
     };
@@ -325,13 +415,22 @@ pub(super) fn walk(w: &mut Walker<'_>, data: &[u8], worker: &RarWorker) {
         drop((to_worker, from_worker));
         None
     };
+    // D-89: a worker that ends by itself removes its own spool file; the watchdog still
+    // guards the deadline while it may.
+    let exited = wait_for_exit(&control);
     let fired = watchdog.is_some_and(Watchdog::stop);
     guard.0 = None;
-    kill(&control);
-    let status = control
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .wait();
+    let status = match exited {
+        Some(status) => status,
+        None => {
+            kill(&control);
+            control
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .wait()
+        }
+    };
+    remove_spool(w, spool);
     let Some(end) = end else {
         return;
     };
@@ -366,6 +465,18 @@ pub(super) fn walk(w: &mut Walker<'_>, data: &[u8], worker: &RarWorker) {
         End::Violation(reason) => {
             w.malformed(format!("RAR worker protocol violation: {reason}"));
         }
+    }
+}
+
+/// Removes the worker's spool directory (after the worker was reaped). A failure is reported:
+/// a copy of the container would be left on disk.
+fn remove_spool(w: &mut Walker<'_>, spool: tempfile::TempDir) {
+    let path = spool.path().to_path_buf();
+    if let Err(e) = spool.close() {
+        w.partial(format!(
+            "the RAR worker's private spool directory {} could not be removed: {e}",
+            path.display()
+        ));
     }
 }
 

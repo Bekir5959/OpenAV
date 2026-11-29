@@ -73,9 +73,19 @@ impl Default for EngineOptions {
 }
 
 /// Opens a hash database file for `slot` (`what` names it in errors): the format is detected
-/// by its magic, a v2 file is fully validated and must have the slot's kind (D-72).
+/// by its magic, a v2 file is fully validated and must have the slot's kind (D-72). A file
+/// that was given explicitly but lists nothing is refused (audit finding L-4, D-93): an empty
+/// or comment-only list is almost always a broken download or the wrong file, and scanning
+/// with it would silently drop every hash verdict or every clean-hash reputation.
 fn load_hashdb(path: &Path, slot: DbKind, what: &str) -> Result<HashDb, String> {
-    HashDb::open(path, slot).map_err(|e| format!("{what} {}: {e}", path.display()))
+    let db = HashDb::open(path, slot).map_err(|e| format!("{what} {}: {e}", path.display()))?;
+    if db.is_empty() {
+        return Err(format!(
+            "{what} {}: contains no entries; refusing to scan with an empty list",
+            path.display()
+        ));
+    }
+    Ok(db)
 }
 
 /// The bundled signer list plus the optional list file. A list file larger than
@@ -1373,6 +1383,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// L-4 (D-93): an explicitly given hash database or clean-hash list that is empty, a
+    /// truncated v2 file, or lists nothing (comments only) fails the engine build instead of
+    /// scanning without it.
+    #[test]
+    fn empty_or_truncated_hash_lists_fail_engine_build() {
+        let d = temp_dir("emptydb");
+        std::fs::write(d.join("empty.txt"), "").unwrap();
+        std::fs::write(d.join("cut.avhashdb"), "AVHASH").unwrap();
+        std::fs::write(d.join("comments.txt"), "# nothing yet\n").unwrap();
+        for (file, needle) in [
+            ("empty.txt", "is empty"),
+            ("cut.avhashdb", "truncated hash database v2"),
+            ("comments.txt", "contains no entries"),
+        ] {
+            for clean in [false, true] {
+                let path = Some(d.join(file));
+                let opts = if clean {
+                    EngineOptions {
+                        clean_hashdb: path,
+                        ..EngineOptions::default()
+                    }
+                } else {
+                    EngineOptions {
+                        hashdb: path,
+                        ..EngineOptions::default()
+                    }
+                };
+                let err = build_engine(&opts).unwrap_err();
+                assert!(err.contains(needle), "{file} clean={clean}: {err}");
+                let what = if clean {
+                    "clean-hash list"
+                } else {
+                    "hash database"
+                };
+                assert!(err.starts_with(what), "{err}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn empty_rule_dir_and_empty_rule_set_are_errors() {
         let d = temp_dir("emptyrules");
@@ -1578,6 +1628,7 @@ mod tests {
         let mut skipped_with = std::collections::BTreeMap::<String, u64>::new();
         let mut differ = Vec::new();
         let mut compared = 0u64;
+        let mut compared_paths = std::collections::BTreeSet::new();
         let with = run_scan(&allow_engine, &pe_targets, 4, &mut |r| {
             let Some(rep) = &r.report else { return };
             count_skipped(rep, &mut skipped_with);
@@ -1586,6 +1637,7 @@ mod tests {
                 && !rep.incomplete()
             {
                 compared += 1;
+                compared_paths.insert(r.path.clone());
                 if *verdict != rep.verdict {
                     differ.push(format!("{verdict:?} -> {:?} {}", rep.verdict, r.path));
                 }
@@ -1611,6 +1663,24 @@ mod tests {
         assert!(
             differ.is_empty(),
             "verdicts changed by the early exit: {differ:#?}"
+        );
+        // Audit finding L-3 (D-93): the second pass must not pass vacuously. Every completely
+        // scanned top-level PE/MZ file of the first pass is compared again (a file that changed
+        // between the passes or was incomplete in the second fails the run, listed here), and
+        // with every one of them on the clean-hash list the early exit must have skipped stages.
+        let uncompared: Vec<&String> = first_pass
+            .keys()
+            .filter(|path| !compared_paths.contains(*path))
+            .collect();
+        assert!(compared > 0, "the second pass compared no file");
+        assert_eq!(
+            compared,
+            first_pass.len() as u64,
+            "files of the first pass not compared in the second: {uncompared:#?}"
+        );
+        assert!(
+            !skipped_with.is_empty(),
+            "{compared} files compared with a clean-hash list, but the early exit skipped nothing"
         );
     }
 

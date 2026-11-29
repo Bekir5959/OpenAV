@@ -22,6 +22,13 @@
 //! with that id (first language) is the icon. Anything missing or malformed is reported as an
 //! [`IconError`]; the engine treats every error as "no icon" (icons are optional content).
 //!
+//! **Shell sizes** (audit finding L-6, D-94): Explorer shows the 32 and 48 px images in most
+//! views, so a large decoy image (256 × 256) must not hide a document icon at those sizes. For
+//! each of [`SHELL_SIZES`] present in the group (square, exact size; highest bit count, then
+//! the first) that is not already the main image, its `RT_ICON` is located too
+//! ([`MainIcon::alternates`]); at most [`MAX_ICON_IMAGES`] images per group in all. An
+//! alternate that is missing or malformed is skipped (the main image decides what is reported).
+//!
 //! Parser of untrusted input: fuzz targets `pe_icon_extract` and `engine_carve`.
 
 use std::collections::BTreeSet;
@@ -41,6 +48,10 @@ pub const MAX_DIRECTORIES: u32 = 512;
 pub const MAX_RESOURCE_DATA: usize = 1024 * 1024;
 /// Most entries of a `GRPICONDIR`.
 pub const MAX_GROUP_ENTRIES: u16 = 64;
+/// Shell icon sizes (pixels, square) whose images are hashed besides the largest (D-94).
+pub const SHELL_SIZES: [u32; 2] = [48, 32];
+/// Most images of one group that are located and hashed (the main image included, D-94).
+pub const MAX_ICON_IMAGES: usize = 4;
 
 /// `IMAGE_FILE_DLL` in the COFF characteristics.
 const IMAGE_FILE_DLL: u16 = 0x2000;
@@ -106,6 +117,24 @@ pub struct MainIcon {
     /// Its `RT_ICON` id (`nID` in the group).
     pub icon_id: u16,
     /// Width and height from the group entry (0 in the entry = 256).
+    pub width: u32,
+    /// See `width`.
+    pub height: u32,
+    /// Bit count from the group entry.
+    pub bit_count: u16,
+    /// Further images of the same group at the [`SHELL_SIZES`] (not the main image), in that
+    /// order; at most [`MAX_ICON_IMAGES`] − 1 (D-94).
+    pub alternates: Vec<IconImage>,
+}
+
+/// One more image of the main icon group (see [`MainIcon::alternates`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IconImage {
+    /// File range of its `RT_ICON` resource data.
+    pub data: Range<usize>,
+    /// Its `RT_ICON` id.
+    pub icon_id: u16,
+    /// Width and height from the group entry.
     pub width: u32,
     /// See `width`.
     pub height: u32,
@@ -362,6 +391,50 @@ fn pick_group_entry(group: &[u8]) -> Result<(u16, u32, u32, u16), IconError> {
     Ok((id, width, height, bit_count))
 }
 
+/// The group entries at the [`SHELL_SIZES`] besides the main entry `main_id` (D-94): per size
+/// the square entry of exactly that size with the highest bit count (the first on a tie), in
+/// [`SHELL_SIZES`] order, never the main entry and never the same id twice. The group was
+/// validated by [`pick_group_entry`].
+fn pick_shell_entries(group: &[u8], main_id: u16) -> Vec<(u16, u32, u32, u16)> {
+    let count = le_u16(group, 4).unwrap_or(0).min(MAX_GROUP_ENTRIES);
+    let mut picked: Vec<(u16, u32, u32, u16)> = Vec::new();
+    for size in SHELL_SIZES {
+        if picked.len().saturating_add(1) >= MAX_ICON_IMAGES {
+            break;
+        }
+        let mut best: Option<(u16, u16)> = None;
+        for i in 0..usize::from(count) {
+            let Some(entry) = i
+                .checked_mul(GROUP_ENTRY)
+                .and_then(|o| o.checked_add(GROUP_HEADER))
+                .and_then(|at| group.get(at..at.saturating_add(GROUP_ENTRY)))
+            else {
+                break;
+            };
+            let side = |b: Option<&u8>| match b.copied().unwrap_or(0) {
+                0 => 256u32,
+                n => u32::from(n),
+            };
+            if side(entry.first()) != size || side(entry.get(1)) != size {
+                continue;
+            }
+            let (Some(bits), Some(id)) = (le_u16(entry, 6), le_u16(entry, 12)) else {
+                continue;
+            };
+            if id == main_id || picked.iter().any(|p| p.0 == id) {
+                continue;
+            }
+            if best.is_none_or(|(b, _)| bits > b) {
+                best = Some((bits, id));
+            }
+        }
+        if let Some((bits, id)) = best {
+            picked.push((id, size, size, bits));
+        }
+    }
+    picked
+}
+
 /// The main icon of the PE image `data` (see the module documentation). Never panics; every
 /// bound is enforced before a read.
 #[must_use]
@@ -426,12 +499,32 @@ fn find(data: &[u8], headers: &Headers, w: &mut Walker<'_>) -> Result<MainIcon, 
     let range = headers
         .range(icon_rva, icon_size, data.len())
         .ok_or(IconError::Malformed("icon data outside the sections"))?;
+    // D-94: the shell sizes of the same group; a missing or malformed one is skipped.
+    let mut alternates = Vec::new();
+    for (id, width, height, bit_count) in pick_shell_entries(group, icon_id) {
+        let located = w
+            .find_id(icons, u32::from(id))
+            .ok_or(IconError::NoIcon)
+            .and_then(|entry| w.first_language_data(entry))
+            .ok()
+            .and_then(|(rva, size)| headers.range(rva, size, data.len()));
+        if let Some(data) = located {
+            alternates.push(IconImage {
+                data,
+                icon_id: id,
+                width,
+                height,
+                bit_count,
+            });
+        }
+    }
     Ok(MainIcon {
         data: range,
         icon_id,
         width,
         height,
         bit_count,
+        alternates,
     })
 }
 
@@ -460,6 +553,42 @@ mod tests {
             assert!(pick_group_entry(&bad).is_err(), "{at} {v}");
         }
         assert!(pick_group_entry(&[]).is_err());
+    }
+
+    /// D-94: the 48 and 32 px images besides the largest; exact square sizes only, highest bit
+    /// count first, never the main entry, at most `MAX_ICON_IMAGES` in all.
+    #[test]
+    fn shell_size_entries() {
+        let group = |entries: &[(u8, u8, u16, u16)]| {
+            let mut g = vec![0, 0, 1, 0, u8::try_from(entries.len()).unwrap(), 0];
+            for &(w, h, bits, id) in entries {
+                g.extend_from_slice(&[w, h, 0, 0, 1, 0]);
+                g.extend_from_slice(&bits.to_le_bytes());
+                g.extend_from_slice(&100u32.to_le_bytes());
+                g.extend_from_slice(&id.to_le_bytes());
+            }
+            g
+        };
+        let g = group(&[
+            (32, 32, 8, 1),
+            (0, 0, 32, 2),
+            (48, 48, 32, 3),
+            (32, 32, 32, 4),
+            (48, 32, 32, 5),
+            (48, 48, 32, 6),
+        ]);
+        assert_eq!(pick_group_entry(&g), Ok((2, 256, 256, 32)));
+        assert_eq!(
+            pick_shell_entries(&g, 2),
+            [(3, 48, 48, 32), (4, 32, 32, 32)],
+            "48 first, then 32; 32 bits beat 8; the first wins a tie; 48x32 is no shell size"
+        );
+        // The largest image is itself 48 px: only the 32 px one is added.
+        let g = group(&[(48, 48, 32, 1), (32, 32, 4, 2)]);
+        assert_eq!(pick_group_entry(&g), Ok((1, 48, 48, 32)));
+        assert_eq!(pick_shell_entries(&g, 1), [(2, 32, 32, 4)]);
+        assert!(pick_shell_entries(&group(&[(0, 0, 32, 1)]), 1).is_empty());
+        assert!(SHELL_SIZES.len() < MAX_ICON_IMAGES);
     }
 
     #[test]

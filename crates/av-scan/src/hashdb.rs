@@ -177,6 +177,9 @@ pub enum LoadError {
     Text(HashDbError),
     /// A malformed or inconsistent v2 database (the whole file is rejected).
     V2(V2Error),
+    /// The file is empty, or shorter than the v2 magic while starting like it: a truncated
+    /// copy or download, never a valid (empty) database (audit finding L-4, D-93).
+    Truncated(String),
     /// A v2 database of the other kind (for example a clean list given as `--hashdb`).
     WrongKind {
         /// The slot it was opened for.
@@ -192,6 +195,7 @@ impl fmt::Display for LoadError {
             Self::Io(e) => f.write_str(e),
             Self::Text(e) => e.fmt(f),
             Self::V2(e) => write!(f, "hash database v2: {e}"),
+            Self::Truncated(e) => f.write_str(e),
             Self::WrongKind { expected, found } => write!(
                 f,
                 "hash database v2 of kind `{found}` cannot be used as a {expected} database"
@@ -315,7 +319,8 @@ impl HashDb {
     }
 
     /// Opens a database file, telling the formats apart by the magic `AVHASHDB` (v2) — anything
-    /// else is read as text. The file is opened without following links
+    /// else is read as text. An empty file, or one shorter than the magic that starts like it,
+    /// is rejected ([`LoadError::Truncated`], D-93). The file is opened without following links
     /// ([`av_fs::open_file_deny_write`]: on Windows nobody can write, rename or delete it while
     /// it is open); a v2 file keeps that handle for the database's lifetime and is fully
     /// validated first ([`v2::HashDbV2::open`]). A v2 file whose kind differs from `slot` is
@@ -333,6 +338,21 @@ impl HashDb {
             .map_err(|e| LoadError::Io(format!("cannot read {shown}: {e}")))?
             .len();
         let mut magic = [0u8; 8];
+        // L-4 (D-93): an empty file or the start of a v2 file cut short is never read as an
+        // empty text database.
+        if size == 0 {
+            return Err(LoadError::Truncated(format!("{shown} is empty")));
+        }
+        if size < magic.len() as u64 {
+            let mut head = vec![0u8; usize::try_from(size).unwrap_or(0)];
+            av_fs::read_exact_at(file.file(), &mut head, 0)
+                .map_err(|e| LoadError::Io(format!("cannot read {shown}: {e}")))?;
+            if v2::MAGIC.starts_with(&head) {
+                return Err(LoadError::Truncated(format!(
+                    "{shown} is a truncated hash database v2 ({size} bytes)"
+                )));
+            }
+        }
         let is_v2 = size >= magic.len() as u64
             && av_fs::read_exact_at(file.file(), &mut magic, 0)
                 .map_err(|e| LoadError::Io(format!("cannot read {shown}: {e}")))

@@ -137,3 +137,134 @@ fn the_program_refuses_a_broken_session() {
             .any(|f| matches!(f, FromWorker::Done(_)))
     );
 }
+
+/// Starts the program with `--spool-dir dir` (D-89).
+fn spawn_in(dir: &std::path::Path) -> std::process::Child {
+    Command::new(env!("CARGO_BIN_EXE_av-rar-worker"))
+        .arg("--spool-dir")
+        .arg(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+fn open_for(container: &[u8]) -> Open {
+    Open {
+        max_total: 1 << 20,
+        max_entry: 1 << 20,
+        max_entries: 100,
+        max_ratio: 200,
+        ratio_floor: 64 << 10,
+        deadline_ms: Some(30_000),
+        max_dict_kb: 64 * 1024,
+        container_len: container.len() as u64,
+    }
+}
+
+fn spool_files(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+/// Sends `Hello`, `Open` and the first half of `container` (not `End`) and waits until the
+/// spool file exists in `dir`.
+fn start_spooling(child: &mut std::process::Child, dir: &std::path::Path, container: &[u8]) {
+    let stdin = child.stdin.as_mut().unwrap();
+    for msg in [
+        ToWorker::Hello { version: VERSION },
+        ToWorker::Open(open_for(container)),
+        ToWorker::Data(container[..container.len() / 2].to_vec()),
+    ] {
+        stdin.write_all(&msg.encode().unwrap()).unwrap();
+    }
+    stdin.flush().unwrap();
+    let start = std::time::Instant::now();
+    while spool_files(dir).is_empty() {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(20),
+            "no spool file appeared"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// M-1 (D-89): with `--spool-dir` the spool file is created in that directory (named like
+/// the default one), and a worker whose client hangs up mid-walk ends by itself and removes it.
+#[test]
+fn spool_goes_into_the_given_directory_and_a_cooperative_end_removes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let container = testkit::rar5(&[
+        testkit::Rar5Entry::file("one.txt", MARKER),
+        testkit::Rar5Entry::file("two.txt", MARKER),
+    ]);
+    let mut child = spawn_in(dir.path());
+    start_spooling(&mut child, dir.path(), &container);
+    let files = spool_files(dir.path());
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert!(
+        files[0].starts_with("av-spool-") && files[0].ends_with(".bin"),
+        "{files:?}"
+    );
+    let mut stdin = child.stdin.take().unwrap();
+    for msg in [
+        ToWorker::Data(container[container.len() / 2..].to_vec()),
+        ToWorker::End,
+    ] {
+        stdin.write_all(&msg.encode().unwrap()).unwrap();
+    }
+    stdin.flush().unwrap();
+    // Read up to the first entry's end; the worker now waits for `Next`.
+    let mut stdout = child.stdout.take().unwrap();
+    loop {
+        match read_message::<FromWorker, _>(&mut stdout).unwrap() {
+            FromWorker::EntryEnd(_) => break,
+            FromWorker::Done(_) => panic!("the walk ended before the first entry's end"),
+            _ => {}
+        }
+    }
+    // The client hangs up (as the scanner does when it stops a walk).
+    drop(stdin);
+    drop(stdout);
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(2), "a session cut short");
+    assert!(
+        spool_files(dir.path()).is_empty(),
+        "the worker removed its spool"
+    );
+}
+
+/// M-1 (D-89): a killed worker cannot remove its spool file — only the client's removal of
+/// its private spool directory does (`av_scan::archive::rar`), which is why the client owns it.
+#[test]
+fn killed_worker_leaves_its_spool_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let container = testkit::rar5_stored("one.txt", MARKER);
+    let mut child = spawn_in(dir.path());
+    start_spooling(&mut child, dir.path(), &container);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(spool_files(dir.path()).len(), 1);
+}
+
+#[test]
+fn invalid_arguments_are_refused_before_a_session() {
+    for args in [
+        &["--bogus"][..],
+        &["--spool-dir"][..],
+        &["--spool-dir", "a", "b"][..],
+    ] {
+        let status = Command::new(env!("CARGO_BIN_EXE_av-rar-worker"))
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(status.status.code(), Some(64), "{args:?}");
+        assert!(status.stdout.is_empty());
+    }
+}

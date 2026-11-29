@@ -7,7 +7,10 @@
 //! Signer lists (D-64): every `cert_sha256` is 64 lower-case hex characters or absent; with a
 //! list built from the input's own thumbprints (every category), the pure path never yields
 //! `SIG-SIGNER-TRUSTED`, a Benign signal or a reputation, and it yields a Malicious signal only
-//! for a `revoked-malicious` thumbprint carried by a signature whose own digest matches.
+//! for a `revoked-malicious` thumbprint carried by a signature whose own digest matches (an
+//! ambiguous signer's thumbprints, L-2 / D-92, are listed too but never bound).
+//!
+//! D-88: `inspect_embedded_reader` over the same bytes gives exactly the same result.
 #![no_main]
 
 use av_core::{Direction, SignalSource};
@@ -18,6 +21,14 @@ const CATEGORIES: [&str; 3] = ["trusted", "pua", "revoked-malicious"];
 
 fuzz_target!(|data: &[u8]| {
     let info = av_sig::inspect_embedded(data);
+    // D-88: the reader path (headers, certificate table entries by offset, chunked digest pass)
+    // agrees exactly with the memory path for every image within its head size.
+    let mut cursor = std::io::Cursor::new(data);
+    let streamed = av_sig::inspect_embedded_reader(&mut cursor, data.len() as u64, &mut || Ok(()));
+    if data.len() <= av_sig::READER_HEAD_BYTES {
+        assert_eq!(streamed, info, "reader and memory paths differ");
+    }
+    assert_eq!(info.incomplete, None, "the memory path never stops early");
     if info.digest_match.is_some() {
         assert!(info.present, "digest checked without a signature");
         assert!(
@@ -38,11 +49,20 @@ fuzz_target!(|data: &[u8]| {
                 "unsanitized signer text"
             );
         }
-        if let Some(t) = &signer.cert_sha256 {
+        for t in signer
+            .cert_sha256
+            .iter()
+            .chain(&signer.ambiguous_cert_sha256)
+        {
             assert!(
                 t.len() == 64 && t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
                 "bad thumbprint {t:?}"
             );
+        }
+        // L-2 (D-92): an ambiguous signer has no single thumbprint, and never just one.
+        if !signer.ambiguous_cert_sha256.is_empty() {
+            assert!(signer.cert_sha256.is_none());
+            assert!(signer.ambiguous_cert_sha256.len() >= 2);
         }
         // The combined result is consistent with the per-signature results.
         if signer.digest_match == Some(false) {
@@ -64,7 +84,12 @@ fuzz_target!(|data: &[u8]| {
 
     // A list of the input's own (distinct) thumbprints, one category each, in turn.
     let mut thumbprints: Vec<&str> = Vec::new();
-    for t in info.signers.iter().filter_map(|s| s.cert_sha256.as_deref()) {
+    for t in info.signers.iter().flat_map(|s| {
+        s.cert_sha256
+            .iter()
+            .chain(&s.ambiguous_cert_sha256)
+            .map(String::as_str)
+    }) {
         if !thumbprints.contains(&t) {
             thumbprints.push(t);
         }

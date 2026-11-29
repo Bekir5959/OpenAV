@@ -10,7 +10,7 @@
 //!
 //! | Id | Source | Direction / confidence / score | ATT&CK | Condition |
 //! |---|---|---|---|---|
-//! | [`ICON_MASQUERADE_ID`] | `Pe` (cap 35) | Suspicious / 60 / 25 | T1036.008 | a non-DLL image whose main icon is within Hamming distance [`MAX_HAMMING`] of a reference |
+//! | [`ICON_MASQUERADE_ID`] | `Pe` (cap 35) | Suspicious / 60 / 25 | T1036.008 | a non-DLL image whose main icon group (its largest image, or its 48 or 32 px image, D-94) is within Hamming distance [`MAX_HAMMING`] of a reference |
 //!
 //! 25 points stay under the PE cap, so the signal never makes a file `Suspicious` alone; it
 //! needs another source, such as a `NAME-*` double extension (`invoice.pdf.exe`). Its reason
@@ -143,6 +143,9 @@ pub struct IconScan {
     pub phash: Result<u64, NoHash>,
     /// File range of the chosen `RT_ICON` data, when one was found.
     pub icon: Option<Range<usize>>,
+    /// The hashed shell-size images of the same group besides the main one (D-94): their
+    /// `RT_ICON` data range and pHash; images that could not be decoded or are flat are left out.
+    pub alternates: Vec<(Range<usize>, u64)>,
     /// Whether the image is a DLL (no signal for DLLs).
     pub is_dll: bool,
     /// Resource directories the walk opened.
@@ -155,6 +158,17 @@ pub struct IconScan {
 pub fn scan_icon(data: &[u8]) -> IconScan {
     let extraction = resources::main_icon(data);
     let icon = extraction.icon.as_ref().ok().map(|i| i.data.clone());
+    let alternates = extraction
+        .icon
+        .as_ref()
+        .map(|i| i.alternates.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|alt| {
+            let img = decode(data.get(alt.data.clone())?).ok()?;
+            Some((alt.data.clone(), phash(&img)?))
+        })
+        .collect();
     let phash = extraction
         .icon
         .map_err(NoHash::Extract)
@@ -168,6 +182,7 @@ pub fn scan_icon(data: &[u8]) -> IconScan {
     IconScan {
         phash,
         icon,
+        alternates,
         is_dll: extraction.is_dll,
         directories: extraction.directories,
     }
@@ -283,7 +298,8 @@ impl IconMatch<'_> {
             25,
             ICON_MASQUERADE_ID,
             format!(
-                "main icon resembles reference icon {} ({}, {}): Hamming distance {} of 64",
+                "an image of the main icon group resembles reference icon {} ({}, {}): Hamming \
+                 distance {} of 64",
                 r.id,
                 r.label,
                 r.class.as_str(),
@@ -423,14 +439,26 @@ impl IconReferences {
 }
 
 /// The masquerade signal for `scan`, if any: only for non-DLL images with a hash and a match.
+/// The main image and the shell-size alternates (D-94) are all compared; the closest match
+/// wins (the main image on a tie), and the signal's evidence is that image's data range.
 #[must_use]
 pub fn icon_signal(scan: &IconScan, references: &IconReferences) -> Option<Signal> {
     if scan.is_dll {
         return None;
     }
-    let hash = scan.phash.ok()?;
-    let icon = scan.icon.as_ref()?;
-    references.best_match(hash).map(|m| m.signal(icon))
+    let main = scan
+        .phash
+        .ok()
+        .and_then(|hash| Some((scan.icon.clone()?, hash)));
+    let mut best: Option<(IconMatch<'_>, Range<usize>)> = None;
+    for (range, hash) in main.into_iter().chain(scan.alternates.iter().cloned()) {
+        if let Some(m) = references.best_match(hash)
+            && best.as_ref().is_none_or(|(b, _)| m.distance < b.distance)
+        {
+            best = Some((m, range));
+        }
+    }
+    best.map(|(m, range)| m.signal(&range))
 }
 
 #[cfg(test)]
@@ -563,6 +591,7 @@ mod tests {
         let scan = IconScan {
             phash: Ok(1),
             icon: Some(0..4),
+            alternates: Vec::new(),
             is_dll: false,
             directories: 5,
         };
@@ -581,11 +610,40 @@ mod tests {
             icon_signal(
                 &IconScan {
                     phash: Err(NoHash::Flat),
-                    ..scan
+                    ..scan.clone()
                 },
                 &set
             )
             .is_none()
         );
+        // D-94: a matching shell-size alternate is enough; the closest image wins and is the
+        // evidence; the main image wins a tie.
+        let far = 1 ^ 0xFF00_0000_0000_0000_u64;
+        let with_alt = IconScan {
+            phash: Ok(far),
+            alternates: vec![(10..20, 1 ^ 0b11), (30..40, 1)],
+            ..scan.clone()
+        };
+        let s = icon_signal(&with_alt, &set).unwrap();
+        assert_eq!((s.evidence[0].offset, s.evidence[0].length), (30, 10));
+        assert!(s.reason.contains("distance 0"), "{}", s.reason);
+        let tie = IconScan {
+            phash: Ok(1),
+            alternates: vec![(30..40, 1)],
+            ..scan.clone()
+        };
+        let s = icon_signal(&tie, &set).unwrap();
+        assert_eq!(s.evidence[0].offset, 0);
+        let dll = IconScan {
+            is_dll: true,
+            ..with_alt
+        };
+        assert!(icon_signal(&dll, &set).is_none());
+        let no_main = IconScan {
+            phash: Err(NoHash::Flat),
+            alternates: vec![(30..40, 1)],
+            ..scan
+        };
+        assert!(icon_signal(&no_main, &set).is_some());
     }
 }

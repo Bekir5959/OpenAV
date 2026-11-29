@@ -7,7 +7,8 @@
 //! 2. `av_scan::archive::walk_with` with a replayed "worker" whose output is the input (byte 0
 //!    selects: raw bytes; a valid `HelloAck` followed by raw bytes; or a `HelloAck` followed by
 //!    frames generated from the input), i.e. a hostile worker: never panics, never exceeds the
-//!    budget, terminates, and keeps the walk invariants of `archive_walk`.
+//!    budget, terminates, keeps the walk invariants of `archive_walk`, and removes the worker's
+//!    private spool directory (D-89).
 //!
 //! No UnRAR code is linked here: the worker is replaced by the replayed byte stream.
 #![no_main]
@@ -28,13 +29,16 @@ use av_scan::archive::{
 use av_scan::filetype::FileType;
 use libfuzzer_sys::fuzz_target;
 
-/// A worker whose whole output is fixed in advance.
+/// A worker whose whole output is fixed in advance; records the spool directory it was given.
 #[derive(Debug)]
-struct Replay(Vec<u8>);
+struct Replay(Vec<u8>, std::sync::Mutex<Option<std::path::PathBuf>>);
 
 struct NoProcess;
 
 impl WorkerControl for NoProcess {
+    fn try_wait(&mut self) -> Option<String> {
+        Some("replayed".to_owned())
+    }
     fn kill(&mut self) {}
     fn wait(&mut self) -> String {
         "replayed".to_owned()
@@ -42,7 +46,10 @@ impl WorkerControl for NoProcess {
 }
 
 impl RarWorkerLauncher for Replay {
-    fn launch(&self) -> io::Result<WorkerConnection> {
+    fn launch(&self, spool_dir: &std::path::Path) -> io::Result<WorkerConnection> {
+        // D-89: the client created the private spool directory before the launch.
+        assert!(spool_dir.is_dir(), "no spool directory");
+        *self.1.lock().unwrap() = Some(spool_dir.to_path_buf());
         Ok(WorkerConnection {
             to_worker: Box::new(io::sink()),
             from_worker: Box::new(Cursor::new(self.0.clone())),
@@ -183,7 +190,8 @@ fuzz_target!(|data: &[u8]| {
         limits.max_entry_size,
         limits.max_entries,
     );
-    let worker = RarWorker::Launcher(Arc::new(Replay(output)));
+    let replay = Arc::new(Replay(output, std::sync::Mutex::new(None)));
+    let worker = RarWorker::Launcher(replay.clone());
     let mut budget = Budget::new(limits);
     let calls = Cell::new(0u64);
     let stop_after = u64::from(mode >> 4);
@@ -207,6 +215,14 @@ fuzz_target!(|data: &[u8]| {
             }
         },
     );
+    // D-89: the worker's private spool directory never outlives the walk.
+    let spool = replay
+        .1
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the worker was launched");
+    assert!(!spool.exists(), "spool directory left behind");
     assert!(budget.unpacked() <= max_total, "total budget exceeded");
     assert!(calls.get() <= max_entries, "more entries than the limit");
     assert!(

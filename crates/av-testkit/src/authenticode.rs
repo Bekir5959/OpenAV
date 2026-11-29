@@ -29,6 +29,8 @@ use der::{Any, Encode};
 use object::read::pe::{PeFile32, PeFile64};
 use sha2::Digest;
 use spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
+use x509_cert::ext::Extension;
+use x509_cert::ext::pkix::SubjectKeyIdentifier;
 use x509_cert::name::Name;
 use x509_cert::serial_number::SerialNumber;
 use x509_cert::time::{Time, Validity};
@@ -204,6 +206,13 @@ pub struct SignerSpec {
     /// Store a wrong Authenticode digest (one bit flipped), as a signature copied from another
     /// file would carry.
     pub wrong_digest: bool,
+    /// Give the signer certificate this SubjectKeyIdentifier extension and name the signer by
+    /// it (`SignerIdentifier::SubjectKeyIdentifier`) instead of by issuer and serial number.
+    pub subject_key_id: Option<Vec<u8>>,
+    /// Further certificates (built from these specs; only their certificate fields are used)
+    /// in the signature's certificate set, next to the signer certificate. The set is a DER
+    /// `SET OF`, so the certificates are stored sorted by their encoding, not in this order.
+    pub decoys: Vec<SignerSpec>,
 }
 
 impl Default for SignerSpec {
@@ -218,6 +227,8 @@ impl Default for SignerSpec {
             public_key: vec![0x42; 16],
             include_certificate: true,
             wrong_digest: false,
+            subject_key_id: None,
+            decoys: Vec::new(),
         }
     }
 }
@@ -266,7 +277,18 @@ impl SignerSpec {
                 },
                 issuer_unique_id: None,
                 subject_unique_id: None,
-                extensions: None,
+                extensions: self.subject_key_id.as_ref().map(|ski| {
+                    vec![Extension {
+                        extn_id: ObjectIdentifier::new_unwrap("2.5.29.14"),
+                        critical: false,
+                        extn_value: OctetString::new(
+                            SubjectKeyIdentifier(OctetString::new(ski.clone()).unwrap())
+                                .to_der()
+                                .unwrap(),
+                        )
+                        .unwrap(),
+                    }]
+                }),
             },
             signature_algorithm: rsa,
             signature: BitString::from_bytes(&[0x43; 16]).unwrap(),
@@ -345,6 +367,36 @@ pub fn sign_image(bits: Bits, unsigned: &[u8], specs: &[SignerSpec]) -> (Vec<u8>
     )
 }
 
+/// `signed` (an image built by [`sign_image`] / [`pe_authenticode_multi`], its certificate
+/// table at the end) with `pad` bytes of `byte` appended **inside the certificate table**: the
+/// security directory size and the last `WIN_CERTIFICATE`'s `dwLength` grow by `pad` (a
+/// multiple of 8). The Authenticode digest excludes the certificate table, so every signature
+/// still binds the padded image (the evasion of audit finding H-1, D-88).
+#[must_use]
+pub fn pad_certificate_table(bits: Bits, signed: &[u8], pad: usize, byte: u8) -> Vec<u8> {
+    assert!(pad.is_multiple_of(8), "the table stays 8-byte aligned");
+    let dir = security_dir_offset(bits);
+    let start = u32::from_le_bytes(signed[dir..dir + 4].try_into().unwrap()) as usize;
+    let size = u32::from_le_bytes(signed[dir + 4..dir + 8].try_into().unwrap()) as usize;
+    assert_eq!(start + size, signed.len(), "the table must end the image");
+    // Find the last entry.
+    let mut at = start;
+    let mut last = start;
+    while at < start + size {
+        last = at;
+        let len = u32::from_le_bytes(signed[at..at + 4].try_into().unwrap()) as usize;
+        at += len.div_ceil(8) * 8;
+    }
+    let mut out = signed.to_vec();
+    let entry_len = u32::from_le_bytes(out[last..last + 4].try_into().unwrap()) as usize;
+    // The entry's own alignment padding becomes part of it, then the new padding.
+    let new_len = entry_len.div_ceil(8) * 8 + pad;
+    put32(&mut out, last, new_len as u32);
+    put32(&mut out, dir + 4, (size + pad) as u32);
+    out.resize(signed.len() + pad, byte);
+    out
+}
+
 fn rsa() -> AlgorithmIdentifierOwned {
     AlgorithmIdentifierOwned {
         oid: ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1"),
@@ -373,12 +425,18 @@ fn signature_blob(spec: &SignerSpec, digest: &[u8]) -> Vec<u8> {
         },
     };
 
-    let signer_info = SignerInfo {
-        version: CmsVersion::V1,
-        sid: SignerIdentifier::IssuerAndSerialNumber(IssuerAndSerialNumber {
+    let sid = match &spec.subject_key_id {
+        Some(ski) => SignerIdentifier::SubjectKeyIdentifier(SubjectKeyIdentifier(
+            OctetString::new(ski.clone()).unwrap(),
+        )),
+        None => SignerIdentifier::IssuerAndSerialNumber(IssuerAndSerialNumber {
             issuer,
             serial_number: serial,
         }),
+    };
+    let signer_info = SignerInfo {
+        version: CmsVersion::V1,
+        sid,
         digest_alg: digest_alg.clone(),
         signed_attrs: None,
         signature_algorithm: rsa(),
@@ -393,10 +451,16 @@ fn signature_blob(spec: &SignerSpec, digest: &[u8]) -> Vec<u8> {
             econtent_type: SPC_INDIRECT_DATA_OBJID,
             econtent: Some(Any::encode_from(&indirect).unwrap()),
         },
-        certificates: spec.include_certificate.then(|| {
-            CertificateSet(
-                SetOfVec::try_from(vec![CertificateChoices::Certificate(certificate)]).unwrap(),
-            )
+        certificates: (spec.include_certificate || !spec.decoys.is_empty()).then(|| {
+            let mut set: Vec<CertificateChoices> = spec
+                .decoys
+                .iter()
+                .map(|decoy| CertificateChoices::Certificate(decoy.certificate()))
+                .collect();
+            if spec.include_certificate {
+                set.push(CertificateChoices::Certificate(certificate));
+            }
+            CertificateSet(SetOfVec::try_from(set).unwrap())
         }),
         crls: None,
         signer_infos: SignerInfos(SetOfVec::try_from(vec![signer_info]).unwrap()),

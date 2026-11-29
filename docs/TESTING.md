@@ -135,3 +135,34 @@ The target CPU baseline is x86-64-v1 (SSE2). Release binaries must also run on o
 - Fuzz targets `rar_proto_decode` (main fuzz workspace: frame decoding and the scanner's client
   against a replayed hostile worker) and `rar_worker_walk` / `rar_worker_serve` (the worker's own
   permissive fuzz workspace `crates/av-rar-worker/fuzz`).
+- Spool cleanup (audit finding M-1, D-89): `archive::tests::worker_fallback::
+  spool_directory_is_removed_on_every_path` (fake worker that never removes its "spool file":
+  done, stopped by the scanner, deadline, every protocol violation, lost worker, a panicking
+  sink) and `real_worker_stopped_early_leaves_no_spool` (the audit's probe with the real
+  program: a RAR whose first entry is a zip of 8 members, `max_entries = 9`, five rounds);
+  `binary.rs` checks `--spool-dir`, the worker's own cleanup when the client hangs up, that a
+  killed worker leaves its spool (why the scanner owns the directory) and argument refusal;
+  `rar_proto_decode` asserts that the directory is gone after every walk.
+
+## 10. Phase 1.5 audit fixes (D-88–D-94)
+
+- H-1 (D-88), `crates/av-scan/tests/reputation_signers.rs`: a block-listed / PUA signer with
+  padding inside the certificate table (`av_testkit::authenticode::pad_certificate_table`) is
+  Malicious / Suspicious on the padded object — pure and OS seams, bytes and file, as an archive
+  member and on the large-file path (`max_file_size` below the file size) — with the unpadded
+  image as control; classic overlay padding after the table is decided on the `<trimmed>` image.
+  `av-sig` unit tests check that `inspect_embedded_reader` equals `inspect_embedded` (fixtures,
+  truncations, the padded table), stops as `incomplete` on a deadline or read error, refuses an
+  oversized non-DER entry, and both paths refuse a table of more than 4,096 entries; the
+  `sig_inspect` fuzz target asserts the equality on every input.
+- L-1 (D-90): `cfg(windows)` `timestamped_signature_reports_a_past_signing_time`.
+- L-2 (D-92): decoy certificates and SubjectKeyIdentifier signers (`av-sig` pure and signer
+  tests; `SignerSpec::{decoys, subject_key_id}`).
+- L-3 (D-93): the System32 calibration's second pass fails unless it compared every completely
+  scanned PE/MZ file of the first pass (and at least one) and skipped stages.
+- L-4 (D-93): `hashdb_v2::empty_and_truncated_database_files_are_rejected`,
+  `av-cli` `empty_or_truncated_hash_lists_fail_engine_build`.
+- L-5 (D-93): `engine::tests::tlsh_library_failure_is_partial` (a `cfg(test)` hook makes the
+  TLSH call panic inside its `catch_unwind`).
+- L-6 (D-94): `fuzzy_icon::decoy_large_image_does_not_hide_a_document_icon_at_shell_sizes`,
+  `resources::tests::shell_size_entries`, `icon::tests::no_signal_for_dlls_or_without_hash`.

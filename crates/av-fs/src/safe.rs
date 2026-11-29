@@ -169,6 +169,22 @@ pub fn open_file_deny_write(path: &Path) -> Result<SafeFile, OpenError> {
     open_dir_no_follow(dir)?.open_child_deny_write(name)
 }
 
+/// Makes the directory at `path`, which the caller has just created (for example a randomly
+/// named temporary directory), private to the current user without following a link at its
+/// last component. Unix: `fchmod` to `0700` through an `O_NOFOLLOW | O_DIRECTORY` handle.
+/// Windows: the protected DACL of [`SafeDir::make_private`] (full control for the current user,
+/// `SYSTEM` and `BUILTIN\Administrators` only, inherited by everything created inside) through a
+/// handle opened with `FILE_FLAG_OPEN_REPARSE_POINT`; a reparse point or a non-directory is
+/// refused. Unlike [`open_dir_no_follow`], earlier path components are resolved normally (the
+/// temporary directory may be reached through 8.3 names or links); the caller's own random name
+/// is what this protects.
+///
+/// # Errors
+/// The OS error, or `Other` when the object is not a plain directory.
+pub fn make_new_dir_private(path: &Path) -> io::Result<()> {
+    imp::make_new_dir_private(path)
+}
+
 /// Reads exactly `buf.len()` bytes at `offset` without using or changing a shared file position
 /// that other readers depend on (Unix `pread`; Windows `ReadFile` with an explicit offset, which
 /// moves the handle's position, so callers must never mix it with cursor-based reads on the same

@@ -77,8 +77,8 @@ mod gzip;
 mod rar;
 
 pub use rar::{
-    GRACE as RAR_WORKER_GRACE, RAR_WORKER_NAME, RarWorker, RarWorkerLauncher, WorkerConnection,
-    WorkerControl,
+    EXIT_GRACE as RAR_WORKER_EXIT_GRACE, GRACE as RAR_WORKER_GRACE, RAR_WORKER_NAME, RarWorker,
+    RarWorkerLauncher, SPOOL_DIR_PREFIX as RAR_SPOOL_DIR_PREFIX, WorkerConnection, WorkerControl,
 };
 mod sevenz;
 mod tar;

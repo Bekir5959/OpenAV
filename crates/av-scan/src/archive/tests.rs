@@ -1208,6 +1208,13 @@ mod worker_fallback {
     }
 
     impl WorkerControl for FakeControl {
+        fn try_wait(&mut self) -> Option<String> {
+            self.handle
+                .as_ref()
+                .is_none_or(JoinHandle::is_finished)
+                .then(|| self.wait())
+        }
+
         fn kill(&mut self) {
             self.killed.store(true, Ordering::SeqCst);
         }
@@ -1220,8 +1227,25 @@ mod worker_fallback {
         }
     }
 
+    thread_local! {
+        /// The spool directory of the last fake worker started on this thread (D-89).
+        static LAST_SPOOL: std::cell::RefCell<Option<std::path::PathBuf>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// The spool directory the last fake worker on this thread was given; it holds the fake
+    /// worker's "spool file" (like a real worker's container copy) until the client removes it.
+    fn last_spool() -> std::path::PathBuf {
+        LAST_SPOOL
+            .with_borrow(Clone::clone)
+            .expect("a fake worker was started")
+    }
+
     impl RarWorkerLauncher for Scripted {
-        fn launch(&self) -> std::io::Result<WorkerConnection> {
+        fn launch(&self, spool_dir: &Path) -> std::io::Result<WorkerConnection> {
+            // A killed process cannot clean up: the fake's spool file is never removed by it.
+            std::fs::write(spool_dir.join("av-spool-fake.bin"), b"container copy")?;
+            LAST_SPOOL.with_borrow_mut(|last| *last = Some(spool_dir.to_path_buf()));
             let (to_worker_r, to_worker_w) = std::io::pipe()?;
             let (from_worker_r, from_worker_w) = std::io::pipe()?;
             let killed = Arc::new(AtomicBool::new(false));
@@ -1697,6 +1721,190 @@ mod worker_fallback {
             "{:?}",
             r.outcome.status
         );
+    }
+    fn assert_spool_removed(what: &str) {
+        let dir = last_spool();
+        assert!(
+            !dir.exists(),
+            "{what}: spool directory {} was left behind",
+            dir.display()
+        );
+    }
+
+    /// M-1 (D-89): however the conversation ends — done, stopped by this side, deadline,
+    /// protocol violation, a lost worker, or the walk unwinding through a panicking sink — the
+    /// client removes the worker's private spool directory after reaping the worker. The fake
+    /// never removes its "spool file" itself, like a killed process.
+    #[test]
+    fn spool_directory_is_removed_on_every_path() {
+        // Completed.
+        let r = run_script(
+            |fake| {
+                if fake.accept().is_none() {
+                    return;
+                }
+                fake.entry(0, "a.txt");
+                fake.data(b"x");
+                let _ = fake.delivered(Some(1));
+                fake.done(DoneStatus::Complete);
+            },
+            small_limits(),
+        );
+        assert_eq!(r.outcome.status, ScanStatus::Complete);
+        assert_spool_removed("done");
+
+        // Stopped by this side: the entry limit of the shared budget is reached.
+        let limits = ScanLimits {
+            max_entries: 1,
+            ..small_limits()
+        };
+        let r = run_script(
+            |fake| {
+                if fake.accept().is_none() {
+                    return;
+                }
+                for i in 0..3 {
+                    fake.entry(i, &format!("e{i}"));
+                    fake.data(b"x");
+                    if fake.delivered(Some(1)).is_none() {
+                        return;
+                    }
+                }
+                fake.done(DoneStatus::Complete);
+            },
+            limits,
+        );
+        assert_eq!(r.names(), ["e0"]);
+        assert!(!r.outcome.status.is_complete(), "{:?}", r.outcome.status);
+        assert_spool_removed("stopped");
+
+        // Deadline: the watchdog kills a hanging worker.
+        let limits = ScanLimits {
+            max_duration: Duration::from_millis(200),
+            ..small_limits()
+        };
+        let r = run_script(
+            |fake| {
+                if fake.accept().is_some() {
+                    fake.hang();
+                }
+            },
+            limits,
+        );
+        assert!(has_reason(&r, "RAR worker stopped at the deadline"));
+        assert_spool_removed("deadline");
+
+        // Protocol violations.
+        for (needle, script) in VIOLATIONS {
+            let r = run_script(script, small_limits());
+            assert!(has_reason(&r, "RAR worker protocol violation"), "{needle}");
+            assert_spool_removed(needle);
+        }
+
+        // Lost worker (dies mid-walk).
+        let r = run_script(
+            |fake| {
+                if fake.accept().is_some() {
+                    fake.entry(0, "cut.com");
+                    fake.data(b"half");
+                }
+            },
+            small_limits(),
+        );
+        assert!(has_reason(&r, "RAR worker ended unexpectedly"));
+        assert_spool_removed("lost");
+
+        // Unwinding: the sink panics; the guard kills and reaps the worker, then the
+        // directory goes.
+        let worker = scripted(|fake| {
+            if fake.accept().is_none() {
+                return;
+            }
+            fake.entry(0, "a.txt");
+            fake.data(b"x");
+            let _ = fake.delivered(Some(1));
+            fake.done(DoneStatus::Complete);
+        });
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut budget = Budget::new(small_limits());
+            walk_with(
+                FileType::Rar5,
+                &container(),
+                None,
+                &mut budget,
+                &worker,
+                &mut |_, _, _| panic!("the sink fails"),
+            )
+        }));
+        assert!(unwound.is_err(), "the sink's panic is not swallowed");
+        assert_spool_removed("unwinding");
+    }
+
+    /// The real worker program, recording its spool directory.
+    #[derive(Debug)]
+    struct RecordedProgram;
+
+    impl RarWorkerLauncher for RecordedProgram {
+        fn launch(&self, spool_dir: &Path) -> std::io::Result<WorkerConnection> {
+            LAST_SPOOL.with_borrow_mut(|last| *last = Some(spool_dir.to_path_buf()));
+            super::super::rar::launch_program(&kit::rar_worker_program(), spool_dir)
+        }
+    }
+
+    /// The audit's M-1 probe with the real program: a RAR whose first entry is a zip of 8
+    /// members, `max_entries = 9`. The nested walk uses the shared entry budget, so this side
+    /// stops at the next RAR entry while the worker still holds its spool (a full copy of the
+    /// container). The private spool directory — and with it any spool file — is gone after the
+    /// walk, every time.
+    #[test]
+    fn real_worker_stopped_early_leaves_no_spool() {
+        let members: Vec<(String, Vec<u8>)> = (0..8)
+            .map(|i| {
+                (
+                    format!("m{i}.txt"),
+                    vec![b'a' + u8::try_from(i).unwrap(); 64],
+                )
+            })
+            .collect();
+        let refs: Vec<(&str, &[u8])> = members
+            .iter()
+            .map(|(n, d)| (n.as_str(), d.as_slice()))
+            .collect();
+        let inner = kit::zip(&refs);
+        let big = vec![7u8; 256 * 1024];
+        let rar = kit::rar5(&[
+            kit::Rar5Entry::file("first.zip", &inner),
+            kit::Rar5Entry::file("second.bin", &big),
+            kit::Rar5Entry::file("third.bin", &big),
+        ]);
+        let worker = RarWorker::Launcher(Arc::new(RecordedProgram));
+        for round in 0..5 {
+            let limits = ScanLimits {
+                max_entries: 9,
+                ..small_limits()
+            };
+            let mut budget = Budget::new(limits);
+            let mut seen = Vec::new();
+            let outcome = walk_with(
+                FileType::Rar5,
+                &rar,
+                None,
+                &mut budget,
+                &worker,
+                &mut |meta, read, b| {
+                    seen.push(meta.name.clone());
+                    if meta.name == "first.zip" {
+                        // What the nested zip walk of its 8 members costs.
+                        assert!(read.data.starts_with(b"PK"));
+                        assert!(b.try_charge(8, 0));
+                    }
+                    Flow::Continue
+                },
+            );
+            assert_eq!(seen, ["first.zip"], "round {round}");
+            assert!(!outcome.status.is_complete(), "{:?}", outcome.status);
+            assert_spool_removed(&format!("round {round}"));
+        }
     }
 }
 

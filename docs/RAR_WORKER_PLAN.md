@@ -105,11 +105,23 @@ violation").
   `Open`; the worker enforces it (UnRAR callback returns `-1`, D-19) and the scanner charges every
   received byte and entry to its own `av_core::Budget` again — it never trusts the worker's
   accounting. The scanner kills the worker when the deadline plus a grace period passes.
-- **Spooling (D-19, D-35).** The worker, not the scanner, writes the *compressed* container to a
-  private, randomly named file that has no sibling volumes: Linux `memfd`/private temp as today;
-  Windows the AppContainer's own temp directory (restricted ACL, non-executable name,
-  delete-on-close). Extracted content is never written to disk; it only travels over the pipe.
-  No spool file → `Unscanned`.
+- **Spooling (D-19, D-35, D-89; as implemented).** The worker, not the scanner, writes the
+  *compressed* container to a private, randomly named file (`av-spool-<16 random>.bin`, `0600`
+  on Unix) that has no sibling volumes. The file lives in a directory the **scanner** creates for
+  this one worker before starting it: `av-rar-<16 random>` in the temporary directory, `0700` on
+  Unix and a protected owner-only DACL (current user, `SYSTEM`, Administrators) on Windows
+  (`av_fs::make_new_dir_private`), passed to the program as `av-rar-worker --spool-dir DIR`
+  (`RarWorkerLauncher::launch(spool_dir)` for launchers; without the argument the program uses
+  the temporary directory, for tests and fuzzing). When the conversation ends the scanner closes
+  both pipes and gives the worker 500 ms (`EXIT_GRACE`) to end by itself — it removes its spool
+  file then — before it kills and reaps it; afterwards it removes the directory on **every**
+  path (done, stopped by the scanner, deadline, protocol violation, lost worker, unwinding), so
+  a spool file left by a killed worker never outlives the walk (audit finding M-1). A directory
+  that cannot be removed is a `Partial` reason. Delete-on-close is not used: UnRAR re-opens the
+  path without `FILE_SHARE_DELETE`, which a delete-on-close handle would refuse. Extracted
+  content is never written to disk; it only travels over the pipe. No spool file → `Unscanned`.
+  Under the Phase 9 sandbox the launcher must grant the AppContainer access to the spool
+  directory; a sweep of directories left by a killed *scanner* belongs to the service.
 - **Sandbox.** In the service (Phase 9) the worker is launched by `av-sandbox` with an
   AppContainer profile, mitigation policies (no child processes, CIG, ACG where UnRAR allows), an
   explicit handle list (the two pipe ends) and a job object (memory cap ≥ dictionary cap plus

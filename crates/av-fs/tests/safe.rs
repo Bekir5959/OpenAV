@@ -745,3 +745,35 @@ fn deny_write_open_reads_at_offsets_and_refuses_links() {
         ));
     }
 }
+
+/// D-89: a directory just created (the RAR worker's spool directory) is made private through
+/// a handle that does not follow a link at its last component; the result passes
+/// `verify_private`, and a link or a file in its place is refused.
+#[test]
+fn new_directory_is_made_private_without_following_links() {
+    let (_t, dir) = scratch();
+    let sub = dir.join("spool");
+    fs::create_dir(&sub).unwrap();
+    av_fs::make_new_dir_private(&sub).unwrap();
+    open_dir_no_follow(&sub).unwrap().verify_private().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&sub).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+    let file = dir.join("file");
+    fs::write(&file, b"x").unwrap();
+    assert!(av_fs::make_new_dir_private(&file).is_err());
+    let target = dir.join("target");
+    fs::create_dir(&target).unwrap();
+    let link = dir.join("link");
+    if link_dir(&target, &link) {
+        assert!(
+            av_fs::make_new_dir_private(&link).is_err(),
+            "a link is refused"
+        );
+    }
+}

@@ -327,6 +327,14 @@ impl<'a> Session<'a> {
     /// The signing time of the primary signer's first counter-signer (the timestamp), when the
     /// OS verified that counter-signature (`dwError == 0`). `None` otherwise: a time the OS did
     /// not verify is never trusted (D-64, `not_before`).
+    ///
+    /// Field choice (audit finding L-1, D-90): a counter-signer's `sftVerifyAsOf` holds that
+    /// counter-signature's own signing time (the timestamp), whereas the primary signer's
+    /// `sftVerifyAsOf` is the time its chain was validated as of — the timestamp when one was
+    /// verified, otherwise the current time. Reading the counter-signer's field can therefore
+    /// never report the verification time of an untimestamped file (no counter-signer → `None`).
+    /// The `cfg(windows)` test `timestamped_signature_reports_a_past_signing_time` checks the
+    /// value on real timestamped files.
     fn verified_timestamp(&self) -> Option<i64> {
         let provider = self.provider();
         if provider.is_null() {
@@ -750,6 +758,71 @@ mod tests {
         assert_eq!(signals[0].id, SIG_VALID_MICROSOFT);
         assert_eq!(signals[0].direction, Direction::Benign);
         assert_eq!(signals[0].score, -30);
+    }
+
+    /// Audit finding L-1 (D-90): `timestamp_unix` must be the signing time from the verified
+    /// counter-signature (timestamp), not the verification time. Of the candidates with an
+    /// embedded, timestamped signature installed on the machine (the Windows CI runner has
+    /// several), at least one must report a time, and every reported time must lie well in the
+    /// past (more than 30 days before now and after 2000-01-01). A reader that returned the
+    /// verification time ("now") or never a time fails here.
+    #[test]
+    fn timestamped_signature_reports_a_past_signing_time() {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        let root = PathBuf::from(root);
+        let program_files = PathBuf::from(
+            std::env::var_os("ProgramFiles").unwrap_or_else(|| "C:\\Program Files".into()),
+        );
+        let program_files_x86 = PathBuf::from(
+            std::env::var_os("ProgramFiles(x86)")
+                .unwrap_or_else(|| "C:\\Program Files (x86)".into()),
+        );
+        let candidates = [
+            root.join("System32").join("MRT.exe"),
+            program_files.join("PowerShell").join("7").join("pwsh.exe"),
+            program_files.join("Git").join("cmd").join("git.exe"),
+            program_files
+                .join("Google")
+                .join("Chrome")
+                .join("Application")
+                .join("chrome.exe"),
+            program_files_x86
+                .join("Microsoft")
+                .join("Edge")
+                .join("Application")
+                .join("msedge.exe"),
+            program_files.join("nodejs").join("node.exe"),
+        ];
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let mut timestamped = Vec::new();
+        let mut seen = Vec::new();
+        for path in candidates.iter().filter(|p| p.is_file()) {
+            let file = File::open(path).unwrap();
+            let result = verify_os(&file, path);
+            if let TrustResult::Signed {
+                catalog: false,
+                timestamp_unix: Some(at),
+                ..
+            } = &result
+            {
+                timestamped.push((path.clone(), *at));
+            }
+            seen.push(format!("{}: {result:?}", path.display()));
+        }
+        assert!(
+            !timestamped.is_empty(),
+            "no candidate with an OS-verified timestamp: {seen:#?}"
+        );
+        for (path, at) in &timestamped {
+            assert!(
+                *at < now - 30 * 86_400 && *at > 946_684_800,
+                "{}: signing time {at} is not a plausible past timestamp (now {now})",
+                path.display()
+            );
+        }
     }
 
     #[test]

@@ -38,8 +38,8 @@ mod imp;
 
 pub use handle::final_path;
 pub use safe::{
-    FileId, FileLock, LockMode, OpenError, SafeDir, SafeFile, file_id, open_dir_no_follow,
-    open_file_deny_write, open_file_for_delete, open_file_no_follow, protected_system_roots,
-    read_exact_at,
+    FileId, FileLock, LockMode, OpenError, SafeDir, SafeFile, file_id, make_new_dir_private,
+    open_dir_no_follow, open_file_deny_write, open_file_for_delete, open_file_no_follow,
+    protected_system_roots, read_exact_at,
 };
 pub use verbatim::{display_path, verbatim_exact, verbatim_path};

@@ -305,12 +305,14 @@ mod tests {
                     issuer: "CN=Test CA".into(),
                     serial_hex: "01".into(),
                     cert_sha256: None,
+                    ambiguous_cert_sha256: Vec::new(),
                     digest_match,
                 }]
             } else {
                 Vec::new()
             },
             parse_error: parse_error.map(str::to_owned),
+            incomplete: None,
         }
     }
 
@@ -362,6 +364,7 @@ mod tests {
             digest_match: None,
             signers: vec![],
             parse_error: None,
+            incomplete: None,
         };
         let s = to_signals(
             &info,
