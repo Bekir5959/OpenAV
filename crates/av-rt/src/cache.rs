@@ -188,6 +188,7 @@ mod tests {
             verdict: Verdict::Clean,
             status: ScanStatus::Complete,
             detail: None,
+            reputation: None,
         }
     }
 
@@ -203,6 +204,36 @@ mod tests {
             outcome(),
             now,
         );
+    }
+
+    /// D-64: the reputation is part of the cached outcome and comes back with it; it is
+    /// optional in serialized outcomes (older embedders).
+    #[test]
+    fn reputation_is_cached_with_the_outcome() {
+        let now = Instant::now();
+        let mut c = VerdictCache::new(8, Duration::from_secs(60));
+        let known = JobOutcome {
+            reputation: Some(av_core::Reputation::Known),
+            ..outcome()
+        };
+        c.insert(
+            key("/k"),
+            PathBuf::from("/k"),
+            FileStamp::synthetic(1, 1),
+            known.clone(),
+            now,
+        );
+        let hit = c.get(&key("/k"), &FileStamp::synthetic(1, 1), now);
+        assert_eq!(
+            hit.map(|o| o.reputation),
+            Some(Some(av_core::Reputation::Known))
+        );
+        let json = r#"{"verdict":"clean","status":{"state":"complete"},"detail":null}"#;
+        let old: JobOutcome = serde_json::from_str(json).unwrap();
+        assert_eq!(old, outcome());
+        let roundtrip: JobOutcome =
+            serde_json::from_str(&serde_json::to_string(&known).unwrap()).unwrap();
+        assert_eq!(roundtrip, known);
     }
 
     #[test]

@@ -152,6 +152,13 @@ impl HashDb {
         self.entries.insert(digest, name.into());
     }
 
+    /// Whether `digest` is in the database (used for the clean-hash list, D-64, which shares
+    /// this text format and never produces a signal).
+    #[must_use]
+    pub fn contains(&self, digest: &Sha256Digest) -> bool {
+        self.entries.contains_key(digest)
+    }
+
     /// Looks up a digest and returns a decisive `Malicious` signal on a match.
     #[must_use]
     pub fn check(&self, digest: &Sha256Digest) -> Option<Signal> {

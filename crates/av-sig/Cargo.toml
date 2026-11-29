@@ -20,6 +20,8 @@ sha2 = "0.10"
 cms = { version = "0.2.3", default-features = false }
 der = { version = "0.7.10", default-features = false }
 serde.workspace = true
+# Signer lists (D-64); the same TOML parser the behaviour and AMSI rule loaders use.
+toml.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
@@ -32,10 +34,9 @@ windows-sys = { version = "0.61.2", features = [
 
 [dev-dependencies]
 serde_json.workspace = true
-# Test-only: builds a synthetic (cryptographically meaningless) Authenticode blob.
-const-oid = { version = "0.9.6", default-features = false, features = ["db"] }
-spki = { version = "0.7.3", default-features = false }
-x509-cert = { version = "0.2.5", default-features = false }
+# Test-only: synthetic (cryptographically meaningless) Authenticode images (D-64; moved there
+# from this crate's former `testpe` module). av-testkit never depends on av-sig.
+av-testkit = { path = "../av-testkit" }
 
 [lints]
 workspace = true

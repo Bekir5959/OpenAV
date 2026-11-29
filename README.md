@@ -21,6 +21,7 @@ cargo build --release -p av-cli
 target/release/av-cli scan <path>...                    # human-readable: non-clean files + summary
 target/release/av-cli scan --format jsonl <path>...     # one JSON object per file + summary
 target/release/av-cli scan --hashdb hashes.txt --rules my-rules/ <path>
+target/release/av-cli scan --signers signers.toml --clean-hashdb clean.txt <path>  # extra signer list; known-clean hashes (reputation only)
 target/release/av-cli rules check rules/yara            # validate a rule directory
 target/release/av-cli quarantine add <file>             # scan, then move into the encrypted quarantine
 target/release/av-cli quarantine list | restore <id> | purge <id> | audit

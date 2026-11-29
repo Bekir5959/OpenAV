@@ -4,11 +4,12 @@
 //!
 //! ```text
 //! av-cli scan [--format human|jsonl] [--rules DIR]... [--no-builtin-rules] [--hashdb FILE]
+//!             [--clean-hashdb FILE] [--signers FILE]
 //!             [--threads N] [--max-depth N] [--max-file-size-mb N] <PATH>...
 //! av-cli quarantine [--store DIR] add <FILE> [--allow-clean] [--force-system]
 //! av-cli quarantine [--store DIR] list | restore <ID> [--to PATH] | purge <ID> | audit
 //! av-cli watch [--format human|jsonl] [--initial-scan] [--for-secs N] [--workers N]
-//!             [--devices] <DIR>...
+//!             [--clean-hashdb FILE] [--signers FILE] [--devices] <DIR>...
 //! av-cli behave [--format human|jsonl] [--rules DIR] [--events] [--for-secs N]   (Windows, admin)
 //! av-cli memscan (--pid N | --all) [--format human|jsonl] [--rules DIR]... [--no-builtin-rules]
 //! av-cli amsi register [--dll FILE] [--block] [--allow-unsafe-dll-path] | unregister | status  (Windows, admin)
@@ -32,7 +33,8 @@ use av_cli::memscan::{Target as MemTarget, human_lines, human_summary, run_memsc
 use av_cli::quarantine;
 use av_cli::watch::{WatchOptions, WatchRecord, run_watch};
 use av_cli::{
-    EngineOptions, build_engine, collect_targets, display_safe, explain, label, run_scan,
+    EngineOptions, build_engine, collect_targets, display_safe, explain, label, reputation_text,
+    run_scan,
 };
 use av_core::ScanLimits;
 use clap::{Parser, Subcommand, ValueEnum};
@@ -67,6 +69,13 @@ enum Command {
         /// SHA-256 hash database file.
         #[arg(long)]
         hashdb: Option<PathBuf>,
+        /// Clean-hash list (hash database format): listed files are reported as known
+        /// (reputation only; never changes a verdict).
+        #[arg(long)]
+        clean_hashdb: Option<PathBuf>,
+        /// Extra signer list (TOML, docs/RULES.md §4) merged into the bundled list.
+        #[arg(long)]
+        signers: Option<PathBuf>,
         /// Worker threads (default: up to 4).
         #[arg(long)]
         threads: Option<usize>,
@@ -97,6 +106,13 @@ enum Command {
         /// SHA-256 hash database file.
         #[arg(long)]
         hashdb: Option<PathBuf>,
+        /// Clean-hash list (hash database format): listed files are reported as known
+        /// (reputation only; never changes a verdict).
+        #[arg(long)]
+        clean_hashdb: Option<PathBuf>,
+        /// Extra signer list (TOML, docs/RULES.md §4) merged into the bundled list.
+        #[arg(long)]
+        signers: Option<PathBuf>,
         /// Also scan the files that already exist, once, at start-up.
         #[arg(long)]
         initial_scan: bool,
@@ -277,6 +293,8 @@ fn main() -> ExitCode {
             rule_dirs,
             no_builtin_rules,
             hashdb,
+            clean_hashdb,
+            signers,
             initial_scan,
             for_secs,
             workers,
@@ -287,6 +305,8 @@ fn main() -> ExitCode {
                 builtin_rules: !no_builtin_rules,
                 rule_dirs,
                 hashdb,
+                clean_hashdb,
+                signers,
                 limits: ScanLimits::default(),
             };
             let engine = match build_engine(&opts) {
@@ -394,6 +414,8 @@ fn main() -> ExitCode {
             rule_dirs,
             no_builtin_rules,
             hashdb,
+            clean_hashdb,
+            signers,
             threads,
             max_depth,
             max_file_size_mb,
@@ -410,6 +432,8 @@ fn main() -> ExitCode {
                 builtin_rules: !no_builtin_rules,
                 rule_dirs,
                 hashdb,
+                clean_hashdb,
+                signers,
                 limits,
             };
             let engine = match build_engine(&opts) {
@@ -439,14 +463,16 @@ fn main() -> ExitCode {
                 },
                 Format::Human => writeln!(
                     out,
-                    "\nscanned {} | clean {} | suspicious {} | malicious {} | incomplete {} | errors {} | skipped links {}",
+                    "\nscanned {} | clean {} | suspicious {} | malicious {} | incomplete {} | errors {} | skipped links {} | known {} | unknown {}",
                     summary.scanned,
                     summary.clean,
                     summary.suspicious,
                     summary.malicious,
                     summary.incomplete,
                     summary.errors,
-                    summary.skipped
+                    summary.skipped,
+                    summary.known,
+                    summary.unknown
                 )
                 .and_then(|()| out.flush())
                 .is_ok(),
@@ -489,6 +515,12 @@ fn write_record(
         Format::Human => match label(record, verbose) {
             None => true,
             Some(l) => {
+                // Clean records show their reputation: `clean (unknown)`,
+                // `clean (known: os_signature)` (D-64).
+                let l = match reputation_text(record) {
+                    Some(rep) if l.trim_end() == "clean" => format!("clean ({rep})"),
+                    _ => l.to_owned(),
+                };
                 let mut ok = writeln!(out, "{l} {}", display_safe(&record.path)).is_ok();
                 for line in explain(record) {
                     ok &= writeln!(out, "           {line}").is_ok();

@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use av_core::{ChangeReason, FileRef, ScanStatus, Verdict, VolumeKind};
+use av_core::{ChangeReason, FileRef, Reputation, ScanStatus, Verdict, VolumeKind};
 use serde::{Deserialize, Serialize};
 
 /// Identity used for debouncing, queue deduplication and the verdict cache: the sensor-provided
@@ -212,6 +212,13 @@ pub struct JobOutcome {
     pub status: ScanStatus,
     /// Free-form, embedder-defined summary (signal ids, report reference, ...).
     pub detail: Option<String>,
+    /// Whether the file is known (H-2, D-64), if the embedder determined it. Stored in the
+    /// verdict cache with the rest of the outcome and passed back to the embedder; it does not
+    /// affect scheduling yet (it is known only after a scan). Later uses: selecting `Unknown`
+    /// executables for emulation/ML, rescan order after rule or list updates, shorter cache
+    /// lifetimes for `Unknown`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reputation: Option<Reputation>,
 }
 
 /// The scan engine as seen by the pipeline. Implemented by the embedder (`av-cli`).

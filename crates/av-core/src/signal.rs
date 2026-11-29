@@ -31,6 +31,11 @@ pub enum SignalSource {
     /// Process memory heuristics (`av-memscan`): private/RWX/unbacked executable memory,
     /// modified code sections. YARA hits in memory keep the `Yara` source.
     Memory,
+    /// Signer block list (D-64, conflict K-1): used **only** by `SIG-SIGNER-BLOCKLIST`, the
+    /// exact SHA-256 thumbprint match of a `revoked-malicious` signer certificate whose
+    /// signature binds the file. Decisive by default, like an exact hash match. Every other
+    /// signer-list signal keeps the non-decisive `Signature` source.
+    SignerList,
 }
 
 /// Direction of a signal.

@@ -12,10 +12,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Instant;
 
-use av_core::{ScanLimits, ScanStatus, Verdict};
+use av_core::{Reputation, ScanLimits, ScanStatus, Verdict};
 use av_scan::engine::{Engine, EngineConfig, ObjectReport};
 use av_scan::hashdb::HashDb;
 use av_scan::yara::{RuleSet, builtin_sources, load_dir};
+use av_sig::SignerList;
 use serde::Serialize;
 
 pub mod behave;
@@ -40,6 +41,11 @@ pub struct EngineOptions {
     pub rule_dirs: Vec<PathBuf>,
     /// Optional hash database file.
     pub hashdb: Option<PathBuf>,
+    /// Optional clean-hash list (hash database text format): listed objects are reported as
+    /// `Known` (reputation only, never a verdict change; D-64).
+    pub clean_hashdb: Option<PathBuf>,
+    /// Optional signer list file merged into the bundled list (`docs/RULES.md` §4, D-64).
+    pub signers: Option<PathBuf>,
     /// Scan limits.
     pub limits: ScanLimits,
 }
@@ -50,16 +56,51 @@ impl Default for EngineOptions {
             builtin_rules: true,
             rule_dirs: Vec::new(),
             hashdb: None,
+            clean_hashdb: None,
+            signers: None,
             limits: ScanLimits::default(),
         }
     }
+}
+
+/// Reads a hash database text file (`what` names it in errors).
+fn load_hashdb(path: &Path, what: &str) -> Result<HashDb, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {what} {}: {e}", path.display()))?;
+    HashDb::parse(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The bundled signer list plus the optional list file. A list file larger than
+/// [`av_sig::MAX_SIGNER_LIST_BYTES`] is refused before it is read completely.
+fn load_signers(extra: Option<&Path>) -> Result<SignerList, String> {
+    let mut list = SignerList::bundled().map_err(|e| format!("bundled {e}"))?;
+    if let Some(path) = extra {
+        let mut text = String::new();
+        let limit = u64::try_from(av_sig::MAX_SIGNER_LIST_BYTES)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        std::io::Read::read_to_string(
+            &mut std::io::Read::take(
+                File::open(path)
+                    .map_err(|e| format!("cannot read signer list {}: {e}", path.display()))?,
+                limit,
+            ),
+            &mut text,
+        )
+        .map_err(|e| format!("cannot read signer list {}: {e}", path.display()))?;
+        let other = SignerList::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        list.merge(other)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(list)
 }
 
 /// Builds the engine from options.
 ///
 /// # Errors
 /// Rule compile/validation errors, a rule directory without rule files, an empty rule set,
-/// an unreadable or malformed hash database, an invalid policy.
+/// an unreadable or malformed hash database, clean-hash list or signer list, an invalid
+/// policy.
 pub fn build_engine(opts: &EngineOptions) -> Result<Engine, String> {
     let mut sources = if opts.builtin_rules {
         builtin_sources()
@@ -80,17 +121,21 @@ pub fn build_engine(opts: &EngineOptions) -> Result<Engine, String> {
     }
     let hashdb = match &opts.hashdb {
         None => HashDb::new(),
-        Some(p) => {
-            let text = std::fs::read_to_string(p)
-                .map_err(|e| format!("cannot read hash database {}: {e}", p.display()))?;
-            HashDb::parse(&text).map_err(|e| format!("{}: {e}", p.display()))?
-        }
+        Some(p) => load_hashdb(p, "hash database")?,
+    };
+    let clean = match &opts.clean_hashdb {
+        None => HashDb::new(),
+        Some(p) => load_hashdb(p, "clean-hash list")?,
     };
     let config = EngineConfig {
         limits: opts.limits.clone(),
+        signers: load_signers(opts.signers.as_deref())?,
         ..EngineConfig::default()
     };
-    Engine::new(config, rules, hashdb).map_err(|e| e.to_string())
+    // The OS trust provider is never replaced here (D-64, decision §6.7).
+    Engine::new(config, rules, hashdb)
+        .map(|engine| engine.with_clean_hashdb(clean))
+        .map_err(|e| e.to_string())
 }
 
 fn has_ext(dir: &Path, exts: &[&str]) -> bool {
@@ -205,6 +250,10 @@ pub struct Summary {
     pub rules: usize,
     /// Number of hash database entries.
     pub hashdb_entries: usize,
+    /// Number of clean-hash list entries (D-64).
+    pub clean_hashdb_entries: usize,
+    /// Number of signer list entries (bundled + `--signers`, D-64).
+    pub signer_entries: usize,
     /// Limits used.
     pub limits: ScanLimits,
     /// Records (files + streams).
@@ -215,6 +264,10 @@ pub struct Summary {
     pub suspicious: u64,
     /// Malicious records.
     pub malicious: u64,
+    /// Scanned records whose top-level object is `Known` (H-2, D-64; any verdict).
+    pub known: u64,
+    /// Scanned records whose top-level object is `Unknown` (any verdict).
+    pub unknown: u64,
     /// Records with an incomplete scan (Partial/Unscanned somewhere in the tree).
     pub incomplete: u64,
     /// Records that could not be scanned at all, plus walk and output errors.
@@ -232,11 +285,15 @@ impl Summary {
             rules_fingerprint: engine.rules().fingerprint().to_string(),
             rules: engine.rules().len(),
             hashdb_entries: engine.hashdb().len(),
+            clean_hashdb_entries: engine.clean_hashdb().len(),
+            signer_entries: engine.config().signers.len(),
             limits: engine.config().limits.clone(),
             scanned: 0,
             clean: 0,
             suspicious: 0,
             malicious: 0,
+            known: 0,
+            unknown: 0,
             incomplete: 0,
             errors: 0,
             skipped: 0,
@@ -248,6 +305,10 @@ impl Summary {
             None => self.errors = self.errors.saturating_add(1),
             Some(rep) => {
                 self.scanned = self.scanned.saturating_add(1);
+                match rep.reputation {
+                    Reputation::Known => self.known = self.known.saturating_add(1),
+                    Reputation::Unknown => self.unknown = self.unknown.saturating_add(1),
+                }
                 let incomplete = rep.incomplete();
                 if incomplete {
                     self.incomplete = self.incomplete.saturating_add(1);
@@ -579,6 +640,16 @@ pub fn label(record: &FileRecord, verbose: bool) -> Option<&'static str> {
     }
 }
 
+/// The reputation part of a human label (D-64): `unknown` or `known: <basis>`; `None` for a
+/// record without a report.
+#[must_use]
+pub fn reputation_text(record: &FileRecord) -> Option<String> {
+    record.report.as_ref().map(|r| match r.reputation_basis {
+        Some(basis) => format!("known: {}", basis.as_str()),
+        None => r.reputation.as_str().to_owned(),
+    })
+}
+
 /// Lines describing why a record is not clean: one line per object in the tree that has its own
 /// non-clean decision or an incomplete status, with the container path.
 #[must_use]
@@ -835,6 +906,7 @@ mod tests {
             duration_ms: 0,
         };
         assert_eq!(label(&clean, false), Some("ERROR     "));
+        assert_eq!(reputation_text(&clean), None);
     }
 
     #[test]
@@ -1007,6 +1079,119 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// Report schema 2 additions of D-64 (additive; schema number and exit codes unchanged):
+    /// `reputation` / `reputation_basis` on every object, `known` / `unknown`,
+    /// `clean_hashdb_entries` and `signer_entries` in the summary; the signer list and the
+    /// clean-hash list are loaded from files; a block-listed synthetic signer is Malicious
+    /// (exit code 2) and a clean-listed file is Known.
+    #[test]
+    fn schema_2_reports_reputation_and_signer_lists() {
+        use av_testkit::authenticode::{self as testpe, Bits, SignerSpec};
+        let d = temp_dir("schema2-wpc");
+        let data = d.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let spec = SignerSpec::default();
+        let (pe, _) = testpe::pe_authenticode(Bits::Pe64, &spec);
+        std::fs::write(data.join("a-stolen.exe"), &pe).unwrap();
+        std::fs::write(data.join("b-known.txt"), b"clean and listed").unwrap();
+        std::fs::write(data.join("c-plain.txt"), b"clean, not listed").unwrap();
+        let signers = d.join("signers.toml");
+        std::fs::write(
+            &signers,
+            format!(
+                "schema = 1\n[[signer]]\nid = \"SL-TEST\"\ncategory = \"revoked-malicious\"\n\
+                 sha256 = \"{}\"\nreason = \"test certificate\"\n",
+                spec.thumbprint_hex()
+            ),
+        )
+        .unwrap();
+        let clean = d.join("clean.txt");
+        std::fs::write(
+            &clean,
+            format!(
+                "{}  listed\n",
+                av_scan::hashdb::to_hex(&av_scan::hashdb::sha256(b"clean and listed"))
+            ),
+        )
+        .unwrap();
+        let opts = EngineOptions {
+            signers: Some(signers.clone()),
+            clean_hashdb: Some(clean.clone()),
+            ..EngineOptions::default()
+        };
+        let engine = build_engine(&opts).unwrap();
+        let collected = collect_targets(std::slice::from_ref(&data));
+        let mut records = Vec::new();
+        let s = run_scan(&engine, &collected, 1, &mut |r| records.push(r.clone()));
+        assert_eq!(SCHEMA_VERSION, 2);
+        assert_eq!((s.scanned, s.malicious, s.clean), (3, 1, 2));
+        assert_eq!((s.known, s.unknown), (1, 2));
+        assert_eq!((s.clean_hashdb_entries, s.signer_entries), (1, 1));
+        assert_eq!(s.exit_code(), 2);
+        records.sort_by(|a, b| a.path.cmp(&b.path));
+        let json: Vec<serde_json::Value> = records
+            .iter()
+            .map(|r| serde_json::from_str(&serde_json::to_string(r).unwrap()).unwrap())
+            .collect();
+        let stolen = &json[0]["report"];
+        assert_eq!(stolen["verdict"], "malicious");
+        assert_eq!(
+            stolen["reasons"],
+            serde_json::json!(["SIG-SIGNER-BLOCKLIST"])
+        );
+        assert_eq!(stolen["reputation"], "unknown");
+        assert!(stolen.get("reputation_basis").is_none());
+        let block = stolen["signals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == "SIG-SIGNER-BLOCKLIST")
+            .unwrap();
+        assert_eq!(block["source"], "signer_list");
+        assert_eq!(json[1]["report"]["reputation"], "known");
+        assert_eq!(json[1]["report"]["reputation_basis"], "clean_hash");
+        assert_eq!(json[2]["report"]["reputation"], "unknown");
+        assert_eq!(
+            reputation_text(&records[1]).as_deref(),
+            Some("known: clean_hash")
+        );
+        assert_eq!(reputation_text(&records[2]).as_deref(), Some("unknown"));
+        let sv: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(
+            (sv["known"].as_u64(), sv["unknown"].as_u64()),
+            (Some(1), Some(2))
+        );
+        assert_eq!(sv["signer_entries"], 1);
+
+        // Bad list files fail the engine build; the bundled list alone is the default.
+        std::fs::write(&signers, "schema = 1\nsurprise = true\n").unwrap();
+        assert!(build_engine(&opts).unwrap_err().contains("signers.toml"));
+        std::fs::write(&signers, " ".repeat(av_sig::MAX_SIGNER_LIST_BYTES + 1)).unwrap();
+        assert!(build_engine(&opts).unwrap_err().contains("larger than"));
+        std::fs::write(&clean, "not a hash\n").unwrap();
+        let opts = EngineOptions {
+            clean_hashdb: Some(clean),
+            ..EngineOptions::default()
+        };
+        assert!(build_engine(&opts).unwrap_err().contains("clean.txt"));
+        let missing = EngineOptions {
+            signers: Some(d.join("missing.toml")),
+            ..EngineOptions::default()
+        };
+        assert!(
+            build_engine(&missing)
+                .unwrap_err()
+                .contains("cannot read signer list")
+        );
+        let engine = build_engine(&EngineOptions::default()).unwrap();
+        assert_eq!(
+            engine.config().signers.len(),
+            SignerList::bundled().unwrap().len()
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn explain_lists_reasons() {
         let d = temp_dir("explain");
@@ -1099,7 +1284,14 @@ mod tests {
         ];
         let mut not_scanned = Vec::new();
         let mut notable = Vec::new();
+        // D-64: every signer-list hit and the Known/Unknown histogram (by basis) of the
+        // top-level objects, for the review of each run. Reputation never changes a verdict.
+        let mut signer_hits = Vec::new();
+        let mut reputation = std::collections::BTreeMap::<String, u64>::new();
         let summary = run_scan(&engine, &collected, 4, &mut |r| {
+            if let Some(text) = reputation_text(r) {
+                *reputation.entry(text).or_default() += 1;
+            }
             if let Some(e) = &r.error {
                 not_scanned.push(format!("error      {}: {e}", r.path));
             }
@@ -1107,6 +1299,14 @@ mod tests {
                 rep.walk(&mut |path, n| {
                     for s in &n.signals {
                         *histogram.entry(s.id.clone()).or_default() += 1;
+                        if s.id.starts_with("SIG-SIGNER-") {
+                            signer_hits.push(format!(
+                                "{:<28} {} ({})",
+                                s.id,
+                                path.join(" / "),
+                                s.reason
+                            ));
+                        }
                         if NOTABLE.contains(&s.id.as_str()) {
                             notable.push(format!(
                                 "{:<18} {} ({})",
@@ -1142,6 +1342,21 @@ mod tests {
         println!("notable signals below the threshold ({}):", notable.len());
         for line in &notable {
             println!("  {line}");
+        }
+        println!(
+            "signer list ({} entries) hits ({}):",
+            engine.config().signers.len(),
+            signer_hits.len()
+        );
+        for line in &signer_hits {
+            println!("  {line}");
+        }
+        println!(
+            "reputation of top-level objects (known {} / unknown {}):",
+            summary.known, summary.unknown
+        );
+        for (basis, n) in &reputation {
+            println!("{n:>8}  {basis}");
         }
         assert!(summary.scanned > 0, "no files scanned");
         assert_eq!(

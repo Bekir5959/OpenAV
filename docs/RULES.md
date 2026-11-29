@@ -167,3 +167,64 @@ negative = ["download-to-file"]
 - `S-0001` is the project's harmless test marker (AMTSO-style testability, Phase 5 acceptance).
 - Limits: 64 KiB per file, 256 rules, 8 conditions per rule, 32 literals per condition, 32 entries
   per list, 1024 bytes per text field; unknown keys are errors.
+
+## 4. Signer lists (`rules/signers/signers.toml`)
+
+Phase 1.5 WP C, decision D-64. Signer certificates that are `trusted`, `pua` (potentially
+unwanted software) or `revoked-malicious` (stolen or abused code-signing certificates). The
+bundled file is compiled into `av-sig` (`SignerList::bundled`; signed updates arrive in Phase 9);
+`av-cli scan|watch --signers FILE` merges one more file. Both are validated by
+`av_sig::SignerList::parse` (fuzz target `signer_list_parse`); the whole list is rejected on the
+first problem.
+
+```toml
+schema = 1                            # mandatory, must be 1
+
+[[signer]]
+id = "SL-0001"                        # mandatory, unique across all loaded lists; 1-64 of A-Z a-z 0-9 - _ .
+category = "revoked-malicious"        # trusted | pua | revoked-malicious
+sha256 = "<64 hex characters>"        # SHA-256 of the leaf (signer) certificate's DER bytes: the ONLY matching key
+sha1 = "<40 hex characters>"          # optional, informational (what the Windows UI calls the thumbprint); never matched
+subject = "CN=Example Corp"           # optional, informational
+issuer = "CN=Example CA"              # optional, informational
+serial = "0a1b2c"                     # optional, informational, hex (CERT_INFO byte order reversed for display)
+reason = "certificate stolen and used to sign malware"   # mandatory for pua / revoked-malicious
+reference = "https://example.invalid/advisory"           # optional; strongly recommended for pua / revoked-malicious
+added = "2026-11-29"                  # optional, YYYY-MM-DD (a quoted string, not a TOML date)
+not_before = "2025-01-01"             # optional, pua / revoked-malicious only, YYYY-MM-DD
+```
+
+- **Matching** is by `sha256` only. Names, issuer and serial are documentation: anybody can copy
+  them into a self-made certificate (test `lookalike_certificate_is_not_a_hit`). Compute the value
+  as `sha256sum` over the DER certificate (`certutil -hashfile cert.cer SHA256` on Windows for a
+  DER-encoded `.cer`). For a catalog-signed file the OS reports the **catalog** signer.
+- **Effects** (signals in `av-sig`, see the table in `crates/av-sig/src/signers.rs`):
+  - `revoked-malicious`: `SIG-SIGNER-BLOCKLIST` (source `signer_list`, decisive, Malicious 100,
+    T1553.002) when a signature by that certificate **binds** the file — the OS verified it, the OS
+    rejected it only for the certificate's status (revoked, expired, untrusted root, explicit
+    distrust …), or the pure inspection found it as the signer of a signature whose own digest
+    matches. Otherwise `SIG-SIGNER-BLOCKLIST-CLAIMED` (Suspicious 40, source `signature`, capped
+    at 60 with `SIG-HASH-MISMATCH`).
+  - `pua`: `SIG-SIGNER-PUA` (Suspicious 40) under the same binding rule.
+  - For both, `SIG-VALID` / `SIG-VALID-MICROSOFT` are suppressed (the signature must not lower the
+    score) and the reputation is `unknown` — whether the entry matches the primary or any other
+    signature of the file, whether that signature binds the file or is only claimed, and even
+    when the file's hash is in the clean-hash list (D-66).
+  - `trusted`: `SIG-SIGNER-TRUSTED` (Info, no score change) and reputation basis
+    `trusted_signer` — **only** for an OS-verified signature by the primary signer, never from the
+    pure path (an unverified signature can be forged), and only when no `pua` /
+    `revoked-malicious` entry applies to the file.
+- **`not_before`**: when the OS verified a counter-signature timestamp of a signature by that
+  certificate and the time is earlier than `not_before` (00:00 UTC), the entry does not apply
+  (software signed before the certificate was stolen). Without a trustworthy time — no timestamp,
+  a timestamp the OS did not verify, the pure path — the entry applies.
+- **Before adding a `pua` or `revoked-malicious` entry**, run the System32 calibration (D-22/D-45)
+  with the new list (`AV_FP_CORPUS`, test `fp_corpus_calibration`); it prints every signer-list hit
+  and must stay at 0 Malicious / 0 Suspicious. `trusted` entries are added only in a separately
+  reviewed change (thumbprints collected on a licensed Windows installation), never test
+  certificates.
+- Phase 1.5 ships the bundled list **empty** (decision §6.5 of `docs/PHASE1_5_DESIGN_CDE.md`);
+  tests build their own lists.
+- Limits: 1 MiB per file, 10,000 entries per list and across all loaded lists, 256 characters per
+  text field (no control or bidirectional-format characters), unique ids and unique `sha256`
+  values (also across categories); unknown keys are errors.

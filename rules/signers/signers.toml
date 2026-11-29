@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
+#
+# Bundled signer list (H-5, D-64), compiled into av-sig with `include_str!` (signed updates
+# arrive in Phase 9). Schema: docs/RULES.md §4.
+#
+# Entries are matched ONLY by `sha256`: the SHA-256 of the leaf (signer) certificate's DER
+# bytes. Subject, issuer, serial and sha1 are documentation.
+#
+#   category = "trusted"            OS-verified signature by this signer: SIG-SIGNER-TRUSTED
+#                                   (Info) and reputation basis `trusted_signer`; never lowers
+#                                   a score.
+#   category = "pua"                SIG-SIGNER-PUA (Suspicious); SIG-VALID* suppressed.
+#   category = "revoked-malicious"  SIG-SIGNER-BLOCKLIST (Malicious, decisive) when the
+#                                   signature binds the file; SIG-SIGNER-BLOCKLIST-CLAIMED
+#                                   (Suspicious) otherwise. Optional `not_before` (YYYY-MM-DD)
+#                                   spares signatures with an OS-verified timestamp before it.
+#
+# Phase 1.5 ships this list with NO entries (project decision §6.5 of
+# docs/PHASE1_5_DESIGN_CDE.md): empty `pua` / `revoked-malicious` lists, and `trusted`
+# thumbprints only in a later, separately reviewed change after a System32 calibration run.
+# Tests use their own lists; no test certificate is ever added here.
+#
+# Example entry (do not uncomment; the thumbprint is a placeholder):
+#
+# [[signer]]
+# id = "SL-0001"
+# category = "revoked-malicious"
+# sha256 = "<64 hex characters>"
+# sha1 = "<40 hex characters>"          # optional, informational (never matched)
+# subject = "CN=Example Corp"           # optional, informational
+# issuer = "CN=Example CA"              # optional, informational
+# serial = "0a1b2c"                     # optional, informational (hex)
+# reason = "certificate stolen and used to sign malware"   # mandatory for pua / revoked-malicious
+# reference = "https://example.invalid/advisory"           # optional
+# added = "2026-11-29"                  # optional
+# not_before = "2025-01-01"             # optional, pua / revoked-malicious only
+
+schema = 1

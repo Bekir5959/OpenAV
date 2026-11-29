@@ -279,6 +279,7 @@ dependencies = [
  "av-quarantine",
  "av-rt",
  "av-scan",
+ "av-sig",
  "av-testkit",
  "clap",
  "serde",
@@ -407,17 +408,16 @@ version = "0.0.1"
 dependencies = [
  "authenticode",
  "av-core",
+ "av-testkit",
  "cms",
- "const-oid 0.9.6",
  "der 0.7.10",
  "object",
  "serde",
  "serde_json",
  "sha1 0.10.7",
  "sha2 0.10.9",
- "spki 0.7.3",
+ "toml",
  "windows-sys 0.61.2",
- "x509-cert",
 ]
 
 [[package]]
@@ -439,9 +439,18 @@ dependencies = [
 name = "av-testkit"
 version = "0.0.1"
 dependencies = [
+ "authenticode",
+ "cms",
+ "const-oid 0.9.6",
+ "der 0.7.10",
  "flate2",
+ "object",
  "sevenz-rust2",
+ "sha1 0.10.7",
+ "sha2 0.10.9",
+ "spki 0.7.3",
  "tar",
+ "x509-cert",
  "zip",
 ]
 

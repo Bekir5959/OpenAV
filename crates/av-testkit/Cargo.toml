@@ -1,6 +1,6 @@
 [package]
 name = "av-testkit"
-description = "Test-only helpers: EICAR generator and archive builders. Never shipped."
+description = "Test-only helpers: EICAR generator, archive builders and synthetic Authenticode images. Never shipped."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,6 +12,19 @@ zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2
 flate2 = "1.1.11"
 tar = "0.4.46"
 sevenz-rust2 = { version = "0.27.0", default-features = false, features = ["compress", "aes256"] }
+# Synthetic (cryptographically meaningless) Authenticode signatures (`authenticode` module,
+# moved here from av-sig, D-64). All already in the tree through av-sig; the hashers are the
+# digest 0.10 line that `authenticode` 0.6 is built on. Never av-sig itself (av-sig
+# dev-depends on this crate).
+authenticode = { version = "0.6.0", default-features = false, features = ["std", "object"] }
+object = { version = "0.39", default-features = false, features = ["read_core", "pe"] }
+sha1 = "0.10"
+sha2 = "0.10"
+cms = { version = "0.2.3", default-features = false }
+der = { version = "0.7.10", default-features = false }
+const-oid = { version = "0.9.6", default-features = false, features = ["db"] }
+spki = { version = "0.7.3", default-features = false }
+x509-cert = { version = "0.2.5", default-features = false }
 
 [lints]
 workspace = true

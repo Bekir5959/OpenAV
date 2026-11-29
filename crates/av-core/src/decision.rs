@@ -31,8 +31,9 @@ pub struct Policy {
     /// A single `Malicious` signal at or above this confidence yields `Malicious` directly —
     /// but only if its source is in `decisive_sources`.
     pub decisive_confidence: u8,
-    /// Sources allowed to convict on their own (default: hash DB and YARA). Heuristic sources
-    /// (PE, names, ML, …) only add points, so they can never convict a file alone.
+    /// Sources allowed to convict on their own (default: hash DB, YARA and the exact signer
+    /// block list, D-64). Heuristic sources (PE, names, signature, ML, …) only add points, so
+    /// they can never convict a file alone.
     pub decisive_sources: Vec<SignalSource>,
     /// Benign signals can lower the total score by at most this much (positive number).
     pub max_benign_reduction: i32,
@@ -47,7 +48,12 @@ impl Default for Policy {
             suspicious_threshold: 40,
             malicious_threshold: 100,
             decisive_confidence: 90,
-            decisive_sources: vec![SignalSource::Hash, SignalSource::Yara],
+            // D-64 (K-1): `SignerList` carries only the exact-thumbprint block-list hit.
+            decisive_sources: vec![
+                SignalSource::Hash,
+                SignalSource::Yara,
+                SignalSource::SignerList,
+            ],
             max_benign_reduction: 30,
             source_caps: vec![
                 (SignalSource::Pe, 35),
@@ -322,6 +328,7 @@ mod tests {
             SignalSource::Name,
             SignalSource::Ml,
             SignalSource::Limits,
+            SignalSource::Signature,
         ] {
             let d = decide(&[sig_full(src, Direction::Malicious, 100, 100, "H")], &p);
             assert_ne!(d.verdict, Verdict::Malicious, "{src:?} convicted alone");
@@ -337,6 +344,60 @@ mod tests {
             &p,
         );
         assert_eq!(d.verdict, Verdict::Malicious);
+    }
+
+    /// D-64 (K-1): the exact signer block-list hit (`SignerList`) is decisive, even against
+    /// the maximum benign reduction; the same signal under `Signature` is only capped points.
+    #[test]
+    fn signer_list_is_decisive_and_signature_is_not() {
+        let p = Policy::default();
+        assert!(p.decisive_sources.contains(&SignalSource::SignerList));
+        assert!(!p.decisive_sources.contains(&SignalSource::Signature));
+        let block = sig_full(
+            SignalSource::SignerList,
+            Direction::Malicious,
+            100,
+            100,
+            "SIG-SIGNER-BLOCKLIST",
+        );
+        let valid = sig_full(
+            SignalSource::Signature,
+            Direction::Benign,
+            100,
+            -30,
+            "SIG-VALID-MICROSOFT",
+        );
+        let d = decide(&[block, valid], &p);
+        assert_eq!(d.verdict, Verdict::Malicious);
+        assert_eq!(d.reasons, vec!["SIG-SIGNER-BLOCKLIST".to_string()]);
+        // The same signal from the `Signature` source: capped at 60 → Suspicious only.
+        let d = decide(
+            &[sig_full(
+                SignalSource::Signature,
+                Direction::Malicious,
+                100,
+                100,
+                "SIG-SIGNER-BLOCKLIST",
+            )],
+            &p,
+        );
+        assert_eq!((d.verdict, d.score), (Verdict::Suspicious, 60));
+        // Below the decisive confidence a `SignerList` signal is only points as well.
+        let d = decide(
+            &[sig_full(
+                SignalSource::SignerList,
+                Direction::Malicious,
+                50,
+                30,
+                "X",
+            )],
+            &p,
+        );
+        assert_eq!(d.verdict, Verdict::Clean);
+        assert_eq!(
+            serde_json::to_string(&SignalSource::SignerList).unwrap(),
+            "\"signer_list\""
+        );
     }
 
     #[test]

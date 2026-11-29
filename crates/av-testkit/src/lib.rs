@@ -5,6 +5,8 @@
 //! - The EICAR string is never stored in one piece in the repository; it is assembled at run
 //!   time (so Defender and repository scanners do not quarantine test sources).
 //! - Archive builders work in memory; nothing is written to disk unless the caller does it.
+//! - [`authenticode`] builds minimal PEs with synthetic (cryptographically meaningless)
+//!   Authenticode signatures for chosen signer certificates (D-64).
 //!
 //! Panics are allowed (test code): failures surface immediately via `expect`.
 
@@ -12,8 +14,11 @@
     clippy::expect_used,
     clippy::unwrap_used,
     clippy::panic,
-    clippy::arithmetic_side_effects
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
 )]
+
+pub mod authenticode;
 
 use std::io::{Cursor, Write};
 

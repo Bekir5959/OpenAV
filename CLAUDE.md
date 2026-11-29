@@ -94,9 +94,9 @@ paths, never re-resolved paths.
 
 | Crate | Kind | Responsibility |
 |---|---|---|
-| `av-core` | lib | Signal, Verdict, `decide` (per-source caps, dedup by (source,id), decisive sources), `Budget`/`BudgetReader`, `ScanStatus` |
+| `av-core` | lib | Signal, Verdict, `decide` (per-source caps, dedup by (source,id), decisive sources), `Budget`/`BudgetReader`, `ScanStatus`, `Reputation` |
 | `av-scan` | lib | Hash DB, YARA-X, file type, bounded archive walk (zip/7z/rar/tar/gz), PE analysis, name tricks |
-| `av-sig` | lib | Authenticode: WinVerifyTrust + catalog (Windows), pure-Rust digest check |
+| `av-sig` | lib | Authenticode: WinVerifyTrust + catalog (Windows), pure-Rust digest check, signer thumbprints and signer lists (`rules/signers/`) |
 | `av-ml` / `av-train` | lib / bin | EMBER-style features, native tree evaluator / Rust training pipeline |
 | `av-behavior` | lib | ETW consumer, process tree, ATT&CK-tagged rules, scoring |
 | `av-memscan` | lib | Process memory scanning: bounded region reads + pluggable YARA matcher, memory heuristics, main-image code check; Windows backend, Linux `/proc` dev backend |
@@ -112,7 +112,7 @@ paths, never re-resolved paths.
 | `av-service` / `av-agent` | bin | Windows service / per-session user agent |
 | `av-cli` | bin | Command-line scanner, JSON report |
 | `av-llm` | lib | Optional LLM analyst — a single vote that can only raise suspicion |
-| `av-testkit` | lib (test-only) | EICAR generator and in-memory archive builders; never shipped |
+| `av-testkit` | lib (test-only) | EICAR generator, in-memory archive builders, synthetic Authenticode images; never shipped |
 
 Other directories: `fuzz/` (cargo-fuzz targets, separate workspace), `rules/`, `simulators/`
 (harmless test simulators), `driver/` (Phase 10), `docs/`, `.claude/`.

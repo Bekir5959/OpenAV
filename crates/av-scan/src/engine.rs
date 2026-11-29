@@ -71,6 +71,19 @@
 //! relative to the object; [`ObjectReport::file_offset`] gives the object's own start inside
 //! the top-level file when it has one, so `file_offset + offset` is the absolute position.
 //!
+//! **Signatures and reputation** (H-2, H-5, D-64). Every PE/MZ object's embedded Authenticode
+//! signature is inspected in pure Rust; a top-level file read through a handle additionally
+//! gets the OS trust decision from the engine's [`TrustProvider`] (default:
+//! [`OsTrustProvider`], WinVerifyTrust + catalogs on Windows, nothing elsewhere). Both are
+//! matched against [`EngineConfig::signers`] (`SIG-SIGNER-*` signals). Every object also gets
+//! a [`Reputation`] ([`ObjectReport::reputation`]): `Known` when its whole-object SHA-256 is in
+//! the clean-hash list ([`Engine::with_clean_hashdb`]) or when the OS verified its signature
+//! and the signer is not on a `pua` / `revoked-malicious` list; otherwise `Unknown`. A `pua` /
+//! `revoked-malicious` entry that applies to any of the object's signatures always means
+//! `Unknown`, even with a clean-hash hit (D-66). Reputation
+//! never changes a verdict and is not a signal; it is an identity property, so a duplicate
+//! (D-59) computes its own from its digest (children never have an OS trust decision).
+//!
 //! The engine is `Send + Sync`; YARA scanners are per thread ([`Engine::scanner`]).
 
 use std::collections::HashMap;
@@ -78,12 +91,15 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use av_core::{
-    Budget, Evidence, LimitHit, MAX_EVIDENCE_PER_OBJECT, Policy, PolicyError, ScanLimits,
-    ScanStatus, Signal, Verdict, cap_object_evidence, decide, limit_signal,
+    Budget, Evidence, LimitHit, MAX_EVIDENCE_PER_OBJECT, Policy, PolicyError, Reputation,
+    ReputationBasis, ScanLimits, ScanStatus, Signal, Verdict, cap_object_evidence, decide,
+    limit_signal,
 };
+use av_sig::{OsTrust, SignerList};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -133,6 +149,10 @@ pub struct EngineConfig {
     pub carve: CarveLimits,
     /// Bounds of the cache of identical objects (H-10, D-59).
     pub dedup: DedupLimits,
+    /// Signer list matched against every signature (H-5, D-64). The default is **empty**;
+    /// embedders load [`SignerList::bundled`] (and optionally merge a list file), as `av-cli`
+    /// does.
+    pub signers: SignerList,
 }
 
 impl Default for EngineConfig {
@@ -143,7 +163,46 @@ impl Default for EngineConfig {
             yara_timeout: Duration::from_secs(10),
             carve: CarveLimits::default(),
             dedup: DedupLimits::default(),
+            signers: SignerList::new(),
         }
+    }
+}
+
+/// Source of the operating system's trust decision for a top-level file read through a handle
+/// (D-64, project decision §6.7). Public as an **embedder and test seam**: tests on platforms
+/// without an OS trust provider inject a decision with [`Engine::with_trust_provider`];
+/// `av-cli` never replaces the default ([`OsTrustProvider`]).
+///
+/// It is called only for objects that have a handle ([`Origin::file`]), never for archive
+/// members or carved objects, from the scanning thread; it must not modify the file.
+pub trait TrustProvider: Send + Sync {
+    /// The trust decision for the file behind `file`. `Ok(None)`: no decision is available
+    /// (no OS provider on this platform). `Err`: the check could not be made (reported as a
+    /// `Partial` reason, never as evidence).
+    ///
+    /// # Errors
+    /// When the check itself fails.
+    fn verify(&self, file: &File) -> Result<Option<OsTrust>, String>;
+}
+
+/// The default [`TrustProvider`]: WinVerifyTrust + catalogs on Windows (`av_sig::verify_os`
+/// on the handle and its final path), no decision elsewhere.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OsTrustProvider;
+
+impl TrustProvider for OsTrustProvider {
+    fn verify(&self, file: &File) -> Result<Option<OsTrust>, String> {
+        os_trust(file)
+    }
+}
+
+/// The engine's trust provider (a manual `Debug` for the trait object).
+#[derive(Clone)]
+struct TrustSeam(Arc<dyn TrustProvider>);
+
+impl std::fmt::Debug for TrustSeam {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TrustProvider")
     }
 }
 
@@ -257,6 +316,18 @@ pub struct ObjectReport {
     /// Counters of the whole scan; top-level object only. Report schema 2 (D-59).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stats: Option<ScanStats>,
+    /// Whether this object is known (H-2, D-64): its own property, not folded from its
+    /// children, and independent of the verdict. Report schema 2.
+    pub reputation: Reputation,
+    /// Why the object is `Known` (absent when `Unknown`). Report schema 2 (D-64).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reputation_basis: Option<ReputationBasis>,
+    /// A `pua` / `revoked-malicious` signer-list entry applies to a certificate of this
+    /// object's signatures ([`av_sig::SignerOutcome::flagged`]); such an object is never
+    /// `Known`, not even through a clean-hash hit (D-66). Kept so that a duplicate (D-59)
+    /// reports what a fresh scan would; not serialized (the `SIG-SIGNER-*` signals say it).
+    #[serde(skip)]
+    signer_flagged: bool,
     /// Archive entries and carved objects, recursively.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<ObjectReport>,
@@ -445,6 +516,8 @@ struct CachedResult {
     /// Worst verdict of the first object's children.
     children_verdict: Verdict,
     trim: Option<PaddingTrim>,
+    /// The first object's signer-list flag ([`ObjectReport::signer_flagged`], D-66).
+    signer_flagged: bool,
     /// Estimated memory held by this entry.
     cost: usize,
 }
@@ -680,6 +753,31 @@ struct Node<'n> {
     status: ScanStatus,
     children: Vec<ObjectReport>,
     file_offset: Option<u64>,
+    /// The whole-object SHA-256 is in the clean-hash list (D-64).
+    clean_hash: bool,
+    /// The signature's part of the reputation ([`av_sig::SignatureOutcome::reputation_basis`]).
+    signature_basis: Option<ReputationBasis>,
+    /// A `pua` / `revoked-malicious` entry applies to a certificate of the object's signatures
+    /// ([`av_sig::SignerOutcome::flagged`]).
+    signer_flagged: bool,
+}
+
+/// Reputation from a clean-hash hit or the signature's basis (D-64). A flagged signer
+/// (`pua` / `revoked-malicious`, on any of the object's signatures) always means `Unknown`: a
+/// clean-hash hit does not restore trust in such an object (D-66).
+fn reputation_of(
+    clean_hash: bool,
+    signature_basis: Option<ReputationBasis>,
+    signer_flagged: bool,
+) -> (Reputation, Option<ReputationBasis>) {
+    let basis = if signer_flagged {
+        None
+    } else if clean_hash {
+        Some(ReputationBasis::CleanHash)
+    } else {
+        signature_basis
+    };
+    (Reputation::from_basis(basis), basis)
 }
 
 impl Node<'_> {
@@ -713,11 +811,14 @@ struct PaddedRead {
 pub struct Engine {
     rules: RuleSet,
     hashdb: HashDb,
+    /// Clean-hash list (reputation only, never a signal; D-64).
+    clean: HashDb,
+    trust: TrustSeam,
     config: EngineConfig,
 }
 
 impl Engine {
-    /// Creates an engine.
+    /// Creates an engine with an empty clean-hash list and the OS trust provider.
     ///
     /// # Errors
     /// If the policy is invalid.
@@ -726,8 +827,33 @@ impl Engine {
         Ok(Self {
             rules,
             hashdb,
+            clean: HashDb::new(),
+            trust: TrustSeam(Arc::new(OsTrustProvider)),
             config,
         })
+    }
+
+    /// Uses `clean` as the clean-hash list (same text format as the hash database): an object
+    /// whose whole-object SHA-256 is listed gets [`Reputation::Known`] with basis `clean_hash`.
+    /// It never changes a verdict or adds a signal (D-64). The binary clean database of hash DB
+    /// v2 (WP D) will replace the text form.
+    #[must_use]
+    pub fn with_clean_hashdb(mut self, clean: HashDb) -> Self {
+        self.clean = clean;
+        self
+    }
+
+    /// Replaces the OS trust provider (embedder/test seam, see [`TrustProvider`]).
+    #[must_use]
+    pub fn with_trust_provider(mut self, provider: Arc<dyn TrustProvider>) -> Self {
+        self.trust = TrustSeam(provider);
+        self
+    }
+
+    /// The clean-hash list.
+    #[must_use]
+    pub fn clean_hashdb(&self) -> &HashDb {
+        &self.clean
     }
 
     /// The configuration.
@@ -929,13 +1055,8 @@ impl Engine {
         };
         let content_size = len.saturating_sub(run.len);
         let read = self.read_padded(reader, len, content_size, run, &budget);
-        let signals = self.identity_signals(
-            name,
-            &read.digest,
-            file_type,
-            origin,
-            read.hashed_bytes.is_none(),
-        );
+        let whole = read.hashed_bytes.is_none();
+        let signals = self.identity_signals(name, &read.digest, file_type, origin, whole);
         let node = Node {
             name,
             size: len,
@@ -946,6 +1067,9 @@ impl Engine {
             status: read.status,
             children: Vec::new(),
             file_offset: Some(0),
+            clean_hash: self.clean_hash(&read.digest, whole),
+            signature_basis: None,
+            signer_flagged: false,
         };
         let mut state = ScanState::new(self.config.dedup);
         state.path.push(name.to_owned());
@@ -1076,6 +1200,12 @@ impl Engine {
         signals
     }
 
+    /// Whether the object is in the clean-hash list (only for whole objects, like the hash
+    /// database lookup).
+    fn clean_hash(&self, digest: &Sha256Digest, lookup: bool) -> bool {
+        lookup && self.clean.contains(digest)
+    }
+
     /// Scans one object (and its children). Keeps [`ScanState::path`] in step with the
     /// recursion.
     fn scan_object(
@@ -1134,6 +1264,7 @@ impl Engine {
                 carve.bytes = carve.bytes.saturating_add(first.usage.carved_bytes);
                 *reach = (*reach).max(depth.saturating_add(first.reach));
                 stats.duplicates = stats.duplicates.saturating_add(1);
+                let clean_hash = self.clean_hash(&digest, scope.whole);
                 return self.duplicate(
                     name,
                     data.len() as u64,
@@ -1142,6 +1273,7 @@ impl Engine {
                     signals,
                     first,
                     scope,
+                    clean_hash,
                 );
             }
             stats.dedup_rescans = stats.dedup_rescans.saturating_add(1);
@@ -1186,8 +1318,13 @@ impl Engine {
         mut signals: Vec<Signal>,
         first: &CachedResult,
         scope: Scope,
+        clean_hash: bool,
     ) -> ObjectReport {
         signals.extend(first.content_signals.iter().cloned());
+        // Reputation is an identity property (D-64): a child never has an OS trust decision, so
+        // only its own clean-hash lookup and the first object's signer-list result (which
+        // depends on the bytes alone) count, exactly as a fresh scan of the copy would (D-66).
+        let (reputation, reputation_basis) = reputation_of(clean_hash, None, first.signer_flagged);
         let decision = decide(&signals, &self.config.policy);
         let mut status = first.status.clone();
         if first.subtree_incomplete {
@@ -1214,6 +1351,9 @@ impl Engine {
             duplicate_of: Some(first.path.clone()),
             duplicate_of_index: Some(first.index),
             stats: None,
+            reputation,
+            reputation_basis,
+            signer_flagged: first.signer_flagged,
             children: Vec::new(),
         }
     }
@@ -1250,6 +1390,7 @@ impl Engine {
                 .map(|c| c.verdict)
                 .fold(Verdict::Clean, Verdict::max),
             trim: report.trim,
+            signer_flagged: report.signer_flagged,
             cost,
         };
         if state.dedup.insert(key, entry) == Inserted::DidNotFit {
@@ -1282,6 +1423,9 @@ impl Engine {
             status: ScanStatus::Complete,
             children: Vec::new(),
             file_offset: scope.file_offset,
+            clean_hash: self.clean_hash(&digest, scope.whole),
+            signature_basis: None,
+            signer_flagged: false,
         };
 
         if scope.whole
@@ -1356,8 +1500,9 @@ impl Engine {
         self.finish(node)
     }
 
-    /// Embedded Authenticode (pure Rust) everywhere; the OS trust decision only for files on
-    /// disk on Windows. Pure checks never produce Benign signals.
+    /// Embedded Authenticode (pure Rust) everywhere; the OS trust decision (the engine's
+    /// [`TrustProvider`]) only for objects read through a handle. Pure checks never produce
+    /// Benign signals or a reputation. The signer list is applied to both (D-64).
     fn check_signature(&self, data: &[u8], origin: Origin<'_>, node: &mut Node<'_>) {
         let info = av_sig::inspect_embedded(data);
         if !info.present
@@ -1366,21 +1511,26 @@ impl Engine {
         {
             node.partial(format!("signature: {err}"));
         }
-        let trust = match os_trust(origin.file) {
+        let verified = origin
+            .file
+            .map_or(Ok(None), |file| self.trust.0.verify(file));
+        let trust = match verified {
             Ok(t) => t,
             Err(e) => {
                 node.partial(format!("signature: {e}"));
                 None
             }
         };
-        if let Some(av_sig::OsTrust::Error { hresult }) = &trust {
+        if let Some(OsTrust::Error { hresult }) = &trust {
             node.partial(format!(
                 "signature: OS trust check failed (HRESULT 0x{:08X})",
                 hresult.cast_unsigned()
             ));
         }
-        node.signals
-            .extend(av_sig::to_signals(&info, trust.as_ref()));
+        let outcome = av_sig::signature_signals(&info, trust.as_ref(), &self.config.signers);
+        node.signals.extend(outcome.signals);
+        node.signature_basis = outcome.reputation_basis;
+        node.signer_flagged = outcome.signer.flagged;
     }
 
     fn walk_container(
@@ -1485,6 +1635,10 @@ impl Engine {
                         content.len()
                     ));
                 }
+                // The `<trimmed>` child is this object's own content (its signature is checked
+                // there): a flagged signer keeps the padded object from being `Known` through
+                // its clean-hash hit too (D-66). Nothing else is folded from children.
+                node.signer_flagged |= child.signer_flagged;
                 node.children.push(child);
             }
         }
@@ -1636,6 +1790,8 @@ impl Engine {
             .iter()
             .map(|c| c.verdict)
             .fold(decision.verdict, Verdict::max);
+        let (reputation, reputation_basis) =
+            reputation_of(node.clean_hash, node.signature_basis, node.signer_flagged);
         ObjectReport {
             name: node.name.to_string(),
             size: node.size,
@@ -1653,6 +1809,9 @@ impl Engine {
             duplicate_of: None,
             duplicate_of_index: None,
             stats: None,
+            reputation,
+            reputation_basis,
+            signer_flagged: node.signer_flagged,
             children: node.children,
         }
     }
@@ -1664,10 +1823,8 @@ const fn is_executable(file_type: FileType) -> bool {
 }
 
 /// Windows trust decision (WinVerifyTrust + catalogs) on the handle the bytes were read from.
-/// `Ok(None)`: no handle (archive entry or in-memory scan).
 #[cfg(windows)]
-fn os_trust(file: Option<&std::fs::File>) -> Result<Option<av_sig::OsTrust>, String> {
-    let Some(file) = file else { return Ok(None) };
+fn os_trust(file: &File) -> Result<Option<OsTrust>, String> {
     let path = av_fs::final_path(file).map_err(|e| format!("cannot resolve handle path: {e}"))?;
     Ok(Some(av_sig::verify_os(file, &path).into()))
 }
@@ -1675,7 +1832,7 @@ fn os_trust(file: Option<&std::fs::File>) -> Result<Option<av_sig::OsTrust>, Str
 /// No OS trust provider outside Windows.
 #[cfg(not(windows))]
 #[allow(clippy::unnecessary_wraps)]
-fn os_trust(_file: Option<&std::fs::File>) -> Result<Option<av_sig::OsTrust>, String> {
+fn os_trust(_file: &File) -> Result<Option<OsTrust>, String> {
     Ok(None)
 }
 

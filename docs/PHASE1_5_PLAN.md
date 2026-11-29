@@ -23,7 +23,23 @@ for WP B: independent audit done; its fixes (D-62: the cache changes no result �
 charged to the budget, depth-aware reuse, derived gzip member names in the key, compact
 `duplicate_of` + `duplicate_of_index`; fair evidence cap; printable labels; memory seam
 counting) pass on Linux; open: Windows CI run, audit report.
-WP C–E not started.
+**WP C** (H-2 reputation axis, H-5 signer lists; design `docs/PHASE1_5_DESIGN_CDE.md` §1, K-1,
+K-2, §6) is implemented — decisions D-64 (`Reputation`/`ReputationBasis`, SHA-256 thumbprint of
+the signer certificate DER as the only matching key, compiled-in `rules/signers/signers.toml`
+shipped empty plus `--signers FILE`, decisive `SignerList` source only for an exact,
+file-binding block-list hit, `SIG-VALID*` suppressed for `pua` / `revoked-malicious`,
+`not_before` honoured only with an OS-verified timestamp, `TrustProvider` seam, clean-hash list
+`--clean-hashdb`, `JobOutcome.reputation`), D-65 (report schema stays 2, CLI labels and
+summary counts, synthetic Authenticode builder moved to `av-testkit`) and D-66 (design review:
+a listed `pua` / `revoked-malicious` signer on any signature, bound or only claimed, cancels
+`Known`, `SIG-SIGNER-TRUSTED` and `SIG-VALID*`, also against a clean-hash hit); tests
+`crates/av-scan/tests/reputation_signers.rs`, `av-sig` `signers::tests` and the schema test in
+`av-cli` pass on Linux; fuzz target `signer_list_parse` added and `sig_inspect` extended; threat
+model T-111–T-115. Deviation from the brief: the pure-path binding rule and the fuzz invariant use
+each signature's own digest result instead of the combined `digest_match` (stricter, D-65 (d)).
+Open for WP C: the Windows CI run (System32 calibration must stay 0/0; the Windows thumbprint and
+timestamp reader is only type-checked on Linux); covered by the phase-end audit (K-9).
+WP D and E not started.
 
 ## 1. Scope (work packages, in order)
 

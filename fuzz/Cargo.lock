@@ -313,6 +313,7 @@ dependencies = [
  "serde",
  "sha1 0.10.7",
  "sha2 0.10.9",
+ "toml",
  "windows-sys 0.61.2",
 ]
 

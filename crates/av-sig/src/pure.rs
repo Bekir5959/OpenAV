@@ -13,6 +13,7 @@ use authenticode::{
     authenticode_digest,
 };
 use cms::cert::CertificateChoices;
+use cms::cert::x509::Certificate;
 use cms::content_info::ContentInfo;
 use cms::signed_data::{SignedData, SignerIdentifier};
 use der::{Decode, SliceReader};
@@ -35,6 +36,9 @@ const MAX_TEXT_CHARS: usize = 256;
 /// Serial numbers are at most 20 bytes (RFC 5280); longer ones are cut.
 const MAX_SERIAL_BYTES: usize = 32;
 
+/// Longest certificate whose thumbprint is computed (real signer certificates are 1–3 KiB).
+pub const MAX_CERTIFICATE_BYTES: usize = 64 * 1024;
+
 /// Identity **claimed** by an embedded signature (not verified).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignerMeta {
@@ -45,6 +49,17 @@ pub struct SignerMeta {
     pub issuer: String,
     /// Serial number of the signer certificate, lowercase hex.
     pub serial_hex: String,
+    /// SHA-256 of the signer certificate's **original DER bytes** (lower-case hex, 64
+    /// characters): the only key signer lists match on (D-64). `None` when the certificate named
+    /// by the signer info is not included in the signature, is not plain DER, or is larger than
+    /// [`MAX_CERTIFICATE_BYTES`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_sha256: Option<String>,
+    /// Whether **this** signature's Authenticode digest matches the file: `Some(true)` /
+    /// `Some(false)`, or `None` when it could not be checked (unsupported algorithm, invalid PE
+    /// offsets). [`SigInfo::digest_match`] combines all signatures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest_match: Option<bool>,
 }
 
 /// Result of [`inspect_embedded`].
@@ -177,20 +192,25 @@ fn inspect_table(pe: &dyn PeTrait) -> SigInfo {
         if info.digest_alg.is_none() {
             info.digest_alg = Some(alg.name());
         }
-        match digests.compute(pe, &alg) {
+        let own_match = match digests.compute(pe, &alg) {
             DigestOutcome::Value(computed) => {
                 if computed == signature.digest() {
                     matches = matches.saturating_add(1);
+                    Some(true)
                 } else {
                     any_mismatch = true;
+                    Some(false)
                 }
             }
-            DigestOutcome::Unsupported => {}
+            DigestOutcome::Unsupported => None,
             DigestOutcome::Failed => {
                 info.set_error("cannot compute the Authenticode digest: PE offsets are invalid");
+                None
             }
-        }
-        info.signers.push(signer_meta(entry.data, &signature));
+        };
+        let mut meta = signer_meta(entry.data, &signature);
+        meta.digest_match = own_match;
+        info.signers.push(meta);
     }
 
     if signatures == 0 {
@@ -296,6 +316,8 @@ fn signer_meta(raw: &[u8], signature: &AuthenticodeSignature) -> SignerMeta {
                 subject: String::new(),
                 issuer: String::new(),
                 serial_hex: String::new(),
+                cert_sha256: None,
+                digest_match: None,
             };
         }
     };
@@ -317,10 +339,22 @@ fn signer_meta(raw: &[u8], signature: &AuthenticodeSignature) -> SignerMeta {
                 })
         })
         .unwrap_or_default();
+    // The thumbprint is computed over the certificate's bytes exactly as they appear in the
+    // blob (sliced by their DER headers), never over a re-encoding.
+    let cert_sha256 = certificate_slices(raw).and_then(|slices| {
+        slices.into_iter().find_map(|bytes| {
+            let cert = Certificate::from_der(bytes).ok()?;
+            (cert.tbs_certificate.issuer == *issuer
+                && cert.tbs_certificate.serial_number == *serial)
+                .then(|| hex_all(&sha2::Sha256::digest(bytes)))
+        })
+    });
     SignerMeta {
         subject,
         issuer: sanitize(&issuer.to_string()),
         serial_hex: hex(serial.as_bytes()),
+        cert_sha256,
+        digest_match: None,
     }
 }
 
@@ -329,6 +363,95 @@ fn signed_data(raw: &[u8]) -> Option<SignedData> {
     let mut reader = SliceReader::new(raw).ok()?;
     let content_info = ContentInfo::decode(&mut reader).ok()?;
     content_info.content.decode_as::<SignedData>().ok()
+}
+
+/// One DER element: its tag, its content and the whole element (header + content).
+struct Tlv<'a> {
+    tag: u8,
+    content: &'a [u8],
+    whole: &'a [u8],
+}
+
+/// Reads one DER element (single-byte tag, definite length of at most four length bytes) from
+/// the start of `input`; returns it and the bytes after it. `None` for anything else (BER
+/// indefinite lengths, truncation): such certificates get no thumbprint.
+fn read_tlv(input: &[u8]) -> Option<(Tlv<'_>, &[u8])> {
+    let (&tag, rest) = input.split_first()?;
+    if tag & 0x1F == 0x1F {
+        return None; // multi-byte tag numbers never occur on this path
+    }
+    let (&first, mut rest) = rest.split_first()?;
+    let len = if first < 0x80 {
+        usize::from(first)
+    } else {
+        let count = usize::from(first & 0x7F);
+        if count == 0 || count > 4 {
+            return None;
+        }
+        let (bytes, after) = rest.split_at_checked(count)?;
+        rest = after;
+        bytes.iter().try_fold(0usize, |acc, &b| {
+            acc.checked_mul(256)?.checked_add(usize::from(b))
+        })?
+    };
+    let (content, after) = rest.split_at_checked(len)?;
+    let header = input.len().checked_sub(rest.len())?;
+    let whole = input.get(..header.checked_add(len)?)?;
+    Some((
+        Tlv {
+            tag,
+            content,
+            whole,
+        },
+        after,
+    ))
+}
+
+/// The raw DER bytes of the certificates in a PKCS#7 `ContentInfo` wrapping `SignedData`
+/// (at most [`MAX_CERTIFICATES`], each at most [`MAX_CERTIFICATE_BYTES`] and tagged as a plain
+/// `Certificate`). `None` when the structure cannot be walked.
+fn certificate_slices(raw: &[u8]) -> Option<Vec<&[u8]>> {
+    const SEQUENCE: u8 = 0x30;
+    const SET: u8 = 0x31;
+    const OID: u8 = 0x06;
+    const INTEGER: u8 = 0x02;
+    const CONTEXT_0: u8 = 0xA0;
+    fn expect(input: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
+        let (tlv, rest) = read_tlv(input)?;
+        (tlv.tag == tag).then_some((tlv.content, rest))
+    }
+    // ContentInfo ::= SEQUENCE { contentType OID, content [0] EXPLICIT SignedData }
+    let (content_info, _) = expect(raw, SEQUENCE)?;
+    let (_, rest) = expect(content_info, OID)?;
+    let (explicit, _) = expect(rest, CONTEXT_0)?;
+    // SignedData ::= SEQUENCE { version, digestAlgorithms SET, encapContentInfo SEQUENCE,
+    //                           certificates [0] IMPLICIT CertificateSet OPTIONAL, … }
+    let (signed, _) = expect(explicit, SEQUENCE)?;
+    let (_, rest) = expect(signed, INTEGER)?;
+    let (_, rest) = expect(rest, SET)?;
+    let (_, rest) = expect(rest, SEQUENCE)?;
+    let (mut set, _) = expect(rest, CONTEXT_0)?;
+    let mut out = Vec::new();
+    while !set.is_empty() && out.len() < MAX_CERTIFICATES {
+        let (tlv, rest) = read_tlv(set)?;
+        set = rest;
+        // Other `CertificateChoices` (attribute and "other" certificates) are tagged [1]..[3].
+        if tlv.tag == SEQUENCE && tlv.whole.len() <= MAX_CERTIFICATE_BYTES {
+            out.push(tlv.whole);
+        }
+    }
+    Some(out)
+}
+
+/// Lower-case hex of all of `bytes` (digests; [`hex`] bounds serial numbers instead).
+pub(crate) fn hex_all(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    for b in bytes {
+        // Writing to a String cannot fail.
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -368,7 +491,7 @@ pub(crate) fn sanitize(text: &str) -> String {
 #[allow(clippy::arithmetic_side_effects, clippy::cast_possible_truncation)]
 mod tests {
     use super::*;
-    use crate::testpe::{self, Bits};
+    use av_testkit::authenticode::{self as testpe, Bits};
 
     #[test]
     fn unsigned_minimal_pe_has_no_signature() {
@@ -462,16 +585,83 @@ mod tests {
                 assert!(info.present);
                 assert_eq!(info.digest_match, Some(true));
                 assert_eq!(info.digest_alg.as_deref(), Some(alg.name()));
+                // D-64: the new `cert_sha256` / per-signature `digest_match` fields are checked
+                // exactly as well (thumbprint of the builder's certificate DER).
+                let spec = testpe::SignerSpec {
+                    alg,
+                    ..testpe::SignerSpec::default()
+                };
                 assert_eq!(
                     info.signers,
                     [SignerMeta {
                         subject: "CN=av-sig test signer".into(),
                         issuer: "CN=av-sig test CA".into(),
                         serial_hex: "0102030405".into(),
+                        cert_sha256: Some(spec.thumbprint_hex()),
+                        digest_match: Some(true),
                     }]
                 );
             }
         }
+    }
+
+    /// D-64: the thumbprint is the SHA-256 of the signer certificate's own DER bytes; signers
+    /// that share subject, issuer and serial but not the key have different thumbprints; each
+    /// signature carries its own digest result.
+    #[test]
+    fn thumbprints_and_per_signature_digests() {
+        let a = testpe::SignerSpec::default();
+        let b = testpe::SignerSpec {
+            public_key: vec![0x24; 16],
+            ..testpe::SignerSpec::default()
+        };
+        let copied = testpe::SignerSpec {
+            subject: "CN=copied".into(),
+            serial: vec![9],
+            wrong_digest: true,
+            ..testpe::SignerSpec::default()
+        };
+        let (pe, thumbprints) =
+            testpe::pe_authenticode_multi(Bits::Pe64, &[a.clone(), b.clone(), copied.clone()]);
+        let info = inspect_embedded(&pe);
+        assert_eq!(info.parse_error, None);
+        assert_eq!(info.digest_match, Some(false), "one signature mismatches");
+        let got: Vec<_> = info
+            .signers
+            .iter()
+            .map(|s| (s.cert_sha256.clone(), s.digest_match))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (Some(hex_all(&thumbprints[0])), Some(true)),
+                (Some(hex_all(&thumbprints[1])), Some(true)),
+                (Some(hex_all(&thumbprints[2])), Some(false)),
+            ]
+        );
+        assert_ne!(thumbprints[0], thumbprints[1]);
+        assert_eq!(info.signers[0].subject, info.signers[1].subject);
+        assert_eq!(info.signers[0].serial_hex, info.signers[1].serial_hex);
+        assert_eq!(a.thumbprint(), thumbprints[0]);
+    }
+
+    #[test]
+    fn certificate_slices_reject_malformed_structures() {
+        assert!(certificate_slices(&[]).is_none());
+        assert!(
+            certificate_slices(&[0x30, 0x80, 0, 0]).is_none(),
+            "indefinite"
+        );
+        assert!(certificate_slices(&[0x30, 0x85, 1, 1, 1, 1, 1]).is_none());
+        assert!(certificate_slices(&[0x30, 0x05, 1]).is_none(), "truncated");
+        assert!(read_tlv(&[0x1F, 0x01, 0x00]).is_none(), "multi-byte tag");
+        let (tlv, rest) = read_tlv(&[0x04, 0x01, 0xAA, 0xBB]).unwrap();
+        assert_eq!(
+            (tlv.tag, tlv.content, tlv.whole, rest),
+            (4, &[0xAA][..], &[4, 1, 0xAA][..], &[0xBB][..])
+        );
+        let (tlv, _) = read_tlv(&[0x04, 0x81, 0x01, 0xCC]).unwrap();
+        assert_eq!(tlv.whole, &[0x04, 0x81, 0x01, 0xCC]);
     }
 
     #[test]
@@ -497,6 +687,10 @@ mod tests {
         assert_eq!(info.signers.len(), 1);
         assert_eq!(info.signers[0].subject, "");
         assert_eq!(info.signers[0].issuer, "CN=av-sig test CA");
+        assert_eq!(
+            info.signers[0].cert_sha256, None,
+            "no certificate, no thumbprint"
+        );
     }
 
     #[test]
@@ -575,6 +769,26 @@ mod tests {
             (
                 "pe64_nocert",
                 testpe::signed_pe(Bits::Pe64, testpe::Alg::Sha256, false),
+            ),
+            (
+                "pe32_three_signers",
+                testpe::pe_authenticode_multi(
+                    Bits::Pe32,
+                    &[
+                        testpe::SignerSpec::default(),
+                        testpe::SignerSpec {
+                            alg: testpe::Alg::Sha1,
+                            public_key: vec![0x24; 16],
+                            ..testpe::SignerSpec::default()
+                        },
+                        testpe::SignerSpec {
+                            wrong_digest: true,
+                            serial: vec![7],
+                            ..testpe::SignerSpec::default()
+                        },
+                    ],
+                )
+                .0,
             ),
         ];
         for (name, data) in seeds {

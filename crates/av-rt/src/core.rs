@@ -572,6 +572,7 @@ mod tests {
             verdict: Verdict::Clean,
             status: ScanStatus::Complete,
             detail: None,
+            reputation: None,
         }
     }
 

@@ -42,6 +42,14 @@ pub enum OsTrust {
         catalog: bool,
         /// The signer chain ends in a Microsoft root (`CERT_CHAIN_POLICY_MICROSOFT_ROOT`).
         microsoft_root: bool,
+        /// SHA-256 of the signer certificate's DER bytes (lower-case hex), if it could be read
+        /// (D-64). For a catalog signature it is the catalog signer's certificate.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thumbprint_sha256: Option<String>,
+        /// Trustworthy signing time: the time of a counter-signature (timestamp) that the OS
+        /// verified, in seconds since the Unix epoch (UTC). `None` without such a timestamp.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timestamp_unix: Option<i64>,
     },
     /// Neither an embedded signature nor a catalog entry was found.
     Unsigned,
@@ -50,6 +58,14 @@ pub enum OsTrust {
     Invalid {
         /// The `WinVerifyTrust` status (an `HRESULT`).
         hresult: i32,
+        /// SHA-256 of the signer certificate's DER bytes, read for certificate-status
+        /// rejections ([`is_certificate_status`]: revoked, expired, untrusted root, explicit
+        /// distrust, …) where the provider state holds the signer (D-64).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thumbprint_sha256: Option<String>,
+        /// Trustworthy signing time as for [`OsTrust::Signed`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timestamp_unix: Option<i64>,
     },
     /// The OS check itself failed (access denied, out of memory, catalog machinery failure …).
     /// This is an operational problem, not evidence: it produces **no signal**; callers report
@@ -67,6 +83,20 @@ pub enum OsTrust {
 pub const fn is_trust_hresult(hresult: i32) -> bool {
     let facility = (hresult.cast_unsigned() >> 16) & 0x1FFF;
     hresult < 0 && (facility == 0x0B || facility == 0x09)
+}
+
+/// Whether a `WinVerifyTrust` rejection is about the **certificate** rather than about the
+/// signature or the file: `CERT_E_EXPIRED` (0x800B0101) through `CERT_E_UNTRUSTEDCA`
+/// (0x800B0112), which includes `CERT_E_REVOKED`, `CERT_E_UNTRUSTEDROOT`, `CERT_E_CHAINING` and
+/// `TRUST_E_EXPLICIT_DISTRUST`, but not the generic `TRUST_E_FAIL` (0x800B010B).
+///
+/// The Authenticode policy reports these only after the message, the file digest and the
+/// signature value were checked, so such a signature still **binds** the file to its signer
+/// certificate (D-64): a block-listed signer is then an exact block-list hit.
+#[must_use]
+pub const fn is_certificate_status(hresult: i32) -> bool {
+    let code = hresult.cast_unsigned();
+    code >= 0x800B_0101 && code <= 0x800B_0112 && code != 0x800B_010B
 }
 
 /// Converts the pure inspection result and the optional OS trust decision into signals.
@@ -95,6 +125,17 @@ pub const fn is_trust_hresult(hresult: i32) -> bool {
 /// `parse_error`) and there is no OS result, nothing is emitted.
 #[must_use]
 pub fn to_signals(info: &SigInfo, trust: Option<&OsTrust>) -> Vec<Signal> {
+    to_signals_inner(info, trust, false)
+}
+
+/// [`to_signals`]; with `suppress_benign` an OS-verified signature yields no
+/// [`SIG_VALID`] / [`SIG_VALID_MICROSOFT`] (D-64, K-2: the signer is on a `pua` or
+/// `revoked-malicious` list, so its signature must not lower the score).
+pub(crate) fn to_signals_inner(
+    info: &SigInfo,
+    trust: Option<&OsTrust>,
+    suppress_benign: bool,
+) -> Vec<Signal> {
     let mut out = Vec::new();
     let pure_mismatch = info.present && info.digest_match == Some(false);
     let pure_malformed = info.present && info.parse_error.is_some();
@@ -104,7 +145,11 @@ pub fn to_signals(info: &SigInfo, trust: Option<&OsTrust>) -> Vec<Signal> {
             signer,
             catalog,
             microsoft_root,
+            ..
         }) => {
+            if suppress_benign {
+                return out;
+            }
             let who = signer.as_deref().map_or_else(
                 || String::from("unknown signer"),
                 |s| format!("\"{}\"", sanitize(s)),
@@ -135,7 +180,7 @@ pub fn to_signals(info: &SigInfo, trust: Option<&OsTrust>) -> Vec<Signal> {
             // Operational failure: no evidence either way; fall through to the pure findings
             // (which never produce Benign signals).
         }
-        Some(OsTrust::Invalid { hresult }) if *hresult == TRUST_E_BAD_DIGEST => {
+        Some(OsTrust::Invalid { hresult, .. }) if *hresult == TRUST_E_BAD_DIGEST => {
             out.push(
                 Signal::suspicious(
                     SignalSource::Signature,
@@ -148,7 +193,7 @@ pub fn to_signals(info: &SigInfo, trust: Option<&OsTrust>) -> Vec<Signal> {
             );
             return out;
         }
-        Some(OsTrust::Invalid { hresult }) => {
+        Some(OsTrust::Invalid { hresult, .. }) => {
             out.push(
                 Signal::suspicious(
                     SignalSource::Signature,
@@ -259,6 +304,8 @@ mod tests {
                     subject: "CN=Test".into(),
                     issuer: "CN=Test CA".into(),
                     serial_hex: "01".into(),
+                    cert_sha256: None,
+                    digest_match,
                 }]
             } else {
                 Vec::new()
@@ -272,6 +319,8 @@ mod tests {
             signer: Some("Some Signer".into()),
             catalog,
             microsoft_root,
+            thumbprint_sha256: None,
+            timestamp_unix: None,
         }
     }
 
@@ -399,6 +448,8 @@ mod tests {
             signer: None,
             catalog: false,
             microsoft_root: false,
+            thumbprint_sha256: None,
+            timestamp_unix: None,
         };
         assert_eq!(
             summary(&all_infos[1], Some(&anonymous)),
@@ -411,10 +462,14 @@ mod tests {
         use Direction::Suspicious;
         let bad_digest = OsTrust::Invalid {
             hresult: TRUST_E_BAD_DIGEST,
+            thumbprint_sha256: None,
+            timestamp_unix: None,
         };
         // CERT_E_UNTRUSTEDROOT
         let other = OsTrust::Invalid {
             hresult: 0x800B_0109_u32.cast_signed(),
+            thumbprint_sha256: None,
+            timestamp_unix: None,
         };
         for i in [
             info(true, Some(true), None),
@@ -486,6 +541,8 @@ mod tests {
             &info(true, Some(false), Some("x")),
             Some(&OsTrust::Invalid {
                 hresult: TRUST_E_BAD_DIGEST,
+                thumbprint_sha256: None,
+                timestamp_unix: None,
             }),
         );
         let d = decide(&worst, &policy);
@@ -500,6 +557,8 @@ mod tests {
             signer: Some("Evil\u{202e}\n\x1b[31mCorp".into()),
             catalog: false,
             microsoft_root: false,
+            thumbprint_sha256: None,
+            timestamp_unix: None,
         };
         let reason = &to_signals(&info(true, Some(true), None), Some(&t))[0].reason;
         assert!(!reason.chars().any(|c| c.is_control() || c == '\u{202e}'));
@@ -510,7 +569,11 @@ mod tests {
         for t in [
             signed(true, false),
             OsTrust::Unsigned,
-            OsTrust::Invalid { hresult: -1 },
+            OsTrust::Invalid {
+                hresult: -1,
+                thumbprint_sha256: None,
+                timestamp_unix: None,
+            },
         ] {
             let json = serde_json::to_string(&t).unwrap();
             assert_eq!(serde_json::from_str::<OsTrust>(&json).unwrap(), t);

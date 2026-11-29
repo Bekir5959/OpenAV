@@ -174,6 +174,12 @@ pub fn outcome_of(records: &[FileRecord]) -> JobOutcome {
         verdict,
         status,
         detail: None,
+        // D-64: the file's reputation is that of its main record (the first one: the file
+        // itself, before its alternate data streams); `None` when it could not be scanned.
+        reputation: records
+            .first()
+            .and_then(|r| r.report.as_ref())
+            .map(|rep| rep.reputation),
     }
 }
 
@@ -518,5 +524,36 @@ mod tests {
     fn outcome_of_nothing_is_complete() {
         let o = outcome_of(&[]);
         assert_eq!(o.status, ScanStatus::Complete);
+        assert_eq!(o.reputation, None);
+    }
+
+    /// D-64: the outcome carries the main record's reputation (the file, not its streams).
+    #[test]
+    fn outcome_of_carries_the_main_record_reputation() {
+        let d = std::env::temp_dir().join(format!("av-cli-watch-rep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let file = d.join("known.txt");
+        std::fs::write(&file, b"listed").unwrap();
+        let clean = d.join("clean.txt");
+        std::fs::write(
+            &clean,
+            av_scan::hashdb::to_hex(&av_scan::hashdb::sha256(b"listed")),
+        )
+        .unwrap();
+        let engine = crate::build_engine(&crate::EngineOptions {
+            clean_hashdb: Some(clean),
+            ..crate::EngineOptions::default()
+        })
+        .unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut scanner = engine.scanner();
+        crate::scan_target(&engine, &mut scanner, &Target { path: file }, &tx, true);
+        drop(tx);
+        let records: Vec<FileRecord> = rx.into_iter().collect();
+        let o = outcome_of(&records);
+        assert_eq!(o.reputation, Some(av_core::Reputation::Known));
+        assert_eq!(outcome_of(&[err_record("a")]).reputation, None);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

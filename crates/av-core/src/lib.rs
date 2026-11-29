@@ -15,10 +15,13 @@
 //! | `FT-` | file type |
 //! | `ARCHIVE-` | archive / container |
 //! | `PE-` | PE analysis |
-//! | `SIG-` | Authenticode |
+//! | `SIG-` | Authenticode (`SIG-SIGNER-*`: signer lists; only `SIG-SIGNER-BLOCKLIST` has the decisive `SignerList` source) |
 //! | `NAME-` | file name tricks |
 //! | `LIMIT-` | scan limits |
 //! | `B-` | behaviour rules (`av-behavior`) |
+//!
+//! [`Reputation`] (known / unknown, D-64) is a separate axis next to [`Verdict`] and
+//! [`ScanStatus`]: it never changes a verdict and is never a signal.
 //!
 //! Signals may carry bounded [`Evidence`] (byte ranges relative to the scanned object, never the
 //! bytes; D-60); [`decide`] ignores it.
@@ -28,6 +31,7 @@
 mod decision;
 mod event;
 mod limits;
+mod reputation;
 mod signal;
 mod status;
 
@@ -37,6 +41,7 @@ pub use limits::{
     BoundedRead, Budget, BudgetReader, LIMIT_ID_PREFIX, LimitHit, ScanLimits, limit_signal,
     read_bounded,
 };
+pub use reputation::{Reputation, ReputationBasis};
 pub use signal::{
     Confidence, ConfidenceOutOfRange, Direction, Evidence, MAX_EVIDENCE_LABEL,
     MAX_EVIDENCE_PER_OBJECT, MAX_EVIDENCE_PER_SIGNAL, Signal, SignalSource, cap_object_evidence,

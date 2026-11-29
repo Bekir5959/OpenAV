@@ -111,6 +111,7 @@ impl ScanTarget for RecordingTarget {
             verdict: Verdict::Clean,
             status: ScanStatus::Complete,
             detail: None,
+            reputation: None,
         }
     }
 }

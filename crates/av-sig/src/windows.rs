@@ -21,8 +21,9 @@ use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::ptr::{null, null_mut};
 
+use sha2::Digest;
 use windows_sys::Win32::Foundation::{
-    E_INVALIDARG, GetLastError, HANDLE, INVALID_HANDLE_VALUE, TRUST_E_NOSIGNATURE,
+    E_INVALIDARG, FILETIME, GetLastError, HANDLE, INVALID_HANDLE_VALUE, TRUST_E_NOSIGNATURE,
     TRUST_E_PROVIDER_UNKNOWN, TRUST_E_SUBJECT_FORM_UNKNOWN,
 };
 use windows_sys::Win32::Security::Cryptography::Catalog::{
@@ -36,11 +37,12 @@ use windows_sys::Win32::Security::Cryptography::{
     CertVerifyCertificateChainPolicy, MICROSOFT_ROOT_CERT_CHAIN_POLICY_CHECK_APPLICATION_ROOT_FLAG,
 };
 use windows_sys::Win32::Security::WinTrust::{
-    CRYPT_PROVIDER_CERT, CRYPT_PROVIDER_SGNR, WINTRUST_ACTION_GENERIC_VERIFY_V2,
-    WINTRUST_CATALOG_INFO, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO,
-    WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_CATALOG, WTD_CHOICE_FILE, WTD_REVOKE_NONE,
-    WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE, WTHelperGetProvCertFromChain,
-    WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData, WinVerifyTrust,
+    CRYPT_PROVIDER_CERT, CRYPT_PROVIDER_DATA, CRYPT_PROVIDER_SGNR,
+    WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_CATALOG_INFO, WINTRUST_DATA, WINTRUST_DATA_0,
+    WINTRUST_FILE_INFO, WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_CATALOG, WTD_CHOICE_FILE,
+    WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+    WTHelperGetProvCertFromChain, WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData,
+    WinVerifyTrust,
 };
 
 use crate::signals::OsTrust;
@@ -59,6 +61,12 @@ pub enum TrustResult {
         /// Note that Microsoft also signs third-party code under these roots (WHQL drivers,
         /// Store components); this is "vouched for by Microsoft", not "written by Microsoft".
         microsoft_root: bool,
+        /// SHA-256 (lower-case hex) of the signer certificate's encoded bytes
+        /// (`CRYPT_PROVIDER_CERT.pCert`), if it could be read (D-64).
+        thumbprint_sha256: Option<String>,
+        /// Signing time of an OS-verified counter-signature (timestamp), seconds since the Unix
+        /// epoch (D-64).
+        timestamp_unix: Option<i64>,
     },
     /// No embedded signature and no (verifiable) catalog entry.
     Unsigned,
@@ -66,6 +74,11 @@ pub enum TrustResult {
     Invalid {
         /// The `WinVerifyTrust` status (an `HRESULT`), e.g. `TRUST_E_BAD_DIGEST`.
         hresult: i32,
+        /// Signer certificate thumbprint, read only for certificate-status rejections
+        /// ([`crate::is_certificate_status`]).
+        thumbprint_sha256: Option<String>,
+        /// Verified signing time, as for `Signed`.
+        timestamp_unix: Option<i64>,
     },
     /// The OS check itself failed (not a trust verdict); see [`crate::OsTrust::Error`].
     Error {
@@ -81,13 +94,25 @@ impl From<&TrustResult> for OsTrust {
                 signer,
                 catalog,
                 microsoft_root,
+                thumbprint_sha256,
+                timestamp_unix,
             } => Self::Signed {
                 signer: signer.clone(),
                 catalog: *catalog,
                 microsoft_root: *microsoft_root,
+                thumbprint_sha256: thumbprint_sha256.clone(),
+                timestamp_unix: *timestamp_unix,
             },
             TrustResult::Unsigned => Self::Unsigned,
-            TrustResult::Invalid { hresult } => Self::Invalid { hresult: *hresult },
+            TrustResult::Invalid {
+                hresult,
+                thumbprint_sha256,
+                timestamp_unix,
+            } => Self::Invalid {
+                hresult: *hresult,
+                thumbprint_sha256: thumbprint_sha256.clone(),
+                timestamp_unix: *timestamp_unix,
+            },
             TrustResult::Error { hresult } => Self::Error { hresult: *hresult },
         }
     }
@@ -127,14 +152,7 @@ pub fn verify_os(file: &File, path: &Path) -> TrustResult {
     };
     let (session, status) = Session::verify_file(&mut file_info);
     match status {
-        0 => {
-            let (signer, microsoft_root) = session.signer_details();
-            TrustResult::Signed {
-                signer,
-                catalog: false,
-                microsoft_root,
-            }
-        }
+        0 => session.signer_details().signed(false),
         TRUST_E_NOSIGNATURE | TRUST_E_SUBJECT_FORM_UNKNOWN | TRUST_E_PROVIDER_UNKNOWN => {
             // Close the embedded-signature state before starting the catalog verification.
             drop(session);
@@ -144,7 +162,7 @@ pub fn verify_os(file: &File, path: &Path) -> TrustResult {
                 Err(hresult) => TrustResult::Error { hresult },
             }
         }
-        hresult if crate::is_trust_hresult(hresult) => TrustResult::Invalid { hresult },
+        hresult if crate::is_trust_hresult(hresult) => session.invalid(hresult),
         hresult => TrustResult::Error { hresult },
     }
 }
@@ -241,23 +259,33 @@ impl<'a> Session<'a> {
         }
     }
 
-    /// Display name of the signer certificate and whether its chain ends in a Microsoft root.
-    /// Only meaningful after a successful verification.
-    fn signer_details(&self) -> (Option<String>, bool) {
+    /// The provider data of the open state, or null.
+    fn provider(&self) -> *mut CRYPT_PROVIDER_DATA {
         if self.data.hWVTStateData.is_null() {
-            return (None, false);
+            return null_mut();
         }
         // SAFETY: `hWVTStateData` is the non-null state handle filled in by a
         // `WTD_STATEACTION_VERIFY` call and not yet closed (closing happens in `drop`).
-        let provider = unsafe { WTHelperProvDataFromStateData(self.data.hWVTStateData) };
+        unsafe { WTHelperProvDataFromStateData(self.data.hWVTStateData) }
+    }
+
+    /// The primary signer of the open state, or null.
+    fn primary_signer(&self) -> *mut CRYPT_PROVIDER_SGNR {
+        let provider = self.provider();
         if provider.is_null() {
-            return (None, false);
+            return null_mut();
         }
         // SAFETY: `provider` is the non-null provider data of the open state; index 0 with
         // `fCounterSigner == FALSE` asks for the primary signer and returns null if there is none.
-        let signer = unsafe { WTHelperGetProvSignerFromChain(provider, 0, 0, 0) };
+        unsafe { WTHelperGetProvSignerFromChain(provider, 0, 0, 0) }
+    }
+
+    /// Display name, Microsoft-root flag, certificate thumbprint and verified signing time of
+    /// the primary signer. Only meaningful after a successful verification.
+    fn signer_details(&self) -> SignerDetails {
+        let signer = self.primary_signer();
         if signer.is_null() {
-            return (None, false);
+            return SignerDetails::default();
         }
 
         // SAFETY: `signer` is non-null and points to a `CRYPT_PROVIDER_SGNR` owned by the open
@@ -273,27 +301,160 @@ impl<'a> Session<'a> {
             false
         };
 
-        // SAFETY: `signer` is a valid signer of the open state; index 0 is the signing
-        // certificate; null is returned if the chain is empty.
-        let provider_cert = unsafe { WTHelperGetProvCertFromChain(signer, 0) };
-        let name = if provider_cert.is_null() {
-            None
-        } else {
-            // SAFETY: `provider_cert` is non-null and points to a `CRYPT_PROVIDER_CERT` owned by
-            // the open state; `cbStruct` is its first field.
-            let cert_size = unsafe { (*provider_cert).cbStruct } as usize;
-            let cert_end = offset_of!(CRYPT_PROVIDER_CERT, pCert)
-                .saturating_add(size_of::<*const CERT_CONTEXT>());
-            if cert_size >= cert_end {
-                // SAFETY: `cbStruct` says the structure is large enough to contain `pCert`.
-                let cert = unsafe { (*provider_cert).pCert };
-                certificate_display_name(cert)
-            } else {
-                None
-            }
-        };
-        (name, microsoft_root)
+        let cert = signer_certificate(signer);
+        SignerDetails {
+            name: certificate_display_name(cert),
+            microsoft_root,
+            thumbprint_sha256: certificate_thumbprint(cert),
+            timestamp_unix: self.verified_timestamp(),
+        }
     }
+
+    /// Thumbprint and verified signing time of the primary signer, for a verification that was
+    /// rejected only for the certificate's status ([`crate::is_certificate_status`]): the
+    /// provider state still describes the signer then (D-64).
+    fn signer_identity(&self) -> (Option<String>, Option<i64>) {
+        let signer = self.primary_signer();
+        if signer.is_null() {
+            return (None, None);
+        }
+        (
+            certificate_thumbprint(signer_certificate(signer)),
+            self.verified_timestamp(),
+        )
+    }
+
+    /// The signing time of the primary signer's first counter-signer (the timestamp), when the
+    /// OS verified that counter-signature (`dwError == 0`). `None` otherwise: a time the OS did
+    /// not verify is never trusted (D-64, `not_before`).
+    fn verified_timestamp(&self) -> Option<i64> {
+        let provider = self.provider();
+        if provider.is_null() {
+            return None;
+        }
+        // SAFETY: `provider` is the non-null provider data of the open state; signer index 0
+        // with `fCounterSigner == TRUE` and counter-signer index 0 asks for the first
+        // counter-signer of the primary signer and returns null if there is none.
+        let counter = unsafe { WTHelperGetProvSignerFromChain(provider, 0, 1, 0) };
+        if counter.is_null() {
+            return None;
+        }
+        // SAFETY: `counter` is non-null and points to a `CRYPT_PROVIDER_SGNR` owned by the open
+        // state; `cbStruct` is its first field and always present.
+        let size = unsafe { (*counter).cbStruct } as usize;
+        let error_end = offset_of!(CRYPT_PROVIDER_SGNR, dwError).saturating_add(size_of::<u32>());
+        if size < error_end {
+            return None;
+        }
+        // SAFETY: `cbStruct` says the structure contains `dwError` (and the earlier
+        // `sftVerifyAsOf`).
+        let error = unsafe { (*counter).dwError };
+        if error != 0 {
+            return None;
+        }
+        // SAFETY: as above; `FILETIME` is plain data.
+        let time = unsafe { (*counter).sftVerifyAsOf };
+        filetime_to_unix(time)
+    }
+}
+
+/// What [`Session::signer_details`] reads about the primary signer.
+#[derive(Debug, Default)]
+struct SignerDetails {
+    name: Option<String>,
+    microsoft_root: bool,
+    thumbprint_sha256: Option<String>,
+    timestamp_unix: Option<i64>,
+}
+
+impl SignerDetails {
+    fn signed(self, catalog: bool) -> TrustResult {
+        TrustResult::Signed {
+            signer: self.name,
+            catalog,
+            microsoft_root: self.microsoft_root,
+            thumbprint_sha256: self.thumbprint_sha256,
+            timestamp_unix: self.timestamp_unix,
+        }
+    }
+}
+
+impl Session<'_> {
+    /// `TrustResult::Invalid` for a rejected verification; for a certificate-status rejection
+    /// the signer's thumbprint and verified signing time are read from the open state.
+    fn invalid(&self, hresult: i32) -> TrustResult {
+        let (thumbprint_sha256, timestamp_unix) = if crate::is_certificate_status(hresult) {
+            self.signer_identity()
+        } else {
+            (None, None)
+        };
+        TrustResult::Invalid {
+            hresult,
+            thumbprint_sha256,
+            timestamp_unix,
+        }
+    }
+}
+
+/// The signing certificate (chain index 0) of a signer of an open state, or null.
+fn signer_certificate(signer: *mut CRYPT_PROVIDER_SGNR) -> *const CERT_CONTEXT {
+    if signer.is_null() {
+        return null();
+    }
+    // SAFETY: `signer` is a non-null signer of the caller's open state; index 0 is the signing
+    // certificate; null is returned if the chain is empty.
+    let provider_cert = unsafe { WTHelperGetProvCertFromChain(signer, 0) };
+    if provider_cert.is_null() {
+        return null();
+    }
+    // SAFETY: `provider_cert` is non-null and points to a `CRYPT_PROVIDER_CERT` owned by the
+    // open state; `cbStruct` is its first field.
+    let cert_size = unsafe { (*provider_cert).cbStruct } as usize;
+    let cert_end =
+        offset_of!(CRYPT_PROVIDER_CERT, pCert).saturating_add(size_of::<*const CERT_CONTEXT>());
+    if cert_size < cert_end {
+        return null();
+    }
+    // SAFETY: `cbStruct` says the structure is large enough to contain `pCert`.
+    unsafe { (*provider_cert).pCert }
+}
+
+/// SHA-256 (lower-case hex) of a certificate's encoded bytes, at most
+/// [`crate::MAX_CERTIFICATE_BYTES`] long; `None` for a null context or an empty/oversized
+/// encoding.
+fn certificate_thumbprint(cert: *const CERT_CONTEXT) -> Option<String> {
+    if cert.is_null() {
+        return None;
+    }
+    // SAFETY: `cert` is a non-null certificate context owned by the caller's still-open
+    // WinVerifyTrust state; `CERT_CONTEXT` has no size field, its layout is fixed.
+    let data = unsafe { (*cert).pbCertEncoded };
+    // SAFETY: as above.
+    let len = unsafe { (*cert).cbCertEncoded } as usize;
+    if data.is_null() || len == 0 || len > crate::MAX_CERTIFICATE_BYTES {
+        return None;
+    }
+    // SAFETY: CryptoAPI guarantees that `pbCertEncoded` points to `cbCertEncoded` readable
+    // bytes of the encoded certificate for the lifetime of the context, which outlives this
+    // function (the state is closed only when the session is dropped); the bytes are not
+    // modified while borrowed.
+    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+    Some(crate::pure::hex_all(&sha2::Sha256::digest(bytes)))
+}
+
+/// A `FILETIME` (100 ns ticks since 1601-01-01 UTC) as seconds since the Unix epoch; `None`
+/// for zero or a time before 1970.
+fn filetime_to_unix(time: FILETIME) -> Option<i64> {
+    const TICKS_PER_SECOND: u64 = 10_000_000;
+    const EPOCH_DIFFERENCE: i64 = 11_644_473_600;
+    let ticks = (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+    if ticks == 0 {
+        return None;
+    }
+    i64::try_from(ticks.checked_div(TICKS_PER_SECOND)?)
+        .ok()?
+        .checked_sub(EPOCH_DIFFERENCE)
+        .filter(|t| *t >= 0)
 }
 
 impl Drop for Session<'_> {
@@ -534,17 +695,12 @@ fn verify_catalog_with(
     if status != 0 {
         // The file is listed but its catalog did not verify.
         return if crate::is_trust_hresult(status) {
-            Ok(Some(TrustResult::Invalid { hresult: status }))
+            Ok(Some(session.invalid(status)))
         } else {
             Err(status)
         };
     }
-    let (signer, microsoft_root) = session.signer_details();
-    Ok(Some(TrustResult::Signed {
-        signer,
-        catalog: true,
-        microsoft_root,
-    }))
+    Ok(Some(session.signer_details().signed(true)))
 }
 
 #[cfg(test)]
@@ -571,6 +727,7 @@ mod tests {
         let TrustResult::Signed {
             signer,
             microsoft_root,
+            thumbprint_sha256,
             ..
         } = &result
         else {
@@ -578,6 +735,14 @@ mod tests {
         };
         assert!(signer.is_some());
         assert!(*microsoft_root, "{result:?}");
+        // D-64: the signer certificate's thumbprint is read (64 lower-case hex characters).
+        let thumbprint = thumbprint_sha256.as_deref().unwrap_or_default();
+        assert_eq!(thumbprint.len(), 64, "{result:?}");
+        assert!(
+            thumbprint
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        );
 
         let info = inspect_embedded(&std::fs::read(&path).unwrap());
         let signals = to_signals(&info, Some(&OsTrust::from(&result)));
@@ -630,6 +795,24 @@ mod tests {
             TrustResult::Error {
                 hresult: E_INVALIDARG
             }
+        );
+    }
+
+    #[test]
+    fn filetime_conversion() {
+        let at = |ticks: u64| FILETIME {
+            dwLowDateTime: (ticks & 0xFFFF_FFFF) as u32,
+            dwHighDateTime: (ticks >> 32) as u32,
+        };
+        assert_eq!(filetime_to_unix(at(0)), None);
+        assert_eq!(filetime_to_unix(at(116_444_736_000_000_000)), Some(0));
+        assert_eq!(
+            filetime_to_unix(at(116_444_736_000_000_000 - 10_000_000)),
+            None
+        );
+        assert_eq!(
+            filetime_to_unix(at(116_444_736_000_000_000 + 17_000_000_000_000_000)),
+            Some(1_700_000_000)
         );
     }
 }
