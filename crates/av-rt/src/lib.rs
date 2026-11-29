@@ -28,12 +28,14 @@
 //!   counts it and schedules a deduplicated rescan of its directory; a
 //!   full rescan table falls back to rescanning all configured roots (or records the loss).
 //!   `Overflow` schedules a recursive rescan, `VolumeArrived` a bounded walk of the volume.
-//! * **Verdict cache**: (file key, size, mtime — plus device, inode and ctime on Unix) → last
-//!   outcome, with a TTL. Only walk/rescan jobs are answered from it; change events remove
-//!   the entry; `Overflow`/`VolumeArrived` remove everything below their path; a scan that
-//!   was running when its file (or everything) was invalidated is not cached. THREAT_MODEL
-//!   T-38: when the USN journal id changes (and whenever rules or policy change) call
-//!   [`Pipeline::invalidate_all`] / [`EventSender::invalidate_all`].
+//! * **Verdict cache**: (file key, size, mtime — plus device, inode and ctime on Unix — and the
+//!   target's definitions identity, [`ScanTarget::definitions`], D-86) → last outcome, with a
+//!   TTL; an entry made under other rules or lists is never served. Only walk/rescan jobs are
+//!   answered from it; change events remove the entry; `Overflow`/`VolumeArrived` remove
+//!   everything below their path; a scan that was running when its file (or everything) was
+//!   invalidated is not cached. THREAT_MODEL T-38: when the USN journal id changes call
+//!   [`Pipeline::invalidate_all`] / [`EventSender::invalidate_all`] (rule, list and policy
+//!   changes are covered by the definitions identity; `invalidate_all` remains available).
 //! * **Workers** call the embedder's [`ScanTarget`]; at most `workers` scans run at once and a
 //!   global token bucket caps scans per second (THREAT_MODEL T-37).
 //! * **Passive**: the pipeline never opens, modifies, moves or deletes a file. It only stats

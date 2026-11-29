@@ -5,10 +5,10 @@
 //! For every object (the top-level file, every archive entry and every carved object,
 //! recursively): hash DB → file type + extension check → name tricks → trailing-padding check
 //! (PE/MZ) → YARA-X → PE analysis (PE/MZ) → overlay carving (PE) → container walk (recursion
-//! with a shared [`Budget`]) → TLSH fuzzy hash (PE/MZ) → icon pHash (PE/MZ). Each object gets its
-//! own [`av_core::decide`] result; a container's verdict is the worst of its own verdict and its
-//! children's verdicts (never the sum), and scan completeness is reported separately as
-//! [`ScanStatus`] (D-21).
+//! with a shared [`Budget`]) → early-exit gate → TLSH fuzzy hash (PE/MZ) → icon pHash (PE/MZ).
+//! Each object gets its own [`av_core::decide`] result; a container's verdict is the worst of
+//! its own verdict and its children's verdicts (never the sum), and scan completeness is reported
+//! separately as [`ScanStatus`] (D-21).
 //!
 //! **Overlay carving** (D-55, refined by D-58). The bytes of a PE that the loader does not map
 //! are scanned as child objects ([`pe::PeLayout::carve_regions`]): the data after the image
@@ -104,6 +104,22 @@
 //! optional content, [`crate::icon`]); only a deadline that stops a stage before it runs makes
 //! the object `Partial`. Both results are content results: a duplicate (D-59) takes them over.
 //!
+//! **Cost-ordered stages and the allow-only early exit** (H-1, D-84..D-87). The stages run in
+//! the fixed order of [`Stage`]; hash, file type, names, YARA, PE, signature, carving and the
+//! container walk are never skippable. Once per whole PE/MZ object, after the container walk and
+//! before the first skippable stage (`Fuzzy`, then `Icon`; later ML and emulation), a gate
+//! decides whether those stages run: it passes only with an [`AllowSource`] (a whole-object
+//! clean-hash hit, or an OS-verified `trusted` signer) **and** no Malicious/Suspicious signal so
+//! far, a `Complete` status, Clean and completely scanned children and no `pua` /
+//! `revoked-malicious` signer. Then the skippable stages are recorded in
+//! [`ObjectReport::skipped_stages`] instead of being run. The gate never changes the status,
+//! never removes a signal and never adds a Benign one; an allow never passes from a parent to a
+//! child (each child is gated on its own digest), and a prefix scan is never allow-listed. A
+//! duplicate (D-59) reuses a remembered result only when its own identity signals give the same
+//! gate outcome, otherwise it is scanned again ([`ScanStats::dedup_rescans`]).
+//! [`Engine::definitions_fingerprint`] identifies everything a report depends on besides the
+//! bytes, so caches of results (`av-rt`) can tell results made with other lists apart.
+//!
 //! The engine is `Send + Sync`; YARA scanners are per thread ([`Engine::scanner`]).
 
 use std::collections::HashMap;
@@ -111,13 +127,13 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use av_core::{
-    Budget, Evidence, LimitHit, MAX_EVIDENCE_PER_OBJECT, Policy, PolicyError, Reputation,
-    ReputationBasis, ScanLimits, ScanStatus, Signal, Verdict, cap_object_evidence, decide,
-    limit_signal,
+    Budget, Direction, Evidence, LimitHit, MAX_EVIDENCE_PER_OBJECT, Policy, PolicyError,
+    Reputation, ReputationBasis, ScanLimits, ScanStatus, Signal, Verdict, cap_object_evidence,
+    decide, limit_signal,
 };
 use av_sig::{OsTrust, SignerList};
 use serde::Serialize;
@@ -287,6 +303,145 @@ pub struct ScanStats {
     pub dedup_uncached: u64,
 }
 
+/// The engine's detection stages in their fixed cost order (H-1, D-84). Every object runs the
+/// applicable stages in this order; only the stages for which [`Stage::skippable`] holds may be
+/// skipped by the allow-only early exit, and only after every never-skippable stage has run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    /// Hash database and clean-hash lookups (whole objects only). Never skippable.
+    Hash,
+    /// File type detection and the extension check. Never skippable.
+    FileType,
+    /// Name tricks (double extension, bidi controls, look-alikes, …). Never skippable.
+    Names,
+    /// YARA-X. Never skippable.
+    Yara,
+    /// PE analysis and padding removal (PE/MZ). Never skippable.
+    Pe,
+    /// Authenticode inspection and the signer list (PE/MZ). Never skippable.
+    Signature,
+    /// Overlay, slack and certificate-table carving (PE). Never skippable in Phase 1.5: a
+    /// trusted signature does not make appended data safe (D-58), and the clean list is
+    /// unsigned until Phase 9 (design §2.6).
+    Carve,
+    /// The container walk (archives). Never skippable in Phase 1.5 (as `Carve`).
+    Container,
+    /// TLSH fuzzy hash and family match (whole PE/MZ objects, D-75). Skippable.
+    Fuzzy,
+    /// Main-icon pHash and the masquerade check (whole PE/MZ objects, D-78). Skippable.
+    Icon,
+    /// Reserved: the ML vote (Phase 7). Not implemented yet; skippable when it arrives.
+    Ml,
+    /// Reserved: emulation (Phase 6.5). Not implemented yet; skippable when it arrives.
+    Emulation,
+}
+
+impl Stage {
+    /// Every stage, in the fixed order.
+    pub const ALL: [Self; 12] = [
+        Self::Hash,
+        Self::FileType,
+        Self::Names,
+        Self::Yara,
+        Self::Pe,
+        Self::Signature,
+        Self::Carve,
+        Self::Container,
+        Self::Fuzzy,
+        Self::Icon,
+        Self::Ml,
+        Self::Emulation,
+    ];
+
+    /// The skippable stages that exist today, in order: what an allow-listed whole PE/MZ
+    /// object skips.
+    pub const SKIPPABLE_NOW: [Self; 2] = [Self::Fuzzy, Self::Icon];
+
+    /// Whether the allow-only early exit may skip this stage. Hash, file type, names, YARA,
+    /// PE, signature, carving and the container walk never are.
+    #[must_use]
+    pub const fn skippable(self) -> bool {
+        matches!(self, Self::Fuzzy | Self::Icon | Self::Ml | Self::Emulation)
+    }
+
+    /// The report spelling (`fuzzy`, `icon`, …).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hash => "hash",
+            Self::FileType => "file_type",
+            Self::Names => "names",
+            Self::Yara => "yara",
+            Self::Pe => "pe",
+            Self::Signature => "signature",
+            Self::Carve => "carve",
+            Self::Container => "container",
+            Self::Fuzzy => "fuzzy",
+            Self::Icon => "icon",
+            Self::Ml => "ml",
+            Self::Emulation => "emulation",
+        }
+    }
+}
+
+/// Why skippable stages were skipped (H-1, D-84): the object's allow source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AllowSource {
+    /// The whole-object SHA-256 is in the clean-hash list (never for a prefix scan).
+    CleanHash,
+    /// The OS verified the signature and its signer is on the `trusted` list
+    /// (`SIG-SIGNER-TRUSTED`); top-level files read through a handle only.
+    TrustedSigner,
+}
+
+impl AllowSource {
+    /// The report spelling (`clean_hash`, `trusted_signer`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CleanHash => "clean_hash",
+            Self::TrustedSigner => "trusted_signer",
+        }
+    }
+}
+
+/// One stage the allow-only early exit skipped ([`ObjectReport::skipped_stages`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub struct SkippedStage {
+    /// The skipped stage.
+    pub stage: Stage,
+    /// The allow source that permitted it.
+    pub allow: AllowSource,
+}
+
+/// What an allow-listed object skips through a clean-hash hit: every skippable stage that
+/// exists today.
+const SKIPPED_BY_CLEAN_HASH: [SkippedStage; 2] = skipped_now(AllowSource::CleanHash);
+
+/// [`Stage::SKIPPABLE_NOW`] skipped by `allow`.
+const fn skipped_now(allow: AllowSource) -> [SkippedStage; 2] {
+    [
+        SkippedStage {
+            stage: Stage::Fuzzy,
+            allow,
+        },
+        SkippedStage {
+            stage: Stage::Icon,
+            allow,
+        },
+    ]
+}
+
+/// Whether `signal` points towards harm (Malicious or Suspicious direction), whatever its score.
+fn is_harmful(signal: &Signal) -> bool {
+    matches!(
+        signal.direction,
+        Direction::Malicious | Direction::Suspicious
+    )
+}
+
 /// Report for one scanned object (file, archive entry or carved object).
 #[derive(Debug, Clone, Serialize)]
 pub struct ObjectReport {
@@ -371,6 +526,20 @@ pub struct ObjectReport {
     /// non-flat icon; absent otherwise. Report schema 2 (D-77).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon_phash: Option<String>,
+    /// Skippable stages that the allow-only early exit skipped for this object, with the allow
+    /// source that permitted it (H-1, D-84); empty — and absent from the JSON — when nothing
+    /// was skipped. Only a whole PE/MZ object with an allow source, no Malicious/Suspicious
+    /// signal, a complete status, completely scanned Clean children and no `pua` /
+    /// `revoked-malicious` signer skips anything. A skip never changes the status, never
+    /// removes a signal and never adds a Benign one. Report schema 2.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped_stages: Vec<SkippedStage>,
+    /// The content part of the early-exit gate held for this object (D-84): a skippable stage
+    /// applied, no content signal pointed towards harm, the status was complete, the children
+    /// were Clean and complete, and no listed signer applied. Kept so that a duplicate (D-59)
+    /// decides the skip exactly as a fresh scan would; not serialized.
+    #[serde(skip)]
+    content_gate: bool,
     /// Archive entries and carved objects, recursively.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<ObjectReport>,
@@ -564,6 +733,10 @@ struct CachedResult {
     /// The first object's TLSH digest and icon pHash (content results, D-75, D-77).
     tlsh: Option<String>,
     icon_phash: Option<String>,
+    /// The stages the first object skipped (H-1, D-84); empty when nothing was skipped.
+    skipped_stages: Vec<SkippedStage>,
+    /// The content part of the first object's early-exit gate ([`ObjectReport::content_gate`]).
+    content_gate: bool,
     /// Estimated memory held by this entry.
     cost: usize,
 }
@@ -614,6 +787,27 @@ impl CachedResult {
             && budget.check_depth(depth.saturating_add(self.reach)).is_ok()
             && fits_carving
             && fits_budget
+    }
+
+    /// Whether a fresh scan of a copy with the identity results `identity` would skip exactly
+    /// the stages the first object skipped (H-1, D-84). The gate's content part (signals,
+    /// status, children, signer flag) is the first object's; its identity part is per copy:
+    /// the copy's own name and hash signals must point towards no harm, and its allow source
+    /// must hold. Children never have an OS trust decision, so a copy's only possible allow
+    /// source is its own clean-hash hit — the same digest gives the same answer, but a harmful
+    /// name on the copy (or on the first object only) changes the outcome. When the outcomes
+    /// differ the copy is scanned again (`dedup_rescans`), so the cache never changes a report.
+    fn skip_agrees(&self, identity: &Identity) -> bool {
+        let copy_skips = self.content_gate
+            && !self.signer_flagged
+            && identity.clean_hash
+            && !identity.signals.iter().any(is_harmful);
+        let expected: &[SkippedStage] = if copy_skips {
+            &SKIPPED_BY_CLEAN_HASH
+        } else {
+            &[]
+        };
+        self.skipped_stages == expected
     }
 
     /// Conservative estimate of the memory an entry holds (no object bytes): every string and
@@ -819,6 +1013,12 @@ struct Node<'n> {
     tlsh: Option<String>,
     /// Main icon pHash ([`Engine::stage_icon`]).
     icon_phash: Option<String>,
+    /// Number of identity signals at the start of `signals` (the rest are content signals).
+    identity_len: usize,
+    /// The content part of the early-exit gate held ([`ObjectReport::content_gate`]).
+    content_gate: bool,
+    /// Stages skipped by the early exit ([`ObjectReport::skipped_stages`]).
+    skipped_stages: Vec<SkippedStage>,
 }
 
 /// Reputation from a clean-hash hit or the signature's basis (D-64). A flagged signer
@@ -874,6 +1074,9 @@ pub struct Engine {
     clean: HashDb,
     trust: TrustSeam,
     config: EngineConfig,
+    /// [`Engine::definitions_fingerprint`], computed on first use (reset when the clean-hash
+    /// list is replaced).
+    definitions: OnceLock<[u8; 32]>,
 }
 
 impl Engine {
@@ -889,6 +1092,7 @@ impl Engine {
             clean: HashDb::new(),
             trust: TrustSeam(Arc::new(OsTrustProvider)),
             config,
+            definitions: OnceLock::new(),
         })
     }
 
@@ -901,6 +1105,7 @@ impl Engine {
     #[must_use]
     pub fn with_clean_hashdb(mut self, clean: HashDb) -> Self {
         self.clean = clean;
+        self.definitions = OnceLock::new();
         self
     }
 
@@ -909,6 +1114,46 @@ impl Engine {
     pub fn with_trust_provider(mut self, provider: Arc<dyn TrustProvider>) -> Self {
         self.trust = TrustSeam(provider);
         self
+    }
+
+    /// In-process identity of everything besides the scanned bytes that a report depends on
+    /// (D-86): SHA-256 over the fingerprints of the rule pack ([`RuleSet::fingerprint`]), the
+    /// malicious hash database and the clean-hash list ([`HashDb::fingerprint`]), the signer
+    /// list ([`SignerList::fingerprint`]), the TLSH family list ([`FamilyList::fingerprint`]),
+    /// the icon reference set ([`IconReferences::fingerprint`]) and the decision policy, scan,
+    /// carving and YARA limits. Two engines with the same value give the same report for the
+    /// same bytes (time limits aside), with the same stages skipped; any list, database or
+    /// policy change gives a different value. A verdict cache keys its entries with it, so an
+    /// entry made before an update — possibly with stages skipped that the new lists would run —
+    /// is never served afterwards (`av-rt`, `ScanTarget::definitions`). Not covered: the
+    /// [`TrustProvider`] (an embedder that replaces it must also drop its caches) and the RAR
+    /// worker location (a missing worker only produces incomplete results, which are not
+    /// cached). Computed once per engine; never stored on disk.
+    #[must_use]
+    pub fn definitions_fingerprint(&self) -> [u8; 32] {
+        *self.definitions.get_or_init(|| {
+            let config = &self.config;
+            let mut h = Sha256::new();
+            let mut part = |bytes: &[u8]| {
+                h.update((bytes.len() as u64).to_le_bytes());
+                h.update(bytes);
+            };
+            part(b"av-scan engine definitions v1");
+            part(self.rules.fingerprint().as_bytes());
+            part(&self.hashdb.fingerprint());
+            part(&self.clean.fingerprint());
+            part(&config.signers.fingerprint());
+            part(&config.fuzzy_families.fingerprint());
+            part(&config.icon_references.fingerprint());
+            part(
+                format!(
+                    "{:?}|{:?}|{:?}|{:?}",
+                    config.policy, config.limits, config.carve, config.yara_timeout
+                )
+                .as_bytes(),
+            );
+            h.finalize().into()
+        })
     }
 
     /// The clean-hash list.
@@ -1136,6 +1381,9 @@ impl Engine {
             signer_flagged: false,
             tlsh: None,
             icon_phash: None,
+            identity_len: 0,
+            content_gate: false,
+            skipped_stages: Vec::new(),
         };
         let mut state = ScanState::new(self.config.dedup);
         state.path.push(name.to_owned());
@@ -1335,7 +1583,10 @@ impl Engine {
         if let Some(key) = &key
             && let Some(first) = dedup.entries.get(key)
         {
+            // H-1 (D-84): the copy's own identity decides its early exit; a remembered result
+            // stands in only when the copy would skip exactly the same stages.
             if first.reusable_at(depth, walk.budget, carve, &self.config.carve)
+                && first.skip_agrees(&identity)
                 && walk
                     .budget
                     .try_charge(first.usage.entries, first.usage.unpacked)
@@ -1442,6 +1693,9 @@ impl Engine {
             signer_flagged: first.signer_flagged,
             tlsh: first.tlsh.clone(),
             icon_phash: first.icon_phash.clone(),
+            // Equal to what a fresh scan of the copy gives ([`CachedResult::skip_agrees`]).
+            skipped_stages: first.skipped_stages.clone(),
+            content_gate: first.content_gate,
             children: Vec::new(),
         }
     }
@@ -1468,7 +1722,14 @@ impl Engine {
         };
         let cost = CachedResult::estimate(&key, &path, &content_signals, &report.status)
             .saturating_add(text_cost(&report.tlsh))
-            .saturating_add(text_cost(&report.icon_phash));
+            .saturating_add(text_cost(&report.icon_phash))
+            .saturating_add(if report.skipped_stages.is_empty() {
+                0
+            } else {
+                size_of::<SkippedStage>()
+                    .saturating_mul(report.skipped_stages.capacity())
+                    .saturating_add(ALLOC_OVERHEAD)
+            });
         let entry = CachedResult {
             index: measured.index,
             path,
@@ -1487,6 +1748,8 @@ impl Engine {
             signer_flagged: report.signer_flagged,
             tlsh: report.tlsh.clone(),
             icon_phash: report.icon_phash.clone(),
+            skipped_stages: report.skipped_stages.clone(),
+            content_gate: report.content_gate,
             cost,
         };
         if state.dedup.insert(key, entry) == Inserted::DidNotFit {
@@ -1509,6 +1772,7 @@ impl Engine {
         file_type: FileType,
         identity: Identity,
     ) -> ObjectReport {
+        let identity_len = identity.signals.len();
         let mut node = Node {
             name,
             size: data.len() as u64,
@@ -1527,6 +1791,9 @@ impl Engine {
             signer_flagged: false,
             tlsh: None,
             icon_phash: None,
+            identity_len,
+            content_gate: false,
+            skipped_stages: Vec::new(),
         };
 
         if scope.whole
@@ -1599,10 +1866,17 @@ impl Engine {
         }
 
         // H-8 (D-75..D-78): the last, skippable content stages; whole objects only (a prefix
-        // of a larger file has neither its real digest nor necessarily its resources).
+        // of a larger file has neither its real digest nor necessarily its resources). H-1
+        // (D-84): the allow-only early exit is decided once, here, after every never-skippable
+        // stage (carving and the container walk included) and before the first skippable one.
         if scope.whole && is_executable(file_type) {
-            self.stage_fuzzy(walk, data, &mut node);
-            self.stage_icon(walk, data, &mut node);
+            match early_exit(&mut node) {
+                Some(allow) => node.skipped_stages = skipped_now(allow).to_vec(),
+                None => {
+                    self.stage_fuzzy(walk, data, &mut node);
+                    self.stage_icon(walk, data, &mut node);
+                }
+            }
         }
 
         self.finish(node)
@@ -1962,9 +2236,53 @@ impl Engine {
             signer_flagged: node.signer_flagged,
             tlsh: node.tlsh,
             icon_phash: node.icon_phash,
+            skipped_stages: node.skipped_stages,
+            content_gate: node.content_gate,
             children: node.children,
         }
     }
+}
+
+/// The allow-only early exit (H-1, D-84), evaluated once per whole PE/MZ object after the
+/// container walk and before the first skippable stage. Records the gate's content part in
+/// `node` (for the duplicate cache) and returns the allow source when the whole gate passes:
+///
+/// 1. an allow source is present — the whole-object digest is in the clean-hash list
+///    ([`AllowSource::CleanHash`], never for a prefix), or the OS verified the signature of a
+///    `trusted` signer ([`AllowSource::TrustedSigner`]: `OsTrust::Signed` basis plus
+///    `SIG-SIGNER-TRUSTED`); a clean-hash hit is named first when both hold;
+/// 2. no signal so far points towards harm: the sum of the Malicious/Suspicious-direction
+///    scores is 0 before caps and benign reduction — stricter, no such signal exists at all, so
+///    a zero-score decisive signal cannot slip through;
+/// 3. the status so far is `Complete`;
+/// 4. every child is Clean — and, stricter than the design, completely scanned;
+/// 5. no `pua` / `revoked-malicious` signer-list entry applies to any of the object's
+///    signatures (D-66, P-VK-1 (a)).
+///
+/// Never changes the status or a signal; an allow never comes from a parent (every child has
+/// its own digest, and children have no OS trust decision).
+fn early_exit(node: &mut Node<'_>) -> Option<AllowSource> {
+    let content = node.signals.get(node.identity_len..).unwrap_or_default();
+    node.content_gate = node.status.is_complete()
+        && !node.signer_flagged
+        && !content.iter().any(is_harmful)
+        && node
+            .children
+            .iter()
+            .all(|c| c.verdict == Verdict::Clean && !c.incomplete());
+    let identity = node.signals.get(..node.identity_len).unwrap_or_default();
+    if !node.content_gate || identity.iter().any(is_harmful) {
+        return None;
+    }
+    if node.clean_hash && node.hashed_bytes.is_none() {
+        return Some(AllowSource::CleanHash);
+    }
+    let trusted_signer = node.signature_basis == Some(ReputationBasis::TrustedSigner)
+        && node
+            .signals
+            .iter()
+            .any(|s| s.id == av_sig::SIG_SIGNER_TRUSTED);
+    trusted_signer.then_some(AllowSource::TrustedSigner)
 }
 
 /// PE analysis, signature checks, carving and padding removal apply to these types.

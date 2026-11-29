@@ -316,6 +316,13 @@ impl FamilyList {
         Ok(())
     }
 
+    /// In-process identity of the list (D-86): equal for lists with the same entries in the
+    /// same order. Part of [`crate::engine::Engine::definitions_fingerprint`].
+    #[must_use]
+    pub fn fingerprint(&self) -> [u8; 32] {
+        lists::fingerprint("av-scan fuzzy families v1", &self.entries)
+    }
+
     /// All entries in list order.
     #[must_use]
     pub fn entries(&self) -> &[FamilyEntry] {

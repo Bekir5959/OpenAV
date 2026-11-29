@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
-//! Verdict cache: (file key, size, mtime[, inode + ctime]) → last outcome.
+//! Verdict cache: (file key, size, mtime[, inode + ctime], definitions) → last outcome.
 //!
 //! Rules (THREAT_MODEL T-38, cache poisoning):
 //!
@@ -12,6 +12,12 @@
 //!   policy change.
 //! * Entries expire after a TTL, are only stored for `Complete` scans and only when the file's
 //!   stamp was identical before and after the scan.
+//! * The stamp includes the scan target's definitions identity (`ScanTarget::definitions`,
+//!   D-86): rule pack, hash databases, signer list, fuzzy family list, icon reference set and
+//!   policy. An entry stored under other definitions is a miss and is removed, so an outcome
+//!   made with stages skipped by the allow-only early exit (H-1) is rescanned after any list
+//!   or rule update, without relying on the embedder calling `invalidate_all`; a scan that ran
+//!   across an update is not stored (its before and after stamps differ).
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::Metadata;
@@ -20,7 +26,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::types::{FileKey, JobOutcome};
 
-/// What the cache compares to decide that a file is unchanged.
+/// What the cache compares to decide that a file is unchanged and that its outcome was made
+/// with the current definitions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FileStamp {
     size: u64,
@@ -28,6 +35,8 @@ pub(crate) struct FileStamp {
     /// Unix: (device, inode, ctime seconds, ctime nanoseconds). ctime cannot be set by an
     /// unprivileged process, unlike mtime.
     inode: Option<(u64, u64, i64, i64)>,
+    /// The scan target's definitions identity (`ScanTarget::definitions`, D-86).
+    definitions: [u8; 32],
 }
 
 impl FileStamp {
@@ -38,7 +47,16 @@ impl FileStamp {
             size: md.len(),
             modified: md.modified().ok()?,
             inode: inode_stamp(md),
+            definitions: [0; 32],
         })
+    }
+
+    /// The same stamp under the definitions identity `definitions`.
+    pub(crate) fn with_definitions(self, definitions: [u8; 32]) -> Self {
+        Self {
+            definitions,
+            ..self
+        }
     }
 
     #[cfg(test)]
@@ -49,6 +67,7 @@ impl FileStamp {
                 .checked_add(Duration::from_secs(mtime_secs))
                 .unwrap_or(SystemTime::UNIX_EPOCH),
             inode: None,
+            definitions: [0; 32],
         }
     }
 }
@@ -258,6 +277,26 @@ mod tests {
         assert!(
             c.get(&key("/a"), &FileStamp::synthetic(1, 2), now)
                 .is_none()
+        );
+    }
+
+    /// D-86: an entry stored under one definitions identity is a miss under any other, and the
+    /// stale entry is removed (it can never be served again, not even after switching back).
+    #[test]
+    fn hit_requires_same_definitions() {
+        let now = Instant::now();
+        let mut c = VerdictCache::new(8, Duration::from_secs(60));
+        let under = |d: u8| FileStamp::synthetic(1, 1).with_definitions([d; 32]);
+        c.insert(key("/a"), PathBuf::from("/a"), under(1), outcome(), now);
+        assert!(c.get(&key("/a"), &under(1), now).is_some());
+        assert!(c.get(&key("/a"), &under(2), now).is_none());
+        assert_eq!(c.len(), 0, "the stale entry is gone");
+        assert!(c.get(&key("/a"), &under(1), now).is_none());
+        // The default identity (a target that never changes) is just another value.
+        c.insert(key("/a"), PathBuf::from("/a"), under(0), outcome(), now);
+        assert!(
+            c.get(&key("/a"), &FileStamp::synthetic(1, 1), now)
+                .is_some()
         );
     }
 

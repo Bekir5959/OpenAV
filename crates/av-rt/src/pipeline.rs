@@ -256,11 +256,21 @@ impl Shared {
         }
     }
 
+    /// The target's definitions identity (D-86), or `None` when asking for it panicked (the
+    /// job is then handled without the cache).
+    fn definitions(&self) -> Option<[u8; 32]> {
+        catch_unwind(AssertUnwindSafe(|| self.target.definitions())).ok()
+    }
+
     fn process(&self, job: ScanJob) {
+        // The definitions the outcome will be made with: part of the cache stamp, so an entry
+        // made under other rules or lists is never served (D-86).
+        let definitions = self.definitions();
         // The path is only a hint: this stat decides nothing but "is there still a regular
         // file to hand to the scan target" and the cache stamp. Links are not followed.
         let stamp = match fs::symlink_metadata(&job.path) {
-            Ok(md) if md.is_file() => FileStamp::from_metadata(&md),
+            Ok(md) if md.is_file() => FileStamp::from_metadata(&md)
+                .and_then(|s| definitions.map(|d| s.with_definitions(d))),
             Ok(_) => {
                 bump(&mut lock(&self.core).metrics.skipped_non_file);
                 return;
@@ -319,11 +329,13 @@ impl Shared {
         if outcome.status.is_complete()
             && let Some(before) = stamp
         {
-            // Cache only if the file did not change while it was being scanned.
+            // Cache only if the file did not change while it was being scanned and the
+            // definitions were not replaced meanwhile (D-86).
             let after = fs::symlink_metadata(&job.path)
                 .ok()
                 .filter(fs::Metadata::is_file)
-                .and_then(|md| FileStamp::from_metadata(&md));
+                .and_then(|md| FileStamp::from_metadata(&md))
+                .and_then(|s| self.definitions().map(|d| s.with_definitions(d)));
             if after.as_ref() == Some(&before) {
                 lock(&self.core).cache_store(&job, before, outcome.clone(), Instant::now());
             }

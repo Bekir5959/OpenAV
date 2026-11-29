@@ -40,7 +40,7 @@ use av_cli::quarantine;
 use av_cli::watch::{WatchOptions, WatchRecord, run_watch};
 use av_cli::{
     EngineOptions, build_engine, collect_targets, display_safe, explain, label, reputation_text,
-    run_scan,
+    run_scan, skipped_text,
 };
 use av_core::ScanLimits;
 use clap::{Parser, Subcommand, ValueEnum};
@@ -631,9 +631,14 @@ fn write_record(
             None => true,
             Some(l) => {
                 // Clean records show their reputation: `clean (unknown)`,
-                // `clean (known: os_signature)` (D-64).
-                let l = match reputation_text(record) {
-                    Some(rep) if l.trim_end() == "clean" => format!("clean ({rep})"),
+                // `clean (known: os_signature)` (D-64), and the stages the allow-only early
+                // exit skipped: `clean (known: clean_hash; skipped fuzzy, icon (clean_hash))`
+                // (D-84).
+                let l = match (reputation_text(record), skipped_text(record)) {
+                    (Some(rep), Some(skip)) if l.trim_end() == "clean" => {
+                        format!("clean ({rep}; {skip})")
+                    }
+                    (Some(rep), None) if l.trim_end() == "clean" => format!("clean ({rep})"),
                     _ => l.to_owned(),
                 };
                 let mut ok = writeln!(out, "{l} {}", display_safe(&record.path)).is_ok();

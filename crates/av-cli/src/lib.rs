@@ -669,6 +669,24 @@ pub fn reputation_text(record: &FileRecord) -> Option<String> {
     })
 }
 
+/// The skipped-stages part of a human label (H-1, D-84): `skipped fuzzy, icon (clean_hash)`
+/// when the allow-only early exit skipped stages of the top-level object; `None` otherwise.
+#[must_use]
+pub fn skipped_text(record: &FileRecord) -> Option<String> {
+    let report = record.report.as_ref()?;
+    let first = report.skipped_stages.first()?;
+    let stages: Vec<&str> = report
+        .skipped_stages
+        .iter()
+        .map(|s| s.stage.as_str())
+        .collect();
+    Some(format!(
+        "skipped {} ({})",
+        stages.join(", "),
+        first.allow.as_str()
+    ))
+}
+
 /// Lines describing why a record is not clean: one line per object in the tree that has its own
 /// non-clean decision or an incomplete status, with the container path.
 #[must_use]
@@ -1211,6 +1229,65 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// Report schema 2 addition of D-84 (additive; schema number and exit codes unchanged):
+    /// `skipped_stages` on an allow-listed PE (clean-hash list from a file), absent on every
+    /// other object; the human label names the skipped stages briefly.
+    #[test]
+    fn schema_2_reports_skipped_stages() {
+        let d = temp_dir("schema2-h1");
+        let data = d.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let exe = av_testkit::pe(b"");
+        std::fs::write(data.join("a-listed.exe"), &exe).unwrap();
+        std::fs::write(data.join("b-unlisted.exe"), av_testkit::pe(b"other")).unwrap();
+        std::fs::write(data.join("c-listed.txt"), b"listed text").unwrap();
+        let clean = d.join("clean.txt");
+        std::fs::write(
+            &clean,
+            format!(
+                "{}  listed exe\n{}  listed text\n",
+                av_scan::hashdb::to_hex(&av_scan::hashdb::sha256(&exe)),
+                av_scan::hashdb::to_hex(&av_scan::hashdb::sha256(b"listed text"))
+            ),
+        )
+        .unwrap();
+        let engine = build_engine(&EngineOptions {
+            clean_hashdb: Some(clean),
+            ..EngineOptions::default()
+        })
+        .unwrap();
+        let collected = collect_targets(std::slice::from_ref(&data));
+        let mut records = Vec::new();
+        let s = run_scan(&engine, &collected, 1, &mut |r| records.push(r.clone()));
+        assert_eq!(SCHEMA_VERSION, 2);
+        assert_eq!((s.scanned, s.clean, s.known), (3, 3, 2));
+        assert_eq!(s.exit_code(), 0);
+        records.sort_by(|a, b| a.path.cmp(&b.path));
+        let json: Vec<serde_json::Value> = records
+            .iter()
+            .map(|r| serde_json::to_value(r).unwrap())
+            .collect();
+        assert_eq!(
+            json[0]["report"]["skipped_stages"],
+            serde_json::json!([
+                {"stage": "fuzzy", "allow": "clean_hash"},
+                {"stage": "icon", "allow": "clean_hash"}
+            ])
+        );
+        assert!(json[0]["report"].get("tlsh").is_none());
+        assert!(json[1]["report"].get("skipped_stages").is_none());
+        assert!(json[1]["report"].get("tlsh").is_some());
+        // A listed non-PE object has no skippable stage: nothing to record.
+        assert!(json[2]["report"].get("skipped_stages").is_none());
+        assert_eq!(
+            skipped_text(&records[0]).as_deref(),
+            Some("skipped fuzzy, icon (clean_hash)")
+        );
+        assert_eq!(skipped_text(&records[1]), None);
+        assert_eq!(skipped_text(&records[2]), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn explain_lists_reasons() {
         let d = temp_dir("explain");
@@ -1364,9 +1441,26 @@ mod tests {
         // hold; a later list change is reviewed with this output).
         let mut fuzzy_icon_hits = Vec::new();
         let mut reputation = std::collections::BTreeMap::<String, u64>::new();
+        // D-84: the stages the allow-only early exit skipped, per stage and allow source (no
+        // clean-hash list in this pass, and while the bundled signer list has no `trusted`
+        // entry this must stay empty), and the completely hashed, completely scanned top-level
+        // PE/MZ objects for the pass with allow lists below.
+        let mut skipped = std::collections::BTreeMap::<String, u64>::new();
+        let mut first_pass = std::collections::BTreeMap::<String, (String, Verdict)>::new();
         let summary = run_scan(&engine, &collected, 4, &mut |r| {
             if let Some(text) = reputation_text(r) {
                 *reputation.entry(text).or_default() += 1;
+            }
+            if let Some(rep) = &r.report {
+                count_skipped(rep, &mut skipped);
+                if matches!(
+                    rep.file_type,
+                    av_scan::filetype::FileType::Pe | av_scan::filetype::FileType::Mz
+                ) && rep.hashed_bytes.is_none()
+                    && !rep.incomplete()
+                {
+                    first_pass.insert(r.path.clone(), (rep.sha256.clone(), rep.verdict));
+                }
             }
             if let Some(e) = &r.error {
                 not_scanned.push(format!("error      {}: {e}", r.path));
@@ -1451,11 +1545,97 @@ mod tests {
         for (basis, n) in &reputation {
             println!("{n:>8}  {basis}");
         }
+        print_skipped("without allow lists", &skipped);
         assert!(summary.scanned > 0, "no files scanned");
         assert_eq!(
             summary.malicious, 0,
             "malicious detections: {unexpected:#?}"
         );
         assert!(unexpected.is_empty(), "not in allow-list: {unexpected:#?}");
+
+        // Design §2.9 (D-84): the same PE/MZ files again, with every one of them on a
+        // clean-hash list, so the early exit skips the fuzzy and icon stages wherever its gate
+        // passes. Verdicts must be identical (a skip can only drop results of skipped stages,
+        // and the bundled family list and icon set are empty); files that changed between the
+        // passes or were not scanned completely in both are not compared.
+        let mut list = String::new();
+        for (sha, _) in first_pass.values() {
+            list.push_str(sha);
+            list.push_str("  calibration\n");
+        }
+        let allow_engine = build_engine(&EngineOptions::default())
+            .unwrap()
+            .with_clean_hashdb(HashDb::parse(&list).unwrap());
+        let pe_targets = Collected {
+            targets: collected
+                .targets
+                .iter()
+                .filter(|t| first_pass.contains_key(&av_fs::display_path(&t.path)))
+                .cloned()
+                .collect(),
+            ..Collected::default()
+        };
+        let mut skipped_with = std::collections::BTreeMap::<String, u64>::new();
+        let mut differ = Vec::new();
+        let mut compared = 0u64;
+        let with = run_scan(&allow_engine, &pe_targets, 4, &mut |r| {
+            let Some(rep) = &r.report else { return };
+            count_skipped(rep, &mut skipped_with);
+            if let Some((sha, verdict)) = first_pass.get(&r.path)
+                && *sha == rep.sha256
+                && !rep.incomplete()
+            {
+                compared += 1;
+                if *verdict != rep.verdict {
+                    differ.push(format!("{verdict:?} -> {:?} {}", rep.verdict, r.path));
+                }
+            }
+        });
+        println!(
+            "with a clean-hash list of {} top-level PE/MZ objects: {with:?}; {compared} compared",
+            first_pass.len()
+        );
+        print_skipped("with allow lists", &skipped_with);
+        if engine
+            .config()
+            .signers
+            .count(av_sig::SignerCategory::Trusted)
+            == 0
+        {
+            assert!(
+                skipped.is_empty(),
+                "stages skipped without any allow list: {skipped:?}"
+            );
+        }
+        assert_eq!(with.malicious, 0);
+        assert!(
+            differ.is_empty(),
+            "verdicts changed by the early exit: {differ:#?}"
+        );
+    }
+
+    /// Adds the skipped stages of `report` and its descendants to `histogram` (D-84).
+    fn count_skipped(
+        report: &ObjectReport,
+        histogram: &mut std::collections::BTreeMap<String, u64>,
+    ) {
+        report.walk(&mut |_, n| {
+            for s in &n.skipped_stages {
+                let n = histogram
+                    .entry(format!("{} ({})", s.stage.as_str(), s.allow.as_str()))
+                    .or_default();
+                *n = n.saturating_add(1);
+            }
+        });
+    }
+
+    fn print_skipped(pass: &str, histogram: &std::collections::BTreeMap<String, u64>) {
+        println!(
+            "stages skipped by the early exit, {pass} ({}):",
+            histogram.values().sum::<u64>()
+        );
+        for (stage, n) in histogram {
+            println!("{n:>8}  {stage}");
+        }
     }
 }

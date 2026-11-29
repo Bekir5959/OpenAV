@@ -413,6 +413,24 @@ impl SignerList {
         self.entries.is_empty()
     }
 
+    /// In-process identity of the list (D-86): SHA-256 over the entry count and the `Debug`
+    /// rendering of every entry in list order (every field, length-prefixed). Equal for lists
+    /// with the same entries in the same order; compared only within one process (verdict
+    /// caches), never stored.
+    #[must_use]
+    pub fn fingerprint(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"av-sig signer list v1\0");
+        h.update((self.entries.len() as u64).to_le_bytes());
+        for entry in &self.entries {
+            let text = format!("{entry:?}");
+            h.update((text.len() as u64).to_le_bytes());
+            h.update(text.as_bytes());
+        }
+        h.finalize().into()
+    }
+
     /// Number of entries of `category`.
     #[must_use]
     pub fn count(&self, category: SignerCategory) -> usize {

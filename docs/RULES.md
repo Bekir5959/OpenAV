@@ -281,6 +281,14 @@ av-cli hashdb synth --count 10000000 --seed 1 --out synth.txt   # synthetic test
   databases are signed (Phase 9).
 - Never put test digests (`hashdb synth`) into a shipped database, and run the System32
   calibration with a new clean list before relying on it.
+- **Allow-only early exit** (H-1, D-84): a whole PE/MZ object whose digest is on the clean list
+  (or whose OS-verified signer is on the `trusted` signer list, §4) skips the `fuzzy` (§6) and
+  `icon` (§7) stages — and nothing else — when it has no Malicious/Suspicious signal, a complete
+  status, Clean and complete children and no `pua` / `revoked-malicious` signer; the report lists
+  them in `skipped_stages`. An entry therefore never hides a hash, YARA, PE, signature, carving
+  or archive finding, but it does stop family-list and icon-reference matches for that exact
+  file: list only files you would not want those checks to flag. An entry covers exactly one
+  object (never its carved children or archive members) and never a prefix scan.
 
 ## 6. TLSH family list (`rules/fuzzy/families.toml`)
 

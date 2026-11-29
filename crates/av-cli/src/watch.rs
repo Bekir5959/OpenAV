@@ -137,6 +137,12 @@ impl ScanTarget for EngineTarget {
         }
         outcome
     }
+
+    /// The engine's definitions identity (D-86): the verdict cache never serves an outcome
+    /// made with other rules, hash databases, signer, family or icon lists.
+    fn definitions(&self) -> [u8; 32] {
+        self.engine.definitions_fingerprint()
+    }
 }
 
 /// Combines the records of one job (file + streams) into the pipeline's outcome: the worst

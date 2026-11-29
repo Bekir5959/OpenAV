@@ -312,6 +312,13 @@ impl IconReferences {
         Self::default()
     }
 
+    /// In-process identity of the set (D-86): equal for sets with the same entries in the same
+    /// order. Part of [`crate::engine::Engine::definitions_fingerprint`].
+    #[must_use]
+    pub fn fingerprint(&self) -> [u8; 32] {
+        lists::fingerprint("av-scan icon references v1", &self.entries)
+    }
+
     /// The bundled set `rules/icons/reference.toml` (compiled in; ships empty).
     ///
     /// # Errors

@@ -22,18 +22,32 @@
 //! with the cache is at most [`DUPLICATE_REFERENCE_MAX_JSON`] bytes per duplicate larger than
 //! the one without it (no report amplification through duplicate references). Both checks are
 //! skipped when the deadline or a YARA timeout was involved (time-dependent by nature).
+//!
+//! Phase 1.5 WP D part 2 (H-1, D-84): without a clean-hash list nothing is ever skipped. The
+//! input is then scanned again with a small clean-hash list holding the digests of the objects
+//! of the first report selected by the last input byte (bit `i % 8` selects object `i` of the
+//! pre-order walk), with and without the duplicate cache. Every object with `skipped_stages`
+//! has an allow source (here: `clean_hash` reputation, which also means no `pua` /
+//! `revoked-malicious` signer applies), a whole-object hash, no Malicious/Suspicious signal, a
+//! `Complete` status, Clean and complete children, exactly the stages `fuzzy` and `icon`, and
+//! no result of those stages; a Malicious object never has skipped stages; and the reports
+//! with and without the cache are identical as above (skipped stages, TLSH and icon hash
+//! included).
 #![no_main]
 
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use av_core::{MAX_EVIDENCE_PER_OBJECT, MAX_EVIDENCE_PER_SIGNAL, ScanLimits};
+use av_core::{
+    Direction, MAX_EVIDENCE_PER_OBJECT, MAX_EVIDENCE_PER_SIGNAL, ReputationBasis, ScanLimits,
+    Verdict,
+};
 use av_scan::carve::{CarveKind, CarveLimits};
 use av_scan::engine::{
-    DUPLICATE_NAME_BYTES, DUPLICATE_PATH_NAMES, DedupLimits, Engine, EngineConfig, ObjectReport,
-    Origin,
+    AllowSource, DUPLICATE_NAME_BYTES, DUPLICATE_PATH_NAMES, DedupLimits, Engine, EngineConfig,
+    ObjectReport, Origin, Stage,
 };
-use av_scan::hashdb::HashDb;
+use av_scan::hashdb::{HashDb, parse_sha256_hex};
 use av_scan::yara::RuleSet;
 use libfuzzer_sys::fuzz_target;
 
@@ -246,7 +260,86 @@ fuzz_target!(|data: &[u8]| {
         "report of {on_len} bytes with the cache, {off_len} without, {duplicates} duplicates"
     );
     compare(&report, &report, &off, &mut vec![report.name.clone()]);
+    report.walk(&mut |_, n| assert!(n.skipped_stages.is_empty(), "skipped without an allow list"));
+
+    // H-1 (D-84): the same input with a small clean-hash list.
+    let mask = rest.last().copied().unwrap_or(0xFF);
+    let mut clean = HashDb::new();
+    let mut index = 0usize;
+    report.walk(&mut |_, n| {
+        if (mask >> (index % 8)) & 1 == 1
+            && n.hashed_bytes.is_none()
+            && let Some(digest) = parse_sha256_hex(&n.sha256)
+        {
+            clean.insert(digest, "fuzz");
+        }
+        index += 1;
+    });
+    let listed = e.clone().with_clean_hashdb(clean.clone());
+    let mut listed_scanner = listed.scanner();
+    let on = listed.scan_bytes(&mut listed_scanner, "x.exe", &input, Origin::default());
+    on.walk(&mut |_, n| check_skip(n));
+    let listed_off = off_engine.clone().with_clean_hashdb(clean);
+    let mut listed_off_scanner = listed_off.scanner();
+    let off = listed_off.scan_bytes(&mut listed_off_scanner, "x.exe", &input, Origin::default());
+    off.walk(&mut |_, n| check_skip(n));
+    if time_dependent(&on) || time_dependent(&off) {
+        return;
+    }
+    compare(&on, &on, &off, &mut vec![on.name.clone()]);
 });
+
+/// The early-exit gate's guarantees for one object (D-84).
+fn check_skip(n: &ObjectReport) {
+    if n.verdict == Verdict::Malicious {
+        assert!(
+            n.skipped_stages.is_empty(),
+            "a Malicious object skipped stages"
+        );
+    }
+    if n.skipped_stages.is_empty() {
+        return;
+    }
+    // No trust provider in this target: the only allow source is the clean-hash list, and a
+    // `clean_hash` basis also means that no listed signer applies (D-66).
+    assert_eq!(
+        n.reputation_basis,
+        Some(ReputationBasis::CleanHash),
+        "{}",
+        n.name
+    );
+    assert!(n.hashed_bytes.is_none(), "a prefix was allow-listed");
+    let stages: Vec<Stage> = n.skipped_stages.iter().map(|s| s.stage).collect();
+    assert_eq!(stages, Stage::SKIPPABLE_NOW);
+    assert!(
+        n.skipped_stages
+            .iter()
+            .all(|s| s.allow == AllowSource::CleanHash)
+    );
+    assert!(
+        n.signals
+            .iter()
+            .all(|s| !matches!(s.direction, Direction::Malicious | Direction::Suspicious)),
+        "skipped with a harmful signal: {:?}",
+        n.signals
+    );
+    assert!(n.status.is_complete(), "skipped while incomplete");
+    assert!(
+        n.children
+            .iter()
+            .all(|c| c.verdict == Verdict::Clean && !c.incomplete())
+    );
+    assert_eq!(n.verdict, Verdict::Clean);
+    assert!(
+        n.tlsh.is_none() && n.icon_phash.is_none(),
+        "a skipped stage ran"
+    );
+    assert!(
+        n.signals
+            .iter()
+            .all(|s| !s.id.starts_with("FUZZY-") && s.id != "PE-ICON-MASQUERADE")
+    );
+}
 
 /// Whether a time limit (the deadline, a YARA timeout) shaped the report.
 fn time_dependent(report: &ObjectReport) -> bool {
@@ -269,6 +362,10 @@ fn compare(root: &ObjectReport, on: &ObjectReport, off: &ObjectReport, path: &mu
     assert_eq!(on.score, off.score, "{path:?}");
     assert_eq!(on.signals, off.signals, "{path:?}");
     assert_eq!(on.incomplete(), off.incomplete(), "{path:?}");
+    assert_eq!(on.skipped_stages, off.skipped_stages, "{path:?}");
+    assert_eq!(on.tlsh, off.tlsh, "{path:?}");
+    assert_eq!(on.icon_phash, off.icon_phash, "{path:?}");
+    assert_eq!(on.reputation_basis, off.reputation_basis, "{path:?}");
     assert!(off.duplicate_of.is_none() && off.duplicate_of_index.is_none());
     let children = if let Some(index) = on.duplicate_of_index {
         let (have, want) = (on.status.reasons(), off.status.reasons());

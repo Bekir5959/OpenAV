@@ -229,6 +229,21 @@ pub struct JobOutcome {
 pub trait ScanTarget: Send + Sync {
     /// Scans one file.
     fn scan(&self, job: &ScanJob) -> JobOutcome;
+
+    /// Identity of everything besides the file that an outcome depends on: rule pack, hash
+    /// databases (malicious and clean), signer list, fuzzy family list, icon reference set,
+    /// policy (D-86; `av_scan::engine::Engine::definitions_fingerprint` for the engine). It is
+    /// part of the verdict cache's comparison: an entry stored under one value is never served
+    /// under another, so an outcome made before a list or rule update — possibly with stages
+    /// skipped by the allow-only early exit (H-1) that the new lists would run — is rescanned
+    /// after it; an outcome whose scan ran across an update is not cached at all. Called from
+    /// the worker threads before every cache lookup and after every scan, so it must be cheap
+    /// (a stored value). A panic here is caught and the job is handled without the cache.
+    ///
+    /// The default (all zero) suits a target whose definitions never change.
+    fn definitions(&self) -> [u8; 32] {
+        [0; 32]
+    }
 }
 
 /// A finished job as delivered to [`Observer::on_result`].

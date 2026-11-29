@@ -151,7 +151,11 @@ pub fn minimal_pe(bits: Bits) -> Vec<u8> {
 /// A minimal PE whose certificate table is `table` (appended, padded to 8 bytes).
 #[must_use]
 pub fn with_certificate_table(bits: Bits, table: &[u8]) -> Vec<u8> {
-    let mut pe = minimal_pe(bits);
+    append_certificate_table(bits, minimal_pe(bits), table)
+}
+
+/// `image` (laid out like [`minimal_pe`]) with `table` appended as its certificate table.
+fn append_certificate_table(bits: Bits, mut pe: Vec<u8>, table: &[u8]) -> Vec<u8> {
     let start = pe.len();
     pe.extend_from_slice(table);
     while !pe.len().is_multiple_of(8) {
@@ -296,12 +300,30 @@ pub fn pe_authenticode(bits: Bits, spec: &SignerSpec) -> (Vec<u8>, [u8; 32]) {
 /// `WIN_CERTIFICATE` entry each, in order). Returns the image and the thumbprints.
 #[must_use]
 pub fn pe_authenticode_multi(bits: Bits, specs: &[SignerSpec]) -> (Vec<u8>, Vec<[u8; 32]>) {
+    sign_image(bits, &minimal_pe(bits), specs)
+}
+
+/// A low-entropy variant of [`minimal_pe`]: the same headers, with the `.text` section filled
+/// with a four-byte pattern instead of the high-entropy counter (so the image carries no
+/// packed-code heuristics). For tests that need a signed image without any harmful signal.
+#[must_use]
+pub fn minimal_pe_low_entropy(bits: Bits) -> Vec<u8> {
+    let mut pe = minimal_pe(bits);
+    for (i, b) in pe[SECTION_OFFSET..].iter_mut().enumerate() {
+        *b = [0x90, 0x90, 0xCC, 0xC3][i % 4];
+    }
+    pe
+}
+
+/// Like [`pe_authenticode_multi`], but signs `unsigned`, an image laid out like [`minimal_pe`]
+/// (same headers and section table, e.g. [`minimal_pe_low_entropy`]).
+#[must_use]
+pub fn sign_image(bits: Bits, unsigned: &[u8], specs: &[SignerSpec]) -> (Vec<u8>, Vec<[u8; 32]>) {
     // The Authenticode digest excludes the certificate table and its directory entry, so the
     // digest of the unsigned image is the digest of the signed one.
-    let unsigned = minimal_pe(bits);
     let mut table = Vec::new();
     for spec in specs {
-        let mut digest = file_digest(bits, spec.alg, &unsigned);
+        let mut digest = file_digest(bits, spec.alg, unsigned);
         if spec.wrong_digest {
             digest[0] ^= 0x01;
         }
@@ -317,7 +339,10 @@ pub fn pe_authenticode_multi(bits: Bits, specs: &[SignerSpec]) -> (Vec<u8>, Vec<
         table.extend_from_slice(&entry);
     }
     let thumbprints = specs.iter().map(SignerSpec::thumbprint).collect();
-    (with_certificate_table(bits, &table), thumbprints)
+    (
+        append_certificate_table(bits, unsigned.to_vec(), &table),
+        thumbprints,
+    )
 }
 
 fn rsa() -> AlgorithmIdentifierOwned {

@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -30,6 +30,9 @@ pub struct RecordingTarget {
     gate: Mutex<bool>,
     gate_cv: Condvar,
     pub entered: AtomicUsize,
+    /// Reported as the definitions identity (D-86); change it to simulate a rule or list
+    /// update.
+    pub definitions: AtomicU64,
 }
 
 impl RecordingTarget {
@@ -113,6 +116,12 @@ impl ScanTarget for RecordingTarget {
             detail: None,
             reputation: None,
         }
+    }
+
+    fn definitions(&self) -> [u8; 32] {
+        let mut id = [0u8; 32];
+        id[..8].copy_from_slice(&self.definitions.load(Ordering::SeqCst).to_le_bytes());
+        id
     }
 }
 

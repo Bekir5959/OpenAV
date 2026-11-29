@@ -70,3 +70,28 @@ The target CPU baseline is x86-64-v1 (SSE2). Release binaries must also run on o
   lists and reference sets are the tests' own (the bundled ones ship empty).
 - Fuzz targets `pe_icon_extract`, `icon_decode`, `fuzzy_lists_parse`, `tlsh_digest`.
 - The System32 calibration prints every `FUZZY-*` / `PE-ICON-*` hit (0/0 with the empty lists).
+
+## 7. Cost-ordered stages and the allow-only early exit (Phase 1.5 WP D part 2, D-84–D-87)
+
+- `crates/av-scan/tests/early_exit.rs` (normal tests): the stage order and skippable set; a
+  clean-listed PE skips `fuzzy` and `icon` (no `FUZZY-*` / `PE-ICON-MASQUERADE` although the test
+  family list and reference set match it, every other signal and the status unchanged); a trusted
+  signer skips only with the injected OS decision; EICAR inside a clean-listed PE and appended to a
+  trusted signer's image stays Malicious with nothing skipped; a digest in both databases, a
+  harmful name, a `Partial` status (carving cap), a listed `pua` / `revoked-malicious` signer
+  (also an unbound claim without a signal) and a prefix scan skip nothing; carved and `<trimmed>`
+  children are gated on their own digest; duplicates are rescanned when their own name changes
+  the gate outcome (both orders) and listed inputs give identical reports with the dedup cache on
+  and off; `skipped_stages` is serialized only when present; the engine's definitions
+  fingerprint changes with the rule pack, each database and list, and the policy.
+- `av-rt`: `cache::tests::hit_requires_same_definitions` and
+  `tests/pipeline.rs::definitions_change_rescans_cached_outcomes` (one rescan per definitions
+  change, cached again afterwards). `av-cli`: `schema_2_reports_skipped_stages` (JSON and label).
+- Fuzz target `engine_carve` rescans every input with a clean-hash list chosen from its own
+  objects (with and without the dedup cache) and checks the gate's guarantees for every object
+  with `skipped_stages`, that a Malicious object never has any, and the on/off identity.
+- The System32 calibration prints the skipped-stage histogram (empty without allow lists), then
+  rescans every completely scanned top-level PE/MZ file with all their digests on a clean-hash
+  list and requires identical verdicts (design §2.9).
+- Signed fixtures without packed-code heuristics come from
+  `av_testkit::authenticode::{minimal_pe_low_entropy, sign_image}`.

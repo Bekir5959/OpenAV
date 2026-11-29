@@ -379,6 +379,30 @@ impl HashDb {
         })
     }
 
+    /// In-process identity of the database contents (D-86): SHA-256 over every digest and
+    /// name of the in-memory table and the encoded header of the v2 file (which holds the
+    /// body's SHA-256, the kind and the version). Two databases with the same fingerprint
+    /// answer every lookup alike. Part of [`crate::engine::Engine::definitions_fingerprint`].
+    #[must_use]
+    pub fn fingerprint(&self) -> Sha256Digest {
+        let mut h = Sha256::new();
+        h.update(b"av-scan hash database v1\0");
+        h.update((self.memory.entries.len() as u64).to_le_bytes());
+        for (digest, name) in &self.memory.entries {
+            h.update(digest);
+            h.update((name.len() as u64).to_le_bytes());
+            h.update(name.as_bytes());
+        }
+        match &self.file {
+            Some(file) => {
+                h.update([1]);
+                h.update(file.header().encode());
+            }
+            None => h.update([0]),
+        }
+        h.finalize().into()
+    }
+
     /// Number of entries (in-memory entries plus the records of the v2 file; a digest present
     /// in both counts twice).
     #[must_use]

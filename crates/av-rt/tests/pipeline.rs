@@ -328,6 +328,59 @@ fn verdict_cache_hits_and_invalidation() {
     assert!(m.cache_invalidated >= 12, "{m:?}");
 }
 
+/// D-86 (H-1): the target's definitions identity is part of the cache comparison. An entry made
+/// under one identity (e.g. with stages skipped by an allow list) is never served after the
+/// rules, a hash database, the clean list, the signer list, the family list or the icon set
+/// changed — each change is a new identity — and is rescanned without `invalidate_all`.
+#[test]
+fn definitions_change_rescans_cached_outcomes() {
+    let tmp = common::tempdir();
+    make_files(tmp.path(), 4, "dat");
+    let target = RecordingTarget::new();
+    let observer = RecordingObserver::new();
+    let pipeline = Pipeline::builder(target.clone())
+        .config(fast())
+        .observer(observer.clone())
+        .start()
+        .unwrap();
+    let walk = || {
+        pipeline.request_walk(tmp.path(), false, VolumeKind::default());
+        assert!(pipeline.wait_idle(LONG));
+    };
+    walk();
+    walk();
+    assert_eq!(
+        target.count(),
+        4,
+        "unchanged definitions: answered from the cache"
+    );
+    assert_eq!(pipeline.metrics().cache_hits, 4);
+    // One update per kind of definitions (rule pack, malicious DB, clean DB, signer list,
+    // family list, icon set): each one rescans every file once, then the cache serves again.
+    for (update, identity) in (1..=6u64).enumerate() {
+        target.definitions.store(identity, Ordering::SeqCst);
+        walk();
+        assert_eq!(
+            target.count(),
+            4 * (update + 2),
+            "update {identity} rescans"
+        );
+        walk();
+        assert_eq!(
+            target.count(),
+            4 * (update + 2),
+            "cached again after {identity}"
+        );
+    }
+    // Going back to an earlier identity does not resurrect its old entries either: they were
+    // replaced when the files were rescanned.
+    target.definitions.store(1, Ordering::SeqCst);
+    walk();
+    assert_eq!(target.count(), 4 * 8);
+    let m = pipeline.shutdown(DrainPolicy::Abandon);
+    assert_eq!((m.scanned, m.cache_hits), (32, 4 * 7));
+}
+
 #[test]
 fn cache_ttl_expires() {
     let tmp = common::tempdir();

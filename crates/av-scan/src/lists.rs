@@ -7,6 +7,7 @@
 //! and bidirectional-formatting characters, and every error message is sanitized and bounded.
 
 use serde::de::DeserializeOwned;
+use sha2::{Digest, Sha256};
 
 /// Longest free-text field of a list entry, in characters.
 pub const MAX_LIST_FIELD_CHARS: usize = 256;
@@ -53,6 +54,24 @@ impl std::fmt::Display for ListError {
 }
 
 impl std::error::Error for ListError {}
+
+/// In-process identity of a validated list (D-86): SHA-256 over `tag`, the entry count and the
+/// `Debug` rendering of every entry in list order, each length-prefixed. The rendering covers
+/// every field (a field added later is covered automatically); it is only compared within one
+/// process (verdict caches), never stored, so it does not depend on `Debug` staying the same
+/// across compiler versions.
+pub(crate) fn fingerprint<T: std::fmt::Debug>(tag: &str, entries: &[T]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(tag.as_bytes());
+    h.update([0]);
+    h.update((entries.len() as u64).to_le_bytes());
+    for entry in entries {
+        let text = format!("{entry:?}");
+        h.update((text.len() as u64).to_le_bytes());
+        h.update(text.as_bytes());
+    }
+    h.finalize().into()
+}
 
 /// Control, bidirectional-formatting and zero-width characters that must never reach a report.
 fn is_format_char(c: char) -> bool {

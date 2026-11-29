@@ -51,7 +51,8 @@ validation rule), `av-scan` `hashdb::tests`, `av-cli` `hashdb::tests`; fuzz targ
 `hashdb_v2_open`; threat model T-116–T-121. Deviations from the plan wording: no mmap (K-3,
 §6.2) and a 192-byte header (D-72). Open for WP D part 1: the Windows CI run (the deny-write open
 and the working-set measurement are type-checked on Linux only) and the first CI run of the 10 M
-step. **WP D part 2** (H-1 cost-ordered stages and allow-only early exit) follows WP E (K-4).
+step. **WP D part 2** (H-1 cost-ordered stages and allow-only early exit) followed WP E (K-4)
+and is implemented (below).
 **WP E** (H-8 TLSH fuzzy hashing and icon pHash; design `docs/PHASE1_5_DESIGN_CDE.md` §3, K-8,
 §6.5) is implemented — decisions D-75 (`tlsh2` 1.1.0, TLSH of whole PE/MZ objects of 256 B – 32 MiB,
 `SignalSource::Fuzzy` cap 40 not decisive, `FUZZY-TLSH-NEAR` / `-FAR` for the best match, family
@@ -67,6 +68,21 @@ T-122–T-128. Deviations from the brief: box-coverage reduction in both directi
 bilinear upscaling and an unnormalized DCT (D-77), an optional `added` field in the family list
 (D-75). Open for WP E: the Windows CI run (System32 calibration must stay 0/0); covered by the
 phase-end audit (K-9).
+**WP D part 2** (H-1 cost-ordered stages and allow-only early exit; design
+`docs/PHASE1_5_DESIGN_CDE.md` §2.6–§2.8, K-4, §6.3) is implemented — decisions D-84 (`Stage`
+order with hash … container never skippable and `fuzzy` / `icon` skippable, `ml` / `emulation`
+reserved; allow sources `clean_hash` / `trusted_signer`; one gate per whole PE/MZ object after
+the container walk; stricter than the brief: no Malicious/Suspicious signal at all and children
+also complete; `skipped_stages` recorded only where the stages would have run), D-85 (duplicate
+cache decides the skip per copy in both directions, `dedup_rescans`), D-86 (engine definitions
+fingerprint; `av_rt::ScanTarget::definitions` in the verdict-cache stamp, so outcomes are
+rescanned after any rule, database, signer, family or icon list change) and D-87 (report schema
+stays 2, CLI label, calibration with and without allow lists requiring identical verdicts); tests
+`crates/av-scan/tests/early_exit.rs`, `av-rt` cache and pipeline tests, the schema test in
+`av-cli`; fuzz target `engine_carve` extended with a clean-hash list; threat model T-135–T-139.
+Open for WP D part 2: the Windows CI run (System32 calibration with and without allow lists).
+**Phase 1.5 implementation is complete** (WP A–E); open: the Windows CI run and the one
+phase-end independent audit (K-9) covering all work packages.
 
 ## 1. Scope (work packages, in order)
 
