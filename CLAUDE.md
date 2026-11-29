@@ -286,8 +286,10 @@ Phase 9).
 - `.claude/skills/` — project skills `audit` (full multi-language audit + review agents) and `docs`
   (keeps README, ARCHITECTURE and in-code docs current), plus imported skills (superpowers
   workflow skills, selected Rust skills, C/C++ safety). See `.claude/THIRD_PARTY.md`.
-- `.claude/agents/` — PR review agents from `pr-review-toolkit` (code review, silent failures,
-  type design, test coverage, comments, simplification).
+- `.claude/agents/` — the project's four agents (`Explore`, `researcher`, `fable-solver`,
+  `fable-auditor`) with restrictive descriptions; `.claude/settings.json` sets the model and agent
+  limits. The six imported `pr-review-toolkit` agents are archived in `docs/review-agents/`
+  (not loaded; reference only).
 - `.claude/commands/` — imported slash commands (if any).
 - Run `/audit` before opening a PR; run `/docs` after changing public APIs or architecture.
 

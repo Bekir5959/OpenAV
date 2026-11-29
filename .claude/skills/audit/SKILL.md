@@ -112,8 +112,9 @@ permissive RAR crates), and inconsistencies between phases. Do not pass it your 
 
 **Never** run the old parallel review with the six imported pr-review-toolkit agents
 (`code-reviewer`, `silent-failure-hunter`, `type-design-analyzer`, `pr-test-analyzer`,
-`comment-analyzer`, `code-simplifier`). They stay in `.claude/agents/` only for an explicit,
-narrow maintainer request, one at a time within the 2-agent limit.
+`comment-analyzer`, `code-simplifier`). They are archived in `docs/review-agents/` (outside `.claude/agents/`, so
+Claude Code never loads or auto-invokes them) and serve only as reference text; to use one for an
+explicit, narrow maintainer request, pass its file to a single agent, within the 2-agent limit.
 
 If a finding cannot be fixed after two different attempts, follow the escalation rule: write
 `.claude/escalations/<date>-<topic>.md` (goal, error output, what was tried and why it failed,

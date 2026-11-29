@@ -80,12 +80,12 @@ SPDX-License-Identifier = "MIT"
 # plugins/pr-review-toolkit/.claude-plugin/plugin.json.
 [[annotations]]
 path = [
-    ".claude/agents/code-reviewer.md",
-    ".claude/agents/code-simplifier.md",
-    ".claude/agents/comment-analyzer.md",
-    ".claude/agents/pr-test-analyzer.md",
-    ".claude/agents/silent-failure-hunter.md",
-    ".claude/agents/type-design-analyzer.md",
+    "docs/review-agents/code-reviewer.md",
+    "docs/review-agents/code-simplifier.md",
+    "docs/review-agents/comment-analyzer.md",
+    "docs/review-agents/pr-test-analyzer.md",
+    "docs/review-agents/silent-failure-hunter.md",
+    "docs/review-agents/type-design-analyzer.md",
     ".claude/commands/**",
 ]
 precedence = "override"

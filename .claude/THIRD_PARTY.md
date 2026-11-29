@@ -131,12 +131,12 @@ copyright holder.
 
 | Upstream path | Destination |
 |---------------|-------------|
-| `plugins/pr-review-toolkit/agents/code-reviewer.md` | `.claude/agents/code-reviewer.md` |
-| `plugins/pr-review-toolkit/agents/code-simplifier.md` | `.claude/agents/code-simplifier.md` |
-| `plugins/pr-review-toolkit/agents/comment-analyzer.md` | `.claude/agents/comment-analyzer.md` |
-| `plugins/pr-review-toolkit/agents/pr-test-analyzer.md` | `.claude/agents/pr-test-analyzer.md` |
-| `plugins/pr-review-toolkit/agents/silent-failure-hunter.md` | `.claude/agents/silent-failure-hunter.md` |
-| `plugins/pr-review-toolkit/agents/type-design-analyzer.md` | `.claude/agents/type-design-analyzer.md` |
+| `plugins/pr-review-toolkit/agents/code-reviewer.md` | `docs/review-agents/code-reviewer.md` (moved out of `.claude/agents/` so it is never loaded) |
+| `plugins/pr-review-toolkit/agents/code-simplifier.md` | `docs/review-agents/code-simplifier.md` (moved out of `.claude/agents/` so it is never loaded) |
+| `plugins/pr-review-toolkit/agents/comment-analyzer.md` | `docs/review-agents/comment-analyzer.md` (moved out of `.claude/agents/` so it is never loaded) |
+| `plugins/pr-review-toolkit/agents/pr-test-analyzer.md` | `docs/review-agents/pr-test-analyzer.md` (moved out of `.claude/agents/` so it is never loaded) |
+| `plugins/pr-review-toolkit/agents/silent-failure-hunter.md` | `docs/review-agents/silent-failure-hunter.md` (moved out of `.claude/agents/` so it is never loaded) |
+| `plugins/pr-review-toolkit/agents/type-design-analyzer.md` | `docs/review-agents/type-design-analyzer.md` (moved out of `.claude/agents/` so it is never loaded) |
 | `plugins/pr-review-toolkit/commands/review-pr.md` | `.claude/commands/review-pr.md` |
 
 ### Not imported
