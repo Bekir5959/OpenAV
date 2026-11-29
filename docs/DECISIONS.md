@@ -4,6 +4,12 @@
 >
 > Numbering note: D-67, D-68 and D-69 were never assigned (no entry, no reference); the numbers are not reused.
 
+## 2026-11-29 (t) — Phase 6.5 engine
+
+| # | Decision | Rationale |
+|---|---|---|
+| D-97 | **Phase 6.5 uses an own bounded x86-32/x86-64 interpreter on `iced-x86` (MIT) instead of `libmwemu`** (revises the default-backend part of P-HD-1/D-50; plan `docs/PHASE6_5_PLAN.md`). Scope: integer instructions, flags, string ops, sparse paged memory with write/execute tracking, minimal TEB/PEB/LDR, stub implementations of the few Windows APIs packer stubs call; no real DLLs, no network, no file system, no output; anything unsupported stops with `Partial`. It runs one emulation per process in an AGPL `av-emu-worker` launched like the RAR worker (D-80..D-83), over a permissive protocol crate `av-emu-proto` (MIT OR Apache-2.0) so an optional GPL-2.0 Unicorn helper can be added later as a separate program; that helper is out of scope for Phase 6.5. | `libmwemu` 1.0.2 (Apache-2.0) contains Microsoft-symbol-server download code (`ureq` + TLS), needs real Windows DLLs that cannot be redistributed, prints even at verbosity 0, pulls in `gdbstub`/`ctrlc`/`minidump`/`serial_test` as normal dependencies and has about a thousand `unwrap`/`expect`/`panic!` sites — at odds with the privacy rule, the sandbox and the no-panic rules |
+
 ## 2026-11-29 (s) — Product name
 
 | # | Decision | Rationale |
