@@ -1,9 +1,11 @@
 //! Phase 5 acceptance (`docs/PROJECT_BRIEF.md` §8, `docs/PHASE5_PLAN.md`): an obfuscated
 //! PowerShell test script is scanned in its deobfuscated form.
 //!
-//! Windows only, elevated administrator (GitHub Windows runners are): registers `av_amsi.dll`
-//! (built beforehand with `cargo build -p av-amsi` in the same profile) with `av-cli amsi
-//! register`, runs `powershell -NoProfile -Command` with a script that assembles the harmless
+//! Windows only, elevated administrator (GitHub Windows runners are): checks that a copy of
+//! `av_amsi.dll` in the user's temp directory is refused (user-writable location), then registers
+//! `av_amsi.dll` (built beforehand with `cargo build -p av-amsi` in the same profile) with `av-cli
+//! amsi register --allow-unsafe-dll-path` (the runner's build directory is not administrator-only),
+//! runs `powershell -NoProfile -Command` with a script that assembles the harmless
 //! project marker only at run time (split + join, char codes, Base64, `Invoke-Expression`), and
 //! requires an `S-0001` finding whose excerpt holds the whole marker while the command line does
 //! not. A guard unregisters the provider even when an assertion fails.
@@ -184,7 +186,37 @@ fn obfuscated_powershell_is_scanned_deobfuscated() {
 
     let _feature_bits = FeatureBits::relax();
     let _unregister = Unregister;
-    av_cli_run(&["amsi", "register", "--dll", dll.to_str().unwrap()]);
+
+    // A DLL in a user-writable location (the user's temp directory) is refused without the
+    // override, before anything is registered.
+    let tmp = std::env::temp_dir().join(format!("av-amsi-unsafe-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let unsafe_dll = tmp.join("av_amsi.dll");
+    std::fs::copy(&dll, &unsafe_dll).unwrap();
+    let refused = Command::new(av_cli())
+        .args(["amsi", "register", "--dll", unsafe_dll.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    println!("register from {}: {stderr}", tmp.display());
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert!(
+        !refused.status.success(),
+        "a user-writable DLL path was accepted"
+    );
+    assert!(stderr.contains("refusing to register"), "{stderr}");
+    let status = av_cli_run(&["amsi", "status"]);
+    assert!(status.contains("provider_registered: false"), "{status}");
+
+    // The build output directory on the CI runner is not administrator-only either, so the
+    // real registration uses the documented CI override; everything after it is the real path.
+    av_cli_run(&[
+        "amsi",
+        "register",
+        "--dll",
+        dll.to_str().unwrap(),
+        "--allow-unsafe-dll-path",
+    ]);
     let status = av_cli_run(&["amsi", "status"]);
     assert!(status.contains("provider_registered: true"), "{status}");
     assert!(status.contains("threading_model: Both"), "{status}");

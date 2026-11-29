@@ -1,21 +1,37 @@
 //! Platform-neutral script scanning for the AMSI provider: decoding, normalisation, the TOML
 //! script-rule schema (`rules/amsi/*.toml`, `docs/RULES.md` §3) and bounded literal matching.
 //!
-//! Everything here treats its input as hostile: content is size-capped by the caller
-//! ([`MAX_CONTENT_BYTES`]), normalisation is a single linear pass with an output cap, matching is
-//! one Aho-Corasick pass, and excerpts are bounded and stripped of control/bidi characters.
+//! Everything here treats its input as hostile. Content is scanned as a stream
+//! ([`ScriptEngine::start`] / [`ContentScan::feed`]): decoded (UTF-16LE and/or UTF-8), normalised
+//! into a window of at most [`WINDOW_BYTES`] that is matched whenever it fills, keeping the last
+//! [`CARRY_BYTES`] (more than the longest literal) as overlap, so memory is bounded whatever the
+//! content size. Every window is matched in two views (as is, and deobfuscated by
+//! [`crate::deobf`]), one Aho-Corasick pass each. A scan stops at [`MAX_SCAN_BYTES`] or after
+//! [`SCAN_TIME_BUDGET`]; the outcome then says the rest is unscanned. Excerpts are bounded and
+//! stripped of control/bidi characters.
 #![deny(clippy::indexing_slicing)]
 
 use std::collections::HashMap;
 use std::fmt;
+use std::time::{Duration, Instant};
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
-/// Largest content the provider scans; larger content is scanned as a prefix (partial).
-pub const MAX_CONTENT_BYTES: usize = 8 * 1024 * 1024;
-/// Upper bound of the normalised text in bytes (lowercasing can grow non-ASCII text).
-pub const MAX_NORMALIZED_BYTES: usize = 2 * MAX_CONTENT_BYTES;
+/// Most raw content bytes scanned per request; the rest is reported as unscanned (`partial`).
+pub const MAX_SCAN_BYTES: u64 = 64 * 1024 * 1024;
+/// Wall-clock budget of one scan; content left when it runs out is reported as unscanned.
+pub const SCAN_TIME_BUDGET: Duration = Duration::from_secs(2);
+/// Normalised window size: matched whenever it fills.
+pub const WINDOW_BYTES: usize = 256 * 1024;
+/// Overlap kept between windows (bytes of normalised text): at least the longest literal, and
+/// the look-back for deobfuscating expressions that straddle a window boundary.
+pub const CARRY_BYTES: usize = 4096;
+/// Raw bytes handed to the decoders per step by [`ScriptEngine::scan_content`].
+pub const FEED_BYTES: usize = 1024 * 1024;
+/// Cap of the deobfuscated view of one window.
+pub const MAX_VIEW_BYTES: usize = 2 * WINDOW_BYTES + CARRY_BYTES;
 /// Excerpt length in characters around a hit.
 pub const MAX_EXCERPT_CHARS: usize = 256;
 /// Largest rule file in bytes.
@@ -30,6 +46,7 @@ pub const MAX_LITERALS: usize = 32;
 pub const MIN_LITERAL_BYTES: usize = 3;
 /// Longest literal after normalisation.
 pub const MAX_LITERAL_BYTES: usize = 128;
+const _: () = assert!(CARRY_BYTES > MAX_LITERAL_BYTES);
 /// Longest free-text field (name, description, false-positive note).
 pub const MAX_TEXT_BYTES: usize = 1024;
 /// Most entries in a list field (attack, false_positives, tests).
@@ -476,8 +493,53 @@ pub struct Hit {
     pub severity: Severity,
     /// ATT&CK ids.
     pub attack: Vec<String>,
-    /// Bounded excerpt of the normalised text around the first condition's first hit.
+    /// Bounded excerpt of the matched view around the first condition's first hit.
     pub excerpt: String,
+    /// The rule's conditions matched in different scans of the same AMSI session.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub across_scans: bool,
+}
+
+/// Limits of one content scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanLimits {
+    /// Most raw content bytes scanned; the rest is reported as unscanned.
+    pub max_bytes: u64,
+    /// Wall-clock budget; content left when it runs out is reported as unscanned.
+    pub time_budget: Duration,
+}
+
+impl Default for ScanLimits {
+    fn default() -> Self {
+        Self {
+            max_bytes: MAX_SCAN_BYTES,
+            time_budget: SCAN_TIME_BUDGET,
+        }
+    }
+}
+
+/// Conditions of one rule that matched in a scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleMatch {
+    /// Rule index in [`ScriptEngine::rules`].
+    pub rule: usize,
+    /// Bit `i` set = condition `i` matched.
+    pub mask: u8,
+    /// Excerpt around the first condition's first hit (when condition 0 matched).
+    pub excerpt: Option<String>,
+}
+
+/// Result of scanning one piece of content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanOutcome {
+    /// Rules with at least one matched condition, in rule order.
+    pub matches: Vec<RuleMatch>,
+    /// Raw bytes scanned.
+    pub scanned: u64,
+    /// SHA-256 of the scanned bytes.
+    pub sha256: [u8; 32],
+    /// The size or time budget ran out before the content ended (the rest is unscanned).
+    pub budget_exhausted: bool,
 }
 
 /// Compiled script rules: one Aho-Corasick automaton over every literal.
@@ -493,7 +555,7 @@ impl ScriptEngine {
     /// Builds the engine; rejects duplicate ids and more than [`MAX_RULES`] rules.
     ///
     /// # Errors
-    /// Duplicate rule ids, too many rules, or an automaton build failure.
+    /// Duplicate rule ids, too many rules or conditions, or an automaton build failure.
     pub fn new(rules: Vec<ScriptRule>) -> Result<Self, RuleError> {
         if rules.len() > MAX_RULES {
             return Err(err(
@@ -508,6 +570,13 @@ impl ScriptEngine {
         for (ri, rule) in rules.iter().enumerate() {
             if rules.iter().take(ri).any(|r| r.id == rule.id) {
                 return Err(err("<engine>", Some(&rule.id), "duplicate rule id"));
+            }
+            if rule.conditions.is_empty() || rule.conditions.len() > MAX_CONDITIONS {
+                return Err(err(
+                    "<engine>",
+                    Some(&rule.id),
+                    format!("a rule needs 1..={MAX_CONDITIONS} conditions"),
+                ));
             }
             for (ci, cond) in rule.conditions.iter().enumerate() {
                 for lit in &cond.any {
@@ -544,51 +613,456 @@ impl ScriptEngine {
         &self.rules
     }
 
-    /// Decodes, normalises and matches raw content (the caller bounds its size).
+    /// The condition mask of rule index `rule` with every condition matched (0 if unknown).
     #[must_use]
-    pub fn scan_bytes(&self, bytes: &[u8], prefer_utf16: bool) -> Vec<Hit> {
-        let text = decode(bytes, prefer_utf16);
-        self.scan_normalized(&normalize(&text, MAX_NORMALIZED_BYTES))
+    pub fn full_mask(&self, rule: usize) -> u8 {
+        let n = self.rules.get(rule).map_or(0, |r| r.conditions.len());
+        match u32::try_from(n) {
+            Ok(n @ 1..=8) => u8::MAX.checked_shr(8u32.saturating_sub(n)).unwrap_or(0),
+            _ => 0,
+        }
     }
 
-    /// Matches already normalised text (see [`normalize`]). At most [`MAX_HITS`] hits, in rule
-    /// order.
+    /// The [`Hit`] for rule index `rule`.
     #[must_use]
-    pub fn scan_normalized(&self, text: &str) -> Vec<Hit> {
-        // first[rule][condition] = byte range of that condition's first hit.
-        let mut first: Vec<Vec<Option<(usize, usize)>>> = self
-            .rules
+    pub fn hit(&self, rule: usize, excerpt: String, across_scans: bool) -> Option<Hit> {
+        let r = self.rules.get(rule)?;
+        Some(Hit {
+            rule: r.id.clone(),
+            name: r.name.clone(),
+            severity: r.severity,
+            attack: r.attack.clone(),
+            excerpt,
+            across_scans,
+        })
+    }
+
+    /// Starts a streaming scan; feed the content in chunks with [`ContentScan::feed`].
+    /// `prefer_utf16`: the host is known to pass UTF-16LE (only that decoding is matched);
+    /// otherwise both UTF-16LE and UTF-8 are matched unless a BOM decides.
+    #[must_use]
+    pub fn start(&self, prefer_utf16: bool, limits: ScanLimits) -> ContentScan<'_> {
+        ContentScan {
+            engine: self,
+            prefer_utf16,
+            limits,
+            started: Instant::now(),
+            head: Vec::new(),
+            views: None,
+            state: MatchState {
+                masks: vec![0; self.rules.len()],
+                excerpts: vec![None; self.rules.len()],
+            },
+            scratch: String::new(),
+            hasher: Sha256::new(),
+            scanned: 0,
+            exhausted: false,
+        }
+    }
+
+    /// Scans in-memory content in bounded chunks.
+    #[must_use]
+    pub fn scan_content(
+        &self,
+        bytes: &[u8],
+        prefer_utf16: bool,
+        limits: ScanLimits,
+    ) -> ScanOutcome {
+        let mut scan = self.start(prefer_utf16, limits);
+        for chunk in bytes.chunks(FEED_BYTES) {
+            if !scan.feed(chunk) {
+                break;
+            }
+        }
+        if scan.scanned < u64::try_from(bytes.len()).unwrap_or(u64::MAX) {
+            scan.exhausted = true;
+        }
+        scan.finish()
+    }
+
+    /// Rules whose every condition matched in `outcome`: at most [`MAX_HITS`], in rule order.
+    #[must_use]
+    pub fn hits(&self, outcome: &ScanOutcome) -> Vec<Hit> {
+        outcome
+            .matches
             .iter()
-            .map(|r| vec![None; r.conditions.len()])
-            .collect();
+            .filter(|m| m.mask != 0 && m.mask == self.full_mask(m.rule))
+            .filter_map(|m| self.hit(m.rule, m.excerpt.clone().unwrap_or_default(), false))
+            .take(MAX_HITS)
+            .collect()
+    }
+
+    /// Decodes, normalises and matches raw content with the default limits.
+    #[must_use]
+    pub fn scan_bytes(&self, bytes: &[u8], prefer_utf16: bool) -> Vec<Hit> {
+        self.hits(&self.scan_content(bytes, prefer_utf16, ScanLimits::default()))
+    }
+
+    /// Matches one normalised window in both views: as is and deobfuscated.
+    fn match_window(&self, text: &str, state: &mut MatchState, scratch: &mut String) {
+        self.match_text(text, state);
+        crate::deobf::deobfuscate(text, scratch, MAX_VIEW_BYTES);
+        self.match_text(scratch, state);
+    }
+
+    fn match_text(&self, text: &str, state: &mut MatchState) {
         for m in self.automaton.find_overlapping_iter(text) {
             let Some(owners) = self.owners.get(m.pattern().as_usize()) else {
                 continue;
             };
             for &(ri, ci) in owners {
-                if let Some(slot) = first.get_mut(ri).and_then(|r| r.get_mut(ci))
-                    && slot.is_none()
+                let bit = u32::try_from(ci)
+                    .ok()
+                    .and_then(|ci| 1u8.checked_shl(ci))
+                    .unwrap_or(0);
+                if let Some(mask) = state.masks.get_mut(ri)
+                    && *mask & bit == 0
                 {
-                    *slot = Some((m.start(), m.end()));
+                    *mask |= bit;
+                    if ci == 0
+                        && let Some(slot) = state.excerpts.get_mut(ri)
+                    {
+                        *slot = Some(excerpt(text, m.start(), m.end()));
+                    }
                 }
             }
         }
-        self.rules
-            .iter()
-            .zip(first)
-            .filter(|(_, conds)| conds.iter().all(Option::is_some))
-            .take(MAX_HITS)
-            .map(|(rule, conds)| {
-                let (s, e) = conds.first().copied().flatten().unwrap_or((0, 0));
-                Hit {
-                    rule: rule.id.clone(),
-                    name: rule.name.clone(),
-                    severity: rule.severity,
-                    attack: rule.attack.clone(),
-                    excerpt: excerpt(text, s, e),
+    }
+}
+
+#[derive(Debug)]
+struct MatchState {
+    masks: Vec<u8>,
+    excerpts: Vec<Option<String>>,
+}
+
+/// Streaming text decoder (state carried across chunks).
+#[derive(Debug)]
+enum Decoder {
+    Utf16 { odd: Option<u8>, high: Option<u16> },
+    Utf8 { carry: Vec<u8> },
+}
+
+impl Decoder {
+    fn feed(&mut self, bytes: &[u8], out: &mut impl FnMut(char)) {
+        match self {
+            Self::Utf16 { odd, high } => {
+                let mut rest = bytes;
+                if let Some(lo) = *odd {
+                    let Some((&hi, tail)) = rest.split_first() else {
+                        return;
+                    };
+                    *odd = None;
+                    utf16_unit(u16::from_le_bytes([lo, hi]), high, out);
+                    rest = tail;
                 }
+                let mut pairs = rest.chunks_exact(2);
+                for p in &mut pairs {
+                    if let [a, b] = p {
+                        utf16_unit(u16::from_le_bytes([*a, *b]), high, out);
+                    }
+                }
+                *odd = pairs.remainder().first().copied();
+            }
+            Self::Utf8 { carry } => {
+                let mut rest = bytes;
+                while !carry.is_empty() {
+                    let Some((&b, tail)) = rest.split_first() else {
+                        return;
+                    };
+                    rest = tail;
+                    carry.push(b);
+                    match std::str::from_utf8(carry) {
+                        Ok(s) => {
+                            s.chars().for_each(&mut *out);
+                            carry.clear();
+                        }
+                        Err(e) if e.error_len().is_none() => {}
+                        Err(_) => {
+                            let pending = std::mem::take(carry);
+                            utf8_lossy(&pending, carry, out);
+                        }
+                    }
+                }
+                utf8_lossy(rest, carry, out);
+            }
+        }
+    }
+
+    fn finish(&mut self, out: &mut impl FnMut(char)) {
+        match self {
+            Self::Utf16 { odd, high } => {
+                *odd = None;
+                if high.take().is_some() {
+                    out(char::REPLACEMENT_CHARACTER);
+                }
+            }
+            Self::Utf8 { carry } => {
+                if !carry.is_empty() {
+                    carry.clear();
+                    out(char::REPLACEMENT_CHARACTER);
+                }
+            }
+        }
+    }
+}
+
+fn utf16_unit(u: u16, high: &mut Option<u16>, out: &mut impl FnMut(char)) {
+    if let Some(h) = high.take() {
+        if (0xDC00..=0xDFFF).contains(&u) {
+            let c = 0x1_0000u32
+                .saturating_add((u32::from(h) & 0x3FF) << 10)
+                .saturating_add(u32::from(u) & 0x3FF);
+            out(char::from_u32(c).unwrap_or(char::REPLACEMENT_CHARACTER));
+            return;
+        }
+        out(char::REPLACEMENT_CHARACTER);
+    }
+    if (0xD800..=0xDBFF).contains(&u) {
+        *high = Some(u);
+    } else {
+        out(char::from_u32(u32::from(u)).unwrap_or(char::REPLACEMENT_CHARACTER));
+    }
+}
+
+/// Lossy UTF-8 decoding of `data`; an incomplete trailing sequence is left in `carry`.
+fn utf8_lossy(mut data: &[u8], carry: &mut Vec<u8>, out: &mut impl FnMut(char)) {
+    loop {
+        match std::str::from_utf8(data) {
+            Ok(s) => {
+                s.chars().for_each(&mut *out);
+                return;
+            }
+            Err(e) => {
+                let (valid, rest) = data.split_at(e.valid_up_to().min(data.len()));
+                if let Ok(s) = std::str::from_utf8(valid) {
+                    s.chars().for_each(&mut *out);
+                }
+                match e.error_len() {
+                    None => {
+                        carry.extend_from_slice(rest);
+                        return;
+                    }
+                    Some(n) => {
+                        out(char::REPLACEMENT_CHARACTER);
+                        data = rest.get(n..).unwrap_or(&[]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Streaming normaliser (same rules as [`normalize`]) writing into a bounded window that is
+/// matched whenever it fills; the last [`CARRY_BYTES`] stay as overlap for the next window.
+#[derive(Debug, Default)]
+struct Window {
+    text: String,
+    pending_space: bool,
+    started: bool,
+    fresh: bool,
+}
+
+impl Window {
+    fn push(
+        &mut self,
+        c: char,
+        engine: &ScriptEngine,
+        state: &mut MatchState,
+        scratch: &mut String,
+    ) {
+        if matches!(c, '`' | '^' | '\0') {
+            return;
+        }
+        if c.is_whitespace() {
+            self.pending_space = self.started;
+            return;
+        }
+        if self.pending_space {
+            self.text.push(' ');
+            self.pending_space = false;
+        }
+        if c.is_ascii() {
+            self.text.push(c.to_ascii_lowercase());
+        } else {
+            self.text.extend(c.to_lowercase());
+        }
+        self.started = true;
+        self.fresh = true;
+        if self.text.len() >= WINDOW_BYTES {
+            self.flush(engine, state, scratch);
+        }
+    }
+
+    fn flush(&mut self, engine: &ScriptEngine, state: &mut MatchState, scratch: &mut String) {
+        if !self.fresh {
+            return;
+        }
+        engine.match_window(&self.text, state, scratch);
+        self.fresh = false;
+        let mut cut = self.text.len().saturating_sub(CARRY_BYTES);
+        while cut > 0 && !self.text.is_char_boundary(cut) {
+            cut = cut.saturating_sub(1);
+        }
+        self.text.drain(..cut);
+    }
+}
+
+#[derive(Debug)]
+struct View {
+    decoder: Decoder,
+    window: Window,
+}
+
+/// A streaming scan of one piece of content (see [`ScriptEngine::start`]). Memory is bounded by
+/// the window size per decoding, independent of the content size.
+#[derive(Debug)]
+pub struct ContentScan<'e> {
+    engine: &'e ScriptEngine,
+    prefer_utf16: bool,
+    limits: ScanLimits,
+    started: Instant,
+    /// First bytes, kept until the encoding (BOM) can be decided.
+    head: Vec<u8>,
+    views: Option<Vec<View>>,
+    state: MatchState,
+    scratch: String,
+    hasher: Sha256,
+    scanned: u64,
+    exhausted: bool,
+}
+
+impl ContentScan<'_> {
+    /// Whether more content is wanted (false once a budget ran out).
+    #[must_use]
+    pub fn wants_more(&self) -> bool {
+        !self.exhausted
+    }
+
+    /// Raw bytes scanned so far.
+    #[must_use]
+    pub fn scanned(&self) -> u64 {
+        self.scanned
+    }
+
+    /// Scans the next chunk. Returns [`Self::wants_more`]: `false` once the size or time budget
+    /// ran out (bytes beyond it are not scanned and the outcome says so).
+    pub fn feed(&mut self, bytes: &[u8]) -> bool {
+        if self.exhausted {
+            return false;
+        }
+        let room = usize::try_from(self.limits.max_bytes.saturating_sub(self.scanned))
+            .unwrap_or(usize::MAX);
+        let mut bytes = bytes;
+        if bytes.len() > room {
+            bytes = bytes.get(..room).unwrap_or(&[]);
+            self.exhausted = true;
+        }
+        self.hasher.update(bytes);
+        self.scanned = self
+            .scanned
+            .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+        if self.views.is_none() {
+            let need = 3usize.saturating_sub(self.head.len()).min(bytes.len());
+            let (h, rest) = bytes.split_at(need);
+            self.head.extend_from_slice(h);
+            bytes = rest;
+            if self.head.len() < 3 {
+                return self.check_time();
+            }
+            self.decide();
+        }
+        self.push(bytes);
+        self.check_time()
+    }
+
+    fn check_time(&mut self) -> bool {
+        if self.started.elapsed() > self.limits.time_budget {
+            self.exhausted = true;
+        }
+        !self.exhausted
+    }
+
+    /// Picks the decodings from the BOM and the host hint and replays the head bytes.
+    fn decide(&mut self) {
+        let head = std::mem::take(&mut self.head);
+        let utf16 = || Decoder::Utf16 {
+            odd: None,
+            high: None,
+        };
+        let utf8 = || Decoder::Utf8 { carry: Vec::new() };
+        let (decoders, skip) = if head.starts_with(&[0xFF, 0xFE]) {
+            (vec![utf16()], 2)
+        } else if head.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            (vec![utf8()], 3)
+        } else if self.prefer_utf16 && head.len() >= 2 {
+            (vec![utf16()], 0)
+        } else {
+            (vec![utf16(), utf8()], 0)
+        };
+        self.views = Some(
+            decoders
+                .into_iter()
+                .map(|decoder| View {
+                    decoder,
+                    window: Window::default(),
+                })
+                .collect(),
+        );
+        self.push(head.get(skip..).unwrap_or(&[]));
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        let Some(views) = self.views.as_mut() else {
+            return;
+        };
+        let (engine, state, scratch) = (self.engine, &mut self.state, &mut self.scratch);
+        for view in views {
+            let window = &mut view.window;
+            view.decoder
+                .feed(bytes, &mut |c| window.push(c, engine, state, scratch));
+        }
+    }
+
+    /// Flushes the remaining text and returns the outcome.
+    #[must_use]
+    pub fn finish(mut self) -> ScanOutcome {
+        if self.views.is_none() {
+            self.decide();
+        }
+        let (engine, state, scratch) = (self.engine, &mut self.state, &mut self.scratch);
+        if let Some(views) = self.views.as_mut() {
+            for view in views {
+                let window = &mut view.window;
+                view.decoder
+                    .finish(&mut |c| window.push(c, engine, state, scratch));
+                window.flush(engine, state, scratch);
+            }
+        }
+        let MatchState { masks, excerpts } = std::mem::replace(
+            &mut self.state,
+            MatchState {
+                masks: Vec::new(),
+                excerpts: Vec::new(),
+            },
+        );
+        let matches = masks
+            .into_iter()
+            .zip(excerpts)
+            .enumerate()
+            .filter(|(_, (mask, _))| *mask != 0)
+            .map(|(rule, (mask, excerpt))| RuleMatch {
+                rule,
+                mask,
+                excerpt,
             })
-            .collect()
+            .collect();
+        ScanOutcome {
+            matches,
+            scanned: self.scanned,
+            sha256: self.hasher.finalize().into(),
+            budget_exhausted: self.exhausted,
+        }
     }
 }
 
@@ -729,5 +1203,107 @@ negative = ["n"]
         let engine = ScriptEngine::new(parse_rules(&text, "t").unwrap()).unwrap();
         let hits = engine.scan_bytes(b"net.webclient invoke-expression", false);
         assert_eq!(hits.len(), MAX_HITS);
+    }
+
+    fn engine() -> ScriptEngine {
+        ScriptEngine::new(parse_rules(RULE, "t").unwrap()).unwrap()
+    }
+
+    fn limits() -> ScanLimits {
+        ScanLimits {
+            time_budget: Duration::from_secs(600),
+            ..ScanLimits::default()
+        }
+    }
+
+    fn feed_in_chunks(e: &ScriptEngine, bytes: &[u8], chunk: usize, utf16: bool) -> ScanOutcome {
+        let mut scan = e.start(utf16, limits());
+        for c in bytes.chunks(chunk) {
+            assert!(scan.feed(c));
+        }
+        scan.finish()
+    }
+
+    #[test]
+    fn streaming_matches_across_chunk_and_window_boundaries() {
+        let e = engine();
+        // The first literal straddles the first window boundary; the second condition only
+        // appears two windows later.
+        let text = format!(
+            "{} net.webclient {} invoke-expression",
+            "x".repeat(WINDOW_BYTES - 6),
+            "y".repeat(WINDOW_BYTES + 10)
+        );
+        let whole = e.scan_content(text.as_bytes(), false, limits());
+        assert_eq!(e.hits(&whole).len(), 1);
+        assert!(e.hits(&whole)[0].excerpt.contains("net.webclient"));
+        for chunk in [1, 3, 4097, FEED_BYTES] {
+            let o = feed_in_chunks(&e, text.as_bytes(), chunk, false);
+            assert_eq!(o, whole, "chunk {chunk}");
+        }
+        let wide = utf16(&text);
+        for chunk in [7, 65_536] {
+            let o = feed_in_chunks(&e, &wide, chunk, true);
+            assert_eq!(e.hits(&o).len(), 1, "utf16 chunk {chunk}");
+            assert_eq!(o.scanned, u64::try_from(wide.len()).unwrap());
+        }
+        // Without the second condition nothing fires.
+        let half = format!("{} net.webclient", "x".repeat(WINDOW_BYTES));
+        assert!(e.scan_bytes(half.as_bytes(), false).is_empty());
+    }
+
+    #[test]
+    fn split_multibyte_characters_decode_across_chunks() {
+        let e = engine();
+        let text = "\u{442}\u{1F600} Net.WebClient \u{442} Invoke-Expression";
+        let utf8 = feed_in_chunks(&e, text.as_bytes(), 1, false);
+        assert_eq!(e.hits(&utf8).len(), 1);
+        assert!(e.hits(&utf8)[0].excerpt.contains('\u{442}'));
+        let wide = utf16(text);
+        let o = feed_in_chunks(&e, &wide, 1, true);
+        assert!(e.hits(&o)[0].excerpt.contains('\u{1F600}'));
+        // Invalid sequences become U+FFFD and never stop the scan.
+        let mut bad = b"\xF0\x9F net.webclient \xFF\xC3".to_vec();
+        bad.extend_from_slice(b" invoke-expression \xE2\x82");
+        assert_eq!(
+            feed_in_chunks(&e, &bad, 1, false),
+            e.scan_content(&bad, false, limits())
+        );
+        assert_eq!(e.scan_bytes(&bad, false).len(), 1);
+    }
+
+    #[test]
+    fn unknown_host_matches_both_decodings() {
+        let e = engine();
+        // UTF-16 text without zero high bytes in its first KiB defeated the old heuristic.
+        let text = format!("{} Net.WebClient Invoke-Expression", "\u{444}".repeat(2000));
+        assert_eq!(e.scan_bytes(&utf16(&text), false).len(), 1);
+        assert_eq!(e.scan_bytes(text.as_bytes(), false).len(), 1);
+        // A BOM decides alone.
+        let mut bom = vec![0xEF, 0xBB, 0xBF];
+        bom.extend_from_slice(text.as_bytes());
+        assert_eq!(e.scan_bytes(&bom, true).len(), 1);
+        // Tiny content (shorter than a BOM) is still scanned.
+        let tiny = e.scan_content(b"ab", false, limits());
+        assert_eq!(tiny.scanned, 2);
+        assert!(!tiny.budget_exhausted);
+    }
+
+    #[test]
+    fn deobfuscated_view_is_matched() {
+        let e = engine();
+        let hits = e.scan_bytes(
+            b"(New-Object ('Net.'+'WebClient')).x(); & (\"{1}{0}\" -f 'Expression','Invoke-') $a",
+            false,
+        );
+        assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn full_mask_matches_condition_count() {
+        let e = engine();
+        assert_eq!(e.full_mask(0), 0b11);
+        assert_eq!(e.full_mask(99), 0);
+        assert!(e.hit(99, String::new(), false).is_none());
     }
 }

@@ -119,8 +119,12 @@ Phase 5, decision D-49. Embedded into `av_amsi.dll` at compile time (`av_amsi::b
 keeps the list in sync with the directory) and validated by `av_amsi::script::parse_rules`. The
 provider decodes the AMSI content (UTF-16LE/UTF-8), normalises it (lowercase; `` ` ``, `^` and NUL
 removed; whitespace runs collapsed to one space) and matches every literal with one Aho-Corasick
-pass. Literals are normalised the same way when the rule is loaded, so write them as they appear
-in scripts.
+pass per view: the normalised text as is, and a deobfuscated view in which quotes are dropped,
+literal `+` concatenation is joined, simple `-f` format strings and `[char]`/`[char[]]` casts are
+resolved and `-join` is dropped (D-52). Literals are normalised the same way when the rule is
+loaded, so write them as they appear in scripts; a trailing space is trimmed, so anchor short
+aliases on what follows them (`"iwr http"`, `"iwr -"`). Conditions of one rule may be satisfied
+by different scans of the same AMSI session (bounded session memory, D-52).
 
 ```toml
 [[rule]]
@@ -151,7 +155,8 @@ negative = ["download-to-file"]
   expressions) so its cost stays linear in the content size inside every host process.
 - Fixtures are assembled at run time from fragments in `crates/av-amsi/src/tests.rs`, so no
   AMSI-bypass string is stored whole in the source tree; every rule needs at least one positive
-  and one negative fixture (the closest benign variant).
+  and one negative fixture (the closest benign variant) and obfuscated variants in `evasions()`
+  (concatenation, format string, char casts, backticks) that must still match.
 - `S-0001` is the project's harmless test marker (AMTSO-style testability, Phase 5 acceptance).
 - Limits: 64 KiB per file, 256 rules, 8 conditions per rule, 32 literals per condition, 32 entries
   per list, 1024 bytes per text field; unknown keys are errors.

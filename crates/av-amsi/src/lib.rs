@@ -7,15 +7,21 @@
 //!
 //! | Module | Role |
 //! |---|---|
-//! | [`script`] | Decoding, normalisation, script-rule schema and bounded Aho-Corasick matching |
+//! | [`script`] | Streaming decoding, normalisation, script-rule schema and bounded Aho-Corasick matching |
+//! | [`deobf`] | Second match view: quotes, `+` concatenation, `-f` format strings, `[char]` casts |
+//! | [`session`] | Bounded per-session condition memory (rules split across scans) |
+//! | [`acl`] | Classification of the DLL location's owners and ACLs (`register` refuses unsafe paths) |
 //! | [`builtin`] | The embedded script rule pack |
 //! | [`record`] | Scan evaluation and the bounded JSON Lines findings record |
-//! | `win` (Windows) | HKLM configuration, findings log with restrictive ACL, registration |
+//! | `win` (Windows) | HKLM configuration, findings log with restrictive ACL, event-log fallback, registration |
 //! | `com` (Windows) | `IClassFactory` / `IAntimalwareProvider(2)` vtables and the DLL exports |
 
+pub mod acl;
 pub mod builtin;
+pub mod deobf;
 pub mod record;
 pub mod script;
+pub mod session;
 
 #[cfg(windows)]
 mod com;
@@ -34,6 +40,8 @@ pub const CONFIG_KEY: &str = r"SOFTWARE\AvProject\Amsi";
 pub const PRODUCT_DIR: &str = "AvProject";
 /// Log file name inside [`PRODUCT_DIR`].
 pub const LOG_FILE: &str = "amsi.log";
+/// Windows Application event-log source of the fallback sink (lost findings records).
+pub const EVENT_SOURCE: &str = "AvProject-AMSI";
 
 #[cfg(test)]
 mod tests;

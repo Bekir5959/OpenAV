@@ -16,8 +16,11 @@ any = ["FromBase64String"]
 name = "execute"
 any = [
     "Invoke-Expression", "iex(", "iex (", "|iex", "| iex", "iex $", "[ScriptBlock]::Create",
+    # Call/dot operator on a string built at run time: `&('i'+'ex')`, `.("{0}{1}" -f 'ie','x')`
+    # resolve to these in the deobfuscated view.
+    "&(iex)", "& (iex)", ".(iex)", ". (iex)",
 ]
 
 [rule.tests]
-positive = ["base64-iex", "base64-scriptblock"]
+positive = ["base64-iex", "base64-scriptblock", "base64-call-concat"]
 negative = ["base64-decode-only", "benign-admin"]

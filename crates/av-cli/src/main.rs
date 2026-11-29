@@ -9,7 +9,7 @@
 //!             [--devices] <DIR>...
 //! av-cli behave [--format human|jsonl] [--rules DIR] [--events] [--for-secs N]   (Windows, admin)
 //! av-cli memscan (--pid N | --all) [--format human|jsonl] [--rules DIR]... [--no-builtin-rules]
-//! av-cli amsi register [--dll FILE] [--block] | unregister | status          (Windows, admin)
+//! av-cli amsi register [--dll FILE] [--block] [--allow-unsafe-dll-path] | unregister | status  (Windows, admin)
 //! av-cli rules check <DIR>      (YARA *.yar and behaviour *.toml; also DIR/yara, DIR/behavior)
 //! av-cli version
 //! ```
@@ -181,8 +181,14 @@ enum AmsiCommand {
         /// Return "detected" to the host for high/critical findings (default: passive, report only).
         #[arg(long)]
         block: bool,
+        /// Register even when a non-administrator can change the DLL or a directory above it.
+        /// DANGEROUS (privilege escalation into every elevated AMSI host): for disposable CI
+        /// runners only.
+        #[arg(long)]
+        allow_unsafe_dll_path: bool,
     },
-    /// Remove the AMSI provider key, the COM registration and the configuration (the log is kept).
+    /// Remove the AMSI provider key, the COM registration, the configuration and the event
+    /// source; lists what is kept (log directory and file).
     Unregister,
     /// Show the registration, the configuration and the log path.
     Status,
@@ -787,7 +793,11 @@ fn run_behave_command(
 #[cfg(windows)]
 fn run_amsi_command(out: &mut impl Write, command: AmsiCommand) -> ExitCode {
     let result = match command {
-        AmsiCommand::Register { dll, block } => {
+        AmsiCommand::Register {
+            dll,
+            block,
+            allow_unsafe_dll_path,
+        } => {
             let dll = match dll {
                 Some(d) => d,
                 None => match std::env::current_exe() {
@@ -795,7 +805,14 @@ fn run_amsi_command(out: &mut impl Write, command: AmsiCommand) -> ExitCode {
                     Err(e) => return fail(&format!("cannot locate av-cli.exe: {e}")),
                 },
             };
-            av_amsi::win::register(&dll, block)
+            if allow_unsafe_dll_path {
+                eprintln!(
+                    "WARNING: --allow-unsafe-dll-path: the DLL location is not checked for \
+                     user write access. Every AMSI host, including elevated and SYSTEM \
+                     processes, will load this DLL. Use this on disposable CI runners only."
+                );
+            }
+            av_amsi::win::register(&dll, block, allow_unsafe_dll_path)
         }
         AmsiCommand::Unregister => av_amsi::win::unregister(),
         AmsiCommand::Status => {
