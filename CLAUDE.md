@@ -59,9 +59,10 @@ pages D-54, report `docs/audits/2026-11-29-phase6.md`).
 Phase 1.5 (static depth, D-50, plan `docs/PHASE1_5_PLAN.md`, design `docs/PHASE1_5_DESIGN_CDE.md`)
 is in progress: WP A (overlay/slack/certificate carving, installer payloads, padding removal;
 D-55..D-58, report `docs/audits/2026-11-29-phase1_5-wpA.md`) and WP B (identical objects scanned
-once, match evidence; D-59..D-62) are done with Windows CI green; WP C–E follow, then one
+once, match evidence; D-59..D-62) and WP C (reputation axis, signer lists; D-64..D-66) are done
+with Windows CI green; WP D (hash DB v2, then allow-only early exit) and WP E follow, then one
 phase-end audit. Since D-63 the project is licensed AGPL-3.0-or-later (with the `LICENSE-EXCEPTION`
-§7 permission); the separate permissive RAR worker (`docs/RAR_WORKER_PLAN.md`) is still to do.
+§7 permission); the separate permissive RAR worker (`docs/RAR_WORKER_PLAN.md`) is in progress. The VIRUSKOV addendum is accepted (D-71).
 Next (D-50 order): finish Phase 1.5, then Phase 6.5, then Phase 7 per `docs/PROJECT_BRIEF.md` §8.
 
 ## 2. Language map
