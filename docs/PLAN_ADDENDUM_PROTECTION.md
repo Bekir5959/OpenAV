@@ -75,3 +75,33 @@ autorun remnants). Planned:
 - Network telemetry sub-phase (after Phase 9, D-50): JA3/JA4-client, DNS, CIDR lists; containment of
   a process (block its network access through the Windows Filtering Platform) as an opt-in response.
 - SMB share monitoring for ransomware on shares is part of Phase 8 (brief).
+
+## P-6 Stopping a running threat and undoing its changes (Phases 8–10)
+
+Today OpenAV is passive (D-41): it detects and reports running threats (behaviour engine, AMSI,
+memory scanner) but does not stop them; the optional `--terminate` response planned in Phase 4 is
+not implemented yet.
+
+- **Stop (Phase 8, opt-in; then the default response policy of P-VK-1 in Phase 9):** suspend or
+  terminate the whole process tree of a Malicious verdict through handles checked against
+  PID + creation time (never a reused PID), never system-critical or protected processes, every
+  action logged; block its network access (WFP, P-5); quarantine its image (P-VK-9). With the
+  Phase 10 driver: block its new child processes and file writes while the decision is pending.
+- **Undo (remediation journal):** from the moment a process tree is under suspicion, the journal
+  records what it changed, keyed by `ProcessKey`, so the changes can be reverted after a verdict:
+  - files: created files removed or quarantined, modified/deleted user files restored from the
+    pre-write backup (P-2), renamed files renamed back;
+  - registry: the previous value of every key/value it set or deleted (persistence points first:
+    Run/RunOnce, services, IFEO/AppInit/Winlogon, COM hijack keys, scheduled tasks, startup
+    folders, WMI event subscriptions, browser policies), restored on undo. User-mode ETW reports a
+    registry write only after it happened and without the old data, so Phases 8/9 use a baseline
+    of the persistence points (snapshot + diff) and restore from it; the Phase 10 driver's registry
+    callback (`CmRegisterCallbackEx`) can capture the old value before the change for a precise undo;
+  - system settings it changed (firewall rules, Defender exclusions, hosts file, proxy settings,
+    accounts) detected by diff against the baseline and reverted with confirmation.
+- **Limits stated plainly:** changes made before OpenAV was installed or while it was not running
+  can only be found by comparing with known-good defaults (scan for persistence), not undone from a
+  journal; anything a kernel-mode attacker did is out of reach.
+- Acceptance: a harmless simulator (VM lock, `--undo`-style) creates a Run key, a scheduled task, a
+  service entry, a hosts-file line and modifies/creates files; OpenAV stops it and the remediation
+  restores every item, verified item by item; nothing outside the simulator's changes is touched.

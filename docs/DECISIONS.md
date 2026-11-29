@@ -4,6 +4,12 @@
 >
 > Numbering note: D-67, D-68 and D-69 were never assigned (no entry, no reference); the numbers are not reused.
 
+## 2026-11-29 (y) — Active response and remediation
+
+| # | Decision | Rationale |
+|---|---|---|
+| D-101 | **Stopping running threats and undoing their changes enter the roadmap** (`docs/PLAN_ADDENDUM_PROTECTION.md` P-6): opt-in suspension/termination of a malicious process tree with PID + creation-time checks (Phase 8), network blocking and image quarantine; a remediation journal per process tree that restores files (pre-write backup), registry values (baseline of persistence points in Phases 8/9, exact old values through the Phase 10 registry callback) and changed system settings. Passive mode (D-41) stays the default until the response policy of P-VK-1 is in place. The Phase 4 `--terminate` option was planned but never implemented; this decision replaces it. | Maintainer request: stop a threat while it runs and revert what it changed |
+
 ## 2026-11-29 (x) — Protection goals added to the roadmap
 
 | # | Decision | Rationale |
