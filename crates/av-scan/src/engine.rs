@@ -7,26 +7,35 @@
 //! verdict is the worst of its own verdict and its children's verdicts (never the sum), and scan
 //! completeness is reported separately as [`ScanStatus`] (D-21).
 //!
-//! **Overlay carving** (D-55). The data outside a PE image (certificate table cut out, both
-//! sides of it kept, [`pe::PeLayout::regions`]) is scanned as a child object
-//! `<overlay:0xOFFSET>`; embedded PEs and archives found by their magic bytes
-//! ([`carve::next_candidate`]) inside the first [`CarveLimits::search_window`] bytes of each
-//! region become further children at their own offsets (also `<overlay:0xOFFSET>`;
-//! [`ObjectReport::carved`] says what was carved). Offsets are relative to the parent object.
-//! An embedded PE is carved to the end of its image ([`pe::image_extent`]), an archive to the
-//! end of the region. Every carved child counts against the depth budget and against
+//! **Overlay carving** (D-55, refined by D-58). The bytes of a PE that the loader does not map
+//! are scanned as child objects ([`pe::PeLayout::carve_regions`]): the data after the image
+//! (`<overlay:0xOFFSET>`, certificate table cut out, both sides of it kept), section raw data
+//! beyond the mapped size (`<slack:0xOFFSET>`) and the parts of the certificate table that do not
+//! parse as `WIN_CERTIFICATE` entries with a DER blob (`<cert:0xOFFSET>`; a malformed table is
+//! carved whole and makes the object `Partial`). Embedded PEs and archives found by their magic
+//! bytes inside the first [`CarveLimits::search_window`] bytes of each region become further
+//! children `<overlay:0xOFFSET>` ([`ObjectReport::carved`] says what was carved). Offsets are
+//! relative to the parent object. Each embedded object is carved to its own end
+//! ([`carve::RegionCarver`]: a zip to the end of its directory, a tar to its end-of-archive
+//! blocks, a PE to the end of its image, …), and a candidate inside an object that is already
+//! carved is not carved again. Every carved child counts against the depth budget and against
 //! [`CarveLimits::max_objects`] / [`CarveLimits::max_bytes`], which are shared by the whole
 //! top-level file; a cap or the deadline that stops carving makes the object `Partial` with the
 //! reason. A recognised installer / SFX payload (D-56) only drops the overlay-entropy
 //! heuristic; carving is the same for every PE.
 //!
-//! **Padding removal** (D-57). A PE/MZ object whose bytes end in more than
-//! [`CarveLimits::min_padding`] bytes of one repeated value gets [`pe::BLOAT_ID`], records the
-//! trim in [`ObjectReport::trim`], and its content without the padding is scanned as the child
-//! `<trimmed>`. The padded object itself is only hashed and name-checked: apart from the
-//! content, its bytes are the verified run of one value. [`Engine::scan_file`] finds such
-//! padding in files larger than `max_file_size` by reading backwards from the end in bounded
-//! chunks, so a bloated file is scanned without ever being held in memory.
+//! **Padding removal** (D-57, refined by D-58). A PE/MZ object whose bytes end in more than
+//! [`CarveLimits::min_padding`] bytes of one repeated value **outside its mapped image** gets
+//! [`pe::BLOAT_ID`], records the trim in [`ObjectReport::trim`], and its content without the
+//! padding is scanned as the child `<trimmed>`. The padded object itself is only hashed and
+//! name-checked: apart from the content, its bytes are the verified run of one value. A prefix
+//! of a larger object is never trimmed. [`Engine::scan_file`] finds such padding in files larger
+//! than `max_file_size` by reading backwards from the end in bounded chunks, so a bloated file is
+//! scanned without ever being held in memory.
+//!
+//! **Incomplete hashes.** When `sha256` does not cover the whole object (only a prefix of a file
+//! larger than `max_file_size` was read, or a streaming hash was cut short), the report says so
+//! in [`ObjectReport::hashed_bytes`] and the hash database is not consulted for that object.
 //!
 //! The engine is `Send + Sync`; YARA scanners are per thread ([`Engine::scanner`]).
 
@@ -43,7 +52,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::archive::{self, Flow};
-use crate::carve::{self, CarveKind, CarveLimits, Carved, PaddingTrim, TrailingRun};
+use crate::carve::{self, CarveKind, CarveLimits, Carved, PaddingTrim, RegionCarver, TrailingRun};
 use crate::filetype::{self, FileType};
 use crate::hashdb::{HashDb, Sha256Digest, sha256, to_hex};
 use crate::yara::{RuleSet, YaraScanner};
@@ -52,8 +61,9 @@ use crate::{names, pe};
 /// Name of the child object that holds a PE's content without its trailing padding.
 pub const TRIMMED_NAME: &str = "<trimmed>";
 
-/// Leading bytes read from a large file to learn its type before the padding check.
-const HEAD_LEN: u64 = 4096;
+/// Leading bytes read from a large file to learn its type and its PE headers before the
+/// padding check.
+const HEAD_LEN: u64 = 128 * 1024;
 /// Read size of the forward pass over a padded file.
 const READ_CHUNK: usize = 1024 * 1024;
 
@@ -61,6 +71,17 @@ const READ_CHUNK: usize = 1024 * 1024;
 #[must_use]
 pub fn overlay_name(offset: usize) -> String {
     format!("<overlay:0x{offset:X}>")
+}
+
+/// Name of a carved child: `<slack:0x…>` for section slack, `<cert:0x…>` for unverified
+/// certificate-table bytes, `<overlay:0x…>` for overlay regions and embedded objects.
+#[must_use]
+pub fn carved_name(kind: CarveKind, offset: usize) -> String {
+    match kind {
+        CarveKind::Slack => format!("<slack:0x{offset:X}>"),
+        CarveKind::Certificate => format!("<cert:0x{offset:X}>"),
+        _ => overlay_name(offset),
+    }
 }
 
 /// Engine configuration.
@@ -90,14 +111,22 @@ impl Default for EngineConfig {
 /// Report for one scanned object (file, archive entry or carved object).
 #[derive(Debug, Clone, Serialize)]
 pub struct ObjectReport {
-    /// Object name (file name, archive entry name, `<overlay:0x…>` or `<trimmed>`).
+    /// Object name (file name, archive entry name, `<overlay:0x…>`, `<slack:0x…>`,
+    /// `<cert:0x…>` or `<trimmed>`).
     pub name: String,
     /// Size in bytes of the content that was scanned; for a padded object whose content is the
     /// `<trimmed>` child, the size of the whole object.
     pub size: u64,
     /// SHA-256 of the scanned content (lower-case hex); for a padded object, of the whole
-    /// object (a padded file is hashed in a streaming pass).
+    /// object (a padded file is hashed in a streaming pass). When it covers only a prefix,
+    /// [`ObjectReport::hashed_bytes`] is set.
     pub sha256: String,
+    /// Set when `sha256` covers only the first `hashed_bytes` bytes of the object (a prefix
+    /// scan of a file larger than `max_file_size`, or a streaming hash cut short by the
+    /// deadline, an I/O error or a file that changed while it was read). `sha256` is then not
+    /// the object's hash and the hash database was not consulted. Report schema 2 (D-58).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hashed_bytes: Option<u64>,
     /// Detected file type.
     pub file_type: FileType,
     /// Worst verdict of this object and all of its children.
@@ -175,11 +204,34 @@ struct Walk<'w, 'r> {
     carve: &'w mut CarveState,
 }
 
+/// How much of an object [`Engine::scan_object`] sees and may do.
+#[derive(Debug, Clone, Copy)]
+struct Scope {
+    /// The bytes are the whole object: padding may be trimmed and the hash database consulted.
+    /// `false` for a prefix of a larger object (audit finding M-1).
+    whole: bool,
+    /// Walk the object as a container if its type is one. `false` for a region object whose
+    /// leading archive is carved as its own child ([`carve::Head`]).
+    walk_container: bool,
+}
+
+impl Scope {
+    const WHOLE: Self = Self {
+        whole: true,
+        walk_container: true,
+    };
+    const PREFIX: Self = Self {
+        whole: false,
+        walk_container: true,
+    };
+}
+
 /// One object's own findings while it is being scanned.
 struct Node<'n> {
     name: &'n str,
     size: u64,
     digest: Sha256Digest,
+    hashed_bytes: Option<u64>,
     file_type: FileType,
     signals: Vec<Signal>,
     status: ScanStatus,
@@ -196,7 +248,7 @@ impl Node<'_> {
 /// Result of the padding check of a large file.
 enum Padded {
     /// The file was trimmed and scanned.
-    Report(ObjectReport),
+    Report(Box<ObjectReport>),
     /// Not trimmed; the status says why if the check itself was incomplete.
     NotTrimmed(ScanStatus),
 }
@@ -205,8 +257,10 @@ enum Padded {
 struct PaddedRead {
     /// The content without the padding, at most `max_file_size` bytes.
     content: Vec<u8>,
-    /// SHA-256 of the whole file as read.
+    /// SHA-256 of the bytes read.
     digest: Sha256Digest,
+    /// Bytes hashed, when that is not exactly the whole, unchanged file.
+    hashed_bytes: Option<u64>,
     status: ScanStatus,
 }
 
@@ -282,7 +336,7 @@ impl Engine {
                 .is_some_and(|run| (data.len() as u64).saturating_sub(run.len) <= max as u64)
         };
         if data.len() <= max || trim_fits() {
-            return self.scan_object(&mut walk, name, data, 0, origin);
+            return self.scan_object(&mut walk, name, data, 0, origin, Scope::WHOLE);
         }
         let prefix = data.get(..max).unwrap_or(data);
         self.scan_prefix(&mut walk, name, prefix, origin)
@@ -293,14 +347,18 @@ impl Engine {
     /// Files up to `max_file_size` are read completely and scanned like [`Engine::scan_bytes`].
     /// For a larger PE/MZ file the trailing padding is measured by reading **backwards** from the
     /// end in bounded chunks ([`carve::trailing_run_reader`]); if the file ends in more than
-    /// [`CarveLimits::min_padding`] bytes of one value, a forward pass hashes the whole file,
-    /// verifies the padding again and keeps only the content (at most `max_file_size` bytes),
-    /// which is scanned as `<trimmed>` (D-57). Otherwise the first `max_file_size` bytes are
-    /// scanned and the status is `Partial`, as before. The handle is also used for the OS
-    /// signature check (`file` in [`Origin`]).
+    /// [`CarveLimits::min_padding`] bytes of one value outside its mapped image, a forward pass
+    /// hashes the whole file, verifies the padding again and keeps only the content (at most
+    /// `max_file_size` bytes), which is scanned as `<trimmed>` (D-57). Otherwise the first
+    /// `max_file_size` bytes are scanned and the status is `Partial`, as before. The handle is
+    /// also used for the OS signature check (`file` in [`Origin`]).
+    ///
+    /// A handle that is not a regular file (a pipe, a character device) cannot seek: it is read
+    /// forward from its current position, without the padding check (audit finding P-3).
     ///
     /// # Errors
-    /// I/O errors while reading the file (a failed padding check only adds a status reason).
+    /// I/O errors while reading the file. Problems of the padding check (I/O errors, deadline,
+    /// a file that changes between the passes) only add `Partial` reasons (D-57, D-58).
     pub fn scan_file(
         &self,
         scanner: &mut YaraScanner<'_>,
@@ -315,16 +373,19 @@ impl Engine {
             parent_dir,
         };
         let cap = self.config.limits.max_file_size;
-        let len = file.metadata()?.len();
+        let meta = file.metadata()?;
         let mut reader = file;
         let mut note = ScanStatus::Complete;
-        if len > cap {
-            match self.scan_padded_file(scanner, name, &mut reader, len, origin)? {
-                Padded::Report(report) => return Ok(report),
-                Padded::NotTrimmed(status) => note = status,
+        if meta.is_file() {
+            let len = meta.len();
+            if len > cap {
+                match self.scan_padded_file(scanner, name, &mut reader, len, origin) {
+                    Padded::Report(report) => return Ok(*report),
+                    Padded::NotTrimmed(status) => note = status,
+                }
             }
+            reader.seek(SeekFrom::Start(0))?;
         }
-        reader.seek(SeekFrom::Start(0))?;
         let mut data = Vec::new();
         reader
             .by_ref()
@@ -349,7 +410,8 @@ impl Engine {
         Ok(report)
     }
 
-    /// Scans the first `max_file_size` bytes of a larger object (`Partial`).
+    /// Scans the first `max_file_size` bytes of a larger object (`Partial`). The prefix is
+    /// never trimmed and never looked up in the hash database.
     fn scan_prefix(
         &self,
         walk: &mut Walk<'_, '_>,
@@ -357,7 +419,7 @@ impl Engine {
         prefix: &[u8],
         origin: Origin<'_>,
     ) -> ObjectReport {
-        let mut report = self.scan_object(walk, name, prefix, 0, origin);
+        let mut report = self.scan_object(walk, name, prefix, 0, origin, Scope::PREFIX);
         report.status = report.status.with_partial(format!(
             "file larger than max_file_size ({} bytes); only the prefix was scanned",
             self.config.limits.max_file_size
@@ -365,7 +427,8 @@ impl Engine {
         report
     }
 
-    /// Padding check of a file larger than `max_file_size` (see [`Engine::scan_file`]).
+    /// Padding check of a file larger than `max_file_size` (see [`Engine::scan_file`]). Never
+    /// fails: a problem of the check itself is a `Partial` reason.
     fn scan_padded_file(
         &self,
         scanner: &mut YaraScanner<'_>,
@@ -373,41 +436,62 @@ impl Engine {
         reader: &mut &File,
         len: u64,
         origin: Origin<'_>,
-    ) -> io::Result<Padded> {
-        reader.seek(SeekFrom::Start(0))?;
+    ) -> Padded {
+        let failed = |e: io::Error| {
+            Padded::NotTrimmed(ScanStatus::partial(format!(
+                "trailing padding check failed: {e}"
+            )))
+        };
         let mut head = Vec::new();
-        reader.by_ref().take(HEAD_LEN).read_to_end(&mut head)?;
+        if let Err(e) = reader
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| reader.by_ref().take(HEAD_LEN).read_to_end(&mut head))
+        {
+            return failed(e);
+        }
         let file_type = filetype::detect(&head);
         if !is_executable(file_type) {
-            return Ok(Padded::NotTrimmed(ScanStatus::Complete));
+            return Padded::NotTrimmed(ScanStatus::Complete);
         }
         let limits = &self.config.carve;
         let mut budget = Budget::new(self.config.limits.clone());
         let scan = match carve::trailing_run_reader(reader, len, limits.max_padding_scan, &budget) {
             Ok(scan) => scan,
-            Err(e) => {
-                return Ok(Padded::NotTrimmed(ScanStatus::partial(format!(
-                    "trailing padding check failed: {e}"
-                ))));
-            }
+            Err(e) => return failed(e),
         };
         if let Some(why) = scan.stopped {
             // The run did not end inside the verified part: its length is only a lower bound.
-            return Ok(Padded::NotTrimmed(ScanStatus::partial(format!(
+            return Padded::NotTrimmed(ScanStatus::partial(format!(
                 "trailing padding of at least {} bytes was not removed: {why}",
                 scan.run.map_or(0, |r| r.len)
-            ))));
+            )));
         }
-        let Some(run) = scan.run.filter(|r| r.len > limits.min_padding) else {
-            return Ok(Padded::NotTrimmed(ScanStatus::Complete));
+        // Only padding outside the mapped image counts (audit finding M-2).
+        let image_end = pe::mapped_image_end(&head).unwrap_or(0);
+        let Some(run) = scan
+            .run
+            .map(|r| TrailingRun {
+                byte: r.byte,
+                len: r.len.min(len.saturating_sub(image_end)),
+            })
+            .filter(|r| r.len > limits.min_padding)
+        else {
+            return Padded::NotTrimmed(ScanStatus::Complete);
         };
         let content_size = len.saturating_sub(run.len);
-        let read = self.read_padded(reader, len, content_size, run, &budget)?;
-        let signals = self.identity_signals(name, &read.digest, file_type, origin);
+        let read = self.read_padded(reader, len, content_size, run, &budget);
+        let signals = self.identity_signals(
+            name,
+            &read.digest,
+            file_type,
+            origin,
+            read.hashed_bytes.is_none(),
+        );
         let node = Node {
             name,
             size: len,
             digest: read.digest,
+            hashed_bytes: read.hashed_bytes,
             file_type,
             signals,
             status: read.status,
@@ -419,7 +503,7 @@ impl Engine {
             budget: &mut budget,
             carve: &mut carve,
         };
-        Ok(Padded::Report(self.scan_trimmed(
+        Padded::Report(Box::new(self.scan_trimmed(
             &mut walk,
             node,
             &read.content,
@@ -430,16 +514,17 @@ impl Engine {
     }
 
     /// Forward pass over a padded file: hashes every byte, keeps the content (at most
-    /// `max_file_size` bytes) and checks that the padding still is one repeated value.
-    fn read_padded(
+    /// `max_file_size` bytes) and checks that the padding still is one repeated value. The
+    /// deadline, an I/O error or a changed file end the pass with a `Partial` reason and a hash
+    /// marked as incomplete (audit findings L-2, L-3).
+    fn read_padded<R: Read + Seek>(
         &self,
-        reader: &mut &File,
+        reader: &mut R,
         len: u64,
         content_size: u64,
         run: TrailingRun,
         budget: &Budget,
-    ) -> io::Result<PaddedRead> {
-        reader.seek(SeekFrom::Start(0))?;
+    ) -> PaddedRead {
         let keep = content_size.min(self.config.limits.max_file_size);
         let mut content = Vec::with_capacity(usize::try_from(keep).unwrap_or(0));
         let mut hasher = Sha256::new();
@@ -447,19 +532,38 @@ impl Engine {
         let mut pos: u64 = 0;
         let mut status = ScanStatus::Complete;
         let mut changed = false;
+        let mut cut_short = false;
+        if let Err(e) = reader.seek(SeekFrom::Start(0)) {
+            return PaddedRead {
+                content,
+                digest: hasher.finalize().into(),
+                hashed_bytes: Some(0),
+                status: ScanStatus::partial(format!(
+                    "the padded file could not be read again: {e}"
+                )),
+            };
+        }
         loop {
             if let Err(hit) = budget.check_deadline() {
                 status = status.with_partial(format!(
                     "{hit} exceeded while hashing the padded file; the SHA-256 covers only the \
                      first {pos} bytes"
                 ));
+                cut_short = true;
                 break;
             }
             let n = match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
+                Err(e) => {
+                    status = status.with_partial(format!(
+                        "read error after {pos} bytes of the padded file: {e}; the SHA-256 \
+                         covers only those bytes"
+                    ));
+                    cut_short = true;
+                    break;
+                }
             };
             let part = buf.get(..n).unwrap_or_default();
             hasher.update(part);
@@ -473,7 +577,7 @@ impl Engine {
             }
             pos = pos.saturating_add(n as u64);
         }
-        if status.is_complete() && pos != len {
+        if !cut_short && pos != len {
             changed = true;
         }
         if changed {
@@ -481,32 +585,44 @@ impl Engine {
                 "the file changed while it was scanned; its padding could not be verified",
             );
         }
-        Ok(PaddedRead {
+        PaddedRead {
             content,
             digest: hasher.finalize().into(),
+            hashed_bytes: (cut_short || changed).then_some(pos),
             status,
-        })
+        }
     }
 
-    /// The trailing padding [`Engine::scan_object`] removes from `data`, if any.
+    /// The trailing padding [`Engine::scan_object`] removes from `data`, if any: the run of one
+    /// byte value at the end, counted only outside the mapped image (audit finding M-2).
     fn padding(&self, data: &[u8], file_type: FileType) -> Option<TrailingRun> {
         let min = self.config.carve.min_padding;
         if !is_executable(file_type) || data.len() as u64 <= min {
             return None;
         }
-        carve::trailing_run(data).filter(|run| run.len > min)
+        let outside = (data.len() as u64).saturating_sub(pe::mapped_image_end(data).unwrap_or(0));
+        carve::trailing_run(data)
+            .map(|run| TrailingRun {
+                byte: run.byte,
+                len: run.len.min(outside),
+            })
+            .filter(|run| run.len > min)
     }
 
-    /// Hash DB, extension and name checks: everything that does not look inside the content.
+    /// Hash DB (when `lookup`), extension and name checks: everything that does not look inside
+    /// the content.
     fn identity_signals(
         &self,
         name: &str,
         digest: &Sha256Digest,
         file_type: FileType,
         origin: Origin<'_>,
+        lookup: bool,
     ) -> Vec<Signal> {
         let mut signals = Vec::new();
-        signals.extend(self.hashdb.check(digest));
+        if lookup {
+            signals.extend(self.hashdb.check(digest));
+        }
         signals.extend(filetype::ext_mismatch(name, file_type));
         signals.extend(names::check_name(name, origin.parent_dir));
         signals
@@ -519,21 +635,25 @@ impl Engine {
         data: &[u8],
         depth: u32,
         origin: Origin<'_>,
+        scope: Scope,
     ) -> ObjectReport {
         let digest = sha256(data);
         let file_type = filetype::detect(data);
-        let signals = self.identity_signals(name, &digest, file_type, origin);
+        let signals = self.identity_signals(name, &digest, file_type, origin, scope.whole);
         let mut node = Node {
             name,
             size: data.len() as u64,
             digest,
+            hashed_bytes: (!scope.whole).then_some(data.len() as u64),
             file_type,
             signals,
             status: ScanStatus::Complete,
             children: Vec::new(),
         };
 
-        if let Some(run) = self.padding(data, file_type) {
+        if scope.whole
+            && let Some(run) = self.padding(data, file_type)
+        {
             let content_size = (data.len() as u64).saturating_sub(run.len);
             let content = data
                 .get(..usize::try_from(content_size).unwrap_or(0))
@@ -575,11 +695,21 @@ impl Engine {
                 .merge(component_status("PE analysis", report.status));
             self.check_signature(data, origin, &mut node);
             if let Some(layout) = layout {
-                self.carve_overlays(walk, data, &layout.regions, depth, &mut node);
+                if let Some(why) = &layout.cert_malformed {
+                    node.partial(format!(
+                        "certificate table is malformed ({why}); its bytes are scanned as \
+                         <cert:0x…> data"
+                    ));
+                }
+                let slack = layout.slack_len();
+                if slack > 0 {
+                    node.signals.push(pe::slack_signal(slack));
+                }
+                self.carve_regions(walk, data, &layout.carve_regions(), depth, &mut node);
             }
         }
 
-        if file_type.is_container() {
+        if scope.walk_container && file_type.is_container() {
             self.walk_container(walk, data, depth, origin, &mut node);
         }
 
@@ -648,6 +778,7 @@ impl Engine {
                     &read.data,
                     child_depth,
                     Origin::default(),
+                    Scope::WHOLE,
                 );
                 child.status = child.status.merge(read_status);
                 children.push(child);
@@ -680,14 +811,22 @@ impl Engine {
                 node.partial(format!("content without the padding not scanned: {hit}"));
             }
             Ok(()) => {
-                let mut child =
-                    self.scan_object(walk, TRIMMED_NAME, content, child_depth, Origin::default());
+                let whole = content.len() as u64 >= content_size;
+                let scope = if whole { Scope::WHOLE } else { Scope::PREFIX };
+                let mut child = self.scan_object(
+                    walk,
+                    TRIMMED_NAME,
+                    content,
+                    child_depth,
+                    Origin::default(),
+                    scope,
+                );
                 child.carved = Some(Carved {
                     kind: CarveKind::Trimmed,
                     offset: 0,
                     length: content.len() as u64,
                 });
-                if (content.len() as u64) < content_size {
+                if !whole {
                     child.status = child.status.with_partial(format!(
                         "content without the padding ({content_size} bytes) is larger than \
                          max_file_size; only the first {} bytes were scanned",
@@ -706,12 +845,13 @@ impl Engine {
         report
     }
 
-    /// Carves the overlay regions of a PE and the embedded objects inside them (D-55).
-    fn carve_overlays(
+    /// Carves the regions of a PE (overlay, slack, unverified certificate bytes) and the
+    /// embedded objects inside them (D-55, D-58).
+    fn carve_regions(
         &self,
         walk: &mut Walk<'_, '_>,
         data: &[u8],
-        regions: &[Range<usize>],
+        regions: &[(CarveKind, Range<usize>)],
         depth: u32,
         node: &mut Node<'_>,
     ) {
@@ -725,50 +865,58 @@ impl Engine {
             return;
         }
         let window = usize::try_from(self.config.carve.search_window).unwrap_or(usize::MAX);
-        for region in regions {
+        for (kind, region) in regions {
             let Some(bytes) = data.get(region.clone()) else {
                 continue;
             };
+            let mut plan = RegionCarver::new(
+                bytes,
+                region.start,
+                window,
+                self.config.limits.max_entry_size,
+            );
+            let head = plan.head(walk.budget);
             if !self.carve_one(
                 walk,
-                CarveKind::Overlay,
+                *kind,
                 region.start,
                 bytes,
                 child_depth,
+                head.walk_container,
                 node,
             ) {
                 return;
             }
-            if bytes.len() > window {
+            if !head.done && bytes.len() > window {
                 node.partial(format!(
-                    "overlay at offset 0x{:X}: embedded objects were searched only in the first \
+                    "{} at offset 0x{:X}: embedded objects were searched only in the first \
                      {window} of {} bytes",
+                    kind.as_str(),
                     region.start,
                     bytes.len()
                 ));
             }
-            // Offset 0 is the overlay object itself (its own type detection walks an archive
-            // that starts there). Header sizes never skip data: the search goes on right after
-            // each candidate.
-            let mut from = 1;
-            while let Some(found) = carve::next_candidate(bytes, from, window) {
-                let rest = bytes.get(found.offset..).unwrap_or_default();
-                let len = match found.kind {
-                    CarveKind::Pe => pe::image_extent(rest).unwrap_or(rest.len()),
-                    _ => rest.len(),
-                };
-                let object = rest.get(..len).unwrap_or(rest);
-                let offset = region.start.saturating_add(found.offset);
-                if !self.carve_one(walk, found.kind, offset, object, child_depth, node) {
+            let mut next = head.child;
+            while let Some(planned) = next.take().or_else(|| plan.next_object(walk.budget)) {
+                let object = bytes.get(planned.range.clone()).unwrap_or_default();
+                let offset = region.start.saturating_add(planned.range.start);
+                if !self.carve_one(walk, planned.kind, offset, object, child_depth, true, node) {
                     return;
                 }
-                from = found.offset.saturating_add(1);
+            }
+            for note in plan.notes() {
+                node.partial(format!(
+                    "{} at offset 0x{:X}: {note}",
+                    kind.as_str(),
+                    region.start
+                ));
             }
         }
     }
 
     /// Scans one carved object as a child of `node`. Returns `false` (with a status reason)
     /// when a carving cap or the deadline stops carving for this object.
+    #[allow(clippy::too_many_arguments)]
     fn carve_one(
         &self,
         walk: &mut Walk<'_, '_>,
@@ -776,6 +924,7 @@ impl Engine {
         offset: usize,
         bytes: &[u8],
         depth: u32,
+        walk_container: bool,
         node: &mut Node<'_>,
     ) -> bool {
         let limits = &self.config.carve;
@@ -806,8 +955,12 @@ impl Engine {
         }
         walk.carve.objects = walk.carve.objects.saturating_add(1);
         walk.carve.bytes = walk.carve.bytes.saturating_add(len);
-        let name = overlay_name(offset);
-        let mut child = self.scan_object(walk, &name, bytes, depth, Origin::default());
+        let name = carved_name(kind, offset);
+        let scope = Scope {
+            whole: true,
+            walk_container,
+        };
+        let mut child = self.scan_object(walk, &name, bytes, depth, Origin::default(), scope);
         child.carved = Some(Carved {
             kind,
             offset: offset as u64,
@@ -829,6 +982,7 @@ impl Engine {
             name: node.name.to_string(),
             size: node.size,
             sha256: to_hex(&node.digest),
+            hashed_bytes: node.hashed_bytes,
             file_type: node.file_type,
             verdict,
             score: decision.score,
@@ -980,6 +1134,157 @@ mod tests {
         assert_eq!(gzip_inner_name("x.gz", "stored-name").as_deref(), None);
         assert_eq!(gzip_inner_name(".gz", "<gzip>").as_deref(), None);
         assert_eq!(gzip_inner_name("noext", "<gzip>").as_deref(), None);
+    }
+
+    /// A reader that fails once `fail_at` bytes have been read.
+    struct FailingReader {
+        data: Vec<u8>,
+        pos: usize,
+        fail_at: usize,
+    }
+
+    #[allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+    impl Read for FailingReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.pos >= self.fail_at {
+                return Err(io::Error::other("device went away"));
+            }
+            let n = buf
+                .len()
+                .min(self.fail_at - self.pos)
+                .min(self.data.len() - self.pos);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    impl Seek for FailingReader {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            let SeekFrom::Start(at) = to else {
+                return Err(io::Error::other("only absolute seeks"));
+            };
+            self.pos = usize::try_from(at).unwrap();
+            Ok(at)
+        }
+    }
+
+    const MIB: usize = 1024 * 1024;
+
+    #[allow(clippy::arithmetic_side_effects)]
+    fn padded_fixture() -> (Vec<u8>, u64, TrailingRun) {
+        let mut data = av_testkit::pe(&av_testkit::eicar());
+        let content = data.len() as u64;
+        data.resize(data.len() + 2 * MIB, 0);
+        let run = TrailingRun {
+            byte: 0,
+            len: 2 * MIB as u64,
+        };
+        (data, content, run)
+    }
+
+    /// L-3: an I/O error in the forward pass is a Partial reason with an incomplete hash, not
+    /// an error of the whole scan.
+    #[test]
+    fn forward_pass_io_error_is_partial_with_an_incomplete_hash() {
+        let e = engine();
+        let (data, content, run) = padded_fixture();
+        let len = data.len() as u64;
+        let mut reader = FailingReader {
+            data,
+            pos: 0,
+            fail_at: MIB,
+        };
+        let budget = Budget::new(ScanLimits::default());
+        let read = e.read_padded(&mut reader, len, content, run, &budget);
+        assert_eq!(read.hashed_bytes, Some(MIB as u64));
+        assert!(
+            read.status.reasons().join(" ").contains("read error after"),
+            "{:?}",
+            read.status
+        );
+        assert_eq!(read.content.len() as u64, content, "content was read first");
+    }
+
+    /// L-2: a deadline in the forward pass marks the hash as incomplete.
+    #[test]
+    fn forward_pass_deadline_marks_the_hash_incomplete() {
+        let e = engine();
+        let (data, content, run) = padded_fixture();
+        let len = data.len() as u64;
+        let budget = Budget::new(ScanLimits {
+            max_duration: Duration::ZERO,
+            ..ScanLimits::default()
+        });
+        std::thread::sleep(Duration::from_millis(2));
+        let read = e.read_padded(&mut io::Cursor::new(data), len, content, run, &budget);
+        assert_eq!(read.hashed_bytes, Some(0));
+        assert!(!read.status.is_complete());
+        // A complete pass is not marked.
+        let (data, content, run) = padded_fixture();
+        let budget = Budget::new(ScanLimits::default());
+        let read = e.read_padded(&mut io::Cursor::new(data), len, content, run, &budget);
+        assert_eq!(read.hashed_bytes, None);
+        assert!(read.status.is_complete(), "{:?}", read.status);
+    }
+
+    /// L-2 / M-1: an incomplete hash is never looked up in the hash database.
+    #[test]
+    fn prefix_hash_is_not_looked_up() {
+        let data = [7u8; 64];
+        let mut db = HashDb::new();
+        db.insert(sha256(&data[..16]), "Test.Prefix");
+        let mut cfg = EngineConfig::default();
+        cfg.limits.max_file_size = 16;
+        let e = Engine::new(cfg, RuleSet::builtin().unwrap(), db).unwrap();
+        let r = scan(&e, "big.bin", &data);
+        assert_eq!(r.hashed_bytes, Some(16));
+        assert_eq!(r.verdict, Verdict::Clean, "{:?}", r.signals);
+        assert!(r.signals.is_empty());
+        // The same bytes as a whole object are looked up.
+        let r = scan(&e, "small.bin", &data[..16]);
+        assert_eq!(r.hashed_bytes, None);
+        assert_eq!(r.verdict, Verdict::Malicious);
+    }
+
+    /// P-3: a handle that cannot seek (a pipe) is read forward without the padding check.
+    #[cfg(unix)]
+    #[test]
+    fn pipe_handles_are_read_forward() {
+        use std::io::Write;
+        use std::os::fd::OwnedFd;
+        let e = engine();
+        let (reader, mut writer) = io::pipe().unwrap();
+        writer.write_all(&av_testkit::eicar()).unwrap();
+        drop(writer);
+        let file = File::from(OwnedFd::from(reader));
+        let mut sc = e.scanner();
+        let r = e
+            .scan_file(&mut sc, "eicar.com", &file, None, None)
+            .unwrap();
+        assert_eq!(r.verdict, Verdict::Malicious);
+        assert!(r.status.is_complete(), "{:?}", r.status);
+
+        // More than max_file_size bytes through a pipe: prefix scan, Partial.
+        let mut cfg = EngineConfig::default();
+        cfg.limits.max_file_size = 16;
+        let e = Engine::new(cfg, RuleSet::builtin().unwrap(), HashDb::new()).unwrap();
+        let (reader, mut writer) = io::pipe().unwrap();
+        writer.write_all(&[1u8; 64]).unwrap();
+        drop(writer);
+        let file = File::from(OwnedFd::from(reader));
+        let mut sc = e.scanner();
+        let r = e.scan_file(&mut sc, "x.bin", &file, None, None).unwrap();
+        assert_eq!(r.hashed_bytes, Some(16));
+        assert!(matches!(r.status, ScanStatus::Partial { .. }));
+    }
+
+    #[test]
+    fn carved_names() {
+        assert_eq!(carved_name(CarveKind::Slack, 0x400), "<slack:0x400>");
+        assert_eq!(carved_name(CarveKind::Certificate, 0x10), "<cert:0x10>");
+        assert_eq!(carved_name(CarveKind::Zip, 0xAB), "<overlay:0xAB>");
+        assert_eq!(carved_name(CarveKind::Overlay, 0xAB), "<overlay:0xAB>");
     }
 
     #[test]

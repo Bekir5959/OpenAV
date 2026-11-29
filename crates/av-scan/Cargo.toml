@@ -32,6 +32,7 @@ goblin = { version = "0.10.7", default-features = false, features = ["std", "pe3
 
 [dev-dependencies]
 av-testkit = { path = "../av-testkit" }
+serde_json.workspace = true
 tempfile = "3.27.0"
 
 [lints]

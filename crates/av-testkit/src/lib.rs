@@ -437,6 +437,11 @@ pub fn sevenz_with_dirs(dirs: &[&str], entries: &[(&str, &[u8])]) -> Vec<u8> {
 
 /// File offset where [`pe`] puts the overlay (end of the single section's raw data).
 pub const PE_OVERLAY_OFFSET: usize = 0x400;
+/// File offset of the single section header of the images built here (`.text`; `VirtualSize`
+/// at +8, `SizeOfRawData` at +16, `PointerToRawData` at +20).
+pub const PE_SECTION_HEADER: usize = 0x148;
+/// File offset of the section's raw data in the images built here.
+pub const PE_SECTION_RAW: usize = 0x200;
 
 /// A minimal, valid PE32+ console executable (headers + one low-entropy `.text` section, no
 /// imports, never meant to run) with `overlay` appended after the section data.
@@ -445,14 +450,107 @@ pub fn pe(overlay: &[u8]) -> Vec<u8> {
     pe_signed(overlay, None, &[]).0
 }
 
-/// Like [`pe`], plus an optional fake certificate table (`cert_len` bytes, a `WIN_CERTIFICATE`
-/// header followed by filler; not a real signature) after the overlay, and `after_cert`
-/// appended behind it. Returns the image and the certificate table's file range (empty at the
-/// overlay end when there is none).
+/// Like [`pe`], but the `.text` section holds `section` (its `VirtualSize` is
+/// `section.len()`, its raw data is zero-padded to the 512-byte file alignment); `overlay`
+/// follows the raw data. An empty `section` gives [`pe`]'s code section.
+#[must_use]
+pub fn pe_with_section(section: &[u8], overlay: &[u8]) -> Vec<u8> {
+    build_pe(Some(section), overlay, None, &[]).0
+}
+
+/// Overwrites the `SizeOfRawData` field of the single section of an image built here.
+pub fn pe_set_raw_size(image: &mut [u8], raw_size: u32) {
+    let at = PE_SECTION_HEADER + 16;
+    image[at..at + 4].copy_from_slice(&raw_size.to_le_bytes());
+}
+
+/// Points the security data directory of an image built here at `range`.
+pub fn pe_set_cert_dir(image: &mut [u8], range: std::ops::Range<usize>) {
+    let at = 0x44 + 20 + 112 + 4 * 8;
+    image[at..at + 4].copy_from_slice(&u32::try_from(range.start).unwrap().to_le_bytes());
+    image[at + 4..at + 8].copy_from_slice(&u32::try_from(range.len()).unwrap().to_le_bytes());
+}
+
+/// A DER `SEQUENCE` of exactly `total` bytes (minimal length encoding, `0x5A` filler content):
+/// shaped like a PKCS#7 `SignedData` blob, but not a real signature.
+#[must_use]
+pub fn der_blob(total: usize) -> Vec<u8> {
+    assert!(
+        total >= 2,
+        "a DER element has at least a tag and a length byte"
+    );
+    let header = |content: usize| match content {
+        0..=127 => 2,
+        128..=255 => 3,
+        256..=65_535 => 4,
+        _ => 5,
+    };
+    let content = (0..=total)
+        .rev()
+        .find(|&c| c + header(c) == total)
+        .expect("no DER length encoding fits");
+    let mut out = vec![0x30];
+    match header(content) {
+        2 => out.push(u8::try_from(content).unwrap()),
+        3 => out.extend_from_slice(&[0x81, u8::try_from(content).unwrap()]),
+        4 => {
+            out.push(0x82);
+            out.extend_from_slice(&u16::try_from(content).unwrap().to_be_bytes());
+        }
+        _ => {
+            out.push(0x83);
+            out.extend_from_slice(&u32::try_from(content).unwrap().to_be_bytes()[1..]);
+        }
+    }
+    out.resize(total, 0x5A);
+    out
+}
+
+/// One `WIN_CERTIFICATE` entry (revision 2.0, `WIN_CERT_TYPE_PKCS_SIGNED_DATA`): `dwLength` =
+/// 8 + `body.len()`, zero-padded to the next multiple of 8 bytes.
+#[must_use]
+pub fn win_certificate(body: &[u8]) -> Vec<u8> {
+    let len = 8 + body.len();
+    let mut out = u32::try_from(len).unwrap().to_le_bytes().to_vec();
+    out.extend_from_slice(&[0x00, 0x02, 0x02, 0x00]);
+    out.extend_from_slice(body);
+    out.resize(len.next_multiple_of(8), 0);
+    out
+}
+
+/// Like [`pe`], plus an optional fake but **well-formed** certificate table of `cert_len`
+/// bytes (one [`win_certificate`] whose body is a [`der_blob`] filling it exactly; not a real
+/// signature) after the overlay, and `after_cert` appended behind it. Returns the image and
+/// the certificate table's file range (empty at the overlay end when there is none).
 #[must_use]
 pub fn pe_signed(
     overlay: &[u8],
     cert_len: Option<usize>,
+    after_cert: &[u8],
+) -> (Vec<u8>, std::ops::Range<usize>) {
+    let table = cert_len.map(|len| {
+        assert!(len >= 16 && len % 8 == 0, "certificate table length");
+        win_certificate(&der_blob(len - 8))
+    });
+    build_pe(None, overlay, table.as_deref(), after_cert)
+}
+
+/// Like [`pe`], with the security data directory pointing at `table` (raw bytes, any content)
+/// placed after the overlay and followed by `after_cert`. Returns the image and the table's
+/// file range.
+#[must_use]
+pub fn pe_with_cert_table(
+    overlay: &[u8],
+    table: &[u8],
+    after_cert: &[u8],
+) -> (Vec<u8>, std::ops::Range<usize>) {
+    build_pe(None, overlay, Some(table), after_cert)
+}
+
+fn build_pe(
+    section: Option<&[u8]>,
+    overlay: &[u8],
+    table: Option<&[u8]>,
     after_cert: &[u8],
 ) -> (Vec<u8>, std::ops::Range<usize>) {
     fn put16(b: &mut [u8], at: usize, v: u16) {
@@ -461,7 +559,14 @@ pub fn pe_signed(
     fn put32(b: &mut [u8], at: usize, v: u32) {
         b[at..at + 4].copy_from_slice(&v.to_le_bytes());
     }
-    let mut out = vec![0u8; PE_OVERLAY_OFFSET];
+    let code = [0x55u8, 0x48, 0x89, 0xe5, 0x31, 0xc0, 0x5d, 0xc3];
+    let text: Vec<u8> = match section {
+        Some(bytes) if !bytes.is_empty() => bytes.to_vec(),
+        _ => (0..0x200).map(|i| code[i % code.len()]).collect(),
+    };
+    let raw_size = text.len().next_multiple_of(0x200);
+    let virtual_size = text.len();
+    let mut out = vec![0u8; PE_SECTION_RAW];
     out[..2].copy_from_slice(b"MZ");
     put32(&mut out, 0x3c, 0x40);
     out[0x40..0x44].copy_from_slice(b"PE\0\0");
@@ -473,7 +578,7 @@ pub fn pe_signed(
     let opt = coff + 20;
     put16(&mut out, opt, 0x20b); // PE32+
     out[opt + 2] = 14; // linker version
-    put32(&mut out, opt + 4, 0x200); // SizeOfCode
+    put32(&mut out, opt + 4, u32::try_from(raw_size).unwrap()); // SizeOfCode
     put32(&mut out, opt + 16, 0x1000); // AddressOfEntryPoint
     put32(&mut out, opt + 20, 0x1000); // BaseOfCode
     out[opt + 24..opt + 32].copy_from_slice(&0x1_4000_0000u64.to_le_bytes()); // ImageBase
@@ -481,7 +586,8 @@ pub fn pe_signed(
     put32(&mut out, opt + 36, 0x200); // FileAlignment
     put16(&mut out, opt + 40, 6); // OS version
     put16(&mut out, opt + 48, 6); // subsystem version
-    put32(&mut out, opt + 56, 0x2000); // SizeOfImage
+    let image_size = (0x1000 + virtual_size).next_multiple_of(0x1000);
+    put32(&mut out, opt + 56, u32::try_from(image_size).unwrap()); // SizeOfImage
     put32(&mut out, opt + 60, 0x200); // SizeOfHeaders
     put16(&mut out, opt + 68, 3); // console subsystem
     put16(&mut out, opt + 70, 0x8160); // DllCharacteristics
@@ -490,28 +596,25 @@ pub fn pe_signed(
     out[opt + 88..opt + 96].copy_from_slice(&0x10_0000u64.to_le_bytes()); // heap reserve
     out[opt + 96..opt + 104].copy_from_slice(&0x1000u64.to_le_bytes()); // heap commit
     put32(&mut out, opt + 108, 16); // NumberOfRvaAndSizes
-    let section = opt + 240;
-    out[section..section + 5].copy_from_slice(b".text");
-    put32(&mut out, section + 8, 0x200); // VirtualSize
-    put32(&mut out, section + 12, 0x1000); // VirtualAddress
-    put32(&mut out, section + 16, 0x200); // SizeOfRawData
-    put32(&mut out, section + 20, 0x200); // PointerToRawData
-    put32(&mut out, section + 36, 0x6000_0020); // CODE | EXECUTE | READ
-    let code = [0x55u8, 0x48, 0x89, 0xe5, 0x31, 0xc0, 0x5d, 0xc3];
-    for (i, b) in out[0x200..0x400].iter_mut().enumerate() {
-        *b = code[i % code.len()];
-    }
+    let header = opt + 240;
+    assert_eq!(header, PE_SECTION_HEADER);
+    out[header..header + 5].copy_from_slice(b".text");
+    put32(&mut out, header + 8, u32::try_from(virtual_size).unwrap()); // VirtualSize
+    put32(&mut out, header + 12, 0x1000); // VirtualAddress
+    put32(&mut out, header + 16, u32::try_from(raw_size).unwrap()); // SizeOfRawData
+    put32(
+        &mut out,
+        header + 20,
+        u32::try_from(PE_SECTION_RAW).unwrap(),
+    ); // PointerToRawData
+    put32(&mut out, header + 36, 0x6000_0020); // CODE | EXECUTE | READ
+    out.extend_from_slice(&text);
+    out.resize(PE_SECTION_RAW + raw_size, 0);
     out.extend_from_slice(overlay);
     let start = out.len();
-    if let Some(len) = cert_len {
-        assert!(len >= 8 && len % 8 == 0, "certificate table length");
-        let mut cert = vec![0x5Au8; len];
-        cert[..4].copy_from_slice(&u32::try_from(len).unwrap().to_le_bytes());
-        cert[4..8].copy_from_slice(&[0x00, 0x02, 0x02, 0x00]); // revision 2.0, PKCS#7
-        out.extend_from_slice(&cert);
-        let security_dir = opt + 112 + 4 * 8;
-        put32(&mut out, security_dir, u32::try_from(start).unwrap());
-        put32(&mut out, security_dir + 4, u32::try_from(len).unwrap());
+    if let Some(table) = table {
+        out.extend_from_slice(table);
+        pe_set_cert_dir(&mut out, start..start + table.len());
     }
     let cert = start..out.len();
     out.extend_from_slice(after_cert);
@@ -530,6 +633,27 @@ mod tests {
         let (signed, cert) = pe_signed(b"o", Some(16), b"x");
         assert_eq!(cert, PE_OVERLAY_OFFSET + 1..PE_OVERLAY_OFFSET + 17);
         assert_eq!(signed.last(), Some(&b'x'));
+    }
+
+    #[test]
+    fn der_blobs_and_certificate_entries_have_exact_sizes() {
+        for total in [2usize, 3, 129, 131, 258, 260, 4088, 70_000] {
+            let blob = der_blob(total);
+            assert_eq!(blob.len(), total);
+            assert_eq!(blob[0], 0x30);
+        }
+        assert_eq!(&der_blob(5)[..2], &[0x30, 3]);
+        assert_eq!(&der_blob(131)[..3], &[0x30, 0x81, 128]);
+        let entry = win_certificate(&der_blob(37));
+        assert_eq!(entry.len(), 48, "padded to 8 bytes");
+        assert_eq!(&entry[..4], &45u32.to_le_bytes());
+        assert!(entry[45..].iter().all(|&b| b == 0));
+        let (signed, cert) = pe_signed(b"", Some(4096), b"");
+        assert_eq!(cert.len(), 4096);
+        assert_eq!(&signed[cert.start..cert.start + 4], &4096u32.to_le_bytes());
+        // A section of exactly the file alignment and one that is rounded up.
+        assert_eq!(pe_with_section(&[1; 0x200], b"").len(), 0x400);
+        assert_eq!(pe_with_section(&[1; 0x201], b"x").len(), 0x601);
     }
 
     #[test]

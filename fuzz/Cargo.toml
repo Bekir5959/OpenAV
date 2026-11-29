@@ -57,6 +57,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "engine_carve"
+path = "fuzz_targets/engine_carve.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "names_check"
 path = "fuzz_targets/names_check.rs"
 test = false

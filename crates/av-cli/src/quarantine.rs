@@ -4,13 +4,18 @@
 //! `add` scans the file first and passes the SHA-256 of the scanned bytes to the store as the
 //! expected content, so a file modified or swapped between scan and quarantine is refused (TOCTOU,
 //! T-47). All paths shown to the user go through [`crate::display_safe`].
+//!
+//! The scan is [`Engine::scan_file`], like `av-cli scan`: a padded PE above the scan limit is
+//! trimmed and hashed as a whole in a streaming pass (D-57, D-58). A file whose hash covers
+//! only part of it ([`ObjectReport::hashed_bytes`]) is refused, never quarantined partially. The
+//! store itself still reads the whole file into memory and refuses files above its own limit
+//! (512 MiB by default, D-39) with an error.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use av_core::Verdict;
 use av_quarantine::{QuarantineOutcome, QuarantineRequest, Store};
-use av_scan::engine::{Engine, ObjectReport, Origin};
+use av_scan::engine::{Engine, ObjectReport};
 use av_scan::hashdb::parse_sha256_hex;
 
 /// Environment variable that overrides the default store location.
@@ -87,30 +92,33 @@ pub fn add(
     let shown = crate::display_safe(&path.display().to_string());
     let safe =
         av_fs::open_file_no_follow(path, false).map_err(|e| format!("refusing {shown}: {e}"))?;
-    let max = engine.config().limits.max_file_size;
-    let mut data = Vec::new();
-    safe.file()
-        .take(max.saturating_add(1))
-        .read_to_end(&mut data)
-        .map_err(|e| format!("cannot read {shown}: {e}"))?;
-    if data.len() as u64 > max {
-        return Err(format!(
-            "{shown} is larger than the scan limit; not quarantined"
-        ));
-    }
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let parent = path.parent().map(|p| p.to_string_lossy().into_owned());
     let mut scanner = engine.scanner();
-    let origin = Origin {
-        path: Some(path),
-        file: Some(safe.file()),
-        parent_dir: parent.as_deref(),
-    };
-    let report = engine.scan_bytes(&mut scanner, &name, &data, origin);
+    // The same streamed scan as `av-cli scan` (D-57): a padded file larger than the scan limit
+    // is trimmed and hashed as a whole without being held in memory (audit finding M-3).
+    let report = engine
+        .scan_file(
+            &mut scanner,
+            &name,
+            safe.file(),
+            Some(path),
+            parent.as_deref(),
+        )
+        .map_err(|e| format!("cannot read {shown}: {e}"))?;
     drop(safe);
+    // The store compares the file with the scanned SHA-256; a hash of only part of the file
+    // (a prefix of a file above the scan limit, or an interrupted streaming hash) is never
+    // used to quarantine anything.
+    if let Some(hashed) = report.hashed_bytes {
+        return Err(format!(
+            "{shown} could not be scanned completely (only the first {hashed} bytes were \
+             hashed: larger than the scan limit, or the scan was interrupted); not quarantined"
+        ));
+    }
 
     if report.verdict == Verdict::Clean && !opts.allow_clean {
         return Err(format!(
@@ -197,6 +205,53 @@ mod tests {
             ..AddOptions::default()
         };
         assert!(add(&engine, &store, &file, opts).is_ok());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// M-3: a padded file that `scan` flags (larger than the scan limit, trimmed) can be
+    /// quarantined; a file that could only be scanned partially is refused and left in place.
+    #[test]
+    fn bloated_file_above_the_scan_limit_is_quarantined() {
+        let d = temp_dir("bloated");
+        let engine = build_engine(&EngineOptions {
+            limits: av_core::ScanLimits {
+                max_file_size: 1024 * 1024,
+                ..av_core::ScanLimits::default()
+            },
+            ..EngineOptions::default()
+        })
+        .unwrap();
+        let store = open_store(Some(&d.join("store"))).unwrap();
+
+        let file = d.join("bloated.exe");
+        let mut content = av_testkit::pe(&av_testkit::eicar());
+        let len = 10 * 1024 * 1024;
+        {
+            let f = std::fs::File::create(&file).unwrap();
+            std::io::Write::write_all(&mut &f, &content).unwrap();
+            f.set_len(len).unwrap();
+        }
+        let res = add(&engine, &store, &file, AddOptions::default()).unwrap();
+        assert_eq!(res.report.verdict, Verdict::Malicious);
+        assert!(res.report.trim.is_some());
+        assert_eq!(res.outcome.metadata.size, len);
+        assert!(!file.exists());
+        let restored = store.restore(&res.outcome.id, None).unwrap();
+        content.resize(usize::try_from(len).unwrap(), 0);
+        assert_eq!(std::fs::read(&restored).unwrap(), content);
+
+        // Above the limit and not padded: only a prefix is scanned, so it is refused.
+        let big = d.join("big.bin");
+        let mut data = av_testkit::eicar();
+        data.extend((0..2 * 1024 * 1024u32).map(|i| (i % 251) as u8));
+        std::fs::write(&big, &data).unwrap();
+        let opts = AddOptions {
+            allow_clean: true,
+            ..AddOptions::default()
+        };
+        let err = add(&engine, &store, &big, opts).unwrap_err();
+        assert!(err.contains("could not be scanned completely"), "{err}");
+        assert!(big.exists(), "a refused file must stay in place");
         let _ = std::fs::remove_dir_all(&d);
     }
 

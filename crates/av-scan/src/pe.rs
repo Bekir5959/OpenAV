@@ -24,18 +24,23 @@
 //!
 //! | ID | Direction | Score | ATT&CK | Meaning |
 //! |---|---|---|---|---|
-//! | [`BLOAT_ID`] | Suspicious | 10 | T1027.001 | content ends in > 8 MiB of one repeated byte value; rescanned as `<trimmed>` ([`bloat_signal`], D-57) |
+//! | [`BLOAT_ID`] | Suspicious | 10 | T1027.001 | content ends in > 8 MiB of one repeated byte value outside the mapped image; rescanned as `<trimmed>` ([`bloat_signal`], D-57, D-58) |
 //! | [`INSTALLER_ID`] | Info | 0 | — | overlay recognised as a 7-Zip SFX, WinRAR SFX, Inno Setup or NSIS payload; [`OVERLAY_HIGH_ENTROPY_ID`] is then dropped, the payload is still carved and scanned ([`recognise_installer`], D-56) |
+//! | [`SLACK_ID`] | Info | 0 | — | section raw data beyond the mapped size; carved as `<slack:0x…>` ([`slack_signal`], D-58) |
 //!
-//! [`analyze_pe_layout`] additionally returns the overlay regions (certificate table cut out,
-//! both sides kept) that the engine carves as child objects (D-55); [`image_extent`] bounds an
-//! embedded PE found inside an overlay.
+//! [`analyze_pe_layout`] additionally returns what the engine carves as child objects
+//! ([`PeLayout::carve_regions`]): the overlay regions (certificate table cut out, both sides
+//! kept, D-55), section slack and the certificate-table bytes that are not a validated
+//! `WIN_CERTIFICATE` / DER chain (D-58). [`image_extent`] bounds an embedded PE found inside an
+//! overlay; [`mapped_image_end`] bounds padding removal to the bytes outside the mapped image.
 //!
-//! Parser of untrusted input: covered by the `pe_analyze` and `overlay_carve` fuzz targets.
+//! Parser of untrusted input: covered by the `pe_analyze`, `overlay_carve` and `engine_carve` fuzz
+//! targets.
 
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+use crate::carve::CarveKind;
 use av_core::{ScanLimits, ScanStatus, Signal, SignalSource};
 use goblin::options::ParseMode;
 use goblin::pe::PE;
@@ -66,6 +71,8 @@ pub const OVERLAY_ID: &str = "PE-OVERLAY";
 pub const BLOAT_ID: &str = "PE-BLOAT";
 /// Info: the overlay is the payload of a known installer / self-extractor stub.
 pub const INSTALLER_ID: &str = "PE-INSTALLER";
+/// Info: section raw data beyond what the loader maps (slack); carved as `<slack:0x…>`.
+pub const SLACK_ID: &str = "PE-SECTION-SLACK";
 
 const SCN_CNT_CODE: u32 = 0x0000_0020;
 const SCN_MEM_DISCARDABLE: u32 = 0x0200_0000;
@@ -158,6 +165,8 @@ struct Parsed {
     subsystem: u16,
     entry: u32,
     size_of_headers: u32,
+    file_alignment: u32,
+    size_of_image: u32,
     total_sections: usize,
     sections: Vec<Section>,
     /// `None` when the import table was not parsed.
@@ -223,6 +232,8 @@ fn parse_inner(data: &[u8], depth: Depth) -> Result<Parsed, String> {
         subsystem: optional.windows_fields.subsystem,
         entry: pe.entry,
         size_of_headers: optional.windows_fields.size_of_headers,
+        file_alignment: optional.windows_fields.file_alignment,
+        size_of_image: optional.windows_fields.size_of_image,
         total_sections: pe.sections.len(),
         sections,
         imports: opts.parse_imports.then_some(pe.imports.len()),
@@ -569,6 +580,47 @@ pub struct PeLayout {
     /// ascending, disjoint ranges (before and after the certificate table). Unlike
     /// [`PeFacts::overlay`], which reports only the larger side, both sides are kept.
     pub regions: Vec<Range<usize>>,
+    /// Section slack (D-58, audit finding H-1): raw data of a section beyond what the loader
+    /// maps (`SizeOfRawData` larger than `VirtualSize` rounded up to `FileAlignment`, or than
+    /// the room left in `SizeOfImage`), minus the headers, every section's mapped data and the
+    /// certificate table. Non-empty, ascending, disjoint, inside `..image_end`.
+    pub slack: Vec<Range<usize>>,
+    /// Parts of the certificate table that lie outside the mapped image and are **not**
+    /// covered by a validated `WIN_CERTIFICATE` chain with a DER blob (D-58, audit finding
+    /// H-2): the whole table when it is malformed, otherwise the non-zero bytes after a DER
+    /// blob inside an entry (CVE-2013-3900 style). Non-empty, ascending, disjoint, inside
+    /// `cert_table`.
+    pub cert_unverified: Vec<Range<usize>>,
+    /// Why the certificate table is malformed, if it is.
+    pub cert_malformed: Option<String>,
+}
+
+impl PeLayout {
+    /// Every region the engine carves, ascending: overlay regions ([`CarveKind::Overlay`]),
+    /// section slack ([`CarveKind::Slack`]) and unverified certificate bytes
+    /// ([`CarveKind::Certificate`]).
+    #[must_use]
+    pub fn carve_regions(&self) -> Vec<(CarveKind, Range<usize>)> {
+        let mut all: Vec<(CarveKind, Range<usize>)> = self
+            .regions
+            .iter()
+            .map(|r| (CarveKind::Overlay, r.clone()))
+            .chain(self.slack.iter().map(|r| (CarveKind::Slack, r.clone())))
+            .chain(
+                self.cert_unverified
+                    .iter()
+                    .map(|r| (CarveKind::Certificate, r.clone())),
+            )
+            .collect();
+        all.sort_by_key(|(_, r)| (r.start, r.end));
+        all
+    }
+
+    /// Total number of slack bytes.
+    #[must_use]
+    pub fn slack_len(&self) -> usize {
+        self.slack.iter().map(|r| r.len()).sum()
+    }
 }
 
 /// [`analyze_pe`] plus the [`PeLayout`] (`None` exactly when the facts are `None`). The report
@@ -659,22 +711,273 @@ fn cert_range(data: &[u8], parsed: &Parsed) -> Option<Range<usize>> {
     (end <= data.len()).then_some(start..end)
 }
 
+/// Raw bytes of a section that the loader maps: `SizeOfRawData`, capped by `VirtualSize`
+/// rounded up to `FileAlignment` (when `VirtualSize` is set; the loader uses the raw size
+/// otherwise) and by the room left in `SizeOfImage` above the section's address. An invalid
+/// `FileAlignment` (not a power of two up to 64 KiB) counts as 512.
+fn mapped_raw_len(
+    raw_size: u32,
+    virtual_size: u32,
+    virtual_address: u32,
+    file_alignment: u32,
+    size_of_image: u32,
+) -> u64 {
+    let align = if file_alignment.is_power_of_two() && file_alignment <= 0x1_0000 {
+        u64::from(file_alignment)
+    } else {
+        0x200
+    };
+    let mut len = u64::from(raw_size);
+    if virtual_size != 0 {
+        len = len.min(
+            u64::from(virtual_size)
+                .div_ceil(align)
+                .saturating_mul(align),
+        );
+    }
+    if size_of_image != 0 {
+        len = len.min(u64::from(size_of_image.saturating_sub(virtual_address)));
+    }
+    len
+}
+
+/// Sorted, merged, non-empty ranges.
+fn normalize(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    ranges.retain(|r| !r.is_empty());
+    ranges.sort_by_key(|r| r.start);
+    let mut out: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for r in ranges {
+        match out.last_mut() {
+            Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+            _ => out.push(r),
+        }
+    }
+    out
+}
+
+/// `ranges` minus every range in `cut` (result normalized).
+fn subtract(ranges: &[Range<usize>], cut: &[Range<usize>]) -> Vec<Range<usize>> {
+    let mut pieces: Vec<Range<usize>> = ranges.to_vec();
+    for c in cut.iter().filter(|c| !c.is_empty()) {
+        pieces = pieces
+            .into_iter()
+            .flat_map(|r| [r.start..r.end.min(c.start), r.start.max(c.end)..r.end])
+            .filter(|r| !r.is_empty())
+            .collect();
+    }
+    normalize(pieces)
+}
+
+/// Intersection of two range sets (result normalized).
+fn intersect(a: &[Range<usize>], b: &[Range<usize>]) -> Vec<Range<usize>> {
+    normalize(
+        a.iter()
+            .flat_map(|x| {
+                b.iter()
+                    .map(move |y| x.start.max(y.start)..x.end.min(y.end))
+            })
+            .collect(),
+    )
+}
+
+/// A validated certificate table: entry headers plus DER blobs, and non-zero leftovers.
+type CertChain = (Vec<Range<usize>>, Vec<Range<usize>>);
+
+/// Most `WIN_CERTIFICATE` entries followed in one table.
+const MAX_CERT_ENTRIES: usize = 64;
+
+/// Total length (header + content) of the DER element at the start of `body`, which must be a
+/// `SEQUENCE` with a definite length that fits in `body`.
+fn der_len(body: &[u8]) -> Option<usize> {
+    if body.first() != Some(&0x30) {
+        return None;
+    }
+    let first = *body.get(1)?;
+    let (header, content) = match first {
+        0..=0x7f => (2, usize::from(first)),
+        0x81..=0x84 => {
+            let n = usize::from(first & 0x7f);
+            let bytes = body.get(2..2usize.checked_add(n)?)?;
+            let value = bytes.iter().try_fold(0usize, |v, &b| {
+                v.checked_mul(256)?.checked_add(usize::from(b))
+            })?;
+            (2usize.checked_add(n)?, value)
+        }
+        // Indefinite (BER) or oversized length forms are not DER.
+        _ => return None,
+    };
+    let total = header.checked_add(content)?;
+    (total <= body.len()).then_some(total)
+}
+
+/// Validates the certificate table `table` as a chain of `WIN_CERTIFICATE` entries (each
+/// `dwLength` ≥ 8 inside the table, entries 8-byte aligned, revision 1.0/2.0, type
+/// `WIN_CERT_TYPE_PKCS_SIGNED_DATA` holding a DER `SEQUENCE`). Returns the byte ranges of the
+/// entry headers plus DER blobs (what the signature check parses) and the leftover ranges
+/// inside entries that hold a non-zero byte, or why the table is malformed.
+fn cert_entries(data: &[u8], table: Range<usize>) -> Result<CertChain, String> {
+    let mut verified = Vec::new();
+    let mut leftover = Vec::new();
+    let mut at = table.start;
+    for _ in 0..MAX_CERT_ENTRIES {
+        if at >= table.end {
+            return Ok((verified, leftover));
+        }
+        let rest = data.get(at..table.end).unwrap_or_default();
+        if rest.len() < 8 {
+            return if rest.iter().all(|&b| b == 0) {
+                Ok((verified, leftover))
+            } else {
+                Err(format!("{} stray bytes at the end", rest.len()))
+            };
+        }
+        let length = le_u32(rest, 0).map_or(0, to_usize);
+        let revision = le_u16(rest, 4).unwrap_or(0);
+        let kind = le_u16(rest, 6).unwrap_or(0);
+        if length < 8 || length > rest.len() {
+            return Err(format!(
+                "entry at offset 0x{at:X} has length {length} outside the table"
+            ));
+        }
+        if !matches!(revision, 0x0100 | 0x0200) || kind != 2 {
+            return Err(format!(
+                "entry at offset 0x{at:X} is not PKCS#7 signed data (revision 0x{revision:04X}, \
+                 type {kind})"
+            ));
+        }
+        let body = rest.get(8..length).unwrap_or_default();
+        let Some(der) = der_len(body) else {
+            return Err(format!(
+                "entry at offset 0x{at:X} does not hold a DER-encoded signature"
+            ));
+        };
+        let blob_end = at.saturating_add(8).saturating_add(der);
+        verified.push(at..blob_end);
+        let next = at
+            .saturating_add(length.checked_next_multiple_of(8).unwrap_or(usize::MAX))
+            .min(table.end);
+        if data
+            .get(blob_end..next)
+            .is_some_and(|b| b.iter().any(|&x| x != 0))
+        {
+            leftover.push(blob_end..next);
+        }
+        at = next;
+    }
+    Err(format!("more than {MAX_CERT_ENTRIES} entries"))
+}
+
 fn layout(data: &[u8], parsed: &Parsed) -> PeLayout {
+    let len = data.len();
     let image_end = image_end_of(data, parsed);
     let cert_table = cert_range(data, parsed);
-    let outside = image_end..data.len();
-    let regions = match &cert_table {
-        Some(cert) => vec![
-            outside.start..cert.start.clamp(outside.start, outside.end),
-            cert.end.clamp(outside.start, outside.end)..outside.end,
-        ],
-        None => vec![outside],
+    let cut: Vec<Range<usize>> = cert_table.iter().cloned().collect();
+
+    // Section slack: raw data beyond the mapped size, minus everything that is mapped.
+    let mut mapped: Vec<Range<usize>> = Vec::with_capacity(parsed.sections.len().saturating_add(1));
+    mapped.push(0..to_usize(parsed.size_of_headers).min(len));
+    let mut excess = Vec::new();
+    for s in parsed.sections.iter().filter(|s| s.raw_size > 0) {
+        let start = to_usize(s.raw_offset).min(len);
+        let raw_end = to_usize(s.raw_offset)
+            .saturating_add(to_usize(s.raw_size))
+            .min(len);
+        let mapped_len = mapped_raw_len(
+            s.raw_size,
+            s.virtual_size,
+            s.virtual_address,
+            parsed.file_alignment,
+            parsed.size_of_image,
+        );
+        let mapped_end = to_usize(s.raw_offset)
+            .saturating_add(usize::try_from(mapped_len).unwrap_or(usize::MAX))
+            .min(raw_end);
+        mapped.push(start..mapped_end);
+        excess.push(mapped_end..raw_end);
+    }
+    let slack_raw = subtract(&normalize(excess), &normalize(mapped));
+    let outside = image_end..len;
+
+    let (cert_unverified, cert_malformed) = match &cert_table {
+        None => (Vec::new(), None),
+        Some(table) => {
+            let (unverified, malformed) = match cert_entries(data, table.clone()) {
+                Ok((_, leftover)) => (leftover, None),
+                Err(why) => (vec![table.clone()], Some(why)),
+            };
+            let carvable: Vec<Range<usize>> = std::iter::once(outside.clone())
+                .chain(slack_raw.iter().cloned())
+                .collect();
+            (
+                intersect(&normalize(unverified), &normalize(carvable)),
+                malformed,
+            )
+        }
     };
     PeLayout {
         image_end,
         cert_table,
-        regions: regions.into_iter().filter(|r| !r.is_empty()).collect(),
+        regions: subtract(&[outside], &cut),
+        slack: subtract(&slack_raw, &cut),
+        cert_unverified,
+        cert_malformed,
     }
+}
+
+fn le_u16(d: &[u8], at: usize) -> Option<u16> {
+    let b = d.get(at..at.checked_add(2)?)?;
+    Some(u16::from_le_bytes(b.try_into().ok()?))
+}
+
+fn le_u32(d: &[u8], at: usize) -> Option<u32> {
+    let b = d.get(at..at.checked_add(4)?)?;
+    Some(u32::from_le_bytes(b.try_into().ok()?))
+}
+
+/// End of the **mapped** image (headers and every section's mapped raw data, see
+/// [`PeLayout::slack`]), read directly from the headers in `head` — the first bytes of a file;
+/// no section data is needed. `None` when `head` does not start with complete PE headers.
+/// Used to keep padding removal (D-57) out of the image (audit finding M-2).
+#[must_use]
+pub fn mapped_image_end(head: &[u8]) -> Option<u64> {
+    if !head.starts_with(b"MZ") {
+        return None;
+    }
+    let lfanew = to_usize(le_u32(head, 0x3c)?);
+    if head.get(lfanew..lfanew.checked_add(4)?)? != b"PE\0\0" {
+        return None;
+    }
+    let coff = lfanew.checked_add(4)?;
+    let count = usize::from(le_u16(head, coff.checked_add(2)?)?).min(MAX_SECTIONS);
+    let optional_size = usize::from(le_u16(head, coff.checked_add(16)?)?);
+    let opt = coff.checked_add(20)?;
+    if !matches!(le_u16(head, opt)?, 0x10b | 0x20b) {
+        return None;
+    }
+    let file_alignment = le_u32(head, opt.checked_add(36)?)?;
+    let size_of_image = le_u32(head, opt.checked_add(56)?)?;
+    let size_of_headers = le_u32(head, opt.checked_add(60)?)?;
+    let table = opt.checked_add(optional_size)?;
+    let mut end = u64::from(size_of_headers);
+    for i in 0..count {
+        let s = table.checked_add(i.checked_mul(40)?)?;
+        let virtual_size = le_u32(head, s.checked_add(8)?)?;
+        let virtual_address = le_u32(head, s.checked_add(12)?)?;
+        let raw_size = le_u32(head, s.checked_add(16)?)?;
+        let raw_offset = le_u32(head, s.checked_add(20)?)?;
+        if raw_size == 0 {
+            continue;
+        }
+        let mapped = mapped_raw_len(
+            raw_size,
+            virtual_size,
+            virtual_address,
+            file_alignment,
+            size_of_image,
+        );
+        end = end.max(u64::from(raw_offset).saturating_add(mapped));
+    }
+    Some(end)
 }
 
 /// Length of the PE image that starts at `data[0]`: the end of its headers and section raw data,
@@ -782,6 +1085,18 @@ pub fn installer_signal(installer: Installer) -> Signal {
             "overlay is a {} payload; overlay-shape heuristics skipped, payload still scanned",
             installer.name()
         ),
+    )
+}
+
+/// [`SLACK_ID`] (Info, 0): `len` bytes of section raw data lie beyond what the loader maps and
+/// are carved and scanned as `<slack:0x…>` children (D-58). Info only: no calibration data yet
+/// shows how often legitimate linkers leave slack.
+#[must_use]
+pub fn slack_signal(len: usize) -> Signal {
+    Signal::info(
+        SignalSource::Pe,
+        SLACK_ID,
+        format!("{len} bytes of section raw data beyond the mapped size are scanned as slack"),
     )
 }
 
@@ -1469,6 +1784,115 @@ mod tests {
             Signal::suspicious(SignalSource::Pe, 80, 25, PACKER_SECTION_ID, "x"),
         ];
         assert_eq!(decide(&all, &Policy::default()).verdict, Verdict::Clean);
+    }
+
+    #[test]
+    fn mapped_raw_len_rules() {
+        // Raw size rounded to the file alignment: fully mapped.
+        assert_eq!(mapped_raw_len(0x400, 0x323, 0x1000, 0x200, 0x3000), 0x400);
+        // Raw size beyond the aligned virtual size: capped.
+        assert_eq!(mapped_raw_len(0x10000, 0x200, 0x1000, 0x200, 0x3000), 0x200);
+        // Virtual size 0: the loader maps the raw size (bounded by SizeOfImage).
+        assert_eq!(mapped_raw_len(0x800, 0, 0x1000, 0x200, 0x3000), 0x800);
+        assert_eq!(mapped_raw_len(0x8000, 0, 0x1000, 0x200, 0x3000), 0x2000);
+        // Invalid file alignment counts as 512.
+        assert_eq!(mapped_raw_len(0x10000, 0x201, 0x1000, 3, 0), 0x400);
+        // Section beyond SizeOfImage: nothing mapped.
+        assert_eq!(mapped_raw_len(0x200, 0x200, 0x5000, 0x200, 0x3000), 0);
+    }
+
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)]
+    fn range_set_helpers() {
+        assert_eq!(
+            normalize(vec![5..9, 0..2, 1..3, 9..9, 8..12]),
+            vec![0..3, 5..12]
+        );
+        assert_eq!(subtract(&[0..10], &[2..4, 6..20]), vec![0..2, 4..6]);
+        assert_eq!(subtract(&[0..10], &[]), vec![0..10]);
+        assert_eq!(intersect(&[0..10, 20..30], &[5..25]), vec![5..10, 20..25]);
+    }
+
+    #[test]
+    fn der_lengths() {
+        assert_eq!(der_len(&[0x30, 0x03, 1, 2, 3, 9]), Some(5));
+        assert_eq!(der_len(&[0x30, 0x81, 0x02, 1, 2]), Some(5));
+        assert_eq!(der_len(&[0x30, 0x82, 0x00, 0x01, 7]), Some(5));
+        assert_eq!(der_len(&[0x30, 0x80, 0, 0]), None, "indefinite length");
+        assert_eq!(der_len(&[0x30, 0x05, 1]), None, "longer than the body");
+        assert_eq!(der_len(&[0x31, 0x00]), None, "not a SEQUENCE");
+        assert_eq!(der_len(&[0x30, 0x85, 0, 0, 0, 0, 1]), None);
+        assert_eq!(der_len(&[]), None);
+    }
+
+    #[test]
+    fn certificate_entry_chain() {
+        let table = |parts: &[Vec<u8>]| parts.concat();
+        let one = av_testkit::win_certificate(&av_testkit::der_blob(37));
+        let two = av_testkit::win_certificate(&av_testkit::der_blob(64));
+        let data = table(&[one.clone(), two.clone()]);
+        let (verified, leftover) = cert_entries(&data, 0..data.len()).unwrap();
+        assert_eq!(verified, vec![0..45, one.len()..one.len() + 72]);
+        assert!(leftover.is_empty());
+
+        // Data after the DER blob inside the entry.
+        let mut body = av_testkit::der_blob(16);
+        body.extend_from_slice(b"hidden");
+        let data = av_testkit::win_certificate(&body);
+        let (_, leftover) = cert_entries(&data, 0..data.len()).unwrap();
+        assert_eq!(leftover, vec![24..data.len()]);
+
+        // Malformed: length beyond the table, wrong type, not DER, stray bytes.
+        let mut bad_len = one.clone();
+        bad_len[..4].copy_from_slice(&0x1000u32.to_le_bytes());
+        let mut bad_type = one.clone();
+        bad_type[6] = 1;
+        let mut not_der = one.clone();
+        not_der[8] = 0x31;
+        let stray = table(&[one.clone(), b"\x01\0\0".to_vec()]);
+        for data in [bad_len, bad_type, not_der, stray, vec![0x5A; 64]] {
+            assert!(cert_entries(&data, 0..data.len()).is_err(), "{data:02x?}");
+        }
+        // Zero bytes after the last entry are padding.
+        let padded = table(&[one, vec![0; 7]]);
+        assert!(cert_entries(&padded, 0..padded.len()).is_ok());
+    }
+
+    #[test]
+    fn layout_slack_and_mapped_end() {
+        let limits = ScanLimits::default();
+        // Normal image: no slack, mapped end = end of the raw data.
+        let plain = av_testkit::pe(b"tail");
+        let layout = analyze_pe_layout(&plain, &limits).1.unwrap();
+        assert!(layout.slack.is_empty());
+        assert_eq!(mapped_image_end(&plain), Some(0x400));
+
+        // SizeOfRawData raised over the overlay: the overlay becomes slack.
+        let mut inflated = av_testkit::pe(&[0xAB; 0x1000]);
+        av_testkit::pe_set_raw_size(&mut inflated, 0x1200);
+        let layout = analyze_pe_layout(&inflated, &limits).1.unwrap();
+        assert_eq!(layout.image_end, 0x1400);
+        assert!(layout.regions.is_empty());
+        assert_eq!(layout.slack, vec![0x400..0x1400]);
+        assert_eq!(layout.slack_len(), 0x1000);
+        assert_eq!(
+            layout.carve_regions(),
+            vec![(CarveKind::Slack, 0x400..0x1400)]
+        );
+        assert_eq!(mapped_image_end(&inflated), Some(0x400));
+        // Headers only (no section data needed); truncated headers give None.
+        assert_eq!(mapped_image_end(&inflated[..0x200]), Some(0x400));
+        assert_eq!(mapped_image_end(&inflated[..0x100]), None);
+        assert_eq!(mapped_image_end(b"MZ"), None);
+
+        // A malformed certificate table over the overlay is unverified certificate data.
+        let mut data = av_testkit::pe(&[0x11; 64]);
+        let len = data.len();
+        av_testkit::pe_set_cert_dir(&mut data, 0x400..len);
+        let layout = analyze_pe_layout(&data, &limits).1.unwrap();
+        assert!(layout.cert_malformed.is_some());
+        assert_eq!(layout.cert_unverified, vec![0x400..len]);
+        assert!(layout.regions.is_empty());
     }
 
     #[test]

@@ -19,7 +19,7 @@ use av_core::{Policy, ScanLimits, ScanStatus, Verdict, decide};
 use av_scan::carve::{CarveKind, CarveLimits, Carved, PaddingTrim};
 use av_scan::engine::{Engine, EngineConfig, ObjectReport, Origin, TRIMMED_NAME};
 use av_scan::hashdb::{HashDb, sha256, to_hex};
-use av_scan::pe::{BLOAT_ID, INSTALLER_ID, OVERLAY_HIGH_ENTROPY_ID};
+use av_scan::pe::{BLOAT_ID, INSTALLER_ID, OVERLAY_HIGH_ENTROPY_ID, SLACK_ID};
 use av_scan::yara::RuleSet;
 use av_testkit as tk;
 
@@ -195,13 +195,37 @@ fn embedded_pe_is_carved_to_its_image_and_does_not_hide_later_objects() {
 
 #[test]
 fn certificate_table_is_not_carved_as_overlay() {
-    // Signed-looking file with nothing else appended: no carved child at all.
+    // Signed-looking file (a well-formed WIN_CERTIFICATE holding a DER blob) with nothing else
+    // appended: no carved child at all.
     let (data, _) = tk::pe_signed(b"", Some(4096), b"");
     let r = scan("signed.exe", &data);
     assert_eq!(r.file_type, av_scan::filetype::FileType::Pe);
     assert!(r.status.is_complete(), "parsed: {}", reasons(&r));
     assert!(!has_signal(&r, "PE-OVERLAY"));
     assert!(carved(&r).is_empty(), "{:#?}", carved(&r));
+
+    // A table that does not parse as WIN_CERTIFICATE + DER (D-58, audit finding H-2) is not
+    // trusted: it is carved whole as certificate data and the object is Partial. This is the
+    // table the first part of this test used before D-58 (a WIN_CERTIFICATE header followed by
+    // filler instead of a DER blob).
+    let mut garbage = vec![0x5Au8; 4096];
+    garbage[..8].copy_from_slice(&[0x00, 0x10, 0x00, 0x00, 0x00, 0x02, 0x02, 0x00]);
+    let (data, cert) = tk::pe_with_cert_table(b"", &garbage, b"");
+    let r = scan("signed.exe", &data);
+    assert_eq!(
+        carved(&r).into_iter().map(|(_, c)| c).collect::<Vec<_>>(),
+        vec![Carved {
+            kind: CarveKind::Certificate,
+            offset: cert.start as u64,
+            length: cert.len() as u64
+        }]
+    );
+    assert!(matches!(r.status, ScanStatus::Partial { .. }));
+    assert!(
+        reasons(&r).contains("certificate table is malformed"),
+        "{}",
+        reasons(&r)
+    );
 
     // Payload before the certificate table and data appended after it: both sides are carved,
     // the certificate bytes are part of neither.
@@ -616,4 +640,374 @@ fn file_padding_longer_than_the_scan_limit_is_reported_not_trimmed() {
         reasons(&r)
     );
     assert!(reasons(&r).contains("larger than max_file_size"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Audit fixes (D-58)
+// ---------------------------------------------------------------------------------------------
+
+/// Number of objects in the report tree (the root included).
+fn objects(report: &ObjectReport) -> usize {
+    let mut n = 0;
+    report.walk(&mut |_, _| n += 1);
+    n
+}
+
+/// Every signal ID anywhere in the tree.
+fn all_signal_ids(report: &ObjectReport) -> Vec<String> {
+    let mut out = Vec::new();
+    report.walk(&mut |_, node| out.extend(node.signals.iter().map(|s| s.id.clone())));
+    out
+}
+
+fn assert_no_limit_or_malformed(report: &ObjectReport) {
+    let bad: Vec<String> = all_signal_ids(report)
+        .into_iter()
+        .filter(|id| id.starts_with("LIMIT-") || id == "ARCHIVE-MALFORMED")
+        .collect();
+    assert!(bad.is_empty(), "unexpected signals {bad:?}");
+}
+
+/// H-1: raising the last section's `SizeOfRawData` over an appended archive hid it inside the
+/// "image". The bytes beyond the mapped size are slack and are carved.
+#[test]
+fn payload_inside_inflated_section_raw_data_is_carved_as_slack() {
+    for (archive, inner) in [
+        (tk::gzip(&tk::eicar()), "<gzip>"),
+        (tk::zip(&[("eicar.com", &tk::eicar())]), "eicar.com"),
+    ] {
+        let mut data = tk::pe(&archive);
+        let raw = (data.len() - tk::PE_SECTION_RAW) as u32;
+        tk::pe_set_raw_size(&mut data, raw);
+        let r = scan("x.exe", &data);
+        assert_eicar_at(&r, &["x.exe", "<slack:0x400>", inner]);
+        assert_eq!(
+            child(&r, "<slack:0x400>").carved.map(|c| c.kind),
+            Some(CarveKind::Slack)
+        );
+        assert!(has_signal(&r, SLACK_ID), "{:#?}", r.signals);
+        assert!(!r.incomplete(), "{r:#?}");
+    }
+}
+
+#[test]
+fn section_raw_data_within_the_aligned_virtual_size_is_not_slack() {
+    // 9 MiB of zero-filled code, mapped completely: no slack, no padding removal (M-2).
+    let r = scan("big.exe", &tk::pe_with_section(&vec![0u8; 9 * MIB], b""));
+    assert!(r.children.is_empty(), "{:#?}", r.children);
+    assert!(!has_signal(&r, SLACK_ID));
+    assert!(!has_signal(&r, BLOAT_ID));
+    assert_eq!(r.trim, None);
+    assert!(r.status.is_complete(), "{}", reasons(&r));
+    // Raw data rounded up to the file alignment is not slack either.
+    let r = scan("odd.exe", &tk::pe_with_section(&[0x90u8; 0x123], b""));
+    assert!(r.children.is_empty(), "{:#?}", r.children);
+    assert!(!has_signal(&r, SLACK_ID));
+}
+
+/// H-2 (A): a payload inside the body of a certificate entry that is not a DER blob.
+#[test]
+fn payload_inside_a_non_der_certificate_body_is_carved_and_partial() {
+    let table = tk::win_certificate(&tk::gzip(&tk::eicar()));
+    let (data, cert) = tk::pe_with_cert_table(b"", &table, b"");
+    let r = scan("x.exe", &data);
+    let name = format!("<cert:0x{:X}>", cert.start);
+    // The certificate region is a child; the gzip found inside it (after the 8-byte entry
+    // header) is carved at its own offset next to it.
+    assert_eicar_at(&r, &["x.exe", &hex(cert.start + 8), "<gzip>"]);
+    assert_eq!(
+        child(&r, &hex(cert.start + 8)).carved.map(|c| c.kind),
+        Some(CarveKind::Gzip)
+    );
+    assert_eq!(
+        child(&r, &name).carved,
+        Some(Carved {
+            kind: CarveKind::Certificate,
+            offset: cert.start as u64,
+            length: cert.len() as u64
+        })
+    );
+    assert!(matches!(r.status, ScanStatus::Partial { .. }));
+    assert!(
+        reasons(&r).contains("certificate table is malformed"),
+        "{}",
+        reasons(&r)
+    );
+}
+
+/// H-2 (B): the security directory pointed at the whole overlay (no valid `WIN_CERTIFICATE`).
+#[test]
+fn security_directory_over_the_whole_overlay_is_carved_and_partial() {
+    let mut data = tk::pe(&tk::gzip(&tk::eicar()));
+    let len = data.len();
+    tk::pe_set_cert_dir(&mut data, tk::PE_OVERLAY_OFFSET..len);
+    let r = scan("x.exe", &data);
+    assert_eicar_at(&r, &["x.exe", "<cert:0x400>", "<gzip>"]);
+    assert!(
+        reasons(&r).contains("certificate table is malformed"),
+        "{}",
+        reasons(&r)
+    );
+}
+
+/// CVE-2013-3900 style: data after the DER blob inside a well-formed entry is carved; the table
+/// itself is valid, so it is not reported as malformed.
+#[test]
+fn data_after_the_der_blob_inside_a_certificate_entry_is_carved() {
+    let mut body = tk::der_blob(64);
+    body.extend(tk::gzip(&tk::eicar()));
+    let (data, cert) = tk::pe_with_cert_table(b"", &tk::win_certificate(&body), b"");
+    let r = scan("x.exe", &data);
+    let at = cert.start + 8 + 64;
+    let name = format!("<cert:0x{at:X}>");
+    assert_eicar_at(&r, &["x.exe", &name, "<gzip>"]);
+    assert_eq!(
+        child(&r, &name).carved.unwrap().length as usize,
+        cert.end - at
+    );
+    assert!(!reasons(&r).contains("certificate table is malformed"));
+
+    // Two well-formed entries: nothing carved, complete.
+    let mut table = tk::win_certificate(&tk::der_blob(100));
+    table.extend(tk::win_certificate(&tk::der_blob(37)));
+    let (data, _) = tk::pe_with_cert_table(b"", &table, b"");
+    let r = scan("x.exe", &data);
+    assert!(carved(&r).is_empty(), "{:#?}", carved(&r));
+    assert!(r.status.is_complete(), "{}", reasons(&r));
+}
+
+fn entries(count: usize, eicar_at: Option<usize>) -> Vec<(String, Vec<u8>)> {
+    (0..count)
+        .map(|i| {
+            let data = if Some(i) == eicar_at {
+                tk::eicar()
+            } else {
+                format!("clean entry {i}").into_bytes()
+            };
+            (format!("f{i}.txt"), data)
+        })
+        .collect()
+}
+
+fn as_refs(entries: &[(String, Vec<u8>)]) -> Vec<(&str, &[u8])> {
+    entries
+        .iter()
+        .map(|(n, d)| (n.as_str(), d.as_slice()))
+        .collect()
+}
+
+/// H-3: every local header of a multi-entry zip used to be a carve candidate.
+#[test]
+fn multi_entry_zip_in_an_overlay_is_carved_once() {
+    for count in [5usize, 100] {
+        let list = entries(count, Some(count / 2));
+        let zip = tk::zip(&as_refs(&list));
+        // Directly behind the image: the overlay object is the zip.
+        let r = scan("sfx.exe", &tk::pe(&zip));
+        assert_eq!(objects(&r), 2 + count, "{count} entries");
+        assert_eq!(paths_with(&r, EICAR_ID).len(), 1, "{count}");
+        assert_no_limit_or_malformed(&r);
+        assert!(!r.incomplete(), "{r:#?}");
+        // Behind a stub: overlay + the zip as its own child.
+        let mut overlay = b"[stub config]\n".to_vec();
+        let zip_at = tk::PE_OVERLAY_OFFSET + overlay.len();
+        overlay.extend(&zip);
+        let r = scan("sfx.exe", &tk::pe(&overlay));
+        assert_eq!(objects(&r), 3 + count, "{count} entries");
+        let found = paths_with(&r, EICAR_ID);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eicar_at(
+            &r,
+            &["sfx.exe", &hex(zip_at), &format!("f{}.txt", count / 2)],
+        );
+        assert_no_limit_or_malformed(&r);
+        assert!(!r.incomplete(), "{r:#?}");
+    }
+}
+
+#[test]
+fn multi_entry_tar_in_an_overlay_is_carved_once() {
+    for (count, eicar) in [(5usize, Some(2)), (100, Some(77)), (400, None)] {
+        let list = entries(count, eicar);
+        let tar = tk::tar(&as_refs(&list));
+        // Directly behind the image: the overlay object is the tar.
+        let r = scan("x.exe", &tk::pe(&tar));
+        assert_eq!(objects(&r), 2 + count, "{count} entries");
+        assert_eq!(paths_with(&r, EICAR_ID).len(), usize::from(eicar.is_some()));
+        assert_no_limit_or_malformed(&r);
+        assert!(!r.incomplete(), "{count}: {}", reasons(&r));
+        let mut overlay = b"stub".to_vec();
+        overlay.extend(&tar);
+        let r = scan("x.exe", &tk::pe(&overlay));
+        assert_eq!(objects(&r), 3 + count, "{count} entries");
+        assert_eq!(paths_with(&r, EICAR_ID).len(), usize::from(eicar.is_some()));
+        assert_no_limit_or_malformed(&r);
+        assert!(!r.incomplete(), "{count}: {}", reasons(&r));
+    }
+}
+
+#[test]
+fn large_tar_members_are_walked_once() {
+    let big: Vec<(String, Vec<u8>)> = (0..12u64)
+        .map(|i| (format!("m{i}.bin"), noise(MIB, i + 1)))
+        .collect();
+    let mut overlay = b"stub".to_vec();
+    overlay.extend(tk::tar(&as_refs(&big)));
+    let started = Instant::now();
+    let r = scan("x.exe", &tk::pe(&overlay));
+    assert_eq!(objects(&r), 3 + 12);
+    assert_no_limit_or_malformed(&r);
+    assert!(!r.incomplete(), "{}", reasons(&r));
+    assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
+}
+
+#[test]
+fn gzip_followed_by_other_data_is_carved_to_its_end() {
+    let gz = tk::gzip(&tk::eicar());
+    let mut overlay = gz.clone();
+    overlay.extend(b"trailing data that is not part of the gzip stream");
+    let r = scan("x.exe", &tk::pe(&overlay));
+    // The region object (not walked) and the gzip as its own child, carved to its end.
+    let kinds: Vec<Carved> = r.children.iter().filter_map(|c| c.carved).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            Carved {
+                kind: CarveKind::Overlay,
+                offset: 0x400,
+                length: overlay.len() as u64
+            },
+            Carved {
+                kind: CarveKind::Gzip,
+                offset: 0x400,
+                length: gz.len() as u64
+            }
+        ]
+    );
+    assert!(
+        r.children[0].children.is_empty(),
+        "the region object is not walked"
+    );
+    assert_eq!(paths_with(&r, EICAR_ID).len(), 1);
+    assert_no_limit_or_malformed(&r);
+    assert!(!r.incomplete(), "{}", reasons(&r));
+}
+
+/// L-1: bare RAR signatures (no valid header) are not candidates, and unterminated RAR
+/// archives collapse into one child.
+#[test]
+fn rar_decoys_do_not_multiply_children() {
+    let mut overlay = b"head".to_vec();
+    for i in 0..63 {
+        overlay.extend_from_slice(b"Rar!\x1a\x07\x01\x00");
+        overlay.extend(noise(64 * 1024, i + 1));
+    }
+    let started = Instant::now();
+    let r = scan("x.exe", &tk::pe(&overlay));
+    assert_eq!(r.children.len(), 1, "only the overlay");
+    assert!(started.elapsed().as_secs() < 10);
+
+    // Valid main headers without an end-of-archive block: the first runs to the region end.
+    let header = {
+        let mut rar = tk::rar5(&[]);
+        rar.truncate(rar.len() - 8); // drop the end-of-archive block
+        rar
+    };
+    let mut overlay = b"head".to_vec();
+    for i in 0..63 {
+        overlay.extend(&header);
+        overlay.extend(noise(4096, i + 100));
+    }
+    let r = scan("x.exe", &tk::pe(&overlay));
+    let rars = r
+        .children
+        .iter()
+        .filter(|c| c.carved.map(|k| k.kind) == Some(CarveKind::Rar))
+        .count();
+    assert_eq!(rars, 1);
+}
+
+/// M-1: a prefix of a larger file is never trimmed as if it were the whole file.
+#[test]
+fn a_prefix_is_never_trimmed() {
+    let config = EngineConfig {
+        limits: ScanLimits {
+            max_file_size: MIB as u64,
+            ..ScanLimits::default()
+        },
+        carve: CarveLimits {
+            min_padding: 64 * 1024,
+            ..CarveLimits::default()
+        },
+        ..EngineConfig::default()
+    };
+    let e = engine_with(config);
+    let mut data = tk::pe(&tk::eicar());
+    data.resize(data.len() + 2 * MIB, 0);
+    data.extend(b"not padding at the very end");
+    let r = scan_with(&e, "x.exe", &data);
+    assert!(!has_signal(&r, BLOAT_ID), "{:#?}", r.signals);
+    assert_eq!(r.trim, None);
+    assert!(
+        reasons(&r).contains("only the prefix was scanned"),
+        "{}",
+        reasons(&r)
+    );
+    assert_eq!(r.hashed_bytes, Some(MIB as u64));
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("x.exe");
+    std::fs::write(&path, &data).unwrap();
+    let r = scan_file(&e, &path);
+    assert!(!has_signal(&r, BLOAT_ID), "{:#?}", r.signals);
+    assert_eq!(r.trim, None);
+    assert!(reasons(&r).contains("only the prefix was scanned"));
+    assert_eq!(r.hashed_bytes, Some(MIB as u64));
+}
+
+/// M-2: padding inside the mapped image is not trimmed, on disk either.
+#[test]
+fn zero_filled_section_is_not_trimmed_on_disk() {
+    let config = EngineConfig {
+        limits: ScanLimits {
+            max_file_size: MIB as u64,
+            ..ScanLimits::default()
+        },
+        ..EngineConfig::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("x.exe");
+    std::fs::write(&path, tk::pe_with_section(&vec![0u8; 9 * MIB], b"")).unwrap();
+    let r = scan_file(&engine_with(config), &path);
+    assert!(!has_signal(&r, BLOAT_ID));
+    assert_eq!(r.trim, None);
+    assert!(reasons(&r).contains("only the prefix was scanned"));
+}
+
+/// P-2: a benign installer that bundles clean PEs does not become suspicious.
+#[test]
+fn installer_bundling_clean_pes_is_clean() {
+    let mut overlay = b"bundle header".to_vec();
+    overlay.extend(tk::pe(b""));
+    overlay.extend(b"separator");
+    overlay.extend(tk::pe_with_section(&[0x90u8; 0x700], b""));
+    let r = scan("setup.exe", &tk::pe(&overlay));
+    assert_eq!(r.verdict, Verdict::Clean, "{r:#?}");
+    let pes = carved(&r)
+        .iter()
+        .filter(|(_, c)| c.kind == CarveKind::Pe)
+        .count();
+    assert_eq!(pes, 2);
+    assert!(!r.incomplete(), "{r:#?}");
+}
+
+/// L-4: a PE at the start of an overlay carves its own overlay; the parent does not carve the
+/// same bytes again.
+#[test]
+fn nested_payload_is_reported_once() {
+    let mut inner_overlay = b"x".to_vec();
+    inner_overlay.extend(tk::zip(&[("eicar.com", &tk::eicar())]));
+    let r = scan("x.exe", &tk::pe(&tk::pe(&inner_overlay)));
+    let found = paths_with(&r, EICAR_ID);
+    assert_eq!(found.len(), 1, "{found:?}");
 }

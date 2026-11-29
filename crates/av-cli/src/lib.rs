@@ -890,6 +890,56 @@ mod tests {
         assert_eq!(overlay["carved"]["offset"], 0x400);
         assert_eq!(overlay["carved"]["length"], 68);
         assert_eq!(overlay["reasons"][0], "EICAR_TEST_FILE");
+        assert!(
+            report.get("hashed_bytes").is_none(),
+            "the streaming hash covers the whole file"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Report schema 2 additions of D-58: `slack` / `certificate` carved kinds with their child
+    /// names, and `hashed_bytes` on a prefix scan.
+    #[test]
+    fn schema_2_reports_slack_certificate_and_partial_hashes() {
+        let d = temp_dir("schema2-d58");
+        let mut slack = av_testkit::pe(&av_testkit::eicar());
+        let raw = u32::try_from(slack.len() - av_testkit::PE_SECTION_RAW).unwrap();
+        av_testkit::pe_set_raw_size(&mut slack, raw);
+        std::fs::write(d.join("a-slack.exe"), &slack).unwrap();
+        let (cert, range) = av_testkit::pe_with_cert_table(b"", &[0x5A; 64], b"");
+        std::fs::write(d.join("b-cert.exe"), &cert).unwrap();
+        let mut big = av_testkit::pe(b"");
+        big.extend((0..5000u32).map(|i| (i % 251) as u8));
+        std::fs::write(d.join("c-big.exe"), &big).unwrap();
+        let opts = EngineOptions {
+            limits: ScanLimits {
+                max_file_size: 4096,
+                ..ScanLimits::default()
+            },
+            ..EngineOptions::default()
+        };
+        let engine = build_engine(&opts).unwrap();
+        let collected = collect_targets(std::slice::from_ref(&d));
+        let mut records = Vec::new();
+        let _ = run_scan(&engine, &collected, 1, &mut |r| records.push(r.clone()));
+        records.sort_by(|a, b| a.path.cmp(&b.path));
+        let json: Vec<serde_json::Value> = records
+            .iter()
+            .map(|r| serde_json::from_str(&serde_json::to_string(r).unwrap()).unwrap())
+            .collect();
+
+        let child = &json[0]["report"]["children"][0];
+        assert_eq!(child["name"], "<slack:0x400>");
+        assert_eq!(child["carved"]["kind"], "slack");
+        assert_eq!(child["reasons"][0], "EICAR_TEST_FILE");
+
+        let child = &json[1]["report"]["children"][0];
+        assert_eq!(child["name"], format!("<cert:0x{:X}>", range.start));
+        assert_eq!(child["carved"]["kind"], "certificate");
+
+        let report = &json[2]["report"];
+        assert_eq!(report["hashed_bytes"], 4096);
+        assert_eq!(report["size"], 4096);
         let _ = std::fs::remove_dir_all(&d);
     }
 
