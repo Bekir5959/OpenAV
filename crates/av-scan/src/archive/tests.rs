@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Tests for `archive::walk`. EICAR comes only from `av_testkit::eicar()`; nothing here is ever
-//! executed and extracted content never touches the disk (only compressed RAR containers do).
+//! executed and extracted content never touches the disk (only compressed RAR containers do,
+//! inside the RAR worker). RAR containers go through the real `av-rar-worker` program
+//! ([`kit::rar_worker_program`]); the tests of the UnRAR wrapper's internals moved to that crate
+//! with the code (D-80).
 
 #![allow(clippy::cast_possible_truncation)]
 
@@ -74,6 +77,11 @@ fn small_limits() -> ScanLimits {
     }
 }
 
+/// The built worker program.
+fn rar_worker() -> RarWorker {
+    RarWorker::Program(kit::rar_worker_program())
+}
+
 /// Runs `walk`, recording every sink call; the sink stops after `stop_after` calls (0 = never).
 fn run_full(
     kind: FileType,
@@ -82,25 +90,44 @@ fn run_full(
     limits: ScanLimits,
     stop_after: usize,
 ) -> Run {
+    run_worker(&rar_worker(), kind, data, path, limits, stop_after)
+}
+
+/// [`run_full`] with an explicit RAR worker.
+fn run_worker(
+    worker: &RarWorker,
+    kind: FileType,
+    data: &[u8],
+    path: Option<&Path>,
+    limits: ScanLimits,
+    stop_after: usize,
+) -> Run {
     let mut budget = Budget::new(limits);
     let mut seen = Vec::new();
-    let outcome = walk(kind, data, path, &mut budget, &mut |meta, read, _budget| {
-        assert!(!meta.is_dir, "directories must not reach the sink");
-        assert!(!meta.encrypted, "encrypted entries must not reach the sink");
-        assert_eq!(meta.name.is_empty(), meta.name_raw.is_empty());
-        seen.push(Seen {
-            name: meta.name.clone(),
-            data: read.data,
-            hit: read.hit,
-            error: read.error,
-            declared: meta.declared_size,
-        });
-        if stop_after != 0 && seen.len() >= stop_after {
-            Flow::Stop
-        } else {
-            Flow::Continue
-        }
-    });
+    let outcome = walk_with(
+        kind,
+        data,
+        path,
+        &mut budget,
+        worker,
+        &mut |meta, read, _budget| {
+            assert!(!meta.is_dir, "directories must not reach the sink");
+            assert!(!meta.encrypted, "encrypted entries must not reach the sink");
+            assert_eq!(meta.name.is_empty(), meta.name_raw.is_empty());
+            seen.push(Seen {
+                name: meta.name.clone(),
+                data: read.data,
+                hit: read.hit,
+                error: read.error,
+                declared: meta.declared_size,
+            });
+            if stop_after != 0 && seen.len() >= stop_after {
+                Flow::Stop
+            } else {
+                Flow::Continue
+            }
+        },
+    );
     Run {
         outcome,
         seen,
@@ -244,22 +271,6 @@ fn rar_path_that_is_not_the_container_is_ignored() {
     let missing = Path::new("/nonexistent/dir/a.rar");
     let r = run_full(FileType::Rar5, &rar, Some(missing), small_limits(), 0);
     assert_eicar_found(&r, "eicar.com");
-}
-
-#[test]
-fn rar_spool_file_is_private_and_removed() {
-    let rar = kit::rar5_stored("eicar.com", &kit::eicar());
-    let file = super::rar::spool_container(&rar).unwrap();
-    let path = file.path().to_path_buf();
-    assert_eq!(std::fs::read(&path).unwrap(), rar, "only the container");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
-    }
-    drop(file);
-    assert!(!path.exists(), "spool file must be deleted");
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -889,7 +900,7 @@ fn status_reasons_are_capped() {
 }
 
 // ----------------------------------------------------------------------------------------------
-// UnRAR wrapper
+// RAR through the worker (the wrapper's internals are tested in av-rar-worker)
 // ----------------------------------------------------------------------------------------------
 
 /// `count` stored entries with a wrong CRC32 followed by an EICAR entry.
@@ -927,14 +938,8 @@ fn rar_bad_crc_entries_do_not_hide_what_follows() {
             assert!(r.is_partial());
             assert_eq!(r.budget.entries(), count as u64 + 1);
         }
-        // Position kept: the archive is opened once, not once per damaged entry.
-        let _ = super::rar::take_opened_paths();
-        let r = run_full(FileType::Rar5, &rar, Some(file.path()), small_limits(), 0);
-        assert_eq!(r.seen.len(), count + 1);
-        let opened = super::rar::take_opened_paths();
-        assert_eq!(opened.len(), 1, "{opened:?}");
-        assert_ne!(opened[0], file.path(), "D-35: never the caller's path");
-        assert!(!opened[0].exists(), "D-35: spool copy removed afterwards");
+        // "Opened once, never the caller's path, spool removed": asserted on the worker's own
+        // open calls in av-rar-worker (`rar_bad_crc_entries_do_not_hide_what_follows`).
     }
 }
 
@@ -966,49 +971,6 @@ fn rar_truncated_entries_do_not_hide_what_follows() {
     assert!(r.is_partial());
 }
 
-#[test]
-fn rar_position_after_an_entry() {
-    use super::rar::{Position, position_after};
-    use unrar_sys::{
-        ERAR_BAD_DATA, ERAR_NO_MEMORY, ERAR_SUCCESS, ERAR_UNKNOWN, ERAR_UNKNOWN_FORMAT,
-    };
-    for solid in [false, true] {
-        assert_eq!(position_after(ERAR_SUCCESS, false, solid), Position::Next);
-        // Checksum mismatch: UnRAR finished the entry.
-        assert_eq!(
-            position_after(ERAR_BAD_DATA, false, solid),
-            Position::NextAfterError
-        );
-        // The same code after our callback aborted the entry: nothing is known.
-        assert_eq!(position_after(ERAR_BAD_DATA, true, solid), Position::Lost);
-        assert_eq!(position_after(ERAR_UNKNOWN, true, solid), Position::Lost);
-        assert_eq!(position_after(ERAR_UNKNOWN, false, solid), Position::Lost);
-        assert_eq!(position_after(ERAR_NO_MEMORY, false, solid), Position::Lost);
-        assert_eq!(
-            position_after(ERAR_UNKNOWN_FORMAT, true, solid),
-            Position::Lost
-        );
-    }
-    assert_eq!(
-        position_after(ERAR_UNKNOWN_FORMAT, false, false),
-        Position::NextAfterError
-    );
-    assert_eq!(
-        position_after(ERAR_UNKNOWN_FORMAT, false, true),
-        Position::Lost
-    );
-}
-
-#[test]
-fn rar_private_copy_decision() {
-    use super::rar::needs_private_copy;
-    // (source is already private, volume hint) → move to a private copy?
-    assert!(needs_private_copy(false, true), "caller path + volume");
-    assert!(!needs_private_copy(false, false), "caller path, no volume");
-    assert!(!needs_private_copy(true, true), "already private");
-    assert!(!needs_private_copy(true, false));
-}
-
 /// A directory holding `name` (the scanned container) and `sibling` (what UnRAR would take for
 /// the next volume). The sibling is a valid archive with an EICAR entry.
 fn volume_dir(name: &str, sibling: &str, container: &[u8]) -> tempfile::TempDir {
@@ -1028,22 +990,16 @@ fn rar_volume_is_walked_from_a_private_copy() {
     let dir = volume_dir("x.part1.rar", "x.part2.rar", &rar);
     let path = dir.path().join("x.part1.rar");
 
-    let _ = super::rar::take_opened_paths();
+    // D-35, D-80: the path never leaves this process; the worker opens only its own spool copy
+    // (its open calls are asserted in av-rar-worker, `rar_volume_is_walked_from_the_private_copy`).
     let r = run_full(FileType::Rar5, &rar, Some(&path), small_limits(), 0);
-    let opened = super::rar::take_opened_paths();
-    // D-35: only the spool copy is ever opened; it lives elsewhere and is gone afterwards.
-    assert_eq!(opened.len(), 1, "{opened:?}");
-    assert_ne!(opened[0], path);
-    assert_ne!(opened[0].parent(), Some(dir.path()));
-    assert!(!opened[0].exists(), "spool file removed");
     assert_eq!(r.names(), ["eicar.com"], "nothing comes from the sibling");
     assert_eq!(r.find("eicar.com").data, eicar);
+    assert!(path.exists() && dir.path().join("x.part2.rar").exists());
 
     // Without a path the container is spooled from the start.
     let r = run(FileType::Rar5, &rar);
     assert_eq!(r.names(), ["eicar.com"]);
-    let opened = super::rar::take_opened_paths();
-    assert_eq!(opened.len(), 1, "{opened:?}");
 }
 
 #[test]
@@ -1059,19 +1015,10 @@ fn rar_split_entry_moves_the_walk_to_a_private_copy() {
     let dir = volume_dir("x.part1.rar", "x.part2.rar", &rar);
     let path = dir.path().join("x.part1.rar");
 
-    let _ = super::rar::take_opened_paths();
+    // D-35, D-80: only the worker's private spool copy is opened (twice: the split entry loses
+    // the read position and the archive is reopened) — asserted in av-rar-worker
+    // (`rar_split_entry_is_walked_from_the_private_copy`).
     let r = run_full(FileType::Rar5, &rar, Some(&path), small_limits(), 0);
-    let opened = super::rar::take_opened_paths();
-    // D-35: only the private spool copy is opened — once for the walk and once more when the
-    // split entry ends the first pass and the (non-solid) archive is reopened to continue — never
-    // the caller's path or anything next to it, and the copy is gone afterwards.
-    assert_eq!(opened.len(), 2, "{opened:?}");
-    assert_eq!(opened.first(), opened.last(), "same spool copy: {opened:?}");
-    for p in &opened {
-        assert_ne!(p.as_path(), path.as_path(), "{opened:?}");
-        assert_ne!(p.parent(), Some(dir.path()), "{opened:?}");
-        assert!(!p.exists(), "spool copy removed: {opened:?}");
-    }
     // The entry before the split one is delivered exactly once (not again after the switch).
     assert_eq!(
         r.names().iter().filter(|n| **n == "eicar.com").count(),
@@ -1093,13 +1040,8 @@ fn rar_header_layout_matches_the_packed_c_struct() {
     let file = temp_file(&rar);
     let r = run_full(FileType::Rar5, &rar, Some(file.path()), small_limits(), 0);
     assert_eicar_found(&r, "eicar.com");
-    assert_eq!(super::rar::first_header_dict_kb(file.path()), Some(128));
-    let big = kit::Rar5Entry {
-        dict_log: 4,
-        ..kit::Rar5Entry::file("a", b"b")
-    };
-    let file = temp_file(&kit::rar5(&[big]));
-    assert_eq!(super::rar::first_header_dict_kb(file.path()), Some(2048));
+    // The dictionary sizes read through the packed struct (128 and 2048 KiB) are asserted on
+    // the wrapper itself in av-rar-worker.
 }
 
 #[test]
@@ -1122,16 +1064,25 @@ fn nested_rar_walk_from_the_sink_does_not_deadlock() {
     let outer = kit::rar5_stored("inner.rar", &inner);
     let mut budget = Budget::new(small_limits());
     let mut found = Vec::new();
-    let outcome = walk(
+    let worker = rar_worker();
+    let outcome = walk_with(
         FileType::Rar5,
         &outer,
         None,
         &mut budget,
+        &worker,
         &mut |_, read, b| {
-            let nested = walk(FileType::Rar5, &read.data, None, b, &mut |m, r, _| {
-                found.push((m.name.clone(), r.data));
-                Flow::Continue
-            });
+            let nested = walk_with(
+                FileType::Rar5,
+                &read.data,
+                None,
+                b,
+                &worker,
+                &mut |m, r, _| {
+                    found.push((m.name.clone(), r.data));
+                    Flow::Continue
+                },
+            );
             assert_eq!(nested.status, ScanStatus::Complete);
             Flow::Continue
         },
@@ -1139,6 +1090,614 @@ fn nested_rar_walk_from_the_sink_does_not_deadlock() {
     assert_eq!(outcome.status, ScanStatus::Complete);
     assert_eq!(found, [("eicar.com".to_owned(), kit::eicar())]);
     assert_eq!(budget.entries(), 2, "the budget is shared across levels");
+}
+
+// ----------------------------------------------------------------------------------------------
+// RAR worker: unavailable, crashing, hanging and hostile workers (D-80)
+// ----------------------------------------------------------------------------------------------
+
+mod worker_fallback {
+    use std::io::{BufReader, PipeReader, PipeWriter};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread::JoinHandle;
+    use std::time::Instant;
+
+    use av_rar_proto::{
+        Done, DoneStatus, Entry, EntryEnd, Event, EventKind, FromWorker, MAX_DATA, Next, Open,
+        ToWorker, VERSION, read_message, write_message,
+    };
+
+    use super::*;
+
+    /// An in-process stand-in for the worker program: a thread speaking the protocol over
+    /// `std::io::pipe`s, following a script. Killing it makes [`FakeWorker::hang`] return, after
+    /// which its pipe ends close (like a killed process's).
+    #[derive(Debug)]
+    struct Scripted(Script);
+
+    struct FakeWorker {
+        input: BufReader<PipeReader>,
+        output: PipeWriter,
+        killed: Arc<AtomicBool>,
+    }
+
+    impl FakeWorker {
+        fn recv(&mut self) -> Option<ToWorker> {
+            read_message(&mut self.input).ok()
+        }
+
+        fn send(&mut self, msg: FromWorker) {
+            let _ = write_message(&mut self.output, &msg);
+        }
+
+        fn send_raw(&mut self, bytes: &[u8]) {
+            let _ = std::io::Write::write_all(&mut self.output, bytes);
+        }
+
+        /// Handshake and container; returns the limits the client sent.
+        fn accept(&mut self) -> Option<Open> {
+            let Some(ToWorker::Hello { .. }) = self.recv() else {
+                return None;
+            };
+            self.send(FromWorker::HelloAck {
+                version: VERSION,
+                worker_version: "fake".to_owned(),
+            });
+            let Some(ToWorker::Open(open)) = self.recv() else {
+                return None;
+            };
+            loop {
+                match self.recv()? {
+                    ToWorker::Data(_) => {}
+                    ToWorker::End => return Some(open),
+                    _ => return None,
+                }
+            }
+        }
+
+        fn hang(&self) {
+            while !self.killed.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn entry(&mut self, index: u64, name: &str) {
+            self.send(FromWorker::Entry(Entry {
+                index,
+                name: name.as_bytes().to_vec(),
+                is_dir: false,
+                encrypted: false,
+                split_before: false,
+                split_after: false,
+                compressed_size: Some(68),
+            }));
+        }
+
+        fn data(&mut self, bytes: &[u8]) {
+            for chunk in bytes.chunks(MAX_DATA) {
+                self.send(FromWorker::Data(chunk.to_vec()));
+            }
+        }
+
+        fn delivered(&mut self, declared: Option<u64>) -> Option<Next> {
+            self.send(FromWorker::EntryEnd(EntryEnd::Delivered {
+                declared_size: declared,
+                hit: None,
+                error: None,
+            }));
+            match self.recv()? {
+                ToWorker::Next(next) => Some(next),
+                _ => None,
+            }
+        }
+
+        fn done(&mut self, status: DoneStatus) {
+            self.send(FromWorker::Done(Done {
+                status,
+                entries_remained: false,
+                reopens: 0,
+                lock_wait_ms: 0,
+            }));
+        }
+    }
+
+    struct FakeControl {
+        killed: Arc<AtomicBool>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl WorkerControl for FakeControl {
+        fn kill(&mut self) {
+            self.killed.store(true, Ordering::SeqCst);
+        }
+
+        fn wait(&mut self) -> String {
+            match self.handle.take().map(JoinHandle::join) {
+                Some(Err(_)) => "fake worker panicked".to_owned(),
+                _ => "fake worker ended".to_owned(),
+            }
+        }
+    }
+
+    impl RarWorkerLauncher for Scripted {
+        fn launch(&self) -> std::io::Result<WorkerConnection> {
+            let (to_worker_r, to_worker_w) = std::io::pipe()?;
+            let (from_worker_r, from_worker_w) = std::io::pipe()?;
+            let killed = Arc::new(AtomicBool::new(false));
+            let script = self.0;
+            let flag = Arc::clone(&killed);
+            let handle = std::thread::spawn(move || {
+                let mut fake = FakeWorker {
+                    input: BufReader::new(to_worker_r),
+                    output: from_worker_w,
+                    killed: flag,
+                };
+                script(&mut fake);
+            });
+            Ok(WorkerConnection {
+                to_worker: Box::new(to_worker_w),
+                from_worker: Box::new(from_worker_r),
+                control: Box::new(FakeControl {
+                    killed,
+                    handle: Some(handle),
+                }),
+            })
+        }
+    }
+
+    fn scripted(script: Script) -> RarWorker {
+        RarWorker::Launcher(Arc::new(Scripted(script)))
+    }
+
+    fn container() -> Vec<u8> {
+        kit::rar5_stored("eicar.com", &kit::eicar())
+    }
+
+    fn run_script(script: Script, limits: ScanLimits) -> Run {
+        run_worker(
+            &scripted(script),
+            FileType::Rar5,
+            &container(),
+            None,
+            limits,
+            0,
+        )
+    }
+
+    fn has_reason(r: &Run, needle: &str) -> bool {
+        r.outcome
+            .status
+            .reasons()
+            .iter()
+            .any(|x| x.contains(needle))
+    }
+
+    fn assert_unavailable(r: &Run, needle: &str) {
+        assert!(r.is_unscanned(), "{:?}", r.outcome.status);
+        assert!(r.seen.is_empty());
+        assert!(r.outcome.signals.is_empty(), "operational: {:?}", r.ids());
+        assert!(
+            has_reason(r, "RAR worker unavailable") && has_reason(r, needle),
+            "{:?}",
+            r.outcome.status
+        );
+        assert_eq!((r.budget.entries(), r.budget.unpacked()), (0, 0));
+    }
+
+    #[test]
+    fn missing_worker_is_unscanned_with_a_reason() {
+        let missing = std::env::temp_dir()
+            .join("no-such-dir-av")
+            .join("av-rar-worker");
+        for kind in [FileType::Rar4, FileType::Rar5] {
+            let r = run_worker(
+                &RarWorker::Program(missing.clone()),
+                kind,
+                &container(),
+                None,
+                small_limits(),
+                0,
+            );
+            assert_unavailable(&r, "cannot start");
+        }
+        let r = run_worker(
+            &RarWorker::Program("av-rar-worker".into()),
+            FileType::Rar5,
+            &container(),
+            None,
+            small_limits(),
+            0,
+        );
+        assert_unavailable(&r, "not absolute");
+        let r = run_worker(
+            &RarWorker::Unavailable("not configured".into()),
+            FileType::Rar5,
+            &container(),
+            None,
+            small_limits(),
+            0,
+        );
+        assert_unavailable(&r, "not configured");
+    }
+
+    #[test]
+    fn default_location_is_next_to_the_executable_only() {
+        // Test binaries live in target/<profile>/deps, the worker one level up: the default
+        // location (next to the running executable) has no worker, and nothing else is tried.
+        let mut budget = Budget::new(small_limits());
+        let outcome = walk(
+            FileType::Rar5,
+            &container(),
+            None,
+            &mut budget,
+            &mut |_, _, _| panic!("no entry may be delivered without a worker"),
+        );
+        assert!(matches!(outcome.status, ScanStatus::Unscanned { .. }));
+        assert!(
+            outcome.status.reasons()[0].starts_with("RAR worker unavailable: cannot start"),
+            "{:?}",
+            outcome.status
+        );
+    }
+
+    #[test]
+    fn failed_handshakes_are_unscanned() {
+        // Ends at once (e.g. not a worker at all).
+        assert_unavailable(&run_script(|_| {}, small_limits()), "handshake failed");
+        // Answers with another protocol version.
+        let r = run_script(
+            |fake| {
+                let _ = fake.recv();
+                fake.send(FromWorker::HelloAck {
+                    version: VERSION + 1,
+                    worker_version: String::new(),
+                });
+            },
+            small_limits(),
+        );
+        assert_unavailable(&r, "protocol version 2 is not supported");
+        // Answers with garbage.
+        let r = run_script(
+            |fake| {
+                let _ = fake.recv();
+                fake.send_raw(b"this is not a frame");
+            },
+            small_limits(),
+        );
+        assert_unavailable(&r, "handshake failed");
+    }
+
+    #[test]
+    fn worker_killed_mid_walk_is_partial_and_malformed() {
+        let r = run_script(
+            |fake| {
+                if fake.accept().is_none() {
+                    return;
+                }
+                fake.entry(0, "first.com");
+                fake.data(&kit::eicar());
+                let _ = fake.delivered(Some(68));
+                // Dies before the next entry (a crash, an out-of-memory kill, …).
+            },
+            small_limits(),
+        );
+        assert_eq!(r.names(), ["first.com"], "what was delivered is kept");
+        assert_eq!(r.find("first.com").data, kit::eicar());
+        assert!(r.is_partial(), "{:?}", r.outcome.status);
+        assert_eq!(r.ids(), [ID_MALFORMED]);
+        assert!(
+            r.outcome.signals[0]
+                .reason
+                .contains("the archive parser failed unexpectedly"),
+            "{:?}",
+            r.outcome.signals
+        );
+        assert!(
+            has_reason(&r, "RAR worker ended unexpectedly"),
+            "{:?}",
+            r.outcome.status
+        );
+        // Dies inside an entry: nothing of the cut entry reaches the sink.
+        let r = run_script(
+            |fake| {
+                if fake.accept().is_none() {
+                    return;
+                }
+                fake.entry(0, "cut.com");
+                fake.data(b"half of it");
+            },
+            small_limits(),
+        );
+        assert!(r.seen.is_empty());
+        assert!(r.is_partial());
+        assert_eq!(r.ids(), [ID_MALFORMED]);
+    }
+
+    #[test]
+    fn hanging_worker_is_killed_at_the_deadline() {
+        let limits = ScanLimits {
+            max_duration: Duration::from_millis(300),
+            ..small_limits()
+        };
+        let start = Instant::now();
+        let r = run_script(
+            |fake| {
+                if fake.accept().is_some() {
+                    fake.hang();
+                }
+            },
+            limits.clone(),
+        );
+        let took = start.elapsed();
+        assert!(r.is_partial(), "{:?}", r.outcome.status);
+        assert!(r.outcome.signals.is_empty(), "operational: {:?}", r.ids());
+        assert!(
+            has_reason(&r, "time limit exceeded"),
+            "{:?}",
+            r.outcome.status
+        );
+        assert!(
+            has_reason(&r, "RAR worker stopped at the deadline"),
+            "{:?}",
+            r.outcome.status
+        );
+        assert!(took >= limits.max_duration, "{took:?}");
+        assert!(
+            took < limits.max_duration + RAR_WORKER_GRACE + Duration::from_secs(10),
+            "killed promptly: {took:?}"
+        );
+        // A worker that never answers the handshake.
+        let r = run_script(|fake| fake.hang(), limits);
+        assert!(r.is_unscanned(), "{:?}", r.outcome.status);
+        assert!(has_reason(&r, "time limit exceeded"));
+        assert!(has_reason(&r, "RAR worker unavailable"));
+    }
+
+    static HALT_SEEN: AtomicBool = AtomicBool::new(false);
+
+    #[test]
+    fn every_byte_and_entry_is_charged_again() {
+        // An honest worker with a stale budget: between its entries the sink uses the shared
+        // budget (as nested walks do), so the next entry hits the total limit on this side. The
+        // entry is cut at the remaining allowance, the walk halts, and the worker is told so.
+        let limits = ScanLimits {
+            max_total_unpacked: 3 * MIB,
+            ..small_limits()
+        };
+        let worker = scripted(|fake| {
+            let Some(open) = fake.accept() else {
+                return;
+            };
+            assert_eq!(open.max_total, 3 * MIB, "the remaining budget is sent");
+            let mib = vec![7u8; 1024 * 1024];
+            for i in 0..3 {
+                fake.entry(i, &format!("e{i}"));
+                fake.data(&mib);
+                match fake.delivered(Some(MIB)) {
+                    Some(Next::Continue) => {}
+                    Some(Next::Halt) => {
+                        HALT_SEEN.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    _ => return,
+                }
+            }
+            fake.done(DoneStatus::Complete);
+        });
+        let mut budget = Budget::new(limits);
+        let mut seen = Vec::new();
+        let outcome = walk_with(
+            FileType::Rar5,
+            &container(),
+            None,
+            &mut budget,
+            &worker,
+            &mut |meta, read, b| {
+                seen.push((meta.name.clone(), read.data.len(), read.hit));
+                // A nested walk inside the first entry used 1.5 MiB of the shared budget.
+                if seen.len() == 1 {
+                    b.charge_bytes(3 * MIB / 2).unwrap();
+                }
+                Flow::Continue
+            },
+        );
+        assert_eq!(
+            seen,
+            [
+                ("e0".to_owned(), 1024 * 1024, None),
+                ("e1".to_owned(), 512 * 1024, Some(LimitHit::TotalBytes)),
+            ]
+        );
+        assert_eq!(
+            budget.unpacked(),
+            3 * MIB,
+            "never more than the total budget"
+        );
+        assert_eq!(budget.entries(), 2);
+        assert!(
+            HALT_SEEN.load(Ordering::SeqCst),
+            "the worker was told to halt"
+        );
+        assert!(matches!(outcome.status, ScanStatus::Partial { .. }));
+        let ids: Vec<&str> = outcome.signals.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["LIMIT-TOTAL-BYTES"]);
+
+        // A worker announcing more entries than are left: the walk stops at the limit.
+        let limits = ScanLimits {
+            max_entries: 2,
+            ..small_limits()
+        };
+        let r = run_script(
+            |fake| {
+                if fake.accept().is_none() {
+                    return;
+                }
+                for i in 0..5 {
+                    fake.entry(i, &format!("e{i}"));
+                    fake.data(b"x");
+                    if fake.delivered(Some(1)) != Some(Next::Continue) {
+                        return;
+                    }
+                }
+                fake.done(DoneStatus::Complete);
+            },
+            limits,
+        );
+        assert_eq!(r.names(), ["e0", "e1"]);
+        assert_eq!(r.ids(), ["LIMIT-ENTRIES"]);
+        assert!(r.is_partial());
+    }
+
+    /// One hostile worker per case; each must end the walk with a protocol violation.
+    /// A worker script.
+    type Script = fn(&mut FakeWorker);
+
+    const VIOLATIONS: [(&str, Script); 10] = [
+        ("an entry larger than the entry size limit", |fake| {
+            let Some(open) = fake.accept() else {
+                return;
+            };
+            fake.entry(0, "big");
+            let too_much = usize::try_from(open.max_entry).unwrap() + 1;
+            fake.data(&vec![0u8; too_much]);
+            let _ = fake.delivered(None);
+        }),
+        ("data outside an entry", |fake| {
+            if fake.accept().is_some() {
+                fake.data(b"loose");
+            }
+        }),
+        ("data for a skipped entry", |fake| {
+            if fake.accept().is_some() {
+                fake.entry(0, "a");
+                fake.data(b"sneaky");
+                fake.send(FromWorker::EntryEnd(EntryEnd::Skipped));
+            }
+        }),
+        ("an entry inside an entry", |fake| {
+            if fake.accept().is_some() {
+                fake.entry(0, "a");
+                fake.entry(1, "b");
+            }
+        }),
+        ("entry indexes out of order", |fake| {
+            if fake.accept().is_some() {
+                fake.entry(5, "a");
+            }
+        }),
+        ("an entry end outside an entry", |fake| {
+            if fake.accept().is_some() {
+                fake.send(FromWorker::EntryEnd(EntryEnd::Skipped));
+            }
+        }),
+        ("nothing read, after entries were announced", |fake| {
+            if fake.accept().is_some() {
+                fake.entry(0, "a");
+                fake.send(FromWorker::EntryEnd(EntryEnd::Skipped));
+                fake.send(FromWorker::Event(Event {
+                    kind: EventKind::Unscanned,
+                    detail: String::new(),
+                }));
+            }
+        }),
+        ("a second handshake", |fake| {
+            if fake.accept().is_some() {
+                fake.send(FromWorker::HelloAck {
+                    version: VERSION,
+                    worker_version: String::new(),
+                });
+            }
+        }),
+        ("too many events", |fake| {
+            if let Some(open) = fake.accept() {
+                for _ in 0..open.max_entries * 4 + 65 {
+                    fake.send(FromWorker::Event(Event {
+                        kind: EventKind::Incomplete,
+                        detail: "again".to_owned(),
+                    }));
+                }
+            }
+        }),
+        ("bad frame magic", |fake| {
+            if fake.accept().is_some() {
+                fake.send_raw(b"XXXX\x82\x00\x00\x00\x00");
+            }
+        }),
+    ];
+
+    #[test]
+    fn protocol_violations_are_malformed_and_partial() {
+        for (needle, script) in VIOLATIONS {
+            let r = run_script(script, small_limits());
+            assert!(r.is_partial(), "{needle}: {:?}", r.outcome.status);
+            assert_eq!(r.ids(), [ID_MALFORMED], "{needle}");
+            assert!(
+                has_reason(&r, "RAR worker protocol violation") && has_reason(&r, needle),
+                "{needle}: {:?}",
+                r.outcome.status
+            );
+            assert!(r.seen.is_empty(), "{needle}: {:?}", r.names());
+            assert!(
+                r.budget.unpacked() <= small_limits().max_entry_size,
+                "{needle}"
+            );
+        }
+    }
+
+    /// Found by `rar_proto_decode`: an entry after the worker reported that nothing could be
+    /// read is a violation; the container stays `Unscanned` (nothing was delivered) and gets
+    /// the malformed signal with the violation as reason.
+    #[test]
+    fn entry_after_unscanned_is_a_violation() {
+        let r = run_script(
+            |fake| {
+                if fake.accept().is_some() {
+                    fake.send(FromWorker::Event(Event {
+                        kind: EventKind::Unscanned,
+                        detail: "nothing".to_owned(),
+                    }));
+                    fake.entry(0, "eicar.com");
+                    fake.data(&kit::eicar());
+                    let _ = fake.delivered(Some(68));
+                    fake.done(DoneStatus::Complete);
+                }
+            },
+            small_limits(),
+        );
+        assert!(r.is_unscanned(), "{:?}", r.outcome.status);
+        assert!(r.seen.is_empty(), "{:?}", r.names());
+        assert_eq!(r.budget.unpacked(), 0);
+        assert_eq!(r.ids(), [ID_MALFORMED]);
+        assert!(
+            has_reason(&r, "RAR worker protocol violation")
+                && has_reason(&r, "an entry after nothing could be read"),
+            "{:?}",
+            r.outcome.status
+        );
+    }
+
+    #[test]
+    fn worker_text_is_bounded_and_cleaned() {
+        let r = run_script(
+            |fake| {
+                if fake.accept().is_some() {
+                    fake.send(FromWorker::Event(Event {
+                        kind: EventKind::Malformed,
+                        detail: "line\nbreak \u{202E}gpj.exe".to_owned(),
+                    }));
+                    fake.done(DoneStatus::Partial);
+                }
+            },
+            small_limits(),
+        );
+        assert_eq!(r.ids(), [ID_MALFORMED]);
+        assert!(
+            has_reason(&r, "line?break ?gpj.exe"),
+            "{:?}",
+            r.outcome.status
+        );
+    }
 }
 
 // ----------------------------------------------------------------------------------------------

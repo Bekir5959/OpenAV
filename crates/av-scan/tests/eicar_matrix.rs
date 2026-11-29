@@ -8,6 +8,7 @@
 use std::path::Path;
 
 use av_core::{Direction, ScanLimits, ScanStatus, SignalSource, Verdict};
+use av_scan::archive::RarWorker;
 use av_scan::engine::{Engine, EngineConfig, ObjectReport, Origin};
 use av_scan::hashdb::HashDb;
 use av_scan::yara::RuleSet;
@@ -16,6 +17,8 @@ use av_testkit as tk;
 fn engine_with(limits: ScanLimits) -> Engine {
     let cfg = EngineConfig {
         limits,
+        // RAR goes through the built worker program (D-80).
+        rar_worker: RarWorker::Program(tk::rar_worker_program()),
         ..EngineConfig::default()
     };
     Engine::new(cfg, RuleSet::builtin().unwrap(), HashDb::new()).unwrap()

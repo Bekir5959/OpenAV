@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
-//! Archive/container extraction: zip, 7z, rar (unrar_sys, C++), tar, gzip.
+//! Archive/container extraction: zip, 7z, tar, gzip in-process; rar through the separate
+//! `av-rar-worker` program (UnRAR is not linked into this crate; D-63, D-80).
 //!
 //! CONTRACT (Phase 1, frozen): the signatures of `EntryMeta`, `Flow`, `ArchiveOutcome` and
-//! `walk` do not change. Signal ID prefix: `ARCHIVE-`.
+//! `walk` do not change ([`walk_with`] adds the RAR worker location, D-80). Signal ID prefix:
+//! `ARCHIVE-`.
 //!
 //! Rules (docs/DECISIONS.md D-03, D-19, D-21):
 //! - Extracted content is **never written to disk and never executed**.
-//! - `walk` itself reads every entry through the budget (`av_core::read_bounded`, or an aborting
-//!   UnRAR callback that charges the same budget) and hands the bounded bytes to `sink`. Budget
-//!   enforcement therefore lives in exactly one place; `sink` never sees an unbounded stream.
+//! - `walk` itself reads every entry through the budget (`av_core::read_bounded`, or — for RAR —
+//!   the worker's bytes charged to the same budget again) and hands the bounded bytes to `sink`.
+//!   Budget enforcement therefore lives in exactly one place; `sink` never sees an unbounded
+//!   stream.
 //! - `walk` calls `budget.charge_entry()` for every entry and uses declared sizes only for early
 //!   rejection / ratio hints.
 //! - `sink` is called only for **file** entries whose content could be read (fully or partially).
@@ -55,7 +58,11 @@
 //! plus `LIMIT-TOTAL-BYTES`, `LIMIT-ENTRIES` and `LIMIT-RATIO` from [`av_core::limit_signal`].
 //! `ARCHIVE-UNSUPPORTED-METHOD` is a status reason only (operational, no signal).
 //!
-//! Parser of untrusted input: covered by the `archive_walk` fuzz target.
+//! - RAR: no worker available → `Unscanned` ("RAR worker unavailable: …"); a worker that dies
+//!   or breaks the protocol → `Partial` plus `ARCHIVE-MALFORMED` (see `rar.rs`).
+//!
+//! Parser of untrusted input: covered by the `archive_walk` fuzz target; the RAR worker's output
+//! by `rar_proto_decode`, the worker itself by `rar_worker_walk` (`crates/av-rar-worker/fuzz`).
 
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::Path;
@@ -68,6 +75,11 @@ use crate::filetype::FileType;
 
 mod gzip;
 mod rar;
+
+pub use rar::{
+    GRACE as RAR_WORKER_GRACE, RAR_WORKER_NAME, RarWorker, RarWorkerLauncher, WorkerConnection,
+    WorkerControl,
+};
 mod sevenz;
 mod tar;
 mod zip;
@@ -86,8 +98,9 @@ pub const ID_OVERLAP: &str = "ARCHIVE-OVERLAP";
 /// Status-reason prefix (no signal): compression method or feature we cannot decode.
 pub const ID_UNSUPPORTED_METHOD: &str = "ARCHIVE-UNSUPPORTED-METHOD";
 
-/// Dictionary/model memory accepted from a single decoder (7z coders, RAR dictionary), in KiB.
-/// Larger requests are refused before any allocation (D-19: 64 MiB).
+/// Dictionary/model memory accepted from a single decoder (7z coders, RAR dictionary — sent to
+/// the RAR worker as its limit), in KiB. Larger requests are refused before any allocation
+/// (D-19: 64 MiB).
 const MAX_DECODER_MEMORY_KB: u32 = 64 * 1024;
 
 /// Upper bound on the number of status reasons kept for one walk.
@@ -136,10 +149,13 @@ pub struct ArchiveOutcome {
 ///
 /// - `kind`: result of `filetype::detect` (must be `is_container()`; otherwise `Unscanned`).
 /// - `data`: all bytes of the container.
-/// - `src_path`: the container's path if it is a file on disk (RAR can only be opened by path).
-///   Without it, RAR containers are spooled (compressed, never extracted) to a private temporary
-///   file that is deleted afterwards (D-19).
+/// - `src_path`: the container's path if it is a file on disk. Not used: RAR containers are
+///   always sent to the worker as bytes and spooled there (D-35, D-80); kept for the frozen
+///   signature.
 /// - `budget`: the shared budget of the top-level file.
+///
+/// RAR containers go to the worker next to the running executable
+/// ([`RarWorker::beside_current_exe`]); [`walk_with`] takes the location explicitly.
 ///
 /// See the module documentation for the exact semantics. Never panics on any input; a panic
 /// raised by `sink` itself is propagated unchanged.
@@ -150,6 +166,27 @@ pub fn walk(
     budget: &mut Budget,
     sink: &mut dyn FnMut(&EntryMeta<'_>, BoundedRead, &mut Budget) -> Flow,
 ) -> ArchiveOutcome {
+    walk_with(
+        kind,
+        data,
+        src_path,
+        budget,
+        &RarWorker::beside_current_exe(),
+        sink,
+    )
+}
+
+/// [`walk`] with an explicit RAR worker (`EngineConfig::rar_worker`).
+pub fn walk_with(
+    kind: FileType,
+    data: &[u8],
+    src_path: Option<&Path>,
+    budget: &mut Budget,
+    rar_worker: &RarWorker,
+    sink: &mut dyn FnMut(&EntryMeta<'_>, BoundedRead, &mut Budget) -> Flow,
+) -> ArchiveOutcome {
+    // RAR containers are sent to the worker as bytes; no path is ever handed out (D-35).
+    let _ = src_path;
     let mut walker = Walker {
         budget,
         sink,
@@ -174,7 +211,7 @@ pub fn walk(
         FileType::SevenZip => sevenz::walk(&mut walker, data),
         FileType::Tar => tar::walk(&mut walker, data),
         FileType::Gzip => gzip::walk(&mut walker, data),
-        FileType::Rar4 | FileType::Rar5 => rar::walk(&mut walker, data, src_path),
+        FileType::Rar4 | FileType::Rar5 => rar::walk(&mut walker, data, rar_worker),
         _ => walker.unscanned(format!("{kind:?} is not a supported container")),
     }));
     if let Err(payload) = result {

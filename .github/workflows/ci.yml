@@ -47,6 +47,14 @@ jobs:
           target/release/av-cli hashdb verify "$work/10m.avhashdb"
           target/release/av-cli hashdb bench "$work/10m.avhashdb"
           rm -r "$work"
+      # D-80: UnRAR lives only in the permissive av-rar-worker program. Print its normal+build
+      # dependency graph with licences for the log, then evaluate it (SPDX expressions, no
+      # first-party AGPL crate, also through cargo metadata incl. dev-dependencies). Blocking.
+      - name: RAR worker licence boundary
+        run: |
+          cargo tree -p av-rar-worker -e normal,build --target all --prefix none --format '{p} {l}' --locked
+          cargo tree -i unrar_sys -e normal,build,dev --target all --locked
+          cargo test -p av-rar-worker --test licence_boundary --locked
 
   windows:
     name: Windows (clippy, test)
@@ -110,6 +118,9 @@ jobs:
           tool: cargo-deny
       - name: cargo-deny (fuzz workspace)
         run: cargo deny --manifest-path fuzz/Cargo.toml --config fuzz/deny.toml check
+      # The RAR worker's own permissive fuzz workspace (D-80), same policy.
+      - name: cargo-deny (RAR worker fuzz workspace)
+        run: cargo deny --manifest-path crates/av-rar-worker/fuzz/Cargo.toml --config fuzz/deny.toml check
 
   audit:
     name: cargo-audit
@@ -137,6 +148,8 @@ jobs:
       # Explicit target: the prebuilt cargo-fuzz binary otherwise defaults to its own (musl) host
       # triple, for which no sanitizer-capable std is installed.
       - run: cargo +nightly fuzz build --target x86_64-unknown-linux-gnu
+      # The RAR worker's own permissive fuzz workspace (UnRAR is never linked into fuzz/, D-80).
+      - run: cargo +nightly fuzz build --fuzz-dir crates/av-rar-worker/fuzz --target x86_64-unknown-linux-gnu
       - name: Smoke-run every target
         # The RSS limit (512 MB) is unchanged. AddressSanitizer keeps freed memory in a quarantine
         # (256 MB by default) to catch use-after-free; that memory counts towards RSS, so a target
@@ -151,12 +164,20 @@ jobs:
           for t in $targets; do
             cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$t" -- -max_total_time=30 -rss_limit_mb=512 -timeout=10
           done
+          rar_dir=crates/av-rar-worker/fuzz
+          rar_targets=$(cargo +nightly fuzz list --fuzz-dir "$rar_dir")
+          if [ -z "$rar_targets" ]; then echo "no RAR worker fuzz targets found" >&2; exit 1; fi
+          for t in $rar_targets; do
+            cargo +nightly fuzz run --fuzz-dir "$rar_dir" --target x86_64-unknown-linux-gnu "$t" -- -max_total_time=30 -rss_limit_mb=512 -timeout=10
+          done
       - name: Upload crash artifacts
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: fuzz-artifacts
-          path: fuzz/artifacts/
+          path: |
+            fuzz/artifacts/
+            crates/av-rar-worker/fuzz/artifacts/
           if-no-files-found: ignore
 
   sbom:

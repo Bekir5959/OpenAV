@@ -4,20 +4,21 @@
 //! terminate, for every container kind. Byte 0 selects the container kind, byte 1 drives the
 //! sink's behavior (when to return `Flow::Stop`).
 //!
-//! RAR can only be opened by path (UnRAR has no memory API), so RAR inputs are written to a
-//! per-process temporary file — this is the only way to reach the vendored C++ parser. Bit 7 of
-//! the selector byte switches to `src_path: None`, which exercises walk's own private spool file.
+//! RAR is read by the separate `av-rar-worker` program (D-80), which is not linked into this
+//! AGPL fuzz workspace: here the worker is configured as unavailable, so RAR inputs check the
+//! never-silent fallback (`Unscanned`, no entries). The worker's output is fuzzed by
+//! `rar_proto_decode`, the worker itself by `rar_worker_walk` in `crates/av-rar-worker/fuzz`.
+//! Bit 7 of the selector byte is ignored (it used to choose path or spool for RAR).
 //!
 //! Seed corpus: `AV_FUZZ_SEED_DIR=$PWD/fuzz/corpus/archive_walk cargo test -p av-scan
 //! write_fuzz_seeds -- --ignored` (built with av-testkit; harmless payloads).
 #![no_main]
 
 use std::cell::Cell;
-use std::path::PathBuf;
 use std::time::Duration;
 
 use av_core::{Budget, ScanLimits, ScanStatus};
-use av_scan::archive::{Flow, walk};
+use av_scan::archive::{Flow, RarWorker, walk_with};
 use av_scan::filetype::FileType;
 use libfuzzer_sys::fuzz_target;
 
@@ -33,10 +34,6 @@ const KINDS: [FileType; 10] = [
     FileType::Apk,
     FileType::Msix,
 ];
-
-fn rar_path() -> PathBuf {
-    std::env::temp_dir().join(format!("av-fuzz-{}.rar", std::process::id()))
-}
 
 fuzz_target!(|data: &[u8]| {
     let Some((&selector, rest)) = data.split_first() else {
@@ -62,21 +59,18 @@ fuzz_target!(|data: &[u8]| {
         limits.max_entries,
     );
 
-    let by_path = selector & 0x80 == 0;
-    let path = (by_path && matches!(kind, FileType::Rar4 | FileType::Rar5)).then(|| {
-        let p = rar_path();
-        std::fs::write(&p, body).expect("write fuzz temp file");
-        p
-    });
+    let is_rar = matches!(kind, FileType::Rar4 | FileType::Rar5);
+    let no_worker = RarWorker::Unavailable("not part of this fuzz target".to_owned());
 
     let mut budget = Budget::new(limits);
     let calls = Cell::new(0u64);
     let any_hit = Cell::new(false);
-    let outcome = walk(
+    let outcome = walk_with(
         kind,
         body,
-        path.as_deref(),
+        None,
         &mut budget,
+        &no_worker,
         &mut |meta, read, _budget| {
             calls.set(calls.get() + 1);
             assert!(!meta.is_dir, "sink must not receive directories");
@@ -112,6 +106,12 @@ fuzz_target!(|data: &[u8]| {
     );
     if matches!(outcome.status, ScanStatus::Unscanned { .. }) {
         assert_eq!(calls.get(), 0, "unscanned container delivered entries");
+    }
+    if is_rar {
+        assert!(
+            matches!(outcome.status, ScanStatus::Unscanned { .. }) && outcome.signals.is_empty(),
+            "RAR without a worker must be unscanned, without a signal"
+        );
     }
     assert!(
         outcome.status.reasons().len() <= 32,

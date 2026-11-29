@@ -1,0 +1,31 @@
+[package]
+name = "av-rar-worker"
+description = "Separate RAR worker program: UnRAR behind a bounded pipe protocol (archive in, entries out)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# Deliberately not `license.workspace`: this program contains UnRAR (UnRAR licence) and only
+# permissively licensed glue. It must never depend on an AGPL crate (av-core, av-scan, …), not
+# even as a dev-dependency; `tests/licence_boundary.rs` and a CI step enforce that
+# (docs/RAR_WORKER_PLAN.md, docs/DECISIONS.md D-63, D-70, D-80).
+license = "MIT OR Apache-2.0"
+publish.workspace = true
+
+[[bin]]
+name = "av-rar-worker"
+path = "src/main.rs"
+
+[dependencies]
+av-rar-proto = { path = "../av-rar-proto" }
+# Vendored UnRAR 7.1 (C++, UnRAR licence) compiled by its build script; see THIRD_PARTY.md and
+# docs/DECISIONS.md D-19, D-20.
+unrar_sys = "0.5.8"
+# Private spool file for the compressed container (D-19, D-35).
+tempfile = "3.27.0"
+
+[dev-dependencies]
+# `tests/licence_boundary.rs` reads `cargo metadata` output (MIT OR Apache-2.0).
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -25,6 +25,17 @@ precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 Bekir <195922150+Bekir5959@users.noreply.github.com>"
 SPDX-License-Identifier = "AGPL-3.0-or-later"
 
+# ---------------------------------------------------------------- first-party (MIT OR Apache-2.0)
+# The RAR worker program and its protocol crate stay permissive (D-63, D-80): their sources carry
+# their own MIT OR Apache-2.0 headers; this override also covers their manifests, the lock file
+# of the worker's fuzz workspace and anything else without comment syntax in those directories.
+
+[[annotations]]
+path = ["crates/av-rar-proto/**", "crates/av-rar-worker/**"]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Bekir <195922150+Bekir5959@users.noreply.github.com>"
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
 # ---------------------------------------------------------------- licence texts
 # All licence texts live in `LICENSES/` (REUSE layout; D-70), next to the project licence in the
 # root `LICENSE` / `LICENSE-EXCEPTION`; all of these are exempt from REUSE annotation.

@@ -1,0 +1,39 @@
+# cargo-fuzz targets of the RAR worker (nightly + libFuzzer). A separate workspace with the
+# worker's permissive licence: it links UnRAR through av-rar-worker and therefore must never
+# depend on an AGPL crate (D-80). Build with
+# `cargo +nightly fuzz build --fuzz-dir crates/av-rar-worker/fuzz` from the repository root.
+[package]
+name = "av-rar-worker-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+av-rar-worker = { path = ".." }
+av-rar-proto = { path = "../../av-rar-proto" }
+
+# Standalone workspace so neither the root workspace nor fuzz/ includes this crate.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "rar_worker_walk"
+path = "fuzz_targets/rar_worker_walk.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rar_worker_serve"
+path = "fuzz_targets/rar_worker_serve.rs"
+test = false
+doc = false
+bench = false

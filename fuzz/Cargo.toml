@@ -22,6 +22,9 @@ av-device = { path = "../crates/av-device" }
 av-behavior = { path = "../crates/av-behavior" }
 av-amsi = { path = "../crates/av-amsi" }
 av-memscan = { path = "../crates/av-memscan" }
+# Permissive protocol crate only; the RAR worker (UnRAR) is never linked into this AGPL workspace
+# (D-80). The worker has its own permissive fuzz workspace in crates/av-rar-worker/fuzz.
+av-rar-proto = { path = "../crates/av-rar-proto" }
 
 # Standalone workspace so the root workspace does not try to include this crate.
 [workspace]
@@ -152,6 +155,13 @@ bench = false
 [[bin]]
 name = "signer_list_parse"
 path = "fuzz_targets/signer_list_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rar_proto_decode"
+path = "fuzz_targets/rar_proto_decode.rs"
 test = false
 doc = false
 bench = false

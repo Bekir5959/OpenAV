@@ -6,7 +6,8 @@ docs/DECISIONS.md D-25). This crate is a separate Cargo workspace (it needs nigh
 | Target | Code under test | Invariants checked |
 |---|---|---|
 | `filetype_detect` | `av_scan::filetype::{detect, ext_mismatch}` | no panic |
-| `archive_walk` | `av_scan::archive::walk` for zip/7z/rar4/rar5/gzip/tar/ooxml (first byte selects the kind) | no panic, total unpacked bytes ≤ budget, terminates |
+| `archive_walk` | `av_scan::archive::walk_with` for zip/7z/rar4/rar5/gzip/tar/ooxml (first byte selects the kind); RAR with the worker configured as unavailable (the worker is never linked here, D-80) | no panic, total unpacked bytes ≤ budget, terminates; RAR without a worker is `Unscanned` without a signal |
+| `rar_proto_decode` | `av_rar_proto` frame decoding (both directions) and the scanner's RAR client (`av_scan::archive::walk_with`) against a replayed hostile worker whose output is the input (raw, after a valid `HelloAck`, or frames generated from the input) | no panic; every frame that decodes re-encodes to the same bytes; total bytes ≤ budget, entries ≤ limit, every entry ≤ the entry limit, `Unscanned` never with entries, reasons capped, signal ids `ARCHIVE-`/`LIMIT-` once each, worker text without control/bidi characters |
 | `pe_analyze` | `av_scan::pe::analyze_pe` | no panic/abort, overlay range inside the input |
 | `overlay_carve` | `av_scan::carve::{next_candidate, RegionCarver, trailing_run, trailing_run_reader}`, `av_scan::pe::{analyze_pe_layout, image_extent, mapped_image_end, recognise_installer}` (overlay carving and padding removal, D-55–D-58) | no panic; candidate offsets strictly increasing inside the window with the claimed magic present; `image_extent` in `1..=len`; in-memory and backwards-reader trailing runs equal a naive count, a scan cap stops with a lower bound; layout present exactly with the facts, overlay regions outside the image and the certificate table, section slack inside the image and outside the table, unverified certificate bytes inside the table, all carve regions ascending and disjoint; region plans hold non-empty objects of embedded kinds inside the region and terminate; the report equals `analyze_pe` |
 | `engine_carve` | `av_scan::engine::Engine::scan_bytes` on a minimal PE whose overlay, section slack or certificate table is the input, or with padding behind it (byte 0 selects), small limits (8 carved objects, 2 MiB carved bytes, 64 KiB window, 4 KiB padding threshold, 256 KiB file cap) | no panic; at most 8 carved objects / 2 MiB carved bytes per file; carved children inside their parent, never duplicated; object count bounded; `hashed_bytes` ≤ size; a scan stopped by a carving cap is incomplete |
@@ -30,7 +31,26 @@ cargo +nightly fuzz build
 cargo +nightly fuzz run archive_walk -- -max_total_time=300 -rss_limit_mb=2048
 ```
 
-Corpora and crash artifacts (`fuzz/corpus`, `fuzz/artifacts`) are git-ignored. Never seed corpora
+## The RAR worker's own fuzz workspace
+
+UnRAR is linked only into the permissive `av-rar-worker` program (D-80), never into this AGPL
+workspace. Its targets live in a separate cargo-fuzz workspace with the worker's licence,
+`crates/av-rar-worker/fuzz` (`MIT OR Apache-2.0`, depends only on `av-rar-worker`, `av-rar-proto`
+and `libfuzzer-sys`):
+
+| Target | Code under test | Invariants checked |
+|---|---|---|
+| `rar_worker_walk` | `av_rar_worker::walk_container` (the UnRAR wrapper through the private spool file; byte 0 drives `Stop`/`Halt` answers and the dictionary limit) | no panic, terminates; every frame encodable within the caps and in a valid order; each entry ≤ the entry limit, total ≤ the total limit, ≤ `max_entries` entries; `Unscanned` never with entries |
+| `rar_worker_serve` | `av_rar_worker::serve` with an arbitrary client byte stream (optionally after a valid `Hello` + `Open`) | no panic, terminates; the output is a well-formed frame stream starting with `HelloAck`, with at most one `Done`, at the end |
+
+```sh
+cargo +nightly fuzz build --fuzz-dir crates/av-rar-worker/fuzz
+cargo +nightly fuzz run --fuzz-dir crates/av-rar-worker/fuzz rar_worker_walk -- -max_total_time=300
+cargo deny --manifest-path crates/av-rar-worker/fuzz/Cargo.toml --config fuzz/deny.toml check
+```
+
+Corpora and crash artifacts (`fuzz/corpus`, `fuzz/artifacts`, and the same directories under
+`crates/av-rar-worker/fuzz`) are git-ignored. Never seed corpora
 with real malware; use EICAR-based and synthetic inputs (`av-testkit` builders). Fuzzing runs on
 Linux (cargo-fuzz is fragile on Windows MSVC). The audit skill builds all targets and smoke-runs
 each one.

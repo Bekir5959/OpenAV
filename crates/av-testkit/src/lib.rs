@@ -36,6 +36,27 @@ pub fn eicar() -> Vec<u8> {
     v
 }
 
+/// Path of the built `av-rar-worker` program for tests (D-80): `target/<profile>/av-rar-worker`,
+/// found from the running test binary (`target/<profile>/deps/<test>`). `cargo test --workspace`
+/// builds it (the worker crate has integration tests). A missing program **fails** the test; it
+/// is never skipped.
+#[must_use]
+pub fn rar_worker_program() -> std::path::PathBuf {
+    let exe = std::env::current_exe().expect("path of the test binary");
+    let profile_dir = exe
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("test binaries live in target/<profile>/deps");
+    let path = profile_dir.join(format!("av-rar-worker{}", std::env::consts::EXE_SUFFIX));
+    assert!(
+        path.is_file(),
+        "the RAR worker program {} is missing: build it with `cargo build -p av-rar-worker` \
+         (`cargo test --workspace` does)",
+        path.display()
+    );
+    path
+}
+
 /// In-memory ZIP (deflate).
 #[must_use]
 pub fn zip(entries: &[(&str, &[u8])]) -> Vec<u8> {

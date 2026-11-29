@@ -18,6 +18,7 @@ use std::io::Write;
 use std::time::Instant;
 
 use av_core::{Policy, ScanLimits, ScanStatus, Verdict, decide};
+use av_scan::archive::RarWorker;
 use av_scan::carve::{CarveKind, CarveLimits, Carved, PaddingTrim};
 use av_scan::engine::{Engine, EngineConfig, ObjectReport, Origin, TRIMMED_NAME};
 use av_scan::hashdb::{HashDb, sha256, to_hex};
@@ -29,6 +30,11 @@ const MIB: usize = 1024 * 1024;
 const EICAR_ID: &str = "EICAR_TEST_FILE";
 
 fn engine_with(config: EngineConfig) -> Engine {
+    // Carved RAR payloads go through the built worker program (D-80).
+    let config = EngineConfig {
+        rar_worker: RarWorker::Program(tk::rar_worker_program()),
+        ..config
+    };
     Engine::new(config, RuleSet::builtin().unwrap(), HashDb::new()).unwrap()
 }
 

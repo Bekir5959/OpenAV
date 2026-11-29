@@ -160,6 +160,9 @@ pub struct EngineConfig {
     /// embedders load [`SignerList::bundled`] (and optionally merge a list file), as `av-cli`
     /// does.
     pub signers: SignerList,
+    /// Where the separate RAR worker program comes from (D-80). The default is
+    /// `av-rar-worker` next to the running executable; it is never searched on `PATH`.
+    pub rar_worker: archive::RarWorker,
 }
 
 impl Default for EngineConfig {
@@ -171,6 +174,7 @@ impl Default for EngineConfig {
             carve: CarveLimits::default(),
             dedup: DedupLimits::default(),
             signers: SignerList::new(),
+            rar_worker: archive::RarWorker::default(),
         }
     }
 }
@@ -1593,11 +1597,12 @@ impl Engine {
         }
         let parent_name = node.name;
         let mut children = Vec::new();
-        let outcome = archive::walk(
+        let outcome = archive::walk_with(
             node.file_type,
             data,
             origin.path,
             &mut *walk.budget,
+            &self.config.rar_worker,
             &mut |meta, read, b| {
                 let read_status = read.status();
                 // The only child name derived from the parent's name; [`DedupKey`] includes it,

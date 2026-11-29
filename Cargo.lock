@@ -363,6 +363,20 @@ name = "av-ransom"
 version = "0.0.1"
 
 [[package]]
+name = "av-rar-proto"
+version = "0.0.1"
+
+[[package]]
+name = "av-rar-worker"
+version = "0.0.1"
+dependencies = [
+ "av-rar-proto",
+ "serde_json",
+ "tempfile",
+ "unrar_sys",
+]
+
+[[package]]
 name = "av-rt"
 version = "0.0.1"
 dependencies = [
@@ -384,6 +398,7 @@ version = "0.0.1"
 dependencies = [
  "av-core",
  "av-fs",
+ "av-rar-proto",
  "av-sig",
  "av-testkit",
  "flate2",
@@ -394,7 +409,6 @@ dependencies = [
  "sha2 0.11.2",
  "tar",
  "tempfile",
- "unrar_sys",
  "xorf",
  "yara-x",
  "zip",

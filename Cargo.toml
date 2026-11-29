@@ -7,7 +7,8 @@ version = "0.0.1"
 edition = "2024"
 rust-version = "1.95"
 # Inherited by every workspace crate (LICENSE, LICENSE-EXCEPTION; docs/DECISIONS.md D-63). Only the
-# planned RAR worker and RAR protocol crates set `license = "MIT OR Apache-2.0"` themselves.
+# RAR worker and RAR protocol crates (av-rar-worker, av-rar-proto) set
+# `license = "MIT OR Apache-2.0"` themselves (D-80).
 license = "AGPL-3.0-or-later"
 publish = false
 

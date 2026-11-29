@@ -1,0 +1,16 @@
+[package]
+name = "av-rar-proto"
+description = "Pipe protocol between a RAR client and the separate RAR worker program (archive in, entries out)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# Deliberately not `license.workspace`: this crate and `av-rar-worker` stay permissive and never
+# depend on an AGPL crate, not even as a dev-dependency (docs/RAR_WORKER_PLAN.md,
+# docs/DECISIONS.md D-63, D-80).
+license = "MIT OR Apache-2.0"
+publish.workspace = true
+
+# Standard library only: no dependencies, not even dev-dependencies.
+
+[lints]
+workspace = true

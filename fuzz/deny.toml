@@ -1,5 +1,7 @@
-# cargo-deny configuration for the separate fuzz/ workspace (fuzzing only, never shipped):
+# cargo-deny configuration for the separate fuzz workspaces (fuzzing only, never shipped):
 #   cargo deny --manifest-path fuzz/Cargo.toml --config fuzz/deny.toml check
+#   cargo deny --manifest-path crates/av-rar-worker/fuzz/Cargo.toml --config fuzz/deny.toml check
+# (the second is the RAR worker's own permissive fuzz workspace, D-80).
 # Same policy as the root deny.toml (keep the two files in sync), plus one licence exception for
 # libfuzzer-sys (docs/DECISIONS.md D-70).
 [graph]

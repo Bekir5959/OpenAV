@@ -3,6 +3,9 @@
 /fuzz/target
 /fuzz/corpus
 /fuzz/artifacts
+/crates/av-rar-worker/fuzz/target
+/crates/av-rar-worker/fuzz/corpus
+/crates/av-rar-worker/fuzz/artifacts
 # Real malware samples and large datasets NEVER enter the repository.
 /samples
 /data

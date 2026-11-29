@@ -13,6 +13,7 @@ use std::sync::mpsc;
 use std::time::Instant;
 
 use av_core::{Reputation, ScanLimits, ScanStatus, Verdict};
+use av_scan::archive::RarWorker;
 use av_scan::engine::{Engine, EngineConfig, ObjectReport};
 use av_scan::hashdb::{DbKind, HashDb};
 use av_scan::yara::{RuleSet, builtin_sources, load_dir};
@@ -130,6 +131,9 @@ pub fn build_engine(opts: &EngineOptions) -> Result<Engine, String> {
     let config = EngineConfig {
         limits: opts.limits.clone(),
         signers: load_signers(opts.signers.as_deref())?,
+        // RAR containers go to `av-rar-worker` next to this executable, never one found on PATH
+        // (D-80); without it they are reported as not scanned.
+        rar_worker: RarWorker::beside_current_exe(),
         ..EngineConfig::default()
     };
     // The OS trust provider is never replaced here (D-64, decision §6.7).

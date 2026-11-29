@@ -62,7 +62,8 @@ D-55..D-58, report `docs/audits/2026-11-29-phase1_5-wpA.md`) and WP B (identical
 once, match evidence; D-59..D-62) and WP C (reputation axis, signer lists; D-64..D-66) are done
 with Windows CI green; WP D (hash DB v2, then allow-only early exit) and WP E follow, then one
 phase-end audit. Since D-63 the project is licensed AGPL-3.0-or-later (with the `LICENSE-EXCEPTION`
-§7 permission); the separate permissive RAR worker (`docs/RAR_WORKER_PLAN.md`) is in progress. The VIRUSKOV addendum is accepted (D-71).
+§7 permission); UnRAR lives only in the separate permissive program `av-rar-worker` (D-80..D-83,
+`docs/RAR_WORKER_PLAN.md`), whose Windows CI run is still to do. The VIRUSKOV addendum is accepted (D-71).
 Next (D-50 order): finish Phase 1.5, then Phase 6.5, then Phase 7 per `docs/PROJECT_BRIEF.md` §8.
 
 ## 2. Language map
@@ -70,18 +71,18 @@ Next (D-50 order): finish Phase 1.5, then Phase 6.5, then Phase 7 per `docs/PROJ
 | Language | Where | What it does | How it is built |
 |---|---|---|---|
 | **Rust** (edition 2024, MSRV 1.95, toolchain pinned 1.97.0) | `crates/*`, `fuzz/` | All first-party code: engine, service, CLI, drivers later | Cargo workspace |
-| **C++** (third-party only) | inside the `unrar_sys` crate (UnRAR 7.1, 83 `.cpp`/64 `.hpp`) | RAR decompression for `av-scan` (to move into the separate MIT OR Apache-2.0 program `av-rar-worker`, D-63) | `unrar_sys/build.rs` via the `cc` crate, warnings **disabled** upstream, static link |
+| **C++** (third-party only) | inside the `unrar_sys` crate (UnRAR 7.1, 83 `.cpp`/64 `.hpp`) | RAR decompression, only inside the separate MIT OR Apache-2.0 program `av-rar-worker` (D-63, D-80); `av-scan` reaches it over the `av-rar-proto` pipe protocol | `unrar_sys/build.rs` via the `cc` crate, warnings **disabled** upstream, static link |
 | **Win32 C ABI** | `windows-sys` / `windows` crates | Raw FFI to OS APIs (Windows-only code paths) | Rust bindings, no C compiler |
 | **C ABI exports** | `av-amsi` (cdylib) | COM entry points for the AMSI provider (hand-written vtables, D-48) | Cargo `cdylib` |
 | YARA rule language | `rules/yara/` (Phase 1) | Detection rules compiled by yara-x | yara-x at run time |
 | TOML / YAML / Markdown | config, `.github/workflows/`, docs | Build config, CI, documentation | — |
 
 Cross-language links today: **Rust → C++** only through `unrar_sys` (hand-written `extern "C"`
-declarations, no bindgen). Deliberately pure-Rust replacements: `libbz2-rs-sys` (bzip2),
+declarations, no bindgen), linked into `av-rar-worker` alone (`cargo tree -i unrar_sys`). Deliberately pure-Rust replacements: `libbz2-rs-sys` (bzip2),
 `miniz_oxide` (deflate), `lzma-rust2` (xz/LZMA). Planned: `yara-x` (pure Rust + wasmtime JIT),
 kernel driver with `windows-drivers-rs` + bindgen over `fltKernel.h` (Phase 10, test-signing VM
 only). Known upstream issue: `unrar_sys/build.rs` uses host `cfg!(windows)` instead of
-`CARGO_CFG_TARGET_OS`, so Linux→Windows cross-builds link the wrong libraries.
+`CARGO_CFG_TARGET_OS`, so Linux→Windows cross-builds of `av-rar-worker` link the wrong libraries.
 
 When a new language or native component is added, update this table, `docs/ARCHITECTURE.md`,
 the `audit` skill and add a matching language skill under `.claude/skills/`.
@@ -96,7 +97,7 @@ paths, never re-resolved paths.
 | Crate | Kind | Responsibility |
 |---|---|---|
 | `av-core` | lib | Signal, Verdict, `decide` (per-source caps, dedup by (source,id), decisive sources), `Budget`/`BudgetReader`, `ScanStatus`, `Reputation` |
-| `av-scan` | lib | Hash DB, YARA-X, file type, bounded archive walk (zip/7z/rar/tar/gz), PE analysis, name tricks |
+| `av-scan` | lib | Hash DB, YARA-X, file type, bounded archive walk (zip/7z/tar/gz; rar through the `av-rar-worker` process, `EngineConfig::rar_worker`), PE analysis, name tricks |
 | `av-sig` | lib | Authenticode: WinVerifyTrust + catalog (Windows), pure-Rust digest check, signer thumbprints and signer lists (`rules/signers/`) |
 | `av-ml` / `av-train` | lib / bin | EMBER-style features, native tree evaluator / Rust training pipeline |
 | `av-behavior` | lib | ETW consumer, process tree, ATT&CK-tagged rules, scoring |
@@ -108,6 +109,8 @@ paths, never re-resolved paths.
 | `av-rt` | lib | Real-time pipeline: debounce, bounded priority queue, verdict cache, rate limit, never-silent drops; inotify dev sensor |
 | `av-update` | lib | Ed25519-signed updates with anti-rollback |
 | `av-worker` / `av-sandbox` | bin / lib | Low-privilege parsing worker and its launcher |
+| `av-rar-proto` | lib (MIT OR Apache-2.0) | RAR worker pipe protocol: bounded frames, archive in, entries out (std only) |
+| `av-rar-worker` | bin + lib (MIT OR Apache-2.0) | Separate RAR program: UnRAR (`unrar_sys`) + D-19/D-35 wrapper, own budget; no AGPL dependency (licence-boundary test); own fuzz workspace `crates/av-rar-worker/fuzz` |
 | `av-fs` | lib | Safe file primitives (`OBJ_DONT_REPARSE`, file IDs, POSIX delete) |
 | `av-ipc` | lib | ACL'd named-pipe IPC with client verification |
 | `av-service` / `av-agent` | bin | Windows service / per-session user agent |
@@ -126,14 +129,21 @@ Other directories: `fuzz/` (cargo-fuzz targets, separate workspace), `rules/`, `
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo check --workspace --all-targets --target x86_64-pc-windows-msvc --exclude av-scan --exclude av-cli --exclude av-sim  # Windows type-check (D-29, D-36, D-51)
-cargo check -p av-sim --lib --bins --target x86_64-pc-windows-msvc       # av-sim's tests need av-scan (D-51)
+cargo check --workspace --all-targets --target x86_64-pc-windows-msvc --exclude av-rar-worker  # Windows type-check (D-83: only the UnRAR program needs MSVC C++)
 cargo +1.95 check --workspace --all-targets                             # MSRV (D-30)
 cargo deny check                                                        # licenses, bans, advisories, sources
 cargo audit --deny warnings                                             # RustSec advisories (also: -f fuzz/Cargo.lock)
+cargo tree -i unrar_sys                                                 # only av-rar-worker (D-80)
+cargo test -p av-rar-worker --test licence_boundary                     # RAR worker licence boundary (also a CI step)
+cargo deny --manifest-path crates/av-rar-worker/fuzz/Cargo.toml --config fuzz/deny.toml check
 cargo +nightly fuzz build                                               # all fuzz targets compile
+cargo +nightly fuzz build --fuzz-dir crates/av-rar-worker/fuzz          # the worker's own (permissive) fuzz workspace
 cargo +nightly fuzz run <target> -- -max_total_time=60                  # targets: cargo fuzz list
 ```
+
+`cargo test --workspace` builds the `av-rar-worker` program; the RAR tests of `av-scan` and
+`av-cli` run it from `target/<profile>/` (`av_testkit::rar_worker_program`) and fail if it is
+missing (D-83).
 
 Notes: `.cargo/config.toml` links the MSVC CRT statically — never set `RUSTFLAGS` for Windows
 builds (it would override that; Linux-only sanitizer runs may set it). Release builds must stay on the x86-64-v1 baseline (no `target-cpu=native`; release
@@ -156,7 +166,8 @@ RUSTFLAGS="-Zsanitizer=address" cargo +nightly test --target x86_64-unknown-linu
 
 Vendored third-party C++ (UnRAR inside `unrar_sys`) is exempt from the warnings policy (we do not
 patch upstream) but is audited informationally with cppcheck by the `audit` skill and must only run
-inside the sandboxed worker with the D-19 limits.
+inside the separate `av-rar-worker` process with the D-19 limits (sandboxed under the service,
+Phase 9).
 
 ### Other languages and files
 
@@ -218,9 +229,11 @@ inside the sandboxed worker with the D-19 limits.
   agents) need no `Signed-off-by:` line; they carry the `Co-Authored-By:` trailer from §7 instead.
 - Dependencies stay free of GPL/AGPL/LGPL (D-04, `cargo deny check`); our own AGPL licence does
   not change that.
-- The RAR worker and RAR protocol crates (`av-rar-worker`, `av-rar-proto`, planned in
+- The RAR worker and RAR protocol crates (`av-rar-worker`, `av-rar-proto`, D-80,
   `docs/RAR_WORKER_PLAN.md`) stay `MIT OR Apache-2.0` and must never depend (not even as a
-  dev-dependency) on `av-core`, `av-scan` or any other AGPL crate.
+  dev-dependency) on `av-core`, `av-scan` or any other AGPL crate (enforced by
+  `crates/av-rar-worker/tests/licence_boundary.rs` and a CI step); their files carry
+  `MIT OR Apache-2.0` SPDX headers. No AGPL crate may depend on `unrar_sys` or `av-rar-worker`.
 - Any web/network-facing UI shows the licence and a link to the corresponding source (AGPL §13).
 
 <!-- REUSE-IgnoreEnd -->

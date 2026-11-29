@@ -29,7 +29,7 @@
 
 | Technique | Name | Status | Module | Rule | Test | Plan | Note / T-xx |
 |---|---|---|---|---|---|---|---|
-| T1566.001 | Phishing: attachment | 🟡 | scan (archive, yara, filetype) | ARCHIVE-*, YARA | `eicar_matrix.rs`, `archive/tests.rs` | P1/P3 | zip/7z/rar/tar/gz recursively scanned; password-protected archives flagged (`ARCHIVE-ENCRYPTED`). Office/OneNote/LNK/CHM/HTA parsing still missing |
+| T1566.001 | Phishing: attachment | 🟡 | scan (archive, yara, filetype) | ARCHIVE-*, YARA | `eicar_matrix.rs`, `archive/tests.rs`, `av-cli/tests/rar_worker.rs` | P1/P3 | zip/7z/rar/tar/gz recursively scanned (rar through the separate `av-rar-worker` program; without it RAR is reported as not scanned, D-80); password-protected archives flagged (`ARCHIVE-ENCRYPTED`). Office/OneNote/LNK/CHM/HTA parsing still missing |
 | T1566.004 | Phishing: voice (vishing) | ❌ | behavior | — | — | P4 | T-23 Quick Assist |
 | T1091 | Replication through removable media | 🟡 | device | — | `usbtrick` and `av-cli` `volume` unit tests | P3 | `watch --devices` (Windows, unexecuted) lists the root of every arrived volume: `USB-AUTORUN-INF` (autorun.inf) and `USB-HIDDEN-FOLDER-DECOY` (hidden folder + same-name runnable decoy) are Suspicious records counted in the watch summary (exit 1); new volumes are also walked and scanned. Passive: the volume is never changed |
 | T1195.002 | Software supply chain | ❌ | behavior | — | — | P4 | T-32 Shai-Hulud |

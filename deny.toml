@@ -34,10 +34,10 @@ allow = [
 # - UnRAR: unrar_sys declares MIT OR Apache-2.0 but vendors the UnRAR C++ source under the UnRAR
 #   licence (freeware, not OSI-approved; text in LICENSES/LicenseRef-UnRAR.txt), plus BSD-licensed
 #   (Intel CRC32) and public-domain parts listed in its vendor/unrar/acknow.txt (THIRD_PARTY.md
-#   section 1). Linking it with our
-#   AGPL code is allowed by the additional permission in LICENSE-EXCEPTION (AGPL v3 section 7).
-#   It is to move into a separate, permissively licensed program (av-rar-worker, MIT OR
-#   Apache-2.0, never linked with an AGPL crate): docs/DECISIONS.md D-20, D-63.
+#   section 1). It is linked only into the separate, permissively licensed program
+#   av-rar-worker (MIT OR Apache-2.0, never linked with an AGPL crate; enforced by
+#   crates/av-rar-worker/tests/licence_boundary.rs): docs/DECISIONS.md D-20, D-63, D-80. No AGPL
+#   binary contains it (the LICENSE-EXCEPTION permission for UnRAR stays in the text).
 # - Unicorn (planned, Phase 6.5): GPL-2.0, only as the separate optional helper program
 #   av-emu-unicorn in its own repository/workspace, distributed alongside as an aggregate, never
 #   linked and never a dependency of this workspace (D-50, P-HD-2). It therefore never appears in

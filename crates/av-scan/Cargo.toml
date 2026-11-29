@@ -21,9 +21,9 @@ flate2 = "1.1.11"
 # (-> ARCHIVE-ENCRYPTED) instead of "unsupported method"; no password is ever supplied.
 sevenz-rust2 = { version = "0.27.0", default-features = false, features = ["aes256", "bzip2", "deflate", "ppmd"] }
 tar = "0.4.46"
-unrar_sys = "0.5.8"
-# Private spool file for the *compressed* RAR container when no path is available (D-19).
-tempfile = "3.27.0"
+# RAR is read by the separate `av-rar-worker` program (UnRAR, MIT OR Apache-2.0 glue) over this
+# permissive pipe protocol; nothing of UnRAR is linked into av-scan (D-63, D-80).
+av-rar-proto = { path = "../av-rar-proto" }
 # Detection
 yara-x = "1.25.0"
 sha2 = "0.11.2"
@@ -31,6 +31,9 @@ sha2 = "0.11.2"
 # our own bounds-checked code (`hashdb::v2`) because xorf's zero-copy reader panics on hostile
 # input. Exact pin: the on-disk filter layout must stay what our query expects.
 xorf = { version = "=0.13.0", default-features = false, features = ["binary-fuse"] }
+# Hash DB v2 builder: the new database is written to a temp file in the target directory and
+# renamed into place only after full validation (D-73).
+tempfile = "3.27.0"
 # PE
 goblin = { version = "0.10.7", default-features = false, features = ["std", "pe32", "pe64", "elf32", "elf64", "endian_fd"] }
 

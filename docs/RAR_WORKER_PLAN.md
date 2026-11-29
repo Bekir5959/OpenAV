@@ -1,8 +1,13 @@
 # RAR worker separation — plan (D-63)
 
-> Status: **planned, not implemented.** Until it is implemented, UnRAR stays linked in-process
-> into `av-scan` (see "Today" below); that combination is covered by permission (b) in
-> `LICENSE-EXCEPTION` (AGPL v3 §7). Decision: `docs/DECISIONS.md` D-63.
+> Status: **implemented** (D-80..D-83, 2026-11-29); the Windows CI run of the separated build is
+> still to do. UnRAR is linked only into `av-rar-worker`; `av-scan` talks to it over
+> `av-rar-proto`. The protocol and client semantics as built are recorded in D-81 and D-82
+> (deviations from the sketch below: every `Entry` ends with `EntryEnd::Skipped` or
+> `EntryEnd::Delivered { declared_size, hit, error }`, `Next` also has `Halt`, events are
+> `Unscanned`/`Incomplete`/`Limit`/`Encrypted`/`Malformed`/`Unsupported`, reasons are not repeated
+> in `Done`). The sections "Today" and below describe the state before the implementation and the
+> plan it followed. Decisions: `docs/DECISIONS.md` D-63, D-70, D-80..D-83.
 
 ## Goal and legal condition
 
@@ -11,7 +16,7 @@ only UnRAR plus permissively licensed glue — **no AGPL crate is linked into it
 to the AGPL scanner over a **simple, generic protocol** (archive in, entries out) defined in a
 permissively licensed protocol crate. The worker knows nothing about verdicts, signals or rules.
 
-## Today (where UnRAR is linked)
+## Before the implementation (where UnRAR was linked)
 
 - `unrar_sys` 0.5.8 (vendors the UnRAR 7.1 C++ source, compiled by its `build.rs` with `cc`) is a
   normal dependency of **`av-scan`** only (`crates/av-scan/Cargo.toml`).

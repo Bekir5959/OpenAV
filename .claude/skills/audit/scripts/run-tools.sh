@@ -52,21 +52,31 @@ if [ -f Cargo.toml ]; then
   run rust-clippy cargo clippy --workspace --all-targets -- -D warnings
   run rust-test cargo test --workspace
   if rustup target list --installed 2>/dev/null | grep -q x86_64-pc-windows-msvc; then
-    # av-scan and its dependents are excluded: unrar_sys must compile UnRAR C++ for MSVC (D-29, D-36);
-    # av-sim's test targets depend on av-scan (Phase 6 acceptance), so only its lib/bin are checked (D-51).
-    run rust-check-windows cargo check --workspace --all-targets --target x86_64-pc-windows-msvc --exclude av-scan --exclude av-cli --exclude av-sim
-    run rust-check-windows-sim cargo check -p av-sim --lib --bins --target x86_64-pc-windows-msvc
+    # Only the RAR worker is excluded: unrar_sys must compile UnRAR C++ for MSVC (D-83; formerly
+    # av-scan, av-cli and av-sim's tests, D-29, D-36, D-51).
+    run rust-check-windows cargo check --workspace --all-targets --target x86_64-pc-windows-msvc --exclude av-rar-worker
   else skip rust-check-windows "rust-std for x86_64-pc-windows-msvc not installed"; fi
   if cargo_has deny; then
     run rust-deny cargo deny check
     # The fuzz/ workspace: root policy plus an NCSA exception for libfuzzer-sys only (D-70).
     [ -f fuzz/Cargo.toml ] && run rust-deny-fuzz cargo deny --manifest-path fuzz/Cargo.toml --config fuzz/deny.toml check
+    # The RAR worker's own (permissive) fuzz workspace, same config (D-80).
+    [ -f crates/av-rar-worker/fuzz/Cargo.toml ] && run rust-deny-fuzz-rar cargo deny --manifest-path crates/av-rar-worker/fuzz/Cargo.toml --config fuzz/deny.toml check
   else skip rust-deny "cargo-deny not installed"; fi
   if cargo_has audit; then
     run rust-audit cargo audit --deny warnings
     [ -f fuzz/Cargo.lock ] && run rust-audit-fuzz cargo audit --deny warnings -f fuzz/Cargo.lock
+    [ -f crates/av-rar-worker/fuzz/Cargo.lock ] && run rust-audit-fuzz-rar cargo audit --deny warnings -f crates/av-rar-worker/fuzz/Cargo.lock
   else skip rust-audit "cargo-audit not installed"; fi
   run rust-doc env RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+
+  # Licence boundary of the RAR worker (D-80): UnRAR is linked into av-rar-worker only, and the
+  # worker and its protocol crate depend on no AGPL crate (SPDX evaluation in the test).
+  cargo tree -i unrar_sys -e normal,build,dev --target all --prefix none --format '{p}' > "$OUT/unrar-linkage.txt" 2>&1
+  if grep -E '^av-' "$OUT/unrar-linkage.txt" | grep -vqE '^av-rar-worker '; then ul=FAIL; else ul=PASS; fi
+  printf 'unrar-linkage	%s	%s
+' "$ul" "$OUT/unrar-linkage.txt" >> "$SUMMARY"
+  run rar-licence-boundary cargo test -p av-rar-worker --test licence_boundary
 
   # unsafe inventory and SAFETY comments (the clippy lint enforces it; this lists them for review)
   grep -rn --include='*.rs' -E '\bunsafe\b' crates fuzz 2>/dev/null | grep -vE '^[^:]+:[0-9]+:\s*//' > "$OUT/unsafe-inventory.txt" || true
@@ -91,19 +101,23 @@ if [ -f Cargo.toml ]; then
   # functions must be a dependency of the fuzz crate; every "covered by the `X` fuzz target" doc
   # reference must name an existing target.
   {
-    targets=$(grep -E '^name = ' fuzz/Cargo.toml 2>/dev/null | sed -E 's/name = "(.*)"/\1/' | tail -n +2)
+    # Targets of fuzz/ and of crate-owned fuzz workspaces (crates/<crate>/fuzz, e.g. the RAR
+    # worker's, which must not be linked into the AGPL fuzz/ workspace; D-80).
+    targets=$(for m in fuzz/Cargo.toml crates/*/fuzz/Cargo.toml; do
+      [ -f "$m" ] && grep -E '^name = ' "$m" | sed -E 's/name = "(.*)"/\1/' | tail -n +2
+    done)
     echo "# fuzz targets"; echo "$targets"
     echo; echo "# parser crates vs fuzz crate dependencies"
     for lib in crates/*/src/lib.rs; do
       crate=$(basename "$(dirname "$(dirname "$lib")")")
       grep -q 'deny(clippy::indexing_slicing)' "$lib" || continue
       if grep -rqE '^\s*pub (fn|mod)' "$(dirname "$lib")"; then
-        if grep -q "^$crate = " fuzz/Cargo.toml 2>/dev/null; then echo "OK      $crate"; else echo "MISSING $crate (parses untrusted input, has public API, no fuzz target)"; fi
+        if grep -q "^$crate = " fuzz/Cargo.toml 2>/dev/null || [ -f "crates/$crate/fuzz/Cargo.toml" ]; then echo "OK      $crate"; else echo "MISSING $crate (parses untrusted input, has public API, no fuzz target)"; fi
       else echo "STUB    $crate (no public API yet)"; fi
     done
     echo; echo "# doc references to fuzz targets"
     grep -rhoE 'covered by the `[a-z0-9_]+` fuzz target' crates | sed -E 's/.*`(.*)`.*/\1/' | sort -u | while read -r t; do
-      if echo "$targets" | grep -qx "$t"; then echo "OK      $t"; else echo "MISSING $t (referenced in docs, not in fuzz/Cargo.toml)"; fi
+      if echo "$targets" | grep -qx "$t"; then echo "OK      $t"; else echo "MISSING $t (referenced in docs, not in any fuzz manifest)"; fi
     done
   } > "$OUT/fuzz-coverage.txt"
   if grep -q '^MISSING' "$OUT/fuzz-coverage.txt"; then fc=FAIL; else fc=PASS; fi
@@ -119,6 +133,15 @@ if [ -f Cargo.toml ]; then
       for t in $targets; do
         run "fuzz-run-$t" cargo +nightly fuzz run "$t" -- -max_total_time="$FUZZ_SECONDS" -rss_limit_mb=512 -timeout=10
       done
+    fi
+    # The RAR worker's own fuzz workspace (D-80).
+    if [ -f crates/av-rar-worker/fuzz/Cargo.toml ]; then
+      run fuzz-build-rar cargo +nightly fuzz build --fuzz-dir crates/av-rar-worker/fuzz
+      if [ "$FUZZ_SECONDS" -gt 0 ]; then
+        for t in $(cargo +nightly fuzz list --fuzz-dir crates/av-rar-worker/fuzz 2>/dev/null); do
+          run "fuzz-run-$t" cargo +nightly fuzz run --fuzz-dir crates/av-rar-worker/fuzz "$t" -- -max_total_time="$FUZZ_SECONDS" -rss_limit_mb=512 -timeout=10
+        done
+      fi
     fi
   else skip fuzz-build "nightly toolchain or cargo-fuzz missing"; fi
 
