@@ -39,20 +39,30 @@
 //! larger than `max_file_size` was read, or a streaming hash was cut short), the report says so
 //! in [`ObjectReport::hashed_bytes`] and the hash database is not consulted for that object.
 //!
-//! **Identical objects are scanned once** (H-10, D-59). Within one top-level scan, the result of
-//! every archive member, carved object and `<trimmed>` child whose bytes are the whole object is
-//! remembered under its SHA-256 (plus whether its container walk was enabled). A later object
-//! with the same key skips the content stages (YARA, PE analysis, signature, carving, padding
-//! removal, container walk): it gets its own identity signals (hash DB, extension, name
-//! checks — they depend on the name), a copy of the first object's content signals, the first
-//! object's status (and a `Partial` reason when the first object's descendants were not all
-//! scanned completely), the worst verdict of the first object's children, and
-//! [`ObjectReport::duplicate_of`] naming the first object; it has no children of its own. An
-//! incomplete result is reused only at the same or a greater depth: a copy higher up in the
-//! tree, where the depth budget may let its walk go further, is scanned again
-//! ([`ScanStats::dedup_rescans`]). The cache holds no object bytes and is bounded
-//! ([`DedupLimits`]); an object whose result does not fit is scanned normally and counted
-//! ([`ScanStats::dedup_uncached`]). The top-level object is never taken from the cache.
+//! **Identical objects are scanned once** (H-10, D-59, refined by D-62). Within one top-level
+//! scan, the result of every archive member, carved object and `<trimmed>` child whose bytes
+//! are the whole object is remembered under its SHA-256, whether its container walk was enabled
+//! and the member name it would give a nameless gzip member (`x.gz` → `x`, `x.tgz` → `x.tar` — the only
+//! child name derived from the parent's name). A later object with the same key skips the
+//! content stages (YARA, PE analysis, signature, carving, padding removal, container walk): it
+//! gets its own identity signals (hash DB, extension, name checks — they depend on the name), a
+//! copy of the first object's content signals, the first object's status (and a `Partial`
+//! reason when the first object's descendants were not all scanned completely), the worst
+//! verdict of the first object's children, and [`ObjectReport::duplicate_of`] /
+//! [`ObjectReport::duplicate_of_index`] referencing the first object compactly (bounded path,
+//! position in the report); it has no children of its own.
+//!
+//! The cache is a performance optimisation only: a duplicate reports the same verdict, signals
+//! and completeness as a fresh scan of the copy would. So the copy is **charged to the budget**
+//! with what the first object's walk consumed (archive entries, unpacked bytes, carved
+//! objects and bytes), and the result is reused only when that charge fits and the depth the
+//! first walk needed still fits below the depth limit at the copy's depth (an incomplete result
+//! also only at the same or a greater depth); otherwise the copy is scanned again
+//! ([`ScanStats::dedup_rescans`]) and hits the limit exactly where a scan without the cache
+//! would. Only time-dependent outcomes (the deadline, YARA timeouts) can differ. The cache holds
+//! no object bytes and is bounded ([`DedupLimits`]); a result that does not fit is not stored
+//! and counted ([`ScanStats::dedup_uncached`]). The top-level object is never taken from the
+//! cache.
 //!
 //! **Evidence** (H-11, D-60). YARA signals carry the byte ranges of their matches and PE
 //! heuristics the ranges of the sections, overlay, slack or padding they are about
@@ -71,8 +81,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use av_core::{
-    Budget, Evidence, MAX_EVIDENCE_PER_OBJECT, Policy, PolicyError, ScanLimits, ScanStatus, Signal,
-    Verdict, cap_object_evidence, decide, limit_signal,
+    Budget, Evidence, LimitHit, MAX_EVIDENCE_PER_OBJECT, Policy, PolicyError, ScanLimits,
+    ScanStatus, Signal, Verdict, cap_object_evidence, decide, limit_signal,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -137,14 +147,16 @@ impl Default for EngineConfig {
     }
 }
 
-/// Bounds of the per-scan cache of identical objects (H-10, D-59). The cache holds results
-/// (signals, status, the first object's path), never object bytes.
+/// Bounds of the per-scan cache of identical objects (H-10, D-59, D-62). The cache holds
+/// results (signals, status, a bounded path of the first object), never object bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DedupLimits {
-    /// Most distinct objects remembered per top-level scan (0 disables the cache).
+    /// Most distinct objects remembered per top-level scan. 0 disables the cache: nothing is
+    /// looked up, remembered or counted (every object is scanned).
     pub max_entries: usize,
-    /// Most bytes of remembered results per top-level scan (estimated from the sizes of the
-    /// stored signals, reasons and paths).
+    /// Most bytes of remembered results per top-level scan. The estimate is conservative: it
+    /// counts the capacity of every stored string and vector plus a per-allocation overhead,
+    /// and every entry three times its inline size for the hash table's spare capacity.
     pub max_bytes: usize,
 }
 
@@ -157,20 +169,28 @@ impl Default for DedupLimits {
     }
 }
 
-/// Counters of one top-level scan (report schema 2, D-59). Only the top-level report carries
-/// them.
+/// Counters of one top-level scan (report schema 2, D-59, D-62). Only the top-level report
+/// carries them.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ScanStats {
-    /// YARA scans that were run (one per object whose content was scanned).
+    /// All YARA scans that were run: one per object whose content was scanned, the top-level
+    /// object and every container included (a zip of 1,000 identical members costs 2: the zip
+    /// and its first member).
     pub yara_scans: u64,
+    /// The part of `yara_scans` spent on objects below the top level (archive members, carved
+    /// objects, `<trimmed>` children): 1 for the zip of 1,000 identical members.
+    pub nested_yara_scans: u64,
     /// Objects whose content results were taken from an identical earlier object
     /// ([`ObjectReport::duplicate_of`]).
     pub duplicates: u64,
-    /// Copies of an incompletely scanned object found higher up in the tree, scanned again
-    /// because the depth budget may let them get further.
+    /// Copies of a remembered object scanned again because the remembered result could not
+    /// stand in for them: it was incomplete and the copy is higher up in the tree, the depth
+    /// its walk needed does not fit below the depth limit at the copy's depth, or the budget
+    /// left is smaller than what its walk consumed.
     pub dedup_rescans: u64,
-    /// Objects whose result could not be remembered because the cache was full; they (and
-    /// their later copies) were scanned normally.
+    /// Results that were not remembered because they did not fit into [`DedupLimits`]. The
+    /// object was scanned normally; when an earlier result for the same content is already
+    /// remembered, that one stays in use, otherwise later copies are scanned normally too.
     pub dedup_uncached: u64,
 }
 
@@ -221,11 +241,19 @@ pub struct ObjectReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_offset: Option<u64>,
     /// Names (from the top-level object down) of the first object in this scan with the same
-    /// content. Set on a duplicate: its content stages were not run again, its content signals,
-    /// status and children's worst verdict are the first object's, and its children are
-    /// listed only under the first object. Report schema 2 (D-59).
+    /// content, bounded (D-62): at most [`DUPLICATE_PATH_NAMES`] names — a longer path keeps
+    /// its first name, a `…` element and its last two names — each cut to
+    /// [`DUPLICATE_NAME_BYTES`] bytes with a trailing `…`. Set on a duplicate: its content
+    /// stages were not run again, its content signals, status and children's worst verdict are
+    /// the first object's, and its children are listed only under the first object, which
+    /// [`ObjectReport::duplicate_of_index`] identifies exactly. Report schema 2 (D-59).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duplicate_of: Option<Vec<String>>,
+    /// Position of the first object with the same content in a depth-first pre-order walk of
+    /// the report ([`ObjectReport::walk`] order, top-level object = 0; see
+    /// [`ObjectReport::object_at`]). Set together with `duplicate_of`. Report schema 2 (D-62).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duplicate_of_index: Option<u64>,
     /// Counters of the whole scan; top-level object only. Report schema 2 (D-59).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stats: Option<ScanStats>,
@@ -257,6 +285,22 @@ impl ObjectReport {
     pub fn incomplete(&self) -> bool {
         !self.status.is_complete() || self.children.iter().any(ObjectReport::incomplete)
     }
+
+    /// The object at position `index` of a depth-first pre-order walk ([`ObjectReport::walk`]
+    /// order; this object = 0) — what [`ObjectReport::duplicate_of_index`] refers to.
+    #[must_use]
+    pub fn object_at(&self, index: u64) -> Option<&ObjectReport> {
+        let mut left = index;
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            if left == 0 {
+                return Some(node);
+            }
+            left = left.saturating_sub(1);
+            stack.extend(node.children.iter().rev());
+        }
+        None
+    }
 }
 
 /// Where an object came from (only known for top-level files).
@@ -279,18 +323,119 @@ struct CarveState {
     bytes: u64,
 }
 
-/// Key of the cache of identical objects: the content's SHA-256 and whether the object's
-/// container walk was enabled (a region object whose leading archive is carved separately is
-/// scanned without it, [`Scope::walk_container`]).
-type DedupKey = (Sha256Digest, bool);
+/// Most names in [`ObjectReport::duplicate_of`] (D-62).
+pub const DUPLICATE_PATH_NAMES: usize = 4;
+/// Longest name in [`ObjectReport::duplicate_of`], in bytes before the `…` marker (D-62).
+pub const DUPLICATE_NAME_BYTES: usize = 64;
+/// Marker of a cut name and of left-out names in [`ObjectReport::duplicate_of`].
+const ELLIPSIS: &str = "…";
+/// Name the gzip walker gives a member without a stored file name.
+const GZIP_UNNAMED: &str = "<gzip>";
+
+/// Bounded copy of a path for [`ObjectReport::duplicate_of`] (D-62): every report of a
+/// duplicate carries it, so it must not grow with attacker-chosen name lengths or depth.
+fn bounded_path(path: &[String]) -> Vec<String> {
+    let cut = |name: &String| {
+        if name.len() <= DUPLICATE_NAME_BYTES {
+            return name.clone();
+        }
+        let mut end = DUPLICATE_NAME_BYTES;
+        while !name.is_char_boundary(end) {
+            end = end.saturating_sub(1);
+        }
+        format!("{}{ELLIPSIS}", name.get(..end).unwrap_or_default())
+    };
+    if path.len() <= DUPLICATE_PATH_NAMES {
+        return path.iter().map(cut).collect();
+    }
+    let tail = path
+        .len()
+        .saturating_sub(DUPLICATE_PATH_NAMES.saturating_sub(2));
+    path.first()
+        .map(cut)
+        .into_iter()
+        .chain(std::iter::once(ELLIPSIS.to_owned()))
+        .chain(path.get(tail..).unwrap_or_default().iter().map(cut))
+        .collect()
+}
+
+/// Budget an object's walk consumed below it (D-62): what a duplicate is charged.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Usage {
+    entries: u64,
+    unpacked: u64,
+    carved_objects: u32,
+    carved_bytes: u64,
+}
+
+impl Usage {
+    fn now(budget: &Budget, carve: &CarveState) -> Self {
+        Self {
+            entries: budget.entries(),
+            unpacked: budget.unpacked(),
+            carved_objects: carve.objects,
+            carved_bytes: carve.bytes,
+        }
+    }
+
+    fn since(self, before: Self) -> Self {
+        Self {
+            entries: self.entries.saturating_sub(before.entries),
+            unpacked: self.unpacked.saturating_sub(before.unpacked),
+            carved_objects: self.carved_objects.saturating_sub(before.carved_objects),
+            carved_bytes: self.carved_bytes.saturating_sub(before.carved_bytes),
+        }
+    }
+}
+
+/// What [`Engine::remember`] records about a freshly scanned object besides its report.
+#[derive(Debug, Clone, Copy)]
+struct Measured {
+    index: u64,
+    depth: u32,
+    /// Levels below the object that its walk passed the depth check for.
+    reach: u32,
+    usage: Usage,
+}
+
+/// Key of the cache of identical objects: everything a content result depends on besides the
+/// budget (D-59, D-62).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DedupKey {
+    /// SHA-256 of the object's bytes.
+    digest: Sha256Digest,
+    /// Whether the object's container walk was enabled (a region object whose leading archive
+    /// is carved separately is scanned without it, [`Scope::walk_container`]).
+    walk_container: bool,
+    /// The name a nameless gzip member of this object gets ([`gzip_inner_name`] of the object's
+    /// own name): the only child name derived from the parent's name, so copies under names
+    /// that derive different member names never share a result (audit finding M-1).
+    derived_name: Option<String>,
+}
+
+impl DedupKey {
+    fn new(digest: Sha256Digest, walk_container: bool, name: &str) -> Self {
+        Self {
+            digest,
+            walk_container,
+            derived_name: gzip_inner_name(name, GZIP_UNNAMED),
+        }
+    }
+}
 
 /// What a duplicate takes over from the first object with the same content (D-59).
 #[derive(Debug)]
 struct CachedResult {
-    /// Names of the first object, from the top-level object down.
+    /// Position of the first object in the report ([`ObjectReport::duplicate_of_index`]).
+    index: u64,
+    /// Bounded names of the first object, from the top-level object down ([`bounded_path`]).
     path: Vec<String>,
     /// Depth at which the first object was scanned.
     depth: u32,
+    /// How many levels below the first object its walk passed the depth check (0: none).
+    reach: u32,
+    /// Budget the first object's walk consumed below it.
+    usage: Usage,
     /// The first object's signals without its identity signals (hash DB, extension, names).
     content_signals: Vec<Signal>,
     /// The first object's own status.
@@ -304,20 +449,63 @@ struct CachedResult {
     cost: usize,
 }
 
+/// Per heap allocation overhead assumed by the cache's cost estimate (allocator header and
+/// rounding).
+const ALLOC_OVERHEAD: usize = 16;
+/// Inline slots of the hash table counted per entry: the table keeps at least 1/8 of its
+/// buckets free and doubles when it grows, so it can hold up to ~2.3 buckets per entry.
+const TABLE_SLOTS_PER_ENTRY: usize = 3;
+
 impl CachedResult {
-    /// Whether the result can stand in for a copy at `depth`: always when it is complete;
-    /// an incomplete one only at the same or a greater depth, where the copy's own walk could
-    /// not get further (every other budget only shrinks as the scan goes on).
-    fn reusable_at(&self, depth: u32) -> bool {
-        (self.status.is_complete() && !self.subtree_incomplete) || depth >= self.depth
+    /// Whether the result can stand in for a copy at `depth`, with the budget as it is now,
+    /// such that the copy's report is what a fresh scan of it would give (D-62):
+    /// - an incomplete result only at the same or a greater depth (a copy higher up may get
+    ///   further, because the depth budget is the only one that grows back);
+    /// - the deepest depth check the first walk passed must still pass at the copy's depth
+    ///   (otherwise the fresh scan would hit `LIMIT-DEPTH` where the first one did not);
+    /// - the budget the first walk consumed must still fit (otherwise the fresh scan would hit
+    ///   an entry, byte or carving limit where the first one did not). All of these counters
+    ///   only grow, so a charge that fits means every limit check of the fresh walk would have
+    ///   passed or failed exactly as in the first walk.
+    fn reusable_at(
+        &self,
+        depth: u32,
+        budget: &Budget,
+        carve: &CarveState,
+        limits: &CarveLimits,
+    ) -> bool {
+        let complete = self.status.is_complete() && !self.subtree_incomplete;
+        let fits_carving = carve
+            .objects
+            .checked_add(self.usage.carved_objects)
+            .is_some_and(|n| n <= limits.max_objects)
+            && carve
+                .bytes
+                .checked_add(self.usage.carved_bytes)
+                .is_some_and(|n| n <= limits.max_bytes);
+        let fits_budget = budget
+            .entries()
+            .checked_add(self.usage.entries)
+            .is_some_and(|n| n <= budget.limits().max_entries)
+            && budget
+                .unpacked()
+                .checked_add(self.usage.unpacked)
+                .is_some_and(|n| n <= budget.limits().max_total_unpacked);
+        (complete || depth >= self.depth)
+            && budget.check_depth(depth.saturating_add(self.reach)).is_ok()
+            && fits_carving
+            && fits_budget
     }
 
-    /// Estimated memory of the strings and vectors held by an entry (no object bytes).
-    fn estimate(path: &[String], signals: &[Signal], status: &ScanStatus) -> usize {
+    /// Conservative estimate of the memory an entry holds (no object bytes): every string and
+    /// vector by its capacity plus [`ALLOC_OVERHEAD`], the entry and its key inline
+    /// [`TABLE_SLOTS_PER_ENTRY`] times (audit finding L-7).
+    fn estimate(key: &DedupKey, path: &[String], signals: &[Signal], status: &ScanStatus) -> usize {
+        let string = |s: &String| s.capacity().saturating_add(ALLOC_OVERHEAD);
         let strings = |v: &[String]| {
             v.iter()
-                .map(|s| s.len().saturating_add(size_of::<String>()))
-                .fold(0usize, usize::saturating_add)
+                .map(|s| string(s).saturating_add(size_of::<String>()))
+                .fold(ALLOC_OVERHEAD, usize::saturating_add)
         };
         let signal_cost = |s: &Signal| {
             let evidence = s
@@ -325,26 +513,29 @@ impl CachedResult {
                 .iter()
                 .map(|e| {
                     size_of::<Evidence>()
-                        .saturating_add(e.pattern_id.as_ref().map_or(0, String::len))
-                        .saturating_add(e.label.as_ref().map_or(0, String::len))
+                        .saturating_add(e.pattern_id.as_ref().map_or(0, string))
+                        .saturating_add(e.label.as_ref().map_or(0, string))
                 })
-                .fold(0usize, usize::saturating_add);
+                .fold(ALLOC_OVERHEAD, usize::saturating_add);
             size_of::<Signal>()
-                .saturating_add(s.id.len())
-                .saturating_add(s.reason.len())
+                .saturating_add(string(&s.id))
+                .saturating_add(string(&s.reason))
                 .saturating_add(strings(&s.attack))
                 .saturating_add(strings(&s.path))
                 .saturating_add(evidence)
         };
         size_of::<Self>()
             .saturating_add(size_of::<DedupKey>())
+            .saturating_add(1)
+            .saturating_mul(TABLE_SLOTS_PER_ENTRY)
+            .saturating_add(key.derived_name.as_ref().map_or(0, string))
             .saturating_add(strings(path))
             .saturating_add(strings(status.reasons()))
             .saturating_add(
                 signals
                     .iter()
                     .map(signal_cost)
-                    .fold(0usize, usize::saturating_add),
+                    .fold(ALLOC_OVERHEAD, usize::saturating_add),
             )
     }
 }
@@ -366,19 +557,47 @@ impl DedupCache {
         }
     }
 
-    /// Stores `entry` (replacing an earlier result for the same key). Returns `false`, storing
-    /// nothing, when it does not fit into the limits.
-    fn insert(&mut self, key: DedupKey, entry: CachedResult) -> bool {
-        let old = self.entries.get(&key).map_or(0, |e| e.cost);
-        let count = self.entries.len().saturating_add(usize::from(old == 0));
-        let bytes = self.bytes.saturating_sub(old).saturating_add(entry.cost);
+    /// Whether the cache is in use at all (`max_entries` > 0).
+    fn enabled(&self) -> bool {
+        self.limits.max_entries > 0
+    }
+
+    /// Stores `entry` for `key`. An earlier result for the same key (the copy was scanned again,
+    /// [`CachedResult::reusable_at`]) is replaced only by a result from a shallower depth,
+    /// which can stand in for more copies; otherwise the earlier one stays. Returns `false`,
+    /// storing nothing, when the entry does not fit into the limits (the earlier result, if
+    /// any, then stays).
+    fn insert(&mut self, key: DedupKey, entry: CachedResult) -> Inserted {
+        let old = self.entries.get(&key).map(|e| (e.cost, e.depth));
+        if old.is_some_and(|(_, depth)| entry.depth >= depth) {
+            return Inserted::KeptEarlier;
+        }
+        let old_cost = old.map_or(0, |(cost, _)| cost);
+        let count = self
+            .entries
+            .len()
+            .saturating_add(usize::from(old.is_none()));
+        let bytes = self
+            .bytes
+            .saturating_sub(old_cost)
+            .saturating_add(entry.cost);
         if count > self.limits.max_entries || bytes > self.limits.max_bytes {
-            return false;
+            return Inserted::DidNotFit;
         }
         self.bytes = bytes;
         self.entries.insert(key, entry);
-        true
+        Inserted::Stored
     }
+}
+
+/// Outcome of [`DedupCache::insert`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Inserted {
+    Stored,
+    /// An earlier result for the same key from the same or a shallower depth stays.
+    KeptEarlier,
+    /// The entry does not fit into [`DedupLimits`] (counted in `dedup_uncached`).
+    DidNotFit,
 }
 
 /// Mutable state of one top-level scan besides the budget, shared across the recursion.
@@ -389,6 +608,11 @@ struct ScanState {
     stats: ScanStats,
     /// Names of the objects being scanned, from the top-level object down to the current one.
     path: Vec<String>,
+    /// Objects started so far: the next object's position in the report's pre-order walk
+    /// ([`ObjectReport::duplicate_of_index`]).
+    objects: u64,
+    /// Deepest depth check passed so far inside the object being measured (D-62).
+    reach: u32,
 }
 
 impl ScanState {
@@ -398,6 +622,8 @@ impl ScanState {
             dedup: DedupCache::new(limits),
             stats: ScanStats::default(),
             path: Vec::new(),
+            objects: 0,
+            reach: 0,
         }
     }
 }
@@ -723,6 +949,8 @@ impl Engine {
         };
         let mut state = ScanState::new(self.config.dedup);
         state.path.push(name.to_owned());
+        // The padded file itself is object 0 of the report; `<trimmed>` is 1.
+        state.objects = 1;
         let mut walk = Walk {
             scanner,
             budget: &mut budget,
@@ -860,11 +1088,14 @@ impl Engine {
         scope: Scope,
     ) -> ObjectReport {
         walk.state.path.push(name.to_owned());
-        let report = self.scan_object_at(walk, name, data, depth, origin, scope);
+        let index = walk.state.objects;
+        walk.state.objects = walk.state.objects.saturating_add(1);
+        let report = self.scan_object_at(walk, name, data, depth, origin, scope, index);
         walk.state.path.pop();
         report
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn scan_object_at(
         &self,
         walk: &mut Walk<'_, '_>,
@@ -873,19 +1104,36 @@ impl Engine {
         depth: u32,
         origin: Origin<'_>,
         scope: Scope,
+        index: u64,
     ) -> ObjectReport {
         let digest = sha256(data);
         let file_type = filetype::detect(data);
         let signals = self.identity_signals(name, &digest, file_type, origin, scope.whole);
         let identity_len = signals.len();
         // D-59: only whole objects below the top level take part (children carry no origin, so
-        // their content results depend on their bytes alone).
-        let key = (depth > 0 && scope.whole).then_some((digest, scope.walk_container));
+        // their content results depend on their bytes and the key's derived name alone).
+        let key = (depth > 0 && scope.whole && walk.state.dedup.enabled())
+            .then(|| DedupKey::new(digest, scope.walk_container, name));
+        let ScanState {
+            dedup,
+            carve,
+            stats,
+            reach,
+            ..
+        } = &mut *walk.state;
         if let Some(key) = &key
-            && let Some(first) = walk.state.dedup.entries.get(key)
+            && let Some(first) = dedup.entries.get(key)
         {
-            if first.reusable_at(depth) {
-                walk.state.stats.duplicates = walk.state.stats.duplicates.saturating_add(1);
+            if first.reusable_at(depth, walk.budget, carve, &self.config.carve)
+                && walk
+                    .budget
+                    .try_charge(first.usage.entries, first.usage.unpacked)
+            {
+                // D-62: the copy costs what the first object's walk cost.
+                carve.objects = carve.objects.saturating_add(first.usage.carved_objects);
+                carve.bytes = carve.bytes.saturating_add(first.usage.carved_bytes);
+                *reach = (*reach).max(depth.saturating_add(first.reach));
+                stats.duplicates = stats.duplicates.saturating_add(1);
                 return self.duplicate(
                     name,
                     data.len() as u64,
@@ -896,15 +1144,34 @@ impl Engine {
                     scope,
                 );
             }
-            walk.state.stats.dedup_rescans = walk.state.stats.dedup_rescans.saturating_add(1);
+            stats.dedup_rescans = stats.dedup_rescans.saturating_add(1);
         }
+        let outer_reach = std::mem::replace(&mut walk.state.reach, depth);
+        let before = Usage::now(walk.budget, &walk.state.carve);
         let report = self.scan_content(
             walk, name, data, depth, origin, scope, digest, file_type, signals,
         );
+        let usage = Usage::now(walk.budget, &walk.state.carve).since(before);
+        let reach = walk.state.reach;
+        walk.state.reach = outer_reach.max(reach);
         if let Some(key) = key {
-            self.remember(walk.state, key, depth, &report, identity_len);
+            let measured = Measured {
+                index,
+                depth,
+                reach: reach.saturating_sub(depth),
+                usage,
+            };
+            self.remember(walk.state, key, measured, &report, identity_len);
         }
         report
+    }
+
+    /// Passes the depth check for a child at `depth` and records how deep the walk got
+    /// ([`ScanState::reach`], D-62).
+    fn check_child_depth(walk: &mut Walk<'_, '_>, depth: u32) -> Result<(), LimitHit> {
+        walk.budget.check_depth(depth)?;
+        walk.state.reach = walk.state.reach.max(depth);
+        Ok(())
     }
 
     /// The report of a duplicate (D-59): its own identity signals plus the first object's
@@ -925,7 +1192,8 @@ impl Engine {
         let mut status = first.status.clone();
         if first.subtree_incomplete {
             status = status.with_partial(format!(
-                "identical to {}, whose contents were not completely scanned",
+                "identical to object #{} ({}), whose contents were not completely scanned",
+                first.index,
                 first.path.join(" / ")
             ));
         }
@@ -944,6 +1212,7 @@ impl Engine {
             trim: first.trim,
             file_offset: scope.file_offset,
             duplicate_of: Some(first.path.clone()),
+            duplicate_of_index: Some(first.index),
             stats: None,
             children: Vec::new(),
         }
@@ -955,7 +1224,7 @@ impl Engine {
         &self,
         state: &mut ScanState,
         key: DedupKey,
-        depth: u32,
+        measured: Measured,
         report: &ObjectReport,
         identity_len: usize,
     ) {
@@ -964,10 +1233,14 @@ impl Engine {
             .get(identity_len..)
             .unwrap_or_default()
             .to_vec();
-        let cost = CachedResult::estimate(&state.path, &content_signals, &report.status);
+        let path = bounded_path(&state.path);
+        let cost = CachedResult::estimate(&key, &path, &content_signals, &report.status);
         let entry = CachedResult {
-            path: state.path.clone(),
-            depth,
+            index: measured.index,
+            path,
+            depth: measured.depth,
+            reach: measured.reach,
+            usage: measured.usage,
             content_signals,
             status: report.status.clone(),
             subtree_incomplete: report.children.iter().any(ObjectReport::incomplete),
@@ -979,7 +1252,7 @@ impl Engine {
             trim: report.trim,
             cost,
         };
-        if !state.dedup.insert(key, entry) {
+        if state.dedup.insert(key, entry) == Inserted::DidNotFit {
             state.stats.dedup_uncached = state.stats.dedup_uncached.saturating_add(1);
         }
     }
@@ -1030,7 +1303,11 @@ impl Engine {
                 .map_or(self.config.yara_timeout, |left| {
                     left.min(self.config.yara_timeout)
                 });
-            walk.state.stats.yara_scans = walk.state.stats.yara_scans.saturating_add(1);
+            let stats = &mut walk.state.stats;
+            stats.yara_scans = stats.yara_scans.saturating_add(1);
+            if depth > 0 {
+                stats.nested_yara_scans = stats.nested_yara_scans.saturating_add(1);
+            }
             let (yara_signals, yara_status) = walk.scanner.scan(data, timeout);
             node.signals.extend(yara_signals);
             node.status = node.status.merge(yara_status);
@@ -1115,7 +1392,7 @@ impl Engine {
         node: &mut Node<'_>,
     ) {
         let child_depth = depth.saturating_add(1);
-        if let Err(hit) = walk.budget.check_depth(child_depth) {
+        if let Err(hit) = Self::check_child_depth(walk, child_depth) {
             node.signals.extend(limit_signal(hit));
             node.partial(format!("not extracted: {hit}"));
             return;
@@ -1129,6 +1406,8 @@ impl Engine {
             &mut *walk.budget,
             &mut |meta, read, b| {
                 let read_status = read.status();
+                // The only child name derived from the parent's name; [`DedupKey`] includes it,
+                // so a cached result never carries another copy's derived names (M-1).
                 let child_name = gzip_inner_name(parent_name, &meta.name);
                 let mut inner = Walk {
                     scanner: &mut *walk.scanner,
@@ -1174,7 +1453,7 @@ impl Engine {
             )]),
         );
         let child_depth = depth.saturating_add(1);
-        match walk.budget.check_depth(child_depth) {
+        match Self::check_child_depth(walk, child_depth) {
             Err(hit) => {
                 node.signals.extend(limit_signal(hit));
                 node.partial(format!("content without the padding not scanned: {hit}"));
@@ -1232,7 +1511,7 @@ impl Engine {
             return;
         }
         let child_depth = depth.saturating_add(1);
-        if let Err(hit) = walk.budget.check_depth(child_depth) {
+        if let Err(hit) = Self::check_child_depth(walk, child_depth) {
             node.signals.extend(limit_signal(hit));
             node.partial(format!("overlay not carved: {hit}"));
             return;
@@ -1372,6 +1651,7 @@ impl Engine {
             trim: None,
             file_offset: node.file_offset,
             duplicate_of: None,
+            duplicate_of_index: None,
             stats: None,
             children: node.children,
         }
@@ -1403,7 +1683,7 @@ fn os_trust(_file: Option<&std::fs::File>) -> Result<Option<av_sig::OsTrust>, St
 /// after the container instead (`x.gz` → `x`, `x.tgz` → `x.tar`) so reports and name checks see
 /// a meaningful inner name.
 fn gzip_inner_name(container: &str, entry: &str) -> Option<String> {
-    if entry != "<gzip>" {
+    if entry != GZIP_UNNAMED {
         return None;
     }
     let lower = container.to_ascii_lowercase();
@@ -1679,5 +1959,64 @@ mod tests {
             }
         );
         assert!(component_status("x", ScanStatus::Complete).is_complete());
+    }
+
+    /// H-1: `duplicate_of` is bounded in names and bytes per name, whatever the path.
+    #[test]
+    fn bounded_path_limits_names_and_lengths() {
+        let p = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        assert_eq!(bounded_path(&p(&["a", "b"])), p(&["a", "b"]));
+        assert_eq!(
+            bounded_path(&p(&["a", "b", "c", "d", "e", "f"])),
+            p(&["a", "…", "e", "f"])
+        );
+        let long = "x".repeat(DUPLICATE_NAME_BYTES * 100);
+        let out = bounded_path(&[long.clone(), long]);
+        assert_eq!(out[0], format!("{}…", "x".repeat(DUPLICATE_NAME_BYTES)));
+        // A multi-byte character at the cut is never split.
+        let wide = format!("{}é", "y".repeat(DUPLICATE_NAME_BYTES - 1));
+        assert_eq!(
+            bounded_path(&[wide]),
+            p(&[&format!("{}…", "y".repeat(DUPLICATE_NAME_BYTES - 1))])
+        );
+        let deep: Vec<String> = (0..1000).map(|_| "z".repeat(1000)).collect();
+        let out = bounded_path(&deep);
+        assert_eq!(out.len(), DUPLICATE_PATH_NAMES);
+        let bytes: usize = out.iter().map(String::len).sum();
+        assert!(bytes <= DUPLICATE_PATH_NAMES * (DUPLICATE_NAME_BYTES + ELLIPSIS.len()));
+    }
+
+    /// `object_at` follows the report's pre-order (`walk` order).
+    #[test]
+    fn object_at_is_the_walk_order() {
+        let x = av_testkit::zip(&[("eicar.com", &av_testkit::eicar())]);
+        let data = av_testkit::zip(&[("x.zip", &x), ("y.txt", b"y".as_slice())]);
+        let r = scan(&engine(), "top.zip", &data);
+        let mut order = Vec::new();
+        r.walk(&mut |_, n| order.push(n.name.clone()));
+        assert_eq!(order, ["top.zip", "x.zip", "eicar.com", "y.txt"]);
+        for (i, name) in order.iter().enumerate() {
+            assert_eq!(&r.object_at(i as u64).unwrap().name, name);
+        }
+        assert!(r.object_at(order.len() as u64).is_none());
+    }
+
+    /// L-7: the cost estimate counts capacities, allocation overhead and table slack.
+    #[test]
+    fn cache_cost_estimate_is_conservative() {
+        let key = DedupKey::new([0u8; 32], true, "a.gz");
+        let mut big = String::with_capacity(4096);
+        big.push('p');
+        let path = vec![big];
+        let base = CachedResult::estimate(&key, &[], &[], &ScanStatus::Complete);
+        assert!(
+            base >= TABLE_SLOTS_PER_ENTRY * (size_of::<CachedResult>() + size_of::<DedupKey>()),
+            "{base}"
+        );
+        let with_path = CachedResult::estimate(&key, &path, &[], &ScanStatus::Complete);
+        assert!(
+            with_path >= base + 4096 + ALLOC_OVERHEAD,
+            "{with_path} vs {base}"
+        );
     }
 }

@@ -19,7 +19,10 @@ reuse, `duplicate_of`, `stats`), D-60 (`Evidence` on signals, caps, `file_offset
 schema stays 2, additive); tests `crates/av-scan/tests/dedup_evidence.rs` (incl. the 1,000
 identical members acceptance) and the schema test in `av-cli` pass on Linux; fuzz target
 `engine_carve` extended with duplicate and evidence invariants; threat model T-107–T-110. Open
-for WP B: independent audit, Windows CI run, audit report.
+for WP B: independent audit done; its fixes (D-62: the cache changes no result — duplicates
+charged to the budget, depth-aware reuse, derived gzip member names in the key, compact
+`duplicate_of` + `duplicate_of_index`; fair evidence cap; printable labels; memory seam
+counting) pass on Linux; open: Windows CI run, audit report.
 WP C–E not started.
 
 ## 1. Scope (work packages, in order)

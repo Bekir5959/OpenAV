@@ -25,6 +25,10 @@ pub mod volume;
 pub mod watch;
 
 /// JSON report schema version.
+///
+/// Schema 2 is not released yet (D-61, D-62): it is defined by the state of the report at the
+/// end of Phase 1.5 — every Phase 1.5 work package may still add fields to it (additively) —
+/// and it is frozen at the first release. Any change after that bumps the version.
 pub const SCHEMA_VERSION: u32 = 2;
 
 /// Options that build the engine.
@@ -946,8 +950,9 @@ mod tests {
     }
 
     /// Report schema 2 additions of D-59/D-60 (additive; schema number and exit codes
-    /// unchanged): `stats` on the top-level object, `duplicate_of` on a duplicate,
-    /// `file_offset` on objects with a position in the file, `evidence` on signals.
+    /// unchanged): `stats` on the top-level object, `duplicate_of` and `duplicate_of_index`
+    /// (D-62) on a duplicate, `file_offset` on objects with a position in the file, `evidence`
+    /// on signals.
     #[test]
     fn schema_2_reports_duplicates_stats_and_evidence() {
         let d = temp_dir("schema2-wpb");
@@ -970,6 +975,7 @@ mod tests {
 
         let zip = &json[0]["report"];
         assert_eq!(zip["stats"]["yara_scans"], 2);
+        assert_eq!(zip["stats"]["nested_yara_scans"], 1);
         assert_eq!(zip["stats"]["duplicates"], 1);
         assert_eq!(zip["stats"]["dedup_rescans"], 0);
         assert_eq!(zip["stats"]["dedup_uncached"], 0);
@@ -985,6 +991,8 @@ mod tests {
             "stats only on the top-level object"
         );
         assert_eq!(two["duplicate_of"], serde_json::json!(["a.zip", "one.com"]));
+        assert_eq!(two["duplicate_of_index"], 1);
+        assert!(one.get("duplicate_of_index").is_none());
         assert_eq!(two["verdict"], "malicious");
         assert!(two.get("children").is_none());
 

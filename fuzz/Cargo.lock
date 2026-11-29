@@ -254,6 +254,7 @@ dependencies = [
  "av-scan",
  "av-sig",
  "libfuzzer-sys",
+ "serde_json",
 ]
 
 [[package]]

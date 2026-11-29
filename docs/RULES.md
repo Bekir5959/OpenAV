@@ -13,7 +13,8 @@
 - The `magic` module is not used (it requires libmagic).
 - **Pattern identifiers appear in reports** (D-60): every match signal carries `evidence`
   entries `{offset, length, pattern_id}` (offset relative to the scanned object, at most 16 per
-  signal, 64 per object; the rest is counted in `evidence_truncated`; never the matched bytes).
+  signal, 64 per object shared fairly between the object's signals (D-62); the rest is counted
+  in `evidence_truncated`; never the matched bytes; pattern ids are kept as printable ASCII).
   Give patterns meaningful names (`$cfg_marker`, not `$a`) so a report says what matched;
   private patterns are reported too. Rules whose condition has no pattern (pure `filesize` /
   module conditions) produce a signal without evidence.

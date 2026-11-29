@@ -14,8 +14,14 @@
 //! children; the object count is bounded; `hashed_bytes` never exceeds the object size; a scan
 //! stopped by a carving cap is reported as incomplete. Phase 1.5 WP B (D-59, D-60): evidence
 //! stays within the per-signal and per-object caps and inside its object; a duplicate has no
-//! children, names an earlier object with the same SHA-256, and is incomplete whenever that
-//! object (or anything below it) is.
+//! children, its `duplicate_of_index` names an earlier object with the same SHA-256, its
+//! `duplicate_of` is bounded, and it is incomplete whenever that object (or anything below it)
+//! is. D-62: the same input scanned without the duplicate cache gives the same report once
+//! every duplicate is expanded into the subtree of the object it references (names, verdicts,
+//! scores, signals, statuses up to the "identical to" reason, completeness), and the report
+//! with the cache is at most [`DUPLICATE_REFERENCE_MAX_JSON`] bytes per duplicate larger than
+//! the one without it (no report amplification through duplicate references). Both checks are
+//! skipped when the deadline or a YARA timeout was involved (time-dependent by nature).
 #![no_main]
 
 use std::sync::OnceLock;
@@ -23,7 +29,10 @@ use std::time::Duration;
 
 use av_core::{MAX_EVIDENCE_PER_OBJECT, MAX_EVIDENCE_PER_SIGNAL, ScanLimits};
 use av_scan::carve::{CarveKind, CarveLimits};
-use av_scan::engine::{Engine, EngineConfig, ObjectReport, Origin};
+use av_scan::engine::{
+    DUPLICATE_NAME_BYTES, DUPLICATE_PATH_NAMES, DedupLimits, Engine, EngineConfig, ObjectReport,
+    Origin,
+};
 use av_scan::hashdb::HashDb;
 use av_scan::yara::RuleSet;
 use libfuzzer_sys::fuzz_target;
@@ -32,32 +41,54 @@ const MAX_OBJECTS: u32 = 8;
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_ENTRIES: u64 = 64;
 const OVERLAY_AT: usize = 0x400;
+/// Most JSON bytes a duplicate reference may add over listing the copy without the cache:
+/// `duplicate_of` (≤ 4 names of ≤ 64 bytes plus `…`, each byte JSON-escaped to ≤ 6 bytes:
+/// ≤ ~1.6 KiB), `duplicate_of_index` (≤ 45 bytes) and the "identical to object #N (…)"
+/// reason quoting the same bounded path (≤ ~1.7 KiB).
+const DUPLICATE_REFERENCE_MAX_JSON: usize = 4096;
 
 fn engine() -> &'static Engine {
     static ENGINE: OnceLock<Engine> = OnceLock::new();
+    ENGINE
+        .get_or_init(|| Engine::new(config(), RuleSet::builtin().unwrap(), HashDb::new()).unwrap())
+}
+
+/// The same engine without the duplicate cache (D-62 differential check).
+fn engine_without_cache() -> &'static Engine {
+    static ENGINE: OnceLock<Engine> = OnceLock::new();
     ENGINE.get_or_init(|| {
         let config = EngineConfig {
-            limits: ScanLimits {
-                max_file_size: 256 * 1024,
-                max_total_unpacked: 4 * 1024 * 1024,
-                max_entry_size: 1024 * 1024,
-                max_depth: 4,
-                max_entries: MAX_ENTRIES,
-                max_duration: Duration::from_secs(10),
-                ..ScanLimits::default()
+            dedup: DedupLimits {
+                max_entries: 0,
+                ..DedupLimits::default()
             },
-            yara_timeout: Duration::from_secs(2),
-            carve: CarveLimits {
-                max_objects: MAX_OBJECTS,
-                max_bytes: MAX_BYTES,
-                search_window: 64 * 1024,
-                min_padding: 4096,
-                max_padding_scan: 1024 * 1024,
-            },
-            ..EngineConfig::default()
+            ..config()
         };
         Engine::new(config, RuleSet::builtin().unwrap(), HashDb::new()).unwrap()
     })
+}
+
+fn config() -> EngineConfig {
+    EngineConfig {
+        limits: ScanLimits {
+            max_file_size: 256 * 1024,
+            max_total_unpacked: 4 * 1024 * 1024,
+            max_entry_size: 1024 * 1024,
+            max_depth: 4,
+            max_entries: MAX_ENTRIES,
+            max_duration: Duration::from_secs(10),
+            ..ScanLimits::default()
+        },
+        yara_timeout: Duration::from_secs(2),
+        carve: CarveLimits {
+            max_objects: MAX_OBJECTS,
+            max_bytes: MAX_BYTES,
+            search_window: 64 * 1024,
+            min_padding: 4096,
+            max_padding_scan: 1024 * 1024,
+        },
+        ..EngineConfig::default()
+    }
 }
 
 fn put16(b: &mut [u8], at: usize, v: u16) {
@@ -195,29 +226,104 @@ fuzz_target!(|data: &[u8]| {
         assert!(report.incomplete());
     }
     check_duplicates(&report);
+
+    // D-62: the cache changes nothing but the duplicate references and the statistics.
+    let off_engine = engine_without_cache();
+    let mut off_scanner = off_engine.scanner();
+    let off = off_engine.scan_bytes(&mut off_scanner, "x.exe", &input, Origin::default());
+    if time_dependent(&report) || time_dependent(&off) {
+        return;
+    }
+    let duplicates = report.stats.as_ref().map_or(0, |s| s.duplicates);
+    let on_len = serde_json::to_vec(&report).unwrap().len();
+    let off_len = serde_json::to_vec(&off).unwrap().len();
+    let allowed = usize::try_from(duplicates)
+        .unwrap()
+        .saturating_mul(DUPLICATE_REFERENCE_MAX_JSON)
+        .saturating_add(off_len);
+    assert!(
+        on_len <= allowed,
+        "report of {on_len} bytes with the cache, {off_len} without, {duplicates} duplicates"
+    );
+    compare(&report, &report, &off, &mut vec![report.name.clone()]);
 });
 
-/// Every duplicate names an object visited before it with the same content (names can repeat
-/// inside an archive, so the SHA-256 picks the object), and is incomplete whenever anything
-/// below that object is. (The first object's own status may also carry its archive entry's
-/// read status, which belongs to that entry, not to the content.)
+/// Whether a time limit (the deadline, a YARA timeout) shaped the report.
+fn time_dependent(report: &ObjectReport) -> bool {
+    let mut found = false;
+    report.walk(&mut |_, n| {
+        found |=
+            n.status.reasons().iter().any(|r| {
+                r.contains("time limit") || r.contains("deadline") || r.contains("timed out")
+            });
+    });
+    found
+}
+
+/// Without the cache, the report equals the report with the cache once every duplicate is
+/// expanded into the children of the object it references.
+fn compare(root: &ObjectReport, on: &ObjectReport, off: &ObjectReport, path: &mut Vec<String>) {
+    assert_eq!(on.name, off.name, "{path:?}");
+    assert_eq!(on.sha256, off.sha256, "{path:?}");
+    assert_eq!(on.verdict, off.verdict, "{path:?}");
+    assert_eq!(on.score, off.score, "{path:?}");
+    assert_eq!(on.signals, off.signals, "{path:?}");
+    assert_eq!(on.incomplete(), off.incomplete(), "{path:?}");
+    assert!(off.duplicate_of.is_none() && off.duplicate_of_index.is_none());
+    let children = if let Some(index) = on.duplicate_of_index {
+        let (have, want) = (on.status.reasons(), off.status.reasons());
+        assert!(want.iter().all(|r| have.contains(r)), "{path:?}");
+        assert!(
+            have.iter()
+                .filter(|r| !want.contains(r))
+                .all(|r| r.starts_with("identical to object #")),
+            "{path:?}"
+        );
+        &root.object_at(index).expect("referenced object").children
+    } else {
+        assert_eq!(on.status, off.status, "{path:?}");
+        &on.children
+    };
+    assert_eq!(children.len(), off.children.len(), "{path:?}");
+    for (a, b) in children.iter().zip(&off.children) {
+        path.push(a.name.clone());
+        compare(root, a, b, path);
+        path.pop();
+    }
+}
+
+/// Every duplicate references an object visited before it with the same content
+/// (`duplicate_of_index`, pre-order), its `duplicate_of` is bounded, and it is incomplete
+/// whenever anything below that object is. (The first object's own status may also carry its
+/// archive entry's read status, which belongs to that entry, not to the content.)
 fn check_duplicates(report: &ObjectReport) {
-    let mut seen: Vec<(Vec<String>, String, bool)> = Vec::new();
-    report.walk(&mut |path, node| {
-        if let Some(first) = &node.duplicate_of {
-            let (_, _, incomplete) = seen
-                .iter()
-                .find(|(p, sha, _)| p == first && *sha == node.sha256)
-                .expect("duplicate_of names an earlier object with the same content");
+    let mut seen: Vec<(String, bool)> = Vec::new();
+    report.walk(&mut |_, node| {
+        if let Some(index) = node.duplicate_of_index {
+            let names = node.duplicate_of.as_ref().expect("set together");
+            assert!(names.len() <= DUPLICATE_PATH_NAMES, "{names:?}");
+            assert!(
+                names
+                    .iter()
+                    .all(|n| n.len() <= DUPLICATE_NAME_BYTES + '…'.len_utf8())
+            );
+            let i = usize::try_from(index).unwrap();
+            let (sha, incomplete) = seen.get(i).expect("references an earlier object");
+            assert_eq!(
+                *sha, node.sha256,
+                "references an object with the same content"
+            );
+            assert_eq!(report.object_at(index).map(|o| &o.sha256), Some(sha));
             if *incomplete {
                 assert!(
                     node.incomplete(),
                     "duplicate of an incomplete subtree looks complete"
                 );
             }
+        } else {
+            assert!(node.duplicate_of.is_none());
         }
-        let path: Vec<String> = path.iter().map(|s| (*s).to_string()).collect();
         let below = node.children.iter().any(ObjectReport::incomplete);
-        seen.push((path, node.sha256.clone(), below));
+        seen.push((node.sha256.clone(), below));
     });
 }

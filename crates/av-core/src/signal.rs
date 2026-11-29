@@ -144,8 +144,9 @@ const fn is_zero(n: &u64) -> bool {
 pub const MAX_EVIDENCE_PER_SIGNAL: usize = 16;
 /// Most evidence entries all signals of one object carry together ([`cap_object_evidence`]).
 pub const MAX_EVIDENCE_PER_OBJECT: usize = 64;
-/// Longest [`Evidence::pattern_id`] / [`Evidence::label`] kept, in bytes (longer ones are cut
-/// at a character boundary).
+/// Longest [`Evidence::pattern_id`] / [`Evidence::label`] kept, in bytes. Both are printable
+/// ASCII: other characters are escaped (`\u{202e}`), and a label is cut before the character
+/// or escape that would cross the limit (D-62).
 pub const MAX_EVIDENCE_LABEL: usize = 64;
 
 /// A byte range inside the scanned object that supports a signal (D-60). It never contains
@@ -190,25 +191,76 @@ impl Evidence {
     }
 }
 
+/// Printable-ASCII, bounded form of a label or pattern id (D-60, D-62). Labels can carry
+/// attacker-chosen bytes (a PE section name), so every character outside printable ASCII
+/// (control, format/bidi, any other non-ASCII character) is written as a `\u{…}` escape and a
+/// backslash as `\\`, instead of being copied into reports. The result is cut before the
+/// character or escape that would cross [`MAX_EVIDENCE_LABEL`] bytes, never inside an escape.
 fn bounded_label(s: &str) -> String {
-    let mut end = s.len().min(MAX_EVIDENCE_LABEL);
-    while !s.is_char_boundary(end) {
-        end = end.saturating_sub(1);
+    let mut out = String::new();
+    for c in s.chars() {
+        let piece = match c {
+            '\\' => "\\\\".to_owned(),
+            ' '..='~' => c.to_string(),
+            _ => c.escape_unicode().to_string(),
+        };
+        if out.len().saturating_add(piece.len()) > MAX_EVIDENCE_LABEL {
+            break;
+        }
+        out.push_str(&piece);
     }
-    s.get(..end).unwrap_or_default().to_owned()
+    out
 }
 
-/// Caps the evidence of all `signals` of one object at `max` entries in total, keeping the
-/// first entries in signal order; every dropped entry is counted in that signal's
-/// [`Signal::evidence_truncated`].
+/// Caps the evidence of all `signals` of one object at `max` entries in total with a max-min
+/// fair share (D-62): every signal keeps up to an equal share of `max`, what a signal does not
+/// need is shared among the others, and an indivisible remainder goes to the earlier signals.
+/// So signals with many matches cannot crowd out the evidence of the others (a PE section
+/// range next to busy YARA rules). Each signal keeps its first entries; every dropped entry is
+/// counted in that signal's [`Signal::evidence_truncated`].
 pub fn cap_object_evidence(signals: &mut [Signal], max: usize) {
+    let total = signals
+        .iter()
+        .map(|s| s.evidence.len())
+        .fold(0usize, usize::saturating_add);
+    if total <= max {
+        return;
+    }
+    let wants: Vec<usize> = signals.iter().map(|s| s.evidence.len()).collect();
+    let mut keep = vec![0usize; wants.len()];
+    let mut active: Vec<usize> = (0..wants.len())
+        .filter(|&i| wants.get(i).is_some_and(|&w| w > 0))
+        .collect();
     let mut left = max;
-    for s in signals {
-        let keep = s.evidence.len().min(left);
-        left = left.saturating_sub(keep);
-        let dropped = s.evidence.len().saturating_sub(keep);
+    while left > 0 && !active.is_empty() {
+        let share = left.checked_div(active.len()).unwrap_or(0);
+        if share == 0 {
+            // Fewer slots than signals still wanting some: one each, in signal order.
+            for &i in active.iter().take(left) {
+                if let Some(k) = keep.get_mut(i) {
+                    *k = k.saturating_add(1);
+                }
+            }
+            break;
+        }
+        let mut next = Vec::with_capacity(active.len());
+        for &i in &active {
+            let (Some(k), Some(&want)) = (keep.get_mut(i), wants.get(i)) else {
+                continue;
+            };
+            let give = want.saturating_sub(*k).min(share);
+            *k = k.saturating_add(give);
+            left = left.saturating_sub(give);
+            if *k < want {
+                next.push(i);
+            }
+        }
+        active = next;
+    }
+    for (s, &k) in signals.iter_mut().zip(&keep) {
+        let dropped = s.evidence.len().saturating_sub(k);
         if dropped > 0 {
-            s.evidence.truncate(keep);
+            s.evidence.truncate(k);
             s.evidence_truncated = s.evidence_truncated.saturating_add(dropped as u64);
         }
     }
@@ -448,10 +500,59 @@ mod tests {
         }
         let mut signals = [a, b];
         cap_object_evidence(&mut signals, 12);
-        assert_eq!(signals[0].evidence.len(), 10);
-        assert_eq!(signals[0].evidence_truncated, 0);
-        assert_eq!(signals[1].evidence.len(), 2);
-        assert_eq!(signals[1].evidence_truncated, 8);
+        // D-62 (L-4): a fair share, not first come: each signal keeps 6 of its 10 entries.
+        for s in &signals {
+            assert_eq!(s.evidence.len(), 6, "{}", s.id);
+            assert_eq!(s.evidence_truncated, 4, "{}", s.id);
+            let offsets: Vec<u64> = s.evidence.iter().map(|e| e.offset).collect();
+            assert_eq!(offsets, [0, 1, 2, 3, 4, 5], "the first entries are kept");
+        }
+    }
+
+    /// L-4: four signals with full per-signal lists cannot crowd out a fifth signal's few
+    /// entries (a PE section range next to busy YARA rules).
+    #[test]
+    fn object_cap_is_shared_fairly() {
+        let mut signals: Vec<Signal> = (0..4)
+            .map(|i| {
+                let mut s = Signal::info(SignalSource::Yara, format!("Y{i}"), "x");
+                for o in 0..MAX_EVIDENCE_PER_SIGNAL as u64 {
+                    s.push_evidence(Evidence::pattern(o, 1, "$a"));
+                }
+                s
+            })
+            .collect();
+        signals.push(Signal::info(SignalSource::Pe, "PE", "x").with_evidence([
+            Evidence::range(0, 9, "overlay"),
+            Evidence::range(9, 1, "slack"),
+        ]));
+        cap_object_evidence(&mut signals, MAX_EVIDENCE_PER_OBJECT);
+        let kept: Vec<usize> = signals.iter().map(|s| s.evidence.len()).collect();
+        assert_eq!(
+            kept,
+            [16, 16, 15, 15, 2],
+            "62 slots shared by the YARA signals, remainder to the first ones"
+        );
+        let dropped: Vec<u64> = signals.iter().map(|s| s.evidence_truncated).collect();
+        assert_eq!(dropped, [0, 0, 1, 1, 0]);
+
+        // Under the cap nothing changes; fewer slots than signals: one each, in order; a cap
+        // of zero drops (and counts) everything.
+        let one = |id: &str| {
+            Signal::info(SignalSource::Pe, id, "x").with_evidence([
+                Evidence::range(0, 1, "overlay"),
+                Evidence::range(1, 1, "slack"),
+            ])
+        };
+        let mut few = vec![one("A"), one("B"), one("C")];
+        cap_object_evidence(&mut few, 6);
+        assert!(few.iter().all(|s| s.evidence.len() == 2));
+        cap_object_evidence(&mut few, 2);
+        let kept: Vec<usize> = few.iter().map(|s| s.evidence.len()).collect();
+        assert_eq!(kept, [1, 1, 0]);
+        cap_object_evidence(&mut few, 0);
+        assert!(few.iter().all(|s| s.evidence.is_empty()));
+        assert!(few.iter().all(|s| s.evidence_truncated == 2));
     }
 
     #[test]
@@ -463,16 +564,31 @@ mod tests {
         let back: Signal = serde_json::from_value(json).unwrap();
         assert_eq!(back, plain, "reports without evidence still deserialize");
 
-        let long = "é".repeat(100); // 200 bytes, two per character
+        let long = "a".repeat(100);
         let s = plain.with_evidence([Evidence::range(7, 3, &long)]);
         let json = serde_json::to_value(&s).unwrap();
         assert_eq!(json["evidence"][0]["offset"], 7);
         assert_eq!(json["evidence"][0]["length"], 3);
         assert_eq!(
-            json["evidence"][0]["label"].as_str().unwrap().len(),
-            MAX_EVIDENCE_LABEL
+            json["evidence"][0]["label"].as_str().unwrap(),
+            "a".repeat(MAX_EVIDENCE_LABEL)
         );
         assert!(json["evidence"][0].get("pattern_id").is_none());
+        // D-62 (L-5): non-ASCII characters are escaped; the escapes count against the limit
+        // and are never cut (ten 6-byte escapes fit into 64 bytes, an eleventh does not).
+        let e = Evidence::range(0, 1, &"é".repeat(100));
+        assert_eq!(e.label.as_deref(), Some("\\u{e9}".repeat(10).as_str()));
+    }
+
+    /// L-5: labels can carry attacker-chosen bytes (section names); they are printable ASCII.
+    #[test]
+    fn evidence_labels_are_printable_ascii() {
+        let e = Evidence::range(0, 1, "section .t\u{202E}x\u{7}\\\u{0}");
+        let label = e.label.unwrap();
+        assert_eq!(label, "section .t\\u{202e}x\\u{7}\\\\\\u{0}");
+        assert!(label.bytes().all(|b| (b' '..=b'~').contains(&b)), "{label}");
+        let p = Evidence::pattern(0, 1, "$a\u{1b}[31m");
+        assert_eq!(p.pattern_id.as_deref(), Some("$a\\u{1b}[31m"));
     }
 
     #[test]

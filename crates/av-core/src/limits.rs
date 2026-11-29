@@ -208,6 +208,29 @@ impl Budget {
     }
 }
 
+impl Budget {
+    /// Charges `entries` archive entries and `bytes` unpacked bytes at once — what an identical
+    /// earlier walk consumed, replayed for a copy whose walk is skipped (D-62) — **only if both
+    /// fit** within the limits; otherwise charges nothing and returns `false` (the caller then
+    /// walks the copy for real, so the limit is hit exactly where it would have been). The
+    /// deadline is not checked: a replay takes no time.
+    #[must_use]
+    pub fn try_charge(&mut self, entries: u64, bytes: u64) -> bool {
+        let (Some(e), Some(b)) = (
+            self.entries.checked_add(entries),
+            self.unpacked.checked_add(bytes),
+        ) else {
+            return false;
+        };
+        if e > self.limits.max_entries || b > self.limits.max_total_unpacked {
+            return false;
+        }
+        self.entries = e;
+        self.unpacked = b;
+        true
+    }
+}
+
 /// A reader that ties an archive entry's decompressed stream to the budget.
 ///
 /// It never returns or charges more than the entry/total limits; at a limit it may consume one
@@ -424,6 +447,23 @@ mod tests {
         for _ in 0..3 {
             b.charge_entry().unwrap();
         }
+        assert_eq!(b.charge_entry().unwrap_err(), LimitHit::Entries);
+    }
+
+    /// D-62: a replayed charge is all or nothing.
+    #[test]
+    fn try_charge_is_all_or_nothing() {
+        let mut b = Budget::new(small());
+        assert!(b.try_charge(2, 1024));
+        assert_eq!((b.entries(), b.unpacked()), (2, 1024));
+        assert!(!b.try_charge(2, 0), "3 entries allowed, 4 would be charged");
+        assert!(!b.try_charge(0, 3 * 1024 * 1024), "bytes over the total");
+        assert!(!b.try_charge(u64::MAX, 0));
+        assert_eq!((b.entries(), b.unpacked()), (2, 1024), "nothing charged");
+        assert!(
+            b.try_charge(1, 3 * 1024 * 1024 - 1024),
+            "exactly at both limits"
+        );
         assert_eq!(b.charge_entry().unwrap_err(), LimitHit::Entries);
     }
 

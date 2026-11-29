@@ -1567,6 +1567,27 @@ mod tests {
         }
     }
 
+    /// L-5: a section label carries the attacker-chosen header name only as printable ASCII
+    /// (bidi and control characters escaped), within the label bound.
+    #[test]
+    fn section_labels_are_printable_ascii() {
+        let mut pe = TestPe::new(false);
+        // 8 header bytes: '.', U+202E (3 bytes), 'w', 'x', BEL, ESC.
+        pe.sections.push((
+            ".\u{202E}wx\u{7}\u{1b}".into(),
+            noise(0x400, 9),
+            0xE000_0020,
+        ));
+        let report = analyze(&pe.build());
+        let label = signal(&report, WX_SECTION_ID).evidence[0]
+            .label
+            .clone()
+            .unwrap();
+        assert!(label.starts_with("section .\\u{202e}wx"), "{label}");
+        assert!(label.bytes().all(|b| (b' '..=b'~').contains(&b)), "{label}");
+        assert!(label.len() <= av_core::MAX_EVIDENCE_LABEL);
+    }
+
     #[test]
     fn packer_section_and_few_imports() {
         let mut pe = TestPe::new(false);

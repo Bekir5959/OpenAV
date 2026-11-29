@@ -198,6 +198,10 @@ struct Carry {
     end: Option<u64>,
     /// Signals found in the previous region's last chunk (not re-attributed from the seam).
     ids: Vec<(SignalSource, String)>,
+    /// Where the previous region's signals start in the process-wide signal list.
+    prev_signals: usize,
+    /// Index of the previous region's report in `ProcessReport::regions`, if it was reported.
+    prev_report: Option<usize>,
 }
 
 impl Carry {
@@ -205,6 +209,8 @@ impl Carry {
         wipe(&mut self.bytes);
         self.end = None;
         self.ids.clear();
+        self.prev_signals = 0;
+        self.prev_report = None;
     }
 }
 
@@ -521,26 +527,39 @@ pub fn scan_process(
                     matcher_incomplete = matcher_incomplete.saturating_add(1);
                     rr.status = rr.status.merge(status);
                 }
-                for s in signals {
+                let carry_len = carry.bytes.len() as u64;
+                for mut s in signals {
                     let known = carry
                         .ids
                         .iter()
                         .any(|(src, id)| *src == s.source && *id == s.id);
-                    if !known {
-                        let mut s = s;
-                        let in_region = rr.signals.iter().any(|have| {
-                            have.source == s.source
-                                && have.id == s.id
-                                && have.path.iter().map(String::as_str).eq([path.as_str()])
-                        });
+                    let in_region = rr.signals.iter().any(|have| {
+                        have.source == s.source
+                            && have.id == s.id
+                            && have.path.iter().map(String::as_str).eq([path.as_str()])
+                    });
+                    if known {
+                        // The previous region's last chunk found this signal and reported every
+                        // match lying wholly inside the carried tail; the seam's other entries
+                        // (crossing into this region, or inside it) and its own truncation count
+                        // must not vanish with the signal (audit finding L-2).
+                        s.evidence
+                            .retain(|e| e.offset.saturating_add(e.length) > carry_len);
                         if in_region {
-                            // Already found in this region: express the seam's evidence
-                            // relative to the region before merging it.
-                            seam_to_region(&mut s, carry.bytes.len() as u64);
+                            seam_to_region(&mut s, carry_len);
                             add_match(&mut rr.signals, s, &path, 0);
                         } else {
-                            add_match(&mut rr.signals, s, &seam_path, 0);
+                            let lost =
+                                (s.evidence.len() as u64).saturating_add(s.evidence_truncated);
+                            count_on_previous(&mut report, &mut all_signals, &carry, &s, lost);
                         }
+                    } else if in_region {
+                        // Already found in this region: express the seam's evidence
+                        // relative to the region before merging it.
+                        seam_to_region(&mut s, carry_len);
+                        add_match(&mut rr.signals, s, &path, 0);
+                    } else {
+                        add_match(&mut rr.signals, s, &seam_path, 0);
                     }
                 }
             }
@@ -571,7 +590,12 @@ pub fn scan_process(
         if partial {
             report.regions_partial = report.regions_partial.saturating_add(1);
         }
+        let (signals_at, report_at) = (all_signals.len(), report.regions.len());
         finish_region(&mut report, &mut all_signals, rr, limits, true);
+        if reached_end {
+            carry.prev_signals = signals_at;
+            carry.prev_report = (report.regions.len() > report_at).then_some(report_at);
+        }
     }
     wipe(&mut buf);
     wipe(&mut seam);
@@ -657,6 +681,36 @@ fn seam_to_region(signal: &mut Signal, carry: u64) {
     signal.evidence_truncated = signal.evidence_truncated.saturating_add(dropped);
     for e in &mut signal.evidence {
         e.offset = e.offset.saturating_sub(carry);
+    }
+}
+
+/// Counts `lost` evidence entries of a seam match that is dropped because the previous region
+/// already reported the same signal (audit finding L-2): they are added to that signal's
+/// `evidence_truncated`, both in the process-wide list and in the region's report, so the
+/// count is never silently lost.
+fn count_on_previous(
+    report: &mut ProcessReport,
+    all: &mut [Signal],
+    carry: &Carry,
+    seam: &Signal,
+    lost: u64,
+) {
+    if lost == 0 {
+        return;
+    }
+    let same = |s: &&mut Signal| s.source == seam.source && s.id == seam.id;
+    if let Some(s) = all
+        .get_mut(carry.prev_signals..)
+        .and_then(|prev| prev.iter_mut().find(same))
+    {
+        s.evidence_truncated = s.evidence_truncated.saturating_add(lost);
+    }
+    if let Some(s) = carry
+        .prev_report
+        .and_then(|i| report.regions.get_mut(i))
+        .and_then(|rr| rr.signals.iter_mut().find(same))
+    {
+        s.evidence_truncated = s.evidence_truncated.saturating_add(lost);
     }
 }
 
@@ -1274,6 +1328,62 @@ mod tests {
         assert_eq!(offsets, [10, 50, 0xC0], "region-relative, each once");
         assert_eq!(sigs[0].path, ["mem:0x200-0x300"]);
         assert_eq!(sigs[0].evidence_truncated, 0);
+    }
+
+    /// L-2: a seam match whose signal the previous region already reported is not re-reported,
+    /// but the entries the previous region could not see (a match crossing into the next
+    /// region) are counted on that region's signal instead of vanishing.
+    #[test]
+    fn known_seam_match_counts_the_crossing_entry() {
+        let mut mem = vec![0u8; 0x200];
+        // Wholly inside the previous region's carried tail (its last 32 bytes) ...
+        mem[0xE0..0xE0 + NEEDLE.len()].copy_from_slice(NEEDLE);
+        // ... and one crossing the boundary at 0x100.
+        mem[0xF8..0xF8 + NEEDLE.len()].copy_from_slice(NEEDLE);
+        let mut src = fake(
+            mem,
+            vec![
+                region(0, 0x100, "rw-", RegionKind::Private),
+                region(0x100, 0x100, "r-x", RegionKind::Private),
+            ],
+        );
+        let mut with_evidence = |data: &[u8], _t: Duration| {
+            let hits: Vec<Evidence> = data
+                .windows(NEEDLE.len())
+                .enumerate()
+                .filter(|(_, w)| *w == NEEDLE)
+                .map(|(i, _)| Evidence::pattern(i as u64, NEEDLE.len() as u64, "$n"))
+                .collect();
+            let s = (!hits.is_empty()).then(|| {
+                Signal::malicious(SignalSource::Yara, 100, 100, "NEEDLE", "needle")
+                    .with_evidence(hits)
+            });
+            (s.into_iter().collect(), ScanStatus::Complete)
+        };
+        let r = scan_process(
+            1,
+            &mut src,
+            &mut with_evidence,
+            &small_limits(),
+            &Policy::default(),
+        );
+        let hits: Vec<(u64, &Signal)> = r
+            .regions
+            .iter()
+            .flat_map(|rr| rr.signals.iter().map(move |s| (rr.base, s)))
+            .filter(|(_, s)| s.id == "NEEDLE")
+            .collect();
+        assert_eq!(hits.len(), 1, "reported once, by the first region");
+        let (base, s) = hits[0];
+        assert_eq!(base, 0);
+        assert_eq!(s.path, ["mem:0x0-0x100"]);
+        let offsets: Vec<u64> = s.evidence.iter().map(|e| e.offset).collect();
+        assert_eq!(offsets, [0xE0]);
+        assert_eq!(
+            s.evidence_truncated, 1,
+            "the crossing match at 0xF8 has no place in either region and is counted"
+        );
+        assert_eq!(r.verdict, Verdict::Malicious);
     }
 
     #[test]
