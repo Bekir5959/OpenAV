@@ -179,6 +179,7 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `anstyle-wincon` | 3.0.11 | MIT OR Apache-2.0 | product / build | https://github.com/rust-cli/anstyle.git |
 | `anyhow` | 1.0.105 | MIT OR Apache-2.0 | product / build | https://github.com/dtolnay/anyhow |
 | `arbitrary` | 1.5.0 | MIT OR Apache-2.0 | product / build | https://github.com/rust-fuzz/arbitrary/ |
+| `arraydeque` | 0.5.1 | MIT/Apache-2.0 | product / build | https://github.com/andylokandy/arraydeque — through `saphyr-parser` (D-116) |
 | `arc-swap` | 1.9.5 | MIT OR Apache-2.0 | product / build | https://github.com/vorner/arc-swap |
 | `arrayvec` | 0.7.9 | MIT OR Apache-2.0 | product / build | https://github.com/bluss/arrayvec |
 | `ascii_tree` | 0.1.1 | MIT | product / build | https://github.com/bpressure/ascii_tree |
@@ -459,7 +460,7 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `rdrand` | 0.4.0 | ISC | product / build | https://github.com/nagisa/rust_rdrand/ |
 | `redox_syscall` | 0.5.18 | MIT | product / build | https://gitlab.redox-os.org/redox-os/syscall |
 | `regalloc2` | 0.15.3 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/regalloc2 |
-| `regex` | 1.13.2 | MIT OR Apache-2.0 | product / build | https://github.com/rust-lang/regex |
+| `regex` | 1.13.2 | MIT OR Apache-2.0 | product / build | https://github.com/rust-lang/regex — also a direct dependency of `av-scan` (capa regex features, linear time, D-114) |
 | `regex-automata` | 0.4.19 | MIT OR Apache-2.0 | product / build | https://github.com/rust-lang/regex |
 | `regex-syntax` | 0.8.12 | MIT OR Apache-2.0 | product / build | https://github.com/rust-lang/regex |
 | `remove_dir_all` | 0.5.3 | MIT/Apache-2.0 | product / build | https://github.com/XAMPPRocky/remove_dir_all.git — via `tempdir` only; RUSTSEC-2023-0018 ignored with a reason (D-105, D-106) |
@@ -481,6 +482,7 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `rustls-webpki` | 0.103.17 | ISC | product / build | https://github.com/rustls/webpki |
 | `rustversion` | 1.0.23 | MIT OR Apache-2.0 | product / build | https://github.com/dtolnay/rustversion |
 | `ryu` | 1.0.23 | Apache-2.0 OR BSL-1.0 | product / build | https://github.com/dtolnay/ryu |
+| `saphyr-parser` | 0.4.1 | MIT OR Apache-2.0 | product / build | https://github.com/saphyr-rs/saphyr — pure-Rust YAML 1.2 event parser for the capa rule files (`av-scan::capa`); the document tree, its limits and the YAML 1.1 scalar resolution are first-party (D-116) |
 | `same-file` | 1.0.6 | Unlicense/MIT | product / build | https://github.com/BurntSushi/same-file |
 | `scan_fmt` | 0.2.6 | MIT | product / build | https://github.com/wlentz/scan_fmt |
 | `scopeguard` | 1.2.0 | MIT OR Apache-2.0 | product / build | https://github.com/bluss/scopeguard |
@@ -726,7 +728,7 @@ committed):
 | Public stolen/abused code-signing certificate lists (Phase 1.5 signer lists) | Not yet verified | Verify the terms of each list before bundling any entry |
 | `libmwemu` (Phase 6.5 emulation) | Apache-2.0, crates.io 1.0.2 | A dependency of the AGPL `av-emu-worker` since D-106 (admitted by D-105: `webpki-roots` CDLA-Permissive-2.0 allowed, the `tempdir`/`remove_dir_all` advisories ignored with a reason; section 2); its Windows-DLL download path is never used (D-98, D-99, D-107) |
 | Windows system DLLs needed by libmwemu | Microsoft software | Never bundled or downloaded by OpenAV; on Windows the worker reads the host's own `System32`/`SysWOW64` in place, elsewhere PE images are not emulated (D-99, D-107) |
-| Mandiant capa-rules | Apache-2.0 | Imported with attribution for an own capa-rule matcher (Phase 6.5 WP D); NOTICE/attribution kept |
+| Mandiant capa-rules (https://github.com/mandiant/capa-rules) | Apache-2.0 (upstream `LICENSE.txt` is the standard text, `LICENSES/Apache-2.0.txt`; no NOTICE file, no per-file headers; copyright 2020 Google LLC and the rule authors named in each rule's `meta.authors`) | Vendored **unmodified** at commit `ffd03fc584e87fed57ddf225c8ab3cd0345dc8cf` (2026-11-06) under `rules/capa/`: the 16 main folders (663 rules, plus upstream's `internal/limitation/static/README.md`), without `nursery/`, `malware-family/` and the repository files; compiled into `av-scan` and matched by the own Rust matcher `av-scan::capa` (the capa engine, Python, is not used). Every match shows the rule's authors, references, ATT&CK and MBC; `REUSE.toml` annotates the folder. Update procedure: `docs/RULES.md` section 9 (D-114, D-115) |
 | Neo23x0 signature-base (YARA rules) | To be verified before import | Import only after recording the exact licence; keep author/reference metadata; calibration required |
 | CAPE Sandbox | GPL-3.0 | Separate service over REST only (Phase 11); never embedded or linked |
 | Speakeasy, Unicorn, Qiling, DRAKVUF | MIT on GPL-2.0 Unicorn / GPL-2.0 / GPL / IPC-reaching licence | Not used (D-99) |

@@ -14,6 +14,7 @@ use std::time::Instant;
 
 use av_core::{Reputation, ScanLimits, ScanStatus, Verdict};
 use av_scan::archive::RarWorker;
+use av_scan::capa::CapaRules;
 use av_scan::emu::EmuWorker;
 use av_scan::engine::{EmulationConfig, Engine, EngineConfig, ObjectReport};
 use av_scan::hashdb::{DbKind, HashDb};
@@ -160,6 +161,9 @@ pub fn build_engine(opts: &EngineOptions) -> Result<Engine, String> {
         emulation: Some(EmulationConfig::default()),
         fuzzy_families: fuzzy::load_fuzzy_families(opts.fuzzy_families.as_deref())?,
         icon_references: fuzzy::load_icon_references(opts.icon_references.as_deref())?,
+        // The vendored capa-rules (D-114): `Info` signals that explain what a PE does. Rules
+        // the matcher cannot evaluate exactly are listed by `av-cli rules check rules/`.
+        capabilities: CapaRules::bundled(),
         ..EngineConfig::default()
     };
     // The OS trust provider is never replaced here (D-64, decision §6.7).
@@ -186,6 +190,11 @@ fn has_ext(dir: &Path, exts: &[&str]) -> bool {
 ///   validation, as for a scan.
 /// - `*.toml` behaviour rules directly in `DIR` (or in `DIR/behavior`) are loaded and validated
 ///   (`av_behavior::RuleSet::load_dir`: mandatory `attack`, `false_positives`, tests, …).
+/// - capa rules (`*.yml`, recursively) in `DIR/capa` are loaded with the capability matcher
+///   (D-114): one `OK: …` line with the counts per scope, then one `SKIP <path>: <name>:
+///   <reason>` line per rule that is not matched (unsupported features, call arguments,
+///   dependencies, invalid rules) and a count per reason. Skipped capa rules are not an error:
+///   upstream rules may use features the matcher does not have.
 ///
 /// Returns one `OK: …` line per validated rule directory.
 ///
@@ -205,9 +214,12 @@ pub fn check_rules(dir: &Path) -> Result<Vec<String>, String> {
             behavior_dirs.push(d);
         }
     }
-    if yara_dirs.is_empty() && behavior_dirs.is_empty() {
+    let capa_dir = dir.join("capa");
+    let capa_dir = capa_dir.is_dir().then_some(capa_dir);
+    if yara_dirs.is_empty() && behavior_dirs.is_empty() && capa_dir.is_none() {
         return Err(format!(
-            "no *.yar / *.yara rule files and no behaviour rule files (*.toml) in {}",
+            "no *.yar / *.yara rule files, no behaviour rule files (*.toml) and no capa rule \
+             directory (capa/) in {}",
             dir.display()
         ));
     }
@@ -228,7 +240,41 @@ pub fn check_rules(dir: &Path) -> Result<Vec<String>, String> {
             d.display()
         ));
     }
+    if let Some(d) = capa_dir {
+        let set = CapaRules::load_dir(&d)?;
+        lines.extend(capa_report_lines(&set, &d));
+    }
     Ok(lines)
+}
+
+/// The load report of a capa rule set (D-114): counts, every skipped rule with its first
+/// reason, and the number of skipped rules per reason.
+#[must_use]
+pub fn capa_report_lines(set: &CapaRules, dir: &Path) -> Vec<String> {
+    let r = set.report();
+    let mut lines = vec![format!(
+        "OK: {} capa rules in {}: {} matched (file scope {}, call scope {}, span of calls \
+         scope {}), {} skipped",
+        r.files,
+        dir.display(),
+        r.supported,
+        r.file_scope,
+        r.call_scope,
+        r.span_scope,
+        r.skipped.len()
+    )];
+    for s in &r.skipped {
+        lines.push(format!(
+            "SKIP {}: {}: {}",
+            s.path,
+            s.name.as_deref().unwrap_or("-"),
+            s.reason
+        ));
+    }
+    for (category, n) in r.skipped_by_category() {
+        lines.push(format!("SKIPPED {n:>4} {category}"));
+    }
+    lines
 }
 
 /// One thing to scan: a regular file found while walking the inputs.
@@ -288,6 +334,8 @@ pub struct Summary {
     pub fuzzy_family_entries: usize,
     /// Number of icon reference entries (bundled + `--icon-references`, D-78).
     pub icon_reference_entries: usize,
+    /// Number of capability rules the matcher evaluates (bundled capa-rules, D-114).
+    pub capability_rules: usize,
     /// Limits used.
     pub limits: ScanLimits,
     /// Records (files + streams).
@@ -323,6 +371,7 @@ impl Summary {
             signer_entries: engine.config().signers.len(),
             fuzzy_family_entries: engine.config().fuzzy_families.len(),
             icon_reference_entries: engine.config().icon_references.len(),
+            capability_rules: engine.config().capabilities.len(),
             limits: engine.config().limits.clone(),
             scanned: 0,
             clean: 0,
@@ -686,8 +735,8 @@ pub fn reputation_text(record: &FileRecord) -> Option<String> {
     })
 }
 
-/// The skipped-stages part of a human label (H-1, D-84): `skipped fuzzy, icon, emulation
-/// (clean_hash)` when the allow-only early exit skipped stages of the top-level object; `None`
+/// The skipped-stages part of a human label (H-1, D-84): `skipped fuzzy, icon, emulation,
+/// capabilities (clean_hash)` when the allow-only early exit skipped stages of the top-level object; `None`
 /// otherwise.
 #[must_use]
 pub fn skipped_text(record: &FileRecord) -> Option<String> {
@@ -758,6 +807,9 @@ mod tests {
     fn workers_are_located_beside_the_executable() {
         let engine = build_engine(&EngineOptions::default()).unwrap();
         assert_eq!(engine.config().emulation, Some(EmulationConfig::default()));
+        // D-114: the bundled capability rules are on.
+        assert_eq!(engine.config().capabilities, CapaRules::bundled());
+        assert!(!engine.config().capabilities.is_empty());
         assert_eq!(engine.config().emu_worker, EmuWorker::beside_current_exe());
         assert_eq!(engine.config().rar_worker, RarWorker::beside_current_exe());
         assert!(matches!(
@@ -910,11 +962,42 @@ mod tests {
     #[test]
     fn rules_check_covers_yara_and_behavior() {
         let repo_rules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rules");
-        // The repository's rule tree: YARA and the behaviour pack.
+        // The repository's rule tree: YARA, the behaviour pack and the vendored capa-rules
+        // (D-114: one OK line, one SKIP line per rule the matcher does not evaluate, one
+        // SKIPPED count per reason).
         let lines = check_rules(&repo_rules).unwrap();
-        assert_eq!(lines.len(), 2, "{lines:?}");
+        let capa = CapaRules::load_dir(&repo_rules.join("capa")).unwrap();
+        assert_eq!(
+            capa,
+            CapaRules::bundled(),
+            "rules/capa is what is compiled in"
+        );
+        let report = capa.report();
+        assert_eq!(
+            lines.len(),
+            3 + report.skipped.len() + report.skipped_by_category().len(),
+            "{lines:?}"
+        );
         assert!(lines[0].starts_with("OK: ") && lines[0].ends_with(" rules"));
         assert!(lines[1].starts_with("OK: 6 behavior rules"), "{lines:?}");
+        assert!(
+            lines[2].starts_with("OK: 663 capa rules in "),
+            "{}",
+            lines[2]
+        );
+        assert!(
+            lines[2].ends_with(
+                ": 273 matched (file scope 118, call scope 80, span of calls scope 75), 390 \
+                 skipped"
+            ),
+            "{}",
+            lines[2]
+        );
+        assert_eq!(lines.iter().filter(|l| l.starts_with("SKIP ")).count(), 390);
+        assert!(
+            lines.contains(&"SKIPPED   21 feature mnemonic".to_owned()),
+            "{lines:?}"
+        );
         // A YARA-only directory behaves as before.
         let lines = check_rules(&repo_rules.join("yara")).unwrap();
         assert_eq!(lines.len(), 1);
@@ -923,6 +1006,31 @@ mod tests {
 
         let d = temp_dir("rulescheck");
         assert!(check_rules(&d).unwrap_err().contains("no *.yar"));
+        // A capa directory alone is checked; an empty one is an error.
+        std::fs::create_dir_all(d.join("capa")).unwrap();
+        assert!(check_rules(&d).unwrap_err().contains("no *.yml"));
+        std::fs::write(
+            d.join("capa").join("r.yml"),
+            "rule:\n  meta:\n    name: x\n    authors: [a]\n    scopes:\n      static: file\n      \
+             dynamic: file\n  features:\n    - mnemonic: xor\n",
+        )
+        .unwrap();
+        let lines = check_rules(&d).unwrap();
+        assert_eq!(
+            lines,
+            vec![
+                format!(
+                    "OK: 1 capa rules in {}: 0 matched (file scope 0, call scope 0, span of calls \
+                     scope 0), 1 skipped",
+                    d.join("capa").display()
+                ),
+                "SKIP r.yml: -: invalid rule: feature mnemonic not supported for scopes static \
+                 file, dynamic file"
+                    .to_owned(),
+                "SKIPPED    1 invalid".to_owned(),
+            ]
+        );
+        std::fs::remove_dir_all(d.join("capa")).unwrap();
         let good = std::fs::read_to_string(
             repo_rules
                 .join("behavior")
@@ -1304,7 +1412,8 @@ mod tests {
             serde_json::json!([
                 {"stage": "fuzzy", "allow": "clean_hash"},
                 {"stage": "icon", "allow": "clean_hash"},
-                {"stage": "emulation", "allow": "clean_hash"}
+                {"stage": "emulation", "allow": "clean_hash"},
+                {"stage": "capabilities", "allow": "clean_hash"}
             ])
         );
         assert!(json[0]["report"].get("tlsh").is_none());
@@ -1314,7 +1423,7 @@ mod tests {
         assert!(json[2]["report"].get("skipped_stages").is_none());
         assert_eq!(
             skipped_text(&records[0]).as_deref(),
-            Some("skipped fuzzy, icon, emulation (clean_hash)")
+            Some("skipped fuzzy, icon, emulation, capabilities (clean_hash)")
         );
         assert_eq!(skipped_text(&records[1]), None);
         assert_eq!(skipped_text(&records[2]), None);
@@ -1651,6 +1760,24 @@ mod tests {
         );
         for line in &emulated {
             println!("  {line}");
+        }
+        // D-114: the most frequent capability matches (all `Info`, 0 points) and how many
+        // objects carry at least one, for the review of each run before any capability is
+        // ever scored.
+        let mut capabilities: Vec<(&String, &u64)> = histogram
+            .iter()
+            .filter(|(id, _)| id.starts_with(av_scan::capa::CAPA_ID_PREFIX))
+            .collect();
+        capabilities.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+        println!(
+            "capability rules ({} matched by the engine): {} distinct matches, {} in total; most \
+             frequent:",
+            engine.config().capabilities.len(),
+            capabilities.len(),
+            capabilities.iter().map(|(_, n)| **n).sum::<u64>()
+        );
+        for (id, n) in capabilities.iter().take(40) {
+            println!("{n:>8}  {id}");
         }
         assert!(summary.scanned > 0, "no files scanned");
         assert_eq!(

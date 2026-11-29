@@ -14,7 +14,7 @@
 //! av-cli behave [--format human|jsonl] [--rules DIR] [--events] [--for-secs N]   (Windows, admin)
 //! av-cli memscan (--pid N | --all) [--format human|jsonl] [--rules DIR]... [--no-builtin-rules]
 //! av-cli amsi register [--dll FILE] [--block] [--allow-unsafe-dll-path] | unregister | status  (Windows, admin)
-//! av-cli rules check <DIR>      (YARA *.yar and behaviour *.toml; also DIR/yara, DIR/behavior)
+//! av-cli rules check <DIR>      (YARA *.yar and behaviour *.toml; also DIR/yara, DIR/behavior; capa rules in DIR/capa)
 //! av-cli hashdb build --kind malicious|clean --out FILE [--db-version N] <IN.txt>...
 //! av-cli hashdb verify|info <FILE> [--format human|jsonl]
 //! av-cli hashdb bench <FILE> [--lookups N] [--seed S] [--format human|jsonl]
@@ -248,7 +248,8 @@ enum AmsiCommand {
 #[derive(Subcommand)]
 enum RulesCommand {
     /// Validate every rule file in a directory: YARA (`*.yar`, also in `DIR/yara`) and behaviour
-    /// rules (`*.toml`, also in `DIR/behavior`), meta fields included.
+    /// rules (`*.toml`, also in `DIR/behavior`), meta fields included; capa rules in `DIR/capa`
+    /// are loaded and every rule the capability matcher does not evaluate is listed.
     Check {
         /// Rule directory.
         dir: PathBuf,

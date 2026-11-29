@@ -903,3 +903,84 @@ fn dedup_on_and_off_agree_with_emulation() {
     }
     assert!(emulated > 0, "the fixtures were emulated");
 }
+
+/// Fake emulation facts with an API trace that the dynamic test rule of
+/// [`dedup_on_and_off_agree_with_capabilities`] matches for odd tags only.
+fn traced_dumps(sample: &[u8]) -> fake_emu::Facts {
+    let mut facts = varied_dumps(sample);
+    let tag = sample
+        .get(tk::authenticode::SECTION_OFFSET + tk::emu::STUB_LEN + 1)
+        .copied()
+        .unwrap_or(0);
+    facts
+        .trace
+        .push((0x1000, "kernel32!VirtualAlloc".to_owned()));
+    if tag % 2 == 1 {
+        facts
+            .trace
+            .push((0x1010, "kernel32!CreateThread".to_owned()));
+    }
+    facts
+}
+
+/// D-114 (Phase 6.5 WP D): capability matches (static and over the emulation trace) are
+/// content results: dedup on and off give the same signals and statuses, with the vendored
+/// rules and with own static and dynamic test rules.
+#[test]
+fn dedup_on_and_off_agree_with_capabilities() {
+    let dynamic_rule = "rule:\n  meta:\n    name: alloc then thread\n    authors: [t]\n    \
+                        scopes:\n      static: unsupported\n      dynamic: span of calls\n  \
+                        features:\n    - and:\n      - api: VirtualAlloc\n      - api: \
+                        CreateThread\n";
+    let static_rule = "rule:\n  meta:\n    name: text section\n    authors: [t]\n    scopes:\n      \
+                       static: file\n      dynamic: file\n  features:\n    - section: .text\n";
+    let own = av_scan::capa::CapaRules::from_sources(vec![
+        ("d.yml".to_owned(), dynamic_rule.to_owned()),
+        ("s.yml".to_owned(), static_rule.to_owned()),
+    ]);
+    assert_eq!(own.len(), 2, "{:?}", own.report());
+    let (p0, p1) = (packed_pe(0), packed_pe(1));
+    let plain = tk::pe(b"overlay");
+    let inner = tk::zip(&[("p1.exe", &p1), ("plain.exe", &plain)]);
+    let fixtures: Vec<(&str, Vec<u8>)> = vec![
+        ("p1.exe", p1.clone()),
+        (
+            "mix.zip",
+            tk::zip(&[
+                ("a.exe", &p0),
+                ("b.exe", &p1),
+                ("c.exe", &p1),
+                ("d.exe", &plain),
+                ("e.exe", &plain),
+                ("inner.zip", &inner),
+                ("f.zip", &inner),
+            ]),
+        ),
+    ];
+    let mut matched = 0usize;
+    for rules in [own, av_scan::capa::CapaRules::bundled()] {
+        for depth in [1, 3, 8] {
+            for max_per_scan in [1, 4] {
+                let (worker, _) = fake_emu::fake_worker(traced_dumps);
+                let mut config = depth_limited_config(depth);
+                config.emu_worker = worker;
+                config.emulation = Some(av_scan::engine::EmulationConfig {
+                    max_per_scan,
+                    ..av_scan::engine::EmulationConfig::default()
+                });
+                config.capabilities = rules.clone();
+                for (name, data) in &fixtures {
+                    let on = assert_same_as_without_dedup(&config, name, data);
+                    on.walk(&mut |_, n| {
+                        matched += n
+                            .signals
+                            .iter()
+                            .filter(|s| s.id.starts_with("CAPA-"))
+                            .count();
+                    });
+                }
+            }
+        }
+    }
+    assert!(matched > 0, "the fixtures matched capability rules");
+}

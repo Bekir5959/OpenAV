@@ -21,7 +21,7 @@ Licence: **AGPL-3.0-or-later** with an AGPL v3 §7 additional permission (`LICEN
 | `docs/DECISIONS.md` | **Authoritative decision log** — wins over everything else below |
 | `docs/PROJECT_BRIEF.md` | Original project brief: goals, attack surface, roadmap (phases 0–12) |
 | `docs/ARCHITECTURE.md` | Process model, crates, data flows, language map |
-| `docs/THREAT_MODEL.md` | Threat model (T-01…T-151, proposals T-HD-*); update it for every new module |
+| `docs/THREAT_MODEL.md` | Threat model (T-01…T-156, proposals T-HD-*); update it for every new module |
 | `docs/COVERAGE.md` | MITRE ATT&CK coverage map; update when detections change |
 | `docs/RESEARCH.md` | Crate and platform research with sources |
 | `docs/TESTING.md`, `docs/RULES.md` | Test strategy, rule-writing guide |
@@ -68,7 +68,10 @@ Phase 6.5 (emulation, `docs/PHASE6_5_PLAN.md`, D-98/D-99) is in progress: WP A (
 D-102) and WP B (scanner client `av-scan::emu`, D-103; the libmwemu worker `av-emu-worker`,
 D-105..D-109) are implemented; WP C (engine stage `Emulation`, `<emu-dump:0x…>` children,
 `EMU-WX-EXEC` / `EMU-UNPACKED-CLEAN`, D-110..D-112) is implemented, its Windows CI acceptance
-(real worker, UPX case) is still to run; WP D–E follow.
+(real worker, UPX case) is still to run; WP D (capability rules: capa-rules vendored under
+`rules/capa/`, the bounded matcher `av-scan::capa`, engine stage `Capabilities`, `Info` signals
+`CAPA-*`, D-114..D-116) is implemented, its System32 calibration on Windows CI is still to run;
+WP E follows.
 Next: finish Phase 6.5, then Phase 7 (`docs/PHASE7_PLAN.md`)
 and Phase 8; the next independent audit follows Phase 8 (D-95). Maintainer protection goals are in
 `docs/PLAN_ADDENDUM_PROTECTION.md` (D-100, D-101).
@@ -83,7 +86,7 @@ and Phase 8; the next independent audit follows Phase 8 (D-95). Maintainer prote
 | **Win32 C ABI** | `windows-sys` / `windows` crates | Raw FFI to OS APIs (Windows-only code paths) | Rust bindings, no C compiler |
 | **C ABI exports** | `av-amsi` (cdylib) | COM entry points for the AMSI provider (hand-written vtables, D-48) | Cargo `cdylib` |
 | YARA rule language | `rules/yara/` (Phase 1) | Detection rules compiled by yara-x | yara-x at run time |
-| TOML / YAML / Markdown | config, `.github/workflows/`, docs | Build config, CI, documentation | — |
+| TOML / YAML / Markdown | config, `.github/workflows/`, docs; `rules/capa/` (third-party capa-rules YAML, Phase 6.5 WP D) | Build config, CI, documentation; capability rules (compiled into `av-scan` by `build.rs`, matched by `av-scan::capa`, D-114) | — |
 
 Cross-language links today: **Rust → C++** only through `unrar_sys` (hand-written `extern "C"`
 declarations, no bindgen), linked into `av-rar-worker` alone (`cargo tree -i unrar_sys`);
@@ -107,7 +110,7 @@ paths, never re-resolved paths.
 | Crate | Kind | Responsibility |
 |---|---|---|
 | `av-core` | lib | Signal, Verdict, `decide` (per-source caps, dedup by (source,id), decisive sources), `Budget`/`BudgetReader`, `ScanStatus`, `Reputation` |
-| `av-scan` | lib | Hash DB (text + `AVHASHDB` v2), YARA-X, file type, bounded archive walk (zip/7z/tar/gz; rar through the `av-rar-worker` process, `EngineConfig::rar_worker`), PE analysis, overlay/slack/certificate carving and padding removal, identical objects scanned once, TLSH family list, icon pHash, cost-ordered stages with allow-only early exit, name tricks; `emu` client of the separate emulator worker (`emu::emulate`) and the emulation stage (`EngineConfig::emulation`, dumps as `<emu-dump:0x…>` children, D-110) |
+| `av-scan` | lib | Hash DB (text + `AVHASHDB` v2), YARA-X, file type, bounded archive walk (zip/7z/tar/gz; rar through the `av-rar-worker` process, `EngineConfig::rar_worker`), PE analysis, overlay/slack/certificate carving and padding removal, identical objects scanned once, TLSH family list, icon pHash, cost-ordered stages with allow-only early exit, name tricks; `emu` client of the separate emulator worker (`emu::emulate`) and the emulation stage (`EngineConfig::emulation`, dumps as `<emu-dump:0x…>` children, D-110); `capa` capability rules (vendored capa-rules, `EngineConfig::capabilities`, `CAPA-*` Info signals, D-114) |
 | `av-sig` | lib | Authenticode: WinVerifyTrust + catalog (Windows), pure-Rust digest check, signer thumbprints and signer lists (`rules/signers/`) |
 | `av-ml` / `av-train` | lib / bin | EMBER-style features, native tree evaluator / Rust training pipeline |
 | `av-behavior` | lib | ETW consumer, process tree, ATT&CK-tagged rules, scoring |

@@ -81,6 +81,9 @@ impl Default for Policy {
                 // Info (`EMU-WX-EXEC`, `EMU-UNPACKED-CLEAN`); the cap bounds any later scored
                 // emulation fact (WP E) to a corroborating vote.
                 (SignalSource::Emulation, 10),
+                // Capability rules (D-114): only `Info` signals in Phase 6.5 WP D; the cap
+                // keeps any later scored capability below `Suspicious` on its own.
+                (SignalSource::Capability, 20),
             ],
         }
     }
@@ -650,6 +653,31 @@ mod tests {
         // PE heuristics at their cap plus emulation reach `Suspicious` (corroboration).
         let pe = sig_src(SignalSource::Pe, 35, "PE-PACKER-SECTION");
         assert_eq!(decide(&[pe, wx], &p).verdict, Verdict::Suspicious);
+    }
+
+    /// D-114: capability signals are `Info` (0 points) in WP D; any later scored capability is
+    /// capped at 20 and never decisive, so capabilities alone never reach `Suspicious`.
+    #[test]
+    fn capabilities_are_capped_and_never_decisive() {
+        let p = Policy::default();
+        assert!(!p.decisive_sources.contains(&SignalSource::Capability));
+        let info = Signal::info(SignalSource::Capability, "CAPA-CREATE-PROCESS", "test");
+        assert_eq!(decide(std::slice::from_ref(&info), &p).score, 0);
+        let flood = decide(
+            &[
+                info,
+                sig_src(SignalSource::Capability, 30, "CAPA-A"),
+                sig_full(
+                    SignalSource::Capability,
+                    Direction::Malicious,
+                    100,
+                    100,
+                    "CAPA-B",
+                ),
+            ],
+            &p,
+        );
+        assert_eq!((flood.verdict, flood.score), (Verdict::Clean, 20));
     }
 
     #[test]

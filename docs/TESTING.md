@@ -254,3 +254,54 @@ The target CPU baseline is x86-64-v1 (SSE2). Release binaries must also run on o
   with its defaults; the skipped-stage text names `emulation`. The System32 calibration builds the
   release worker first, prints every emulated file with its `EMU-*` signals and dump verdicts, and
   must stay at 0 Malicious / 0 Suspicious.
+
+## 14. Capability rules (Phase 6.5 WP D, D-114..D-116)
+
+- Unit tests in `crates/av-scan/src/capa/` (`yaml.rs`, `rule.rs`, `matcher.rs`, `facts.rs`,
+  `tests.rs`): PyYAML-compatible scalar resolution, duplicate keys, refused aliases/tags/merge
+  keys, depth limit; capa's rule validation and quirks (second statement key ignored, `substring`
+  inline description, feature de-duplication before `N or more`, `count(string(/re/))` never
+  counts, DLL trimming); short-circuit semantics of every statement, distinct-location counts,
+  `os: any`, bytes prefixes, the work limit; capa's import symbol variants, forwarded exports and
+  the ASCII/UTF-16LE string extraction with its limits.
+- `capa::tests`: a positive and a negative case for every file-scope feature kind (`import`,
+  `export`, `section`, exact `string`, regex, `substring`, `os`, `arch`, `format`) and every
+  statement (`and`, `or`, `not`, `N or more`, `optional`, `count` in all four forms,
+  descriptions); `api` at `call` and `span of calls` (DLL part and `A`/`W`); the span window of
+  20 calls, unordered; overlapping span matches recorded once (seen through
+  `count(match(…))`); `match` over names and namespaces with a `lib` rule, namespaces before
+  names, matches flowing from call to span to file scope; every skip reason (unsupported feature,
+  no supported scope, call argument, call-argument subscope, inexact dependency, missing
+  dependency, cycle, regex, invalid, duplicate) and a basic-block subscope that does not matter
+  at span scope; limits and the deadline → incomplete; signal shape (Info, source
+  `capability`, 0 points, ATT&CK IDs, metadata in the reason). `bytes`/`number` have positive
+  matcher tests (`matcher.rs`); no scope feeds them today (call arguments), which the load report
+  shows.
+- **Pinned counts** (`bundled_rule_counts_are_pinned`): 663 vendored rules, 273 matched (file
+  118, call 80, span of calls 75), and the number of skipped rules per reason; signal IDs are
+  unique. Update them only together with an upstream bump or a matcher change and say why in the
+  commit message (`docs/RULES.md` §9).
+- `crates/av-scan/tests/capabilities.rs` (engine): **acceptance** — the testkit write → execute
+  stub's trace, served by the fake worker of `tests/support/fake_emu.rs` (which now also sends
+  API calls), matches an own span-of-calls test rule (`CAPA-EXECUTE-WRITTEN-MEMORY-IN-A-NEW-THREAD`,
+  Info, T1620) without changing the verdict; negative without the thread call and without
+  emulation; static rules on a whole PE (marker string in the overlay) and not on a non-PE; the
+  vendored `packed with UPX` on a `UPX0` section; .NET images not matched; the early exit records
+  `capabilities` in `skipped_stages`; a string limit makes the object `Partial`; the rule set is
+  part of the definitions fingerprint.
+- Dedup: `dedup_evidence.rs::dedup_on_and_off_agree_with_capabilities` (own static and dynamic
+  rules and the vendored set, emulation traces from the fake worker); the `engine_carve` fuzz
+  target runs with the vendored rules and a trace picked by the input, and checks that capability
+  signals are Info and absent where stages were skipped. Fuzz targets `capa_rules_parse` (rule
+  files, up to eight per input) and `capa_match` (vendored rules over random facts and traces;
+  determinism, work limit).
+- `av-core`: `capabilities_are_capped_and_never_decisive`. `av-cli`: the CLI engine loads the
+  bundled rules; `rules check rules/` prints the capa load report (one OK line, one SKIP line per
+  skipped rule, counts per reason) and `rules/capa` equals what is compiled in; the System32
+  calibration prints the most frequent capability matches and must stay at 0 Malicious /
+  0 Suspicious.
+- Changed exact expectations (intentional, refresh "skipped_stages gains capabilities"):
+  `early_exit.rs` (`skipped()`, `stage_order_and_skippable_set`,
+  `skipped_stages_are_serialized_only_when_present`), `emulation.rs`
+  (`allow_listed_objects_are_not_emulated`), `av-cli` `schema_2_reports_skipped_stages` and
+  `rules_check_covers_yara_and_behavior` (the repository rule tree now has `capa/`).

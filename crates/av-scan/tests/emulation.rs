@@ -179,7 +179,8 @@ fn allow_listed_objects_are_not_emulated() {
         [
             (Stage::Fuzzy, AllowSource::CleanHash),
             (Stage::Icon, AllowSource::CleanHash),
-            (Stage::Emulation, AllowSource::CleanHash)
+            (Stage::Emulation, AllowSource::CleanHash),
+            (Stage::Capabilities, AllowSource::CleanHash)
         ]
     );
     let r = scan(&e, "packed.exe", &packed);

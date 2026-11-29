@@ -393,3 +393,61 @@ A detection inside a dump keeps the ID and source of the layer that made it (for
 `EICAR_TEST_FILE` on `x.exe / <emu-dump:0x140001080>`); the PE's verdict is the worst of its own
 decision and its children's, as for every container. `VIRUS-SELF-DECRYPT` (H-13) is not emitted
 by this stage: it needs the infector candidate finder of WP E and is specified there.
+
+## 9. Capability rules (`rules/capa/`, `CAPA-*`)
+
+Phase 6.5 WP D, decisions D-114..D-116. `rules/capa/` holds Mandiant's
+[capa-rules](https://github.com/mandiant/capa-rules) (Apache-2.0), **unmodified**, at the commit
+recorded in `THIRD_PARTY.md` section 5 (main folders only: no `nursery/`, no `malware-family/`).
+`av-scan` compiles every `*.yml` below `rules/capa/` into the binary (`build.rs`) and matches
+them with its own bounded matcher (`av_scan::capa`); the capa engine (Python) is not used.
+
+**What is matched.** A rule is evaluated at each of its two capa scopes (static, dynamic) that
+the scanner can feed *exactly* — the result there equals capa's for the same facts:
+
+| Scope | Facts | Rules |
+|---|---|---|
+| `file` | static facts of a whole native PE object: imports (`dll.name`, `name`, both also without `A`/`W`; `dll.#N`), exports (forwarded as `dll.symbol`), section names, `os: windows`, `format: pe`, `arch: i386`/`amd64`, every ASCII and UTF-16LE string of ≥ 4 characters | `static: file` or `dynamic: file` |
+| `call` | one entry of the emulation API trace (WP C): the API name without the DLL, also without `A`/`W` | `dynamic: call` |
+| `span of calls` | the 20 trace entries up to each call, unordered; a match repeated in overlapping windows is recorded once | `dynamic: span of calls` |
+
+Statements `and`, `or`, `not`, `N or more`, `optional`, `count(…)` and descriptions follow capa
+10.0.0 exactly; `match` resolves rule names and namespaces (namespaces first), `lib: true` rules
+are evaluated only as dependencies and never reported, `internal/` rules are never reported.
+Feature kinds (tier 1): `api`, `string` (exact; `/regex/` and `/regex/i` with `DOTALL`, Rust
+`regex` syntax — a regex that does not compile is listed), `substring`, `bytes`, `number`,
+`section`, `import`, `export`, `os`, `arch`, `format`, `match`.
+
+**What is not matched, and listed.** `av-cli rules check rules/` prints every skipped rule with
+its first reason and the number per reason; `crates/av-scan/src/capa/tests.rs`
+(`bundled_rule_counts_are_pinned`) pins the counts, so an upstream update or a matcher change is
+a visible diff. Reasons: a feature kind outside tier 1 (`mnemonic`, `offset`, `operand`,
+`characteristic: …`, .NET `class`/`namespace`/`property`, `function-name`, `com/…`); no
+supported scope (function, basic-block and instruction rules are never approximated at file
+scope); `string`/`substring`/regex/`number`/`bytes` at `call` or `span of calls` (call arguments:
+the trace has none); a dependency that is not exact where it is needed (for a file-scope rule
+every scope of every dependency must be exact, because capa feeds the matches of all lower scopes
+into the file scope); a dependency on a rule that is not imported (`nursery/`); a cycle; an
+invalid rule (capa's own validation, reproduced).
+
+**Signals.**
+
+| ID | Direction / confidence / score | Meaning |
+|---|---|---|
+| `CAPA-<RULE-NAME>` (upper case, non-alphanumerics as `-`, e.g. `CAPA-PACKED-WITH-UPX`) | Info / 100 / 0, the rule's ATT&CK IDs | The capa rule matched. The reason names the rule, its namespace, the scopes it matched at, its ATT&CK and MBC entries, authors, references and file. Source `capability` (policy cap 20, never decisive). |
+
+No capability adds points in WP D: scoring selected capabilities is a later decision made with
+calibration data (the System32 calibration prints the most frequent matches). The stage runs for
+every whole native PE object that the allow-only early exit did not stop (`skipped_stages` gains
+`capabilities`), after the emulation stage; .NET images are not matched (capa analyses them with
+its .NET extractor, which is not reproduced). Per object the string pass is limited (1,000,000
+strings, 64 MiB) and the evaluation too (20,000,000 steps); a limit or the deadline makes the
+object `Partial` with the reason.
+
+**Updating the rules.** (1) Clone capa-rules, pick the commit; (2) replace the 16 main folders
+under `rules/capa/` with the upstream ones, unmodified (never edit a rule: write an own rule
+elsewhere instead); (3) update the commit in `THIRD_PARTY.md` and `REUSE.toml`; (4) run
+`av-cli rules check rules/` and update the pinned counts in `bundled_rule_counts_are_pinned`,
+explaining the difference in the commit message; (5) run the System32 calibration (0 Malicious,
+0 Suspicious must hold; review the capability histogram). Own capability rules (not shipped
+today) use the same format and are tested like the tests in `crates/av-scan/tests/capabilities.rs`.

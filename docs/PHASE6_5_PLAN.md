@@ -23,7 +23,15 @@
 > `SignalSource::Emulation` (cap 10), `EMU-WX-EXEC` (Info), `EMU-UNPACKED-CLEAN`, `Partial` for every
 > candidate that cannot be emulated, dedup and fuzz coverage; its Linux tests pass with a fake
 > worker, the real-worker acceptance and the UPX case run on the Windows CI runner (still to be
-> run). `VIRUS-SELF-DECRYPT` moves to WP E (D-111 (d)). WP D–E have not started. The JSON frame
+> run). `VIRUS-SELF-DECRYPT` moves to WP E (D-111 (d)). WP D is implemented (D-114..D-116):
+> capa-rules vendored unmodified at commit `ffd03fc` under `rules/capa/` (663 rules), the bounded
+> matcher `av-scan::capa` (own YAML tree over `saphyr-parser` events, capa 10.0.0 semantics, an
+> exactness analysis: 273 rules matched — file scope 118, call 80, span of calls 75 — and 390
+> listed with their first reason, pinned by a test and printed by `av-cli rules check`), the engine
+> stage `Capabilities` (skippable by the H-1 gate) with `Info` signals `CAPA-*` of the new source
+> `Capability` (cap 20), fuzz targets `capa_rules_parse` and `capa_match`; its Linux tests pass
+> (the trace acceptance through the fake worker), the System32 calibration runs on the Windows CI
+> runner (still to be run). WP E has not started. The JSON frame
 > encoding of WP A is dropped (D-102 (e)).
 
 ## 1. Engines (D-98, supersedes the engine part of D-97)
@@ -164,6 +172,12 @@ capa 10.0.0 source for the matching semantics):
   gate like `fuzzy`/`icon`: `skipped_stages` gains `capabilities`); dynamic rules on the trace of
   an emulation that ran (WP C). Results are content results (dedup cache, differential test and
   fuzz invariant unchanged).
+- **Implemented (D-114..D-116)** with these refinements: a rule is matched at each capa scope it
+  can be fed *exactly* (call/span rules without call-argument features, file rules whose every
+  dependency is exact at all its scopes; D-114 (b)); `number`/`bytes` have no feeding scope yet
+  (capa allows them only at instruction/call scopes); .NET images are not matched; the bundled
+  rules are compiled in by `build.rs`; limits 1,000,000 strings / 64 MiB / 20,000,000 evaluation
+  steps per object.
 - **Acceptance for WP D:** positive and negative test per supported feature kind and per
   statement; `match` over names and namespaces including a `lib` rule; `count()` and span
   semantics; the testkit write → execute stub's trace matches a small own test rule; the pinned

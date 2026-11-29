@@ -45,6 +45,11 @@ pub enum SignalSource {
     /// emulation alone never reaches `Suspicious`. Detections in emulation dumps keep the
     /// source of the layer that made them (YARA, hash) on the dump's own child object.
     Emulation,
+    /// Capability rules (Phase 6.5 WP D, D-114): a capa rule (`CAPA-*`) matched the static
+    /// facts of a PE object or its emulation trace. Every capability signal is `Info` today
+    /// (it explains what a sample does); the cap of 20 bounds any later, calibrated scoring to
+    /// a corroborating vote, and the source is never decisive.
+    Capability,
 }
 
 /// Direction of a signal.

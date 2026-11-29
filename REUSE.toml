@@ -38,6 +38,17 @@ precedence = "override"
 SPDX-FileCopyrightText = "2026 Bekir <195922150+Bekir5959@users.noreply.github.com>"
 SPDX-License-Identifier = "MIT OR Apache-2.0"
 
+# ---------------------------------------------------------------- vendored rule data
+# Mandiant capa-rules (Apache-2.0; the upstream LICENSE.txt is the standard text in
+# LICENSES/Apache-2.0.txt, without a NOTICE file or per-file headers), vendored unmodified at
+# commit ffd03fc584e87fed57ddf225c8ab3cd0345dc8cf (THIRD_PARTY.md section 5, D-114).
+
+[[annotations]]
+path = ["rules/capa/**"]
+precedence = "override"
+SPDX-FileCopyrightText = "2020 Google LLC and the capa-rules authors (meta.authors of each rule)"
+SPDX-License-Identifier = "Apache-2.0"
+
 # ---------------------------------------------------------------- licence texts
 # All licence texts live in `LICENSES/` (REUSE layout; D-70), next to the project licence in the
 # root `LICENSE` / `LICENSE-EXCEPTION`; all of these are exempt from REUSE annotation.

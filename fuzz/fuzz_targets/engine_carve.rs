@@ -40,6 +40,12 @@
 //! its bytes (its overlay and its headers). At most `MAX_EMULATIONS` emulations per scan;
 //! nothing at or below an `<emu-dump:…>` object carries an emulation signal (dumps are never
 //! emulated again); the D-62 comparison above includes the dumps.
+//!
+//! Phase 6.5 WP D (D-114): the capability stage is on with the vendored capa-rules; the fake
+//! worker also reports an API trace whose names are picked by the overlay bytes from the APIs
+//! the rules use, so static and dynamic matches take part in the D-62 comparison. Every
+//! capability signal is `Info` with 0 points, and an object whose stages were skipped carries
+//! none.
 #![no_main]
 
 use std::io::{self, BufReader, PipeReader, PipeWriter};
@@ -52,10 +58,11 @@ use av_core::{
     Verdict,
 };
 use av_emu_proto::{
-    Done, DumpStart, Event, FromWorker, MAX_DATA, Status, ToWorker, VERSION, read_message,
+    ApiCall, Done, DumpStart, Event, FromWorker, MAX_DATA, Status, ToWorker, VERSION, read_message,
     write_message,
 };
 use av_scan::archive::{WorkerConnection, WorkerControl};
+use av_scan::capa::CapaRules;
 use av_scan::carve::{CarveKind, CarveLimits};
 use av_scan::emu::{EmuWorker, EmuWorkerLauncher};
 use av_scan::engine::{
@@ -122,9 +129,30 @@ fn config() -> EngineConfig {
             max_per_scan: MAX_EMULATIONS,
             ..EmulationConfig::default()
         }),
+        capabilities: CapaRules::bundled(),
         ..EngineConfig::default()
     }
 }
+
+/// API names the trace is built from (the overlay bytes pick them).
+const TRACE_APIS: &[&str] = &[
+    "kernel32!VirtualAlloc",
+    "kernel32!VirtualProtect",
+    "kernel32!CreateThread",
+    "kernel32!CreateMutexA",
+    "kernel32!WriteProcessMemory",
+    "kernel32!CreateRemoteThread",
+    "kernel32!OpenProcess",
+    "kernel32!GetTickCount",
+    "kernel32!IsDebuggerPresent",
+    "kernel32!LoadLibraryA",
+    "kernel32!GetProcAddress",
+    "advapi32!RegSetValueExW",
+    "winhttp!WinHttpOpen",
+    "ws2_32!socket",
+    "user32!SetWindowsHookExA",
+    "kernel32!Sleep",
+];
 
 /// In-process stand-in for the emulator worker (D-110): one thread per emulation speaking the
 /// real protocol; it answers with two write → execute dumps cut from the sample.
@@ -201,6 +229,14 @@ fn serve(input: PipeReader, mut output: PipeWriter) {
             size: data.len() as u64,
         }));
     }
+    for (i, b) in overlay.iter().take(64).enumerate() {
+        if let Some(name) = TRACE_APIS.get(usize::from(*b) % TRACE_APIS.len()) {
+            send(FromWorker::ApiCall(ApiCall {
+                caller: 0x1_4000_1000 + i as u64,
+                name: (*name).to_owned(),
+            }));
+        }
+    }
     for (address, data) in dumps {
         send(FromWorker::DumpStart(DumpStart {
             address,
@@ -266,6 +302,9 @@ fn check(node: &ObjectReport, carved: &mut (u32, u64), objects: &mut usize) {
     }
     let mut evidence = 0usize;
     for s in &node.signals {
+        if s.id.starts_with("CAPA-") {
+            assert_eq!((s.direction, s.score), (Direction::Info, 0), "{}", s.id);
+        }
         assert!(s.evidence.len() <= MAX_EVIDENCE_PER_SIGNAL);
         evidence += s.evidence.len();
         for e in &s.evidence {
@@ -467,6 +506,10 @@ fn check_skip(n: &ObjectReport) {
     assert!(
         n.tlsh.is_none() && n.icon_phash.is_none(),
         "a skipped stage ran"
+    );
+    assert!(
+        n.signals.iter().all(|s| !s.id.starts_with("CAPA-")),
+        "the skipped capability stage ran"
     );
     assert!(
         n.signals

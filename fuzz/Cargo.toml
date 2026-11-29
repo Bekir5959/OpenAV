@@ -213,3 +213,17 @@ path = "fuzz_targets/emu_worker_run.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "capa_rules_parse"
+path = "fuzz_targets/capa_rules_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "capa_match"
+path = "fuzz_targets/capa_match.rs"
+test = false
+doc = false
+bench = false

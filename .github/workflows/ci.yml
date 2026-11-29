@@ -71,7 +71,9 @@ jobs:
       # Phase 1 acceptance (D-22): no Malicious and no unlisted Suspicious result on System32.
       # Blocking since the first reviewed run (21,523 files, 0 Malicious, 0 Suspicious; D-45).
       # Since Phase 6.5 WP C (D-110) with the emulation stage: the release worker program is
-      # built first and the run prints how many files were emulated.
+      # built first and the run prints how many files were emulated. Since Phase 6.5 WP D (D-114)
+      # the vendored capa-rules run too (Info signals only); the run prints the most frequent
+      # capability matches and still requires 0 Malicious / 0 Suspicious.
       - name: System32 false-positive calibration
         env:
           AV_FP_CORPUS: C:\Windows\System32

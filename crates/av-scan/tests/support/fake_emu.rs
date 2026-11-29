@@ -14,7 +14,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 
 use av_emu_proto::{
-    Done, DumpStart, Event, FromWorker, MAX_DATA, ToWorker, VERSION, read_message, write_message,
+    ApiCall, Done, DumpStart, Event, FromWorker, MAX_DATA, ToWorker, VERSION, read_message,
+    write_message,
 };
 use av_scan::archive::{WorkerConnection, WorkerControl};
 use av_scan::emu::{EmuStatus, EmuWorker, EmuWorkerLauncher};
@@ -26,6 +27,8 @@ pub struct Facts {
     pub events: Vec<Event>,
     /// Dumps: (emulated address, bytes).
     pub dumps: Vec<(u64, Vec<u8>)>,
+    /// API trace: (caller address, `module!name`), sent after the events (Phase 6.5 WP D).
+    pub trace: Vec<(u64, String)>,
     /// Final status (`None`: exited).
     pub status: Option<EmuStatus>,
 }
@@ -39,6 +42,7 @@ impl Facts {
                 size: data.len() as u64,
             }],
             dumps: vec![(address, data.to_vec())],
+            trace: Vec::new(),
             status: None,
         }
     }
@@ -132,6 +136,9 @@ fn serve(input: PipeReader, mut output: PipeWriter, respond: Respond) {
     let facts = respond(&sample);
     for event in facts.events {
         send(FromWorker::Event(event));
+    }
+    for (caller, name) in facts.trace {
+        send(FromWorker::ApiCall(ApiCall { caller, name }));
     }
     for (address, data) in facts.dumps {
         send(FromWorker::DumpStart(DumpStart {

@@ -45,6 +45,11 @@ tlsh2 = { version = "1.1.0", features = ["diff"] }
 toml.workspace = true
 # PE
 goblin = { version = "0.10.7", default-features = false, features = ["std", "pe32", "pe64", "elf32", "elf64", "endian_fd"] }
+# Capability rules (Phase 6.5 WP D, D-114, D-116): the YAML event parser under the bounded rule
+# loader of `av_scan::capa` (pure Rust, MIT OR Apache-2.0; not `serde_yaml`), and the
+# linear-time regex engine for capa's regex features (already in the tree through yara-x).
+saphyr-parser = "0.4.1"
+regex = "1.13.2"
 
 [dev-dependencies]
 av-testkit = { path = "../av-testkit" }

@@ -6,7 +6,8 @@
 //! recursively): hash DB → file type + extension check → name tricks → trailing-padding check
 //! (PE/MZ) → YARA-X → PE analysis (PE/MZ) → overlay carving (PE) → container walk (recursion
 //! with a shared [`Budget`]) → early-exit gate → TLSH fuzzy hash (PE/MZ) → icon pHash (PE/MZ)
-//! → emulation (packed-looking PE/MZ with `Unknown` reputation, when configured).
+//! → emulation (packed-looking PE/MZ with `Unknown` reputation, when configured) → capability
+//! rules (whole native PE objects, when configured).
 //! Each object gets its own [`av_core::decide`] result; a container's verdict is the worst of
 //! its own verdict and its children's verdicts (never the sum), and scan completeness is reported
 //! separately as [`ScanStatus`] (D-21).
@@ -108,8 +109,8 @@
 //! **Cost-ordered stages and the allow-only early exit** (H-1, D-84..D-87). The stages run in
 //! the fixed order of [`Stage`]; hash, file type, names, YARA, PE, signature, carving and the
 //! container walk are never skippable. Once per whole PE/MZ object, after the container walk and
-//! before the first skippable stage (`Fuzzy`, `Icon`, then `Emulation`; later ML), a gate
-//! decides whether those stages run: it passes only with an [`AllowSource`] (a whole-object
+//! before the first skippable stage (`Fuzzy`, `Icon`, `Emulation`, then `Capabilities`; later
+//! ML), a gate decides whether those stages run: it passes only with an [`AllowSource`] (a whole-object
 //! clean-hash hit, or an OS-verified `trusted` signer) **and** no Malicious/Suspicious signal so
 //! far, a `Complete` status, Clean and completely scanned children and no `pua` /
 //! `revoked-malicious` signer. Then the skippable stages are recorded in
@@ -133,6 +134,15 @@
 //! is `Partial` with the reason. Emulation results are content results: a duplicate (D-59) takes
 //! them over and is charged its emulations under the cap.
 //!
+//! **Capability rules** (Phase 6.5 WP D, D-114..D-116). When [`EngineConfig::capabilities`] holds
+//! rules (`av-cli` loads the vendored capa-rules, [`CapaRules::bundled`]), every whole native PE
+//! object that the early exit did not stop is matched against them last: the `file` scope over its
+//! static facts and strings, the `call` and `span of calls` scopes over the API trace of its
+//! emulation, when one ran ([`crate::capa`]). Every match is an `Info` signal `CAPA-<slug>`
+//! (source `Capability`, 0 points); a limit of [`EngineConfig::capability_limits`] or the deadline
+//! makes the object `Partial`; .NET images and non-PE objects are not matched. Capability results
+//! are content results (a duplicate takes them over).
+//!
 //! The engine is `Send + Sync`; YARA scanners are per thread ([`Engine::scanner`]).
 
 use std::collections::HashMap;
@@ -153,6 +163,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::archive::{self, Flow};
+use crate::capa::{CapaLimits, CapaRules};
 use crate::carve::{self, CarveKind, CarveLimits, Carved, PaddingTrim, RegionCarver, TrailingRun};
 use crate::emu::{self, EmuBudget, EmuEvent, EmuLimits, EmuRequest, EmuWorker};
 use crate::filetype::{self, FileType};
@@ -229,6 +240,11 @@ pub struct EngineConfig {
     /// Icon reference set (H-8, D-78). The default is **empty**; embedders load
     /// [`IconReferences::bundled`] (and optionally merge a set file), as `av-cli` does.
     pub icon_references: IconReferences,
+    /// Capability rules (Phase 6.5 WP D, D-114). The default is **empty** (the stage does
+    /// nothing); embedders load [`CapaRules::bundled`], as `av-cli` does.
+    pub capabilities: CapaRules,
+    /// Per-object limits of the capability stage (D-114).
+    pub capability_limits: CapaLimits,
 }
 
 impl Default for EngineConfig {
@@ -245,6 +261,8 @@ impl Default for EngineConfig {
             emulation: None,
             fuzzy_families: FamilyList::new(),
             icon_references: IconReferences::new(),
+            capabilities: CapaRules::new(),
+            capability_limits: CapaLimits::default(),
         }
     }
 }
@@ -402,11 +420,14 @@ pub enum Stage {
     /// separate worker; dumps are scanned as `<emu-dump:0x…>` children (Phase 6.5 WP C,
     /// D-110). Skippable.
     Emulation,
+    /// Capability rules (capa-rules) over the static facts of whole native PE objects and the
+    /// emulation trace, when one ran (Phase 6.5 WP D, D-114). Skippable.
+    Capabilities,
 }
 
 impl Stage {
     /// Every stage, in the fixed order.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Hash,
         Self::FileType,
         Self::Names,
@@ -419,17 +440,22 @@ impl Stage {
         Self::Icon,
         Self::Ml,
         Self::Emulation,
+        Self::Capabilities,
     ];
 
     /// The skippable stages that exist today, in order: what an allow-listed whole PE/MZ
     /// object skips.
-    pub const SKIPPABLE_NOW: [Self; 3] = [Self::Fuzzy, Self::Icon, Self::Emulation];
+    pub const SKIPPABLE_NOW: [Self; 4] =
+        [Self::Fuzzy, Self::Icon, Self::Emulation, Self::Capabilities];
 
     /// Whether the allow-only early exit may skip this stage. Hash, file type, names, YARA,
     /// PE, signature, carving and the container walk never are.
     #[must_use]
     pub const fn skippable(self) -> bool {
-        matches!(self, Self::Fuzzy | Self::Icon | Self::Ml | Self::Emulation)
+        matches!(
+            self,
+            Self::Fuzzy | Self::Icon | Self::Ml | Self::Emulation | Self::Capabilities
+        )
     }
 
     /// The report spelling (`fuzzy`, `icon`, …).
@@ -448,6 +474,7 @@ impl Stage {
             Self::Icon => "icon",
             Self::Ml => "ml",
             Self::Emulation => "emulation",
+            Self::Capabilities => "capabilities",
         }
     }
 }
@@ -485,10 +512,10 @@ pub struct SkippedStage {
 
 /// What an allow-listed object skips through a clean-hash hit: every skippable stage that
 /// exists today.
-const SKIPPED_BY_CLEAN_HASH: [SkippedStage; 3] = skipped_now(AllowSource::CleanHash);
+const SKIPPED_BY_CLEAN_HASH: [SkippedStage; 4] = skipped_now(AllowSource::CleanHash);
 
 /// [`Stage::SKIPPABLE_NOW`] skipped by `allow`.
-const fn skipped_now(allow: AllowSource) -> [SkippedStage; 3] {
+const fn skipped_now(allow: AllowSource) -> [SkippedStage; 4] {
     [
         SkippedStage {
             stage: Stage::Fuzzy,
@@ -500,6 +527,10 @@ const fn skipped_now(allow: AllowSource) -> [SkippedStage; 3] {
         },
         SkippedStage {
             stage: Stage::Emulation,
+            allow,
+        },
+        SkippedStage {
+            stage: Stage::Capabilities,
             allow,
         },
     ]
@@ -1111,6 +1142,9 @@ struct Node<'n> {
     skipped_stages: Vec<SkippedStage>,
     /// The emulation stage may run for this object and its children ([`Scope::emulate`]).
     emulate: bool,
+    /// API names of the emulation trace when the emulation stage ran for this object (fed to
+    /// the dynamic capability rules, D-114).
+    emu_trace: Option<Vec<String>>,
 }
 
 /// Reputation from a clean-hash hit or the signature's basis (D-64). A flagged signer
@@ -1248,14 +1282,16 @@ impl Engine {
             part(&config.signers.fingerprint());
             part(&config.fuzzy_families.fingerprint());
             part(&config.icon_references.fingerprint());
+            part(&config.capabilities.fingerprint());
             part(
                 format!(
-                    "{:?}|{:?}|{:?}|{:?}|{:?}",
+                    "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
                     config.policy,
                     config.limits,
                     config.carve,
                     config.yara_timeout,
-                    config.emulation
+                    config.emulation,
+                    config.capability_limits
                 )
                 .as_bytes(),
             );
@@ -1492,6 +1528,7 @@ impl Engine {
             content_gate: false,
             skipped_stages: Vec::new(),
             emulate: true,
+            emu_trace: None,
         };
         // H-1 (D-88): the padded file's own signature, before the trim (see
         // `Engine::scan_content`). The file is not in memory: the embedded signature is
@@ -1917,6 +1954,7 @@ impl Engine {
             content_gate: false,
             skipped_stages: Vec::new(),
             emulate: scope.emulate,
+            emu_trace: None,
         };
 
         if scope.whole
@@ -2006,6 +2044,7 @@ impl Engine {
                     self.stage_fuzzy(walk, data, &mut node);
                     self.stage_icon(walk, data, &mut node);
                     self.stage_emulation(walk, data, depth, &mut node);
+                    self.stage_capabilities(walk, data, &mut node);
                 }
             }
         }
@@ -2121,6 +2160,7 @@ impl Engine {
             limits,
         };
         let outcome = emu::emulate(&self.config.emu_worker, data, &request);
+        node.emu_trace = Some(outcome.trace.iter().map(|c| c.name.clone()).collect());
         for reason in outcome.status.reasons() {
             node.partial(reason.clone());
         }
@@ -2167,6 +2207,36 @@ impl Engine {
             node.signals
                 .push(emu::unpacked_clean_signal(outcome.dumps.len()));
             cap_packer_signals(&mut node.signals);
+        }
+    }
+
+    /// Capability stage (Phase 6.5 WP D, D-114): the capa rules of [`EngineConfig::capabilities`]
+    /// over the static facts of a whole native PE object and, when the emulation stage ran for
+    /// it, over its API trace. Every match is an `Info` signal `CAPA-<slug>` (source
+    /// `Capability`). A .NET image or an object that does not parse as a PE gets nothing and
+    /// stays complete (the stage does not apply); a limit or the deadline makes the object
+    /// `Partial` with the reason.
+    fn stage_capabilities(&self, walk: &Walk<'_, '_>, data: &[u8], node: &mut Node<'_>) {
+        let rules = &self.config.capabilities;
+        if rules.is_empty() || node.file_type != FileType::Pe {
+            return;
+        }
+        if let Err(hit) = walk.budget.check_deadline() {
+            node.partial(format!("{hit} exceeded before the capability rules"));
+            return;
+        }
+        let trace = node.emu_trace.take();
+        let budget = &*walk.budget;
+        let mut keep_going = || budget.check_deadline().is_ok();
+        let outcome = rules.scan(
+            data,
+            trace.as_deref(),
+            &self.config.capability_limits,
+            &mut keep_going,
+        );
+        node.signals.extend(outcome.signals);
+        if let Some(why) = outcome.incomplete {
+            node.partial(why);
         }
     }
 

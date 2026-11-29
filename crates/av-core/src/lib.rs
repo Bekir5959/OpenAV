@@ -21,6 +21,7 @@
 //! | `LIMIT-` | scan limits |
 //! | `B-` | behaviour rules (`av-behavior`) |
 //! | `EMU-` | emulation facts (`av-scan` emulation stage, source `Emulation`, D-110) |
+//! | `CAPA-` | capability rules (capa-rules matched by `av-scan::capa`, source `Capability`, `Info`, D-114) |
 //! | `MEM-` | process memory heuristics (`av-memscan`, source `Memory`; YARA hits in memory keep their rule name) |
 //!
 //! Other IDs are not signal IDs: `S-` AMSI script rules (`av-amsi` findings log), `USB-`
