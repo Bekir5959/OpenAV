@@ -134,7 +134,16 @@ fn run_acceptance() {
     assert!(before.reasons.iter().all(|id| !id.starts_with("EICAR")));
     // A clean result only counts if memory was actually read, completely.
     assert!(before.bytes_scanned > 0, "{before:#?}");
-    assert!(before.status.is_complete(), "{:?}", before.status);
+    assert!(
+        before.status.is_complete(),
+        "{:?}; incomplete regions: {:#?}",
+        before.status,
+        before
+            .regions
+            .iter()
+            .filter(|r| !r.status.is_complete())
+            .collect::<Vec<_>>()
+    );
 
     sim.next_stage();
     let second = sim.line();
