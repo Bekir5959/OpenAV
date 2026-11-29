@@ -82,7 +82,7 @@ or a missing backend give `Partial` ("emulation unavailable" / reason), never Cl
 | B | `av-emu-worker` (AGPL bin) with the `libmwemu` backend: maps-folder setup from the host's DLLs, the constraints above, W→X tracking, dumps; launched by `av-scan` like the RAR worker (absolute path, watchdog, double budget enforcement, sandbox hook for Phase 9, never-silent fallback) | `av-emu-worker`, `av-scan` |
 | C | Engine stage `Emulation` (see the WP C refresh below; skippable by the H-1 gate, D-84; cost-ordered — only packed-looking PE objects with Unknown reputation): dumps become child objects `<emu-dump:0xADDR>` scanned by the full pipeline; signals `EMU-WX-EXEC` (Info, source `Emulation`, D-112), `EMU-UNPACKED-CLEAN` (Info, H-14: caps `PE-PACKER-*` when the unpacked image is clean; never turns Malicious into Clean), `VIRUS-SELF-DECRYPT` (H-13, Suspicious) | `av-scan`, `av-core` |
 | D | Capability rules (capa-rules, Apache-2.0; see the WP D refresh below): a bounded Rust matcher for the subset of the capa rule format that static features and the emulation API trace can feed (API calls, strings, numbers, bytes, characteristics), rules imported with attribution; matches become `CAPA-*` signals (Info/Suspicious, never decisive) and explain what a sample does | `av-scan`, `rules/capa/` |
-| E | H-13 static candidate finder: entry point in the last section, or host `call/jmp rel32` into the last/added section → emulate from the candidate with tight budgets | `av-scan::pe` |
+| E | H-13 static candidate finder (see the WP E refresh below): entry point in the last section, or host `call/jmp rel32` into the last/added section → emulate from the candidate with tight budgets | `av-scan::pe` |
 
 ### WP C refresh (2026-11-29, before implementation)
 
@@ -183,6 +183,54 @@ capa 10.0.0 source for the matching semantics):
   semantics; the testkit write → execute stub's trace matches a small own test rule; the pinned
   skipped-rule counts; the System32 calibration stays 0/0 and prints the most frequent capability
   matches.
+
+### WP E refresh (2026-11-29, before implementation)
+
+Checked against the code after WP C/D and D-113 (the worker's DLL closure): the emulation request
+(`av-emu-proto` `Request { kind, arch, limits, sample_len }`) has no start address, the WP C gate
+only emulates packed-looking PEs, and the `Emulation` source is capped at 10 with only Info
+signals today (D-112).
+
+- **What an infector looks like, as opposed to a packer:** a file infector leaves the host's code
+  intact (normal entropy, imports present, the host runs normally afterwards) and adds a small
+  decryptor/body, usually in the last section (appended or enlarged), reached either through the
+  entry point (entry in the last section) or through entry-point obscuring (EPO: one host
+  `call/jmp rel32` redirected into that section). A packer compresses or encrypts the host code
+  itself. A **candidate** therefore needs (a) a structural hook — the entry point lies in the last
+  section and that section is not the image's first or only code section, *or* a `call`/`jmp
+  rel32` in the host's code section targets the last section — **and** (b) a host that does not
+  look packed: none of the WP C packing indicators (`PE-PACKER-SECTION`, `PE-HIGH-ENTROPY-CODE`)
+  on the host code section, a non-empty import table. Reputation must be `Unknown` (as in WP C).
+- **Finding EPO branches:** a bounded linear-sweep disassembly of the host code section with
+  `iced-x86` (MIT, already in the dependency tree through libmwemu; admitted to `av-scan` with a
+  `THIRD_PARTY.md` entry), at most 16 MiB of code and 4 candidates per object, deadline-aware;
+  hostile input → `clippy::indexing_slicing` clean and a fuzz target `infector_candidates`.
+- **Emulating from a candidate:** the protocol gains an optional start address
+  (`Request::start_rva`, an RVA inside the image, validated by the worker against the mapped image
+  and the section table; `None` = the image's entry point). The protocol is unreleased, so the
+  version marker changes and the decoder, encoder, fuzz target and licence-boundary test are
+  updated; `av-emu-proto` stays std-only and MIT OR Apache-2.0. The worker starts the emulation
+  at that address after the normal image load (D-113 closure unchanged). Each candidate counts
+  against the WP C per-file cap; tight per-candidate limits (e.g. 5 M instructions, 2 s).
+- **`VIRUS-SELF-DECRYPT`:** emitted when the emulation from a candidate executes memory it wrote
+  itself (W→X) — i.e. the appended code decrypted and ran a body. Source `Emulation`, Suspicious,
+  confidence high. The `Emulation` policy cap rises from 10 to **40** (Suspicious reachable,
+  never Malicious, still not decisive); the existing emulation signals stay Info, so nothing that
+  scored before changes. The decrypted body is a `<emu-dump:0x…>` child scanned by the full
+  pipeline: a signature there convicts (Malicious through the child), otherwise the file is
+  Suspicious. `EMU-UNPACKED-CLEAN` does not lower `VIRUS-SELF-DECRYPT` (it caps only packer
+  indicators). Legitimate protectors that satisfy every condition are Suspicious at most
+  (H-13 4Q "F").
+- **Acceptance:** an `av-testkit` builder (in memory, never executed on the host) for a harmless
+  "infected" host: a plain host code section with an import, an added last section holding an
+  XOR decoder that writes the EICAR string into its own section and jumps into it; two variants
+  (entry point in the last section; EPO — the host entry stays, a host `call rel32` is redirected
+  into the last section). Through the fake worker on every host and through the real worker on
+  Windows: `VIRUS-SELF-DECRYPT` + the EICAR dump child → Malicious. Negative tests: a packed file
+  (WP C path, no `VIRUS-SELF-DECRYPT`), a host whose last section is `.rsrc`/`.reloc` without a
+  branch into it, a `Known` file. The plan's executable "infector simulator" is replaced by this
+  in-memory builder: nothing needs to run on the host, and simulators that write PE files would
+  only add risk. The System32 calibration stays 0/0 and prints the infector candidates found.
 
 ## 3. Tests and acceptance
 
