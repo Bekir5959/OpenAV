@@ -211,11 +211,13 @@ inside the sandboxed worker with the D-19 limits.
 - Passive mode first (detect and report; do not fight Windows Defender).
 - Privacy: no file or content leaves the machine (cloud/LLM) without explicit consent.
 - Record decisions in `docs/DECISIONS.md` (append; never rewrite history).
-- **Every phase and sub-phase ends with an independent audit** before it counts as done: the
-  `audit` skill plus a read-only review agent running on a different model than the one that
-  wrote the code (currently Fable), including the test-integrity check; findings are fixed, the
-  Windows CI acceptance passes, and the result is written to `docs/audits/`. No phase is
-  shortened or skipped to save time.
+- **Every phase ends with one independent audit** before it counts as done: the `audit` skill
+  plus a read-only review agent running on a different model than the one that wrote the code
+  (currently Fable), including the test-integrity check; findings are fixed, the Windows CI
+  acceptance passes, and the result is written to `docs/audits/`. Work packages inside a phase
+  (e.g. Phase 1.5 WP C–E) do not get separate audits: the phase-end audit covers all of them
+  together. The review model may also be used for research and planning. No phase is shortened
+  or skipped to save time.
 
 ## 6. Claude Code setup in this repo
 
