@@ -44,14 +44,15 @@ Phase 4 (behaviour engine: process tree, TOML rules B-0001…B-0006, scoring; ow
 detected on the Windows CI runner via real ETW) passes.
 Phase 5 (AMSI provider: `av-amsi` in-process COM server with literal script rules S-0001…,
 `av-cli amsi register|unregister|status`, plan `docs/PHASE5_PLAN.md`) is implemented; its
-acceptance test (obfuscated PowerShell scanned deobfuscated) passes on the Windows CI runner; the
-fixes for its independent audit (D-52) await their Windows CI run.
+acceptance test (obfuscated PowerShell scanned deobfuscated) passes on the Windows CI runner,
+also after the fixes for its independent audit (D-52, report `docs/audits/2026-11-29-phase5.md`).
 Phase 6 (memory scanner: `av-memscan` region scan with YARA per region, memory heuristics and the
 main-image code check, `av-cli memscan`, `av-sim mem-decrypt`, plan `docs/PHASE6_PLAN.md`) is
-implemented; its acceptance test (payload decrypted in memory caught by YARA) passes on Linux via
-the `/proc` development backend and is a blocking Windows CI step that has not run yet (audit
-fixes D-53 included).
-Next: Phase 7 per `docs/PROJECT_BRIEF.md` §8.
+implemented; its acceptance test (payload decrypted in memory caught by YARA) passes on the
+Windows CI runner and on Linux via the `/proc` development backend (audit fixes D-53, kernel guard
+pages D-54, report `docs/audits/2026-11-29-phase6.md`).
+Next (D-50 order): Phase 1.5 (`docs/PHASE1_5_PLAN.md`), then Phase 6.5, then Phase 7 per
+`docs/PROJECT_BRIEF.md` §8.
 
 ## 2. Language map
 
