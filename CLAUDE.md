@@ -31,7 +31,7 @@ Licence: **AGPL-3.0-or-later** with an AGPL v3 §7 additional permission (`LICEN
 | `docs/STANDARDS.md` | International standards alignment ("aligned, not certified") and claims we must never make |
 | `docs/CRYPTO_POLICY.md`, `docs/PRIVACY.md` | Approved algorithms and key management; privacy/transparency statement |
 
-**Status (2026-11-28):** Phase 1 (static CLI scanner) is implemented: `av-cli scan` with hash DB,
+**Status (2026-11-29):** Phase 1 (static CLI scanner) is implemented: `av-cli scan` with hash DB,
 YARA-X, file type, archives (zip/7z/tar/gz/rar), PE analysis, name tricks, Authenticode and a
 per-object JSON report; its System32 false-positive acceptance is met on the Windows CI runner
 (21,527 files, 0 Malicious, 0 Suspicious, D-45). CI runs on GitHub-hosted runners
@@ -55,8 +55,13 @@ main-image code check, `av-cli memscan`, `av-sim mem-decrypt`, plan `docs/PHASE6
 implemented; its acceptance test (payload decrypted in memory caught by YARA) passes on the
 Windows CI runner and on Linux via the `/proc` development backend (audit fixes D-53, kernel guard
 pages D-54, report `docs/audits/2026-11-29-phase6.md`).
-Next (D-50 order): Phase 1.5 (`docs/PHASE1_5_PLAN.md`), then Phase 6.5, then Phase 7 per
-`docs/PROJECT_BRIEF.md` §8.
+Phase 1.5 (static depth, D-50, plan `docs/PHASE1_5_PLAN.md`, design `docs/PHASE1_5_DESIGN_CDE.md`)
+is in progress: WP A (overlay/slack/certificate carving, installer payloads, padding removal;
+D-55..D-58, report `docs/audits/2026-11-29-phase1_5-wpA.md`) and WP B (identical objects scanned
+once, match evidence; D-59..D-62) are done with Windows CI green; WP C–E follow, then one
+phase-end audit. Since D-63 the project is licensed AGPL-3.0-or-later (with the `LICENSE-EXCEPTION`
+§7 permission); the separate permissive RAR worker (`docs/RAR_WORKER_PLAN.md`) is still to do.
+Next (D-50 order): finish Phase 1.5, then Phase 6.5, then Phase 7 per `docs/PROJECT_BRIEF.md` §8.
 
 ## 2. Language map
 

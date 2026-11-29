@@ -4,10 +4,10 @@ A layered antivirus / EDR for Windows 10/11 (x64), written in **Rust**. A hobby 
 
 > [!WARNING]
 > **Under active development — not ready for use.** Do not install or run this on a real system,
-> and do not rely on it for protection. Phases 1–3 (static scanner, quarantine, user-mode
-> real-time watch) are implemented and tested on **Linux only**; the Windows code paths (the
-> target platform) have been type-checked but **never executed or tested on Windows yet** —
-> that is what the public CI is for. There are no releases, no installer and no support. It runs
+> and do not rely on it for protection. Phases 1–6 (static scanner, quarantine, user-mode
+> real-time watch, behaviour engine, AMSI provider, memory scanner) are implemented; their tests
+> and acceptance checks run on Linux and on a GitHub-hosted Windows runner, but the product has
+> not been tested on real end-user machines. There are no releases, no installer and no support. It runs
 > in passive mode (detect and report; it never deletes files on its own) and is meant to sit next
 > to Windows Defender, not replace it.
 >
