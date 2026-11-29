@@ -14,6 +14,10 @@
 //! av-cli memscan (--pid N | --all) [--format human|jsonl] [--rules DIR]... [--no-builtin-rules]
 //! av-cli amsi register [--dll FILE] [--block] [--allow-unsafe-dll-path] | unregister | status  (Windows, admin)
 //! av-cli rules check <DIR>      (YARA *.yar and behaviour *.toml; also DIR/yara, DIR/behavior)
+//! av-cli hashdb build --kind malicious|clean --out FILE [--db-version N] <IN.txt>...
+//! av-cli hashdb verify|info <FILE> [--format human|jsonl]
+//! av-cli hashdb bench <FILE> [--lookups N] [--seed S] [--format human|jsonl]
+//! av-cli hashdb synth --count N [--seed S] --out FILE.txt   (synthetic test digests)
 //! av-cli version
 //! ```
 //!
@@ -66,11 +70,11 @@ enum Command {
         /// Do not load the built-in rule pack.
         #[arg(long)]
         no_builtin_rules: bool,
-        /// SHA-256 hash database file.
+        /// SHA-256 hash database file (text, or AVHASHDB v2 of kind malicious).
         #[arg(long)]
         hashdb: Option<PathBuf>,
-        /// Clean-hash list (hash database format): listed files are reported as known
-        /// (reputation only; never changes a verdict).
+        /// Clean-hash list (text, or AVHASHDB v2 of kind clean): listed files are reported as
+        /// known (reputation only; never changes a verdict).
         #[arg(long)]
         clean_hashdb: Option<PathBuf>,
         /// Extra signer list (TOML, docs/RULES.md §4) merged into the bundled list.
@@ -103,11 +107,11 @@ enum Command {
         /// Do not load the built-in rule pack.
         #[arg(long)]
         no_builtin_rules: bool,
-        /// SHA-256 hash database file.
+        /// SHA-256 hash database file (text, or AVHASHDB v2 of kind malicious).
         #[arg(long)]
         hashdb: Option<PathBuf>,
-        /// Clean-hash list (hash database format): listed files are reported as known
-        /// (reputation only; never changes a verdict).
+        /// Clean-hash list (text, or AVHASHDB v2 of kind clean): listed files are reported as
+        /// known (reputation only; never changes a verdict).
         #[arg(long)]
         clean_hashdb: Option<PathBuf>,
         /// Extra signer list (TOML, docs/RULES.md §4) merged into the bundled list.
@@ -183,6 +187,11 @@ enum Command {
         #[command(subcommand)]
         command: RulesCommand,
     },
+    /// Hash database utilities: build, verify, describe and benchmark AVHASHDB v2 files.
+    Hashdb {
+        #[command(subcommand)]
+        command: HashdbCommand,
+    },
     /// Print version, rule and limit information.
     Version,
 }
@@ -219,6 +228,78 @@ enum RulesCommand {
     Check {
         /// Rule directory.
         dir: PathBuf,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum KindArg {
+    /// Known-malicious files (`--hashdb`).
+    Malicious,
+    /// Known-clean files (`--clean-hashdb`).
+    Clean,
+}
+
+#[derive(Subcommand)]
+enum HashdbCommand {
+    /// Build an AVHASHDB v2 database from text lists (`<64 hex> [name]` per line). The output
+    /// is written to a temporary file next to FILE, validated completely and then renamed.
+    Build {
+        /// What the database is for.
+        #[arg(long, value_enum)]
+        kind: KindArg,
+        /// Output file (replaced if it exists).
+        #[arg(long)]
+        out: PathBuf,
+        /// Monotonic database version recorded in the header.
+        #[arg(long, default_value_t = 1)]
+        db_version: u64,
+        /// Input text lists.
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+    },
+    /// Validate a database completely (either format); exits 3 if it is rejected.
+    Verify {
+        /// Database file.
+        file: PathBuf,
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = Format::Human)]
+        format: Format,
+    },
+    /// Describe a database (validated first).
+    Info {
+        /// Database file.
+        file: PathBuf,
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = Format::Human)]
+        format: Format,
+    },
+    /// Time lookups on a v2 database (99 % unlisted, 1 % listed digests) in this fresh process;
+    /// exits 1 if the median exceeds 2 µs, the peak RSS reaches 64 MB or any answer is wrong.
+    Bench {
+        /// Database file (AVHASHDB v2, kind malicious).
+        file: PathBuf,
+        /// Number of lookups.
+        #[arg(long, default_value_t = av_cli::hashdb::BENCH_LOOKUPS)]
+        lookups: u64,
+        /// Seed for choosing the listed digests and generating unlisted ones.
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = Format::Human)]
+        format: Format,
+    },
+    /// Write N deterministic synthetic digests (test data, never real file hashes) as a text
+    /// list, for example to build the 10 M acceptance database without data files.
+    Synth {
+        /// Number of digests.
+        #[arg(long)]
+        count: u64,
+        /// Set seed.
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        /// Output text file (replaced if it exists).
+        #[arg(long)]
+        out: PathBuf,
     },
 }
 
@@ -397,6 +478,7 @@ fn main() -> ExitCode {
             };
             run_memscan_command(&mut out, &target, format, rule_dirs, no_builtin_rules)
         }
+        Command::Hashdb { command } => run_hashdb_command(&mut out, command),
         Command::Rules {
             command: RulesCommand::Check { dir },
         } => match av_cli::check_rules(&dir) {
@@ -672,6 +754,131 @@ fn run_quarantine(
                 ok(res)
             }
         },
+    }
+}
+
+fn run_hashdb_command(out: &mut impl Write, command: HashdbCommand) -> ExitCode {
+    use av_cli::hashdb;
+    use av_scan::hashdb::DbKind;
+    let print = |out: &mut dyn Write, lines: &[String]| {
+        let ok = lines
+            .iter()
+            .all(|l| writeln!(out, "{}", display_safe(l)).is_ok());
+        if ok && out.flush().is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(3)
+        }
+    };
+    let json = |out: &mut dyn Write, value: &dyn erased::Json| match value.to_json() {
+        Ok(line) => {
+            if writeln!(out, "{line}").and_then(|()| out.flush()).is_ok() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(3)
+            }
+        }
+        Err(e) => fail(&format!("cannot serialize: {e}")),
+    };
+    match command {
+        HashdbCommand::Build {
+            kind,
+            out: target,
+            db_version,
+            inputs,
+        } => {
+            let kind = match kind {
+                KindArg::Malicious => DbKind::Malicious,
+                KindArg::Clean => DbKind::Clean,
+            };
+            let started = std::time::Instant::now();
+            match hashdb::build(&inputs, &target, kind, db_version) {
+                Ok(s) => print(
+                    out,
+                    &[format!(
+                        "built {} ({kind}, db_version {db_version}): {} records ({} duplicates \
+                         merged), {} labels, {} filter fingerprints, {} bytes in {:.1} s",
+                        target.display(),
+                        s.records,
+                        s.duplicates,
+                        s.labels,
+                        s.fingerprints,
+                        s.bytes,
+                        started.elapsed().as_secs_f64()
+                    )],
+                ),
+                Err(e) => fail(&e),
+            }
+        }
+        HashdbCommand::Verify { file, format } | HashdbCommand::Info { file, format } => {
+            match hashdb::inspect(&file) {
+                Ok(info) => match format {
+                    Format::Human => print(out, &info.lines()),
+                    Format::Jsonl => json(out, &info),
+                },
+                Err(e) => fail(&e),
+            }
+        }
+        HashdbCommand::Bench {
+            file,
+            lookups,
+            seed,
+            format,
+        } => match hashdb::bench(&file, lookups, seed) {
+            Ok(report) => {
+                let failures = report.failures();
+                let written = match format {
+                    Format::Human => {
+                        let mut lines = report.lines();
+                        lines.push(if failures.is_empty() {
+                            "PASS: median ≤ 2 µs, peak RSS < 64 MB, no wrong answers".to_string()
+                        } else {
+                            format!("FAIL: {}", failures.join("; "))
+                        });
+                        print(out, &lines)
+                    }
+                    Format::Jsonl => json(out, &report),
+                };
+                if written != ExitCode::SUCCESS {
+                    written
+                } else if failures.is_empty() {
+                    ExitCode::SUCCESS
+                } else {
+                    eprintln!(
+                        "error: hash database benchmark targets missed: {}",
+                        failures.join("; ")
+                    );
+                    ExitCode::from(1)
+                }
+            }
+            Err(e) => fail(&e),
+        },
+        HashdbCommand::Synth {
+            count,
+            seed,
+            out: target,
+        } => match hashdb::synth(count, seed, &target) {
+            Ok(()) => print(
+                out,
+                &[format!(
+                    "wrote {count} synthetic digests (seed {seed}) to {}",
+                    target.display()
+                )],
+            ),
+            Err(e) => fail(&e),
+        },
+    }
+}
+
+/// Object-safe JSON serialization for the `hashdb` reports.
+mod erased {
+    pub trait Json {
+        fn to_json(&self) -> serde_json::Result<String>;
+    }
+    impl<T: serde::Serialize> Json for T {
+        fn to_json(&self) -> serde_json::Result<String> {
+            serde_json::to_string(self)
+        }
     }
 }
 

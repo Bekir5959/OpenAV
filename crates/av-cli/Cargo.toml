@@ -27,6 +27,14 @@ serde_json.workspace = true
 clap = { version = "4.5", features = ["derive"] }
 walkdir = "2.5.1"
 
+[target.'cfg(windows)'.dependencies]
+# `hashdb bench`: peak working set (K32GetProcessMemoryInfo) for the 10 M acceptance (D-72).
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 av-testkit = { path = "../av-testkit" }
 tempfile = "3.27.0"

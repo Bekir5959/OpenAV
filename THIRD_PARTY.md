@@ -437,6 +437,7 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `x509-cert` | 0.2.5 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/formats/tree/master/x509-cert |
 | `x509-parser` | 0.18.1 | MIT OR Apache-2.0 | product / build | https://github.com/rusticata/x509-parser.git |
 | `xattr` | 1.7.0 | MIT OR Apache-2.0 | product / build | https://github.com/Stebalien/xattr |
+| `xorf` | 0.13.0 | MIT | product / build | https://github.com/ayazhafiz/xorf — BinaryFuse16 filter construction in the hash DB v2 **builder only** (`av-scan::hashdb::build`; `default-features = false`, feature `binary-fuse`, exact pin; only dependency `libm`). Lookups use our own bounds-checked query, pinned to xorf by an equivalence test (D-72) |
 | `yansi` | 1.0.1 | MIT OR Apache-2.0 | product / build | https://github.com/SergioBenitez/yansi |
 | `yara-x` | 1.25.0 | BSD-3-Clause | product / build | https://github.com/VirusTotal/yara-x |
 | `yara-x-macros` | 1.25.0 | BSD-3-Clause | product / build | https://github.com/VirusTotal/yara-x |

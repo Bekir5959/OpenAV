@@ -152,6 +152,34 @@ pub fn open_file_no_follow(path: &Path, write: bool) -> Result<SafeFile, OpenErr
     open_dir_no_follow(parent)?.open_child(name, write)
 }
 
+/// Opens a regular file for reading only, without following links in any component, and keeps
+/// other writers out for as long as the handle is open where the OS can do that.
+///
+/// Windows: the handle is opened with `FILE_SHARE_READ` only, so while it is open nobody can
+/// open the file for writing or deletion, and the file cannot be renamed or removed; an open
+/// fails with a sharing violation while another process already holds a write handle. Unix has
+/// no mandatory sharing modes: this is [`open_file_no_follow`] with `write = false`, and only the
+/// file's permissions keep writers out (a documented residual for read-mostly data such as the
+/// hash database, D-72).
+///
+/// # Errors
+/// See [`open_file_no_follow`].
+pub fn open_file_deny_write(path: &Path) -> Result<SafeFile, OpenError> {
+    let (dir, name) = split_parent(path)?;
+    open_dir_no_follow(dir)?.open_child_deny_write(name)
+}
+
+/// Reads exactly `buf.len()` bytes at `offset` without using or changing a shared file position
+/// that other readers depend on (Unix `pread`; Windows `ReadFile` with an explicit offset, which
+/// moves the handle's position, so callers must never mix it with cursor-based reads on the same
+/// handle).
+///
+/// # Errors
+/// I/O errors; [`io::ErrorKind::UnexpectedEof`] if the file ends before `buf` is full.
+pub fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    imp::read_exact_at(file, buf, offset)
+}
+
 /// Opens a regular file for reading and later removal with [`SafeFile::delete`], without
 /// following links in any component.
 ///
@@ -242,6 +270,17 @@ impl SafeDir {
     pub fn open_child(&self, name: &OsStr, write: bool) -> Result<SafeFile, OpenError> {
         self.inner
             .open_child(name, write)
+            .map(|inner| SafeFile { inner })
+    }
+
+    /// Opens the regular file `name` for reading only, denying writers where the OS can; see
+    /// [`open_file_deny_write`].
+    ///
+    /// # Errors
+    /// See [`open_file_no_follow`].
+    pub fn open_child_deny_write(&self, name: &OsStr) -> Result<SafeFile, OpenError> {
+        self.inner
+            .open_child_deny_write(name)
             .map(|inner| SafeFile { inner })
     }
 

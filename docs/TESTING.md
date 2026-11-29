@@ -30,3 +30,21 @@ plain file · inside a ZIP · nested ZIP · 7z · RAR · inside an ADS · long p
 ## 4. Hardware baseline
 
 The target CPU baseline is x86-64-v1 (SSE2). Release binaries must also run on older x86-64 CPUs without SSSE3/SSE4.1/AVX (pre-2011 class) running Windows 10.
+
+## 5. Hash database v2 (Phase 1.5 WP D, D-72–D-74)
+
+- `crates/av-scan/tests/hashdb_v2.rs` (normal tests, debug build): builder/loader round trip at
+  1,000,000 synthetic digests (every member found, 1 M non-members missed, zero false matches,
+  the filter's false-positive count printed), equivalence of our BinaryFuse16 query with
+  `xorf::BinaryFuse16::contains` for 1 M members and 1 M non-members, one rejection test per
+  validation rule (flipped body byte, unsorted and duplicate records, wrong fan-out, each filter
+  descriptor invariant, filter false negative, trailing and truncated files, header fields,
+  padding and signature slot, labels), the kind/slot check, format auto-detection and the
+  engine's `Partial` result on read errors.
+- **10 M acceptance** (median ≤ 2 µs, peak RSS < 64 MB, zero wrong answers): not a test but the
+  blocking Linux CI step "Hash DB v2 acceptance" (decision §6.4): `av-cli hashdb synth` writes
+  10 M synthetic digests, `hashdb build` builds the database, `hashdb bench` runs 1 M lookups
+  (99 % unlisted, 1 % listed) in a fresh release process and exits non-zero on a missed target.
+  Peak RSS is `VmHWM` on Linux and the peak working set on Windows. Run it locally the same way
+  (≈ 1 GB of temporary disk, ≈ 670 MB of RAM for the build).
+- Fuzz target `hashdb_v2_open` (raw images, images with a recomputed body hash, mutated builds).

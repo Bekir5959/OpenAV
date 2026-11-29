@@ -39,7 +39,20 @@ model T-111–T-115. Deviation from the brief: the pure-path binding rule and th
 each signature's own digest result instead of the combined `digest_match` (stricter, D-65 (d)).
 Open for WP C: the Windows CI run (System32 calibration must stay 0/0; the Windows thumbprint and
 timestamp reader is only type-checked on Linux); covered by the phase-end audit (K-9).
-WP D and E not started.
+**WP D part 1** (H-6 hash DB v2; design `docs/PHASE1_5_DESIGN_CDE.md` §2.1–§2.5, §2.7–§2.9, K-3,
+K-5–K-7, §6.2, §6.4) is implemented — decisions D-72 (`AVHASHDB` v2 format, **no mmap**: heap
+filter and fan-out table, positioned reads on a filter hit, deny-write handle on Windows, full
+validation before use, read errors → `Partial`), D-73 (memory backend for the text format capped
+at 1,000,000 entries, kind/slot check, `--hashdb` / `--clean-hashdb` auto-detection,
+`av-cli hashdb build|verify|info|bench|synth`) and D-74 (`xorf` in the builder only with an
+equivalence test; the 10 M acceptance as a blocking Linux CI step running `hashdb bench`);
+tests `crates/av-scan/tests/hashdb_v2.rs` (incl. the 1 M round trip and one rejection test per
+validation rule), `av-scan` `hashdb::tests`, `av-cli` `hashdb::tests`; fuzz target
+`hashdb_v2_open`; threat model T-116–T-121. Deviations from the plan wording: no mmap (K-3,
+§6.2) and a 192-byte header (D-72). Open for WP D part 1: the Windows CI run (the deny-write open
+and the working-set measurement are type-checked on Linux only) and the first CI run of the 10 M
+step. **WP D part 2** (H-1 cost-ordered stages and allow-only early exit) follows WP E (K-4).
+WP E not started.
 
 ## 1. Scope (work packages, in order)
 

@@ -84,6 +84,13 @@
 //! never changes a verdict and is not a signal; it is an identity property, so a duplicate
 //! (D-59) computes its own from its digest (children never have an OS trust decision).
 //!
+//! **Hash databases** (H-6, D-72, D-73). Whole objects are looked up in the malicious hash
+//! database and the clean-hash list, each either a text list held in memory or an `AVHASHDB` v2
+//! file read with positioned reads ([`crate::hashdb`]). A read failure of a v2 file never counts
+//! as a miss: the object becomes `Partial` ("hash database read failed" / "clean-hash list read
+//! failed"), gets no hash signal and no `clean_hash` reputation, and its result is not
+//! remembered for later identical objects (D-59).
+//!
 //! The engine is `Send + Sync`; YARA scanners are per thread ([`Engine::scanner`]).
 
 use std::collections::HashMap;
@@ -106,7 +113,7 @@ use sha2::{Digest, Sha256};
 use crate::archive::{self, Flow};
 use crate::carve::{self, CarveKind, CarveLimits, Carved, PaddingTrim, RegionCarver, TrailingRun};
 use crate::filetype::{self, FileType};
-use crate::hashdb::{HashDb, Sha256Digest, sha256, to_hex};
+use crate::hashdb::{HashDb, Lookup, Sha256Digest, sha256, to_hex};
 use crate::yara::{RuleSet, YaraScanner};
 use crate::{names, pe};
 
@@ -742,6 +749,15 @@ impl Scope {
     };
 }
 
+/// What the identity checks ([`Engine::identity`]) found for one object.
+struct Identity {
+    signals: Vec<Signal>,
+    /// The whole-object SHA-256 is in the clean-hash list (D-64).
+    clean_hash: bool,
+    /// Hash-database read failures: `Partial` reasons for this object (D-72).
+    failures: Vec<String>,
+}
+
 /// One object's own findings while it is being scanned.
 struct Node<'n> {
     name: &'n str,
@@ -833,10 +849,12 @@ impl Engine {
         })
     }
 
-    /// Uses `clean` as the clean-hash list (same text format as the hash database): an object
-    /// whose whole-object SHA-256 is listed gets [`Reputation::Known`] with basis `clean_hash`.
-    /// It never changes a verdict or adds a signal (D-64). The binary clean database of hash DB
-    /// v2 (WP D) will replace the text form.
+    /// Uses `clean` as the clean-hash list (text format, or a v2 database of kind `clean`,
+    /// D-72): an object whose whole-object SHA-256 is listed gets [`Reputation::Known`] with
+    /// basis `clean_hash`. It never changes a verdict or adds a signal (D-64). A v2 database of
+    /// kind `malicious` given here fails every lookup, so every whole object reports `Partial`
+    /// (never silently ignored); [`HashDb::open`] with [`crate::hashdb::DbKind::Clean`] refuses
+    /// such a file up front.
     #[must_use]
     pub fn with_clean_hashdb(mut self, clean: HashDb) -> Self {
         self.clean = clean;
@@ -1056,18 +1074,21 @@ impl Engine {
         let content_size = len.saturating_sub(run.len);
         let read = self.read_padded(reader, len, content_size, run, &budget);
         let whole = read.hashed_bytes.is_none();
-        let signals = self.identity_signals(name, &read.digest, file_type, origin, whole);
+        let identity = self.identity(name, &read.digest, file_type, origin, whole);
         let node = Node {
             name,
             size: len,
             digest: read.digest,
             hashed_bytes: read.hashed_bytes,
             file_type,
-            signals,
-            status: read.status,
+            signals: identity.signals,
+            status: identity
+                .failures
+                .into_iter()
+                .fold(read.status, ScanStatus::with_partial),
             children: Vec::new(),
             file_offset: Some(0),
-            clean_hash: self.clean_hash(&read.digest, whole),
+            clean_hash: identity.clean_hash,
             signature_basis: None,
             signer_flagged: false,
         };
@@ -1181,29 +1202,39 @@ impl Engine {
             .filter(|run| run.len > min)
     }
 
-    /// Hash DB (when `lookup`), extension and name checks: everything that does not look inside
-    /// the content.
-    fn identity_signals(
+    /// Hash DB and clean-hash lookups (when `lookup`, i.e. for whole objects), extension and
+    /// name checks: everything that does not look inside the content. A database read failure
+    /// is returned in [`Identity::failures`] (the object becomes `Partial`, D-72), never treated
+    /// as a miss.
+    fn identity(
         &self,
         name: &str,
         digest: &Sha256Digest,
         file_type: FileType,
         origin: Origin<'_>,
         lookup: bool,
-    ) -> Vec<Signal> {
+    ) -> Identity {
         let mut signals = Vec::new();
+        let mut failures = Vec::new();
+        let mut clean_hash = false;
         if lookup {
-            signals.extend(self.hashdb.check(digest));
+            match self.hashdb.lookup(digest) {
+                Lookup::Hit(signal) => signals.push(signal),
+                Lookup::Miss => {}
+                Lookup::Error(e) => failures.push(e),
+            }
+            match self.clean.lookup_clean(digest) {
+                Ok(listed) => clean_hash = listed,
+                Err(e) => failures.push(e),
+            }
         }
         signals.extend(filetype::ext_mismatch(name, file_type));
         signals.extend(names::check_name(name, origin.parent_dir));
-        signals
-    }
-
-    /// Whether the object is in the clean-hash list (only for whole objects, like the hash
-    /// database lookup).
-    fn clean_hash(&self, digest: &Sha256Digest, lookup: bool) -> bool {
-        lookup && self.clean.contains(digest)
+        Identity {
+            signals,
+            clean_hash,
+            failures,
+        }
     }
 
     /// Scans one object (and its children). Keeps [`ScanState::path`] in step with the
@@ -1238,12 +1269,17 @@ impl Engine {
     ) -> ObjectReport {
         let digest = sha256(data);
         let file_type = filetype::detect(data);
-        let signals = self.identity_signals(name, &digest, file_type, origin, scope.whole);
-        let identity_len = signals.len();
+        let identity = self.identity(name, &digest, file_type, origin, scope.whole);
+        let identity_len = identity.signals.len();
         // D-59: only whole objects below the top level take part (children carry no origin, so
-        // their content results depend on their bytes and the key's derived name alone).
-        let key = (depth > 0 && scope.whole && walk.state.dedup.enabled())
-            .then(|| DedupKey::new(digest, scope.walk_container, name));
+        // their content results depend on their bytes and the key's derived name alone). An
+        // object whose own database lookup failed is not remembered: its status carries that
+        // failure, which belongs to this copy only (D-72).
+        let key = (depth > 0
+            && scope.whole
+            && walk.state.dedup.enabled()
+            && identity.failures.is_empty())
+        .then(|| DedupKey::new(digest, scope.walk_container, name));
         let ScanState {
             dedup,
             carve,
@@ -1264,16 +1300,14 @@ impl Engine {
                 carve.bytes = carve.bytes.saturating_add(first.usage.carved_bytes);
                 *reach = (*reach).max(depth.saturating_add(first.reach));
                 stats.duplicates = stats.duplicates.saturating_add(1);
-                let clean_hash = self.clean_hash(&digest, scope.whole);
                 return self.duplicate(
                     name,
                     data.len() as u64,
                     digest,
                     file_type,
-                    signals,
+                    identity,
                     first,
                     scope,
-                    clean_hash,
                 );
             }
             stats.dedup_rescans = stats.dedup_rescans.saturating_add(1);
@@ -1281,7 +1315,7 @@ impl Engine {
         let outer_reach = std::mem::replace(&mut walk.state.reach, depth);
         let before = Usage::now(walk.budget, &walk.state.carve);
         let report = self.scan_content(
-            walk, name, data, depth, origin, scope, digest, file_type, signals,
+            walk, name, data, depth, origin, scope, digest, file_type, identity,
         );
         let usage = Usage::now(walk.budget, &walk.state.carve).since(before);
         let reach = walk.state.reach;
@@ -1315,18 +1349,25 @@ impl Engine {
         size: u64,
         digest: Sha256Digest,
         file_type: FileType,
-        mut signals: Vec<Signal>,
+        identity: Identity,
         first: &CachedResult,
         scope: Scope,
-        clean_hash: bool,
     ) -> ObjectReport {
+        let Identity {
+            mut signals,
+            clean_hash,
+            failures,
+        } = identity;
         signals.extend(first.content_signals.iter().cloned());
         // Reputation is an identity property (D-64): a child never has an OS trust decision, so
         // only its own clean-hash lookup and the first object's signer-list result (which
         // depends on the bytes alone) count, exactly as a fresh scan of the copy would (D-66).
         let (reputation, reputation_basis) = reputation_of(clean_hash, None, first.signer_flagged);
         let decision = decide(&signals, &self.config.policy);
-        let mut status = first.status.clone();
+        // The copy's own database lookup failures (D-72) come first.
+        let mut status = failures
+            .into_iter()
+            .fold(first.status.clone(), ScanStatus::with_partial);
         if first.subtree_incomplete {
             status = status.with_partial(format!(
                 "identical to object #{} ({}), whose contents were not completely scanned",
@@ -1411,7 +1452,7 @@ impl Engine {
         scope: Scope,
         digest: Sha256Digest,
         file_type: FileType,
-        signals: Vec<Signal>,
+        identity: Identity,
     ) -> ObjectReport {
         let mut node = Node {
             name,
@@ -1419,11 +1460,14 @@ impl Engine {
             digest,
             hashed_bytes: (!scope.whole).then_some(data.len() as u64),
             file_type,
-            signals,
-            status: ScanStatus::Complete,
+            signals: identity.signals,
+            status: identity
+                .failures
+                .into_iter()
+                .fold(ScanStatus::Complete, ScanStatus::with_partial),
             children: Vec::new(),
             file_offset: scope.file_offset,
-            clean_hash: self.clean_hash(&digest, scope.whole),
+            clean_hash: identity.clean_hash,
             signature_basis: None,
             signer_flagged: false,
         };

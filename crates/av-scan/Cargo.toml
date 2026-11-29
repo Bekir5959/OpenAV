@@ -27,6 +27,10 @@ tempfile = "3.27.0"
 # Detection
 yara-x = "1.25.0"
 sha2 = "0.11.2"
+# Hash DB v2 builder only (D-72): the BinaryFuse16 filter is *constructed* with xorf; queries use
+# our own bounds-checked code (`hashdb::v2`) because xorf's zero-copy reader panics on hostile
+# input. Exact pin: the on-disk filter layout must stay what our query expects.
+xorf = { version = "=0.13.0", default-features = false, features = ["binary-fuse"] }
 # PE
 goblin = { version = "0.10.7", default-features = false, features = ["std", "pe32", "pe64", "elf32", "elf64", "endian_fd"] }
 

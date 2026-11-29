@@ -717,3 +717,31 @@ fn short_names_in_the_path_are_accepted_but_links_are_still_refused() {
         assert!(open_file_no_follow(&short_junction.join("payload file.txt"), false).is_err());
     }
 }
+
+#[test]
+fn deny_write_open_reads_at_offsets_and_refuses_links() {
+    let (_t, dir) = scratch();
+    let p = dir.join("db.bin");
+    fs::write(&p, b"0123456789").unwrap();
+    let f = av_fs::open_file_deny_write(&p).unwrap();
+    let mut buf = [0u8; 4];
+    av_fs::read_exact_at(f.file(), &mut buf, 3).unwrap();
+    assert_eq!(&buf, b"3456");
+    // Reads past the end are errors, never short reads.
+    let err = av_fs::read_exact_at(f.file(), &mut buf, 8).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+    // Other readers are still let in.
+    assert_eq!(fs::read(&p).unwrap(), b"0123456789");
+    // Windows: writers and deleters are kept out while the handle is open.
+    if cfg!(windows) {
+        assert!(fs::OpenOptions::new().write(true).open(&p).is_err());
+        assert!(fs::remove_file(&p).is_err());
+    }
+    drop(f);
+    let link = dir.join("link.bin");
+    if link_file(&p, &link) {
+        assert!(is_link_refusal(
+            &av_fs::open_file_deny_write(&link).unwrap_err()
+        ));
+    }
+}

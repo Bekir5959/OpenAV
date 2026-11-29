@@ -32,6 +32,21 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      # Phase 1.5 WP D acceptance (H-6, decision §6.4 of docs/PHASE1_5_DESIGN_CDE.md, D-74):
+      # 10 M synthetic digests -> AVHASHDB v2 -> `hashdb bench` in a fresh release process.
+      # The bench exits non-zero (failing the job) when the median lookup exceeds 2 µs, the peak
+      # RSS reaches 64 MB or any lookup answers wrongly. Blocking.
+      - name: Hash DB v2 acceptance (10 M entries)
+        run: |
+          cargo build -p av-cli --release --locked
+          work="$RUNNER_TEMP/hashdb"
+          mkdir -p "$work"
+          target/release/av-cli hashdb synth --count 10000000 --seed 1 --out "$work/synth.txt"
+          target/release/av-cli hashdb build --kind malicious --out "$work/10m.avhashdb" "$work/synth.txt"
+          rm "$work/synth.txt"
+          target/release/av-cli hashdb verify "$work/10m.avhashdb"
+          target/release/av-cli hashdb bench "$work/10m.avhashdb"
+          rm -r "$work"
 
   windows:
     name: Windows (clippy, test)

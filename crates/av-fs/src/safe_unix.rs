@@ -237,6 +237,11 @@ impl Dir {
         self.open_existing(name, access)
     }
 
+    pub(crate) fn open_child_deny_write(&self, name: &OsStr) -> Result<Opened, OpenError> {
+        // No mandatory sharing modes on Unix: a plain read-only open (see `open_file_deny_write`).
+        self.open_child(name, false)
+    }
+
     pub(crate) fn open_child_for_delete(&self, name: &OsStr) -> Result<Opened, OpenError> {
         // Read/write open as a privilege check; the unlink is authorized by the directory.
         self.open_child(name, true)
@@ -415,6 +420,10 @@ pub(crate) fn rename_no_replace(
             "the file now has its new name, but its old name could not be removed: {e}"
         ))
     })
+}
+
+pub(crate) fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
 }
 
 pub(crate) fn file_id(file: &File) -> io::Result<FileId> {

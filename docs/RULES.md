@@ -228,3 +228,56 @@ not_before = "2025-01-01"             # optional, pua / revoked-malicious only, 
 - Limits: 1 MiB per file, 10,000 entries per list and across all loaded lists, 256 characters per
   text field (no control or bidirectional-format characters), unique ids and unique `sha256`
   values (also across categories); unknown keys are errors.
+
+## 5. Hash databases (`--hashdb`, `--clean-hashdb`)
+
+Phase 1.5 WP D (H-6), decisions D-72–D-74. Two lists of whole-file SHA-256 digests:
+`--hashdb FILE` (known-malicious: a match is the decisive `HASH-SHA256` signal) and
+`--clean-hashdb FILE` (known-clean: a match only makes the object `Known`, D-64). Both options
+accept either format and tell them apart by the first eight bytes (`AVHASHDB` = binary v2).
+
+**Text format** (the source format, also accepted directly up to 1,000,000 entries):
+
+```text
+# comment
+<64 hex characters>  <optional name>
+```
+
+- One entry per line, UTF-8; the whole file is rejected on the first malformed line. Lines read
+  from a file may be at most 4,096 bytes. Names longer than 256 characters are cut; a digest listed
+  twice keeps the last name.
+- Larger lists must be converted to v2: a text list costs ≈ 50 bytes of heap per entry, v2 about
+  2.3 bytes.
+
+**Binary format `AVHASHDB` v2** (`crates/av-scan/src/hashdb/v2.rs` documents every byte): a
+192-byte header (kind `malicious` / `clean`, `db_version`, record count, filter descriptor,
+section table, SHA-256 of the body), a 65,537-entry fan-out table, a BinaryFuse16 front filter,
+the sorted 32-byte records, optional labels (the names, ≤ 64 bytes each, at most 65,535 distinct)
+and a zeroed Ed25519 signature slot reserved for Phase 9. A v2 file is refused in the slot of the
+other kind. Every file is validated completely before use (structure, filter descriptor, body
+hash, record order, fan-out, every record passing the filter, labels); any problem rejects the
+whole database and stops the scanner from starting.
+
+**Commands**:
+
+```sh
+av-cli hashdb build --kind malicious --out bad.avhashdb --db-version 3 feed1.txt feed2.txt
+av-cli hashdb build --kind clean --out clean.avhashdb clean.txt
+av-cli hashdb verify bad.avhashdb      # full validation; exit 3 if rejected
+av-cli hashdb info bad.avhashdb        # header, counts, filter size (validated first)
+av-cli hashdb bench bad.avhashdb       # 1 M lookups (99 % unlisted): median, RSS, wrong answers
+av-cli hashdb synth --count 10000000 --seed 1 --out synth.txt   # synthetic test digests
+```
+
+- `build` streams the inputs (text format), merges duplicates (a merged entry keeps the name that
+  appeared first in the input), turns names into labels (control characters become `?`, cut to
+  64 bytes), writes a temporary file next to the output, syncs it, validates it completely and
+  only then renames it over the output. The result is deterministic except for `created_unix`
+  (set `SOURCE_DATE_EPOCH` for byte-identical rebuilds). Memory: ≈ 70 bytes per entry while
+  building. The output is created owner-only (mode `0600` on Unix); grant read access where the
+  scanner runs under another account, and keep the file in a directory ordinary users cannot
+  write (on Linux nothing else stops a writer while the scanner has it open, T-117).
+- Raise `--db-version` with every published database; it becomes the anti-rollback counter when
+  databases are signed (Phase 9).
+- Never put test digests (`hashdb synth`) into a shipped database, and run the System32
+  calibration with a new clean list before relying on it.

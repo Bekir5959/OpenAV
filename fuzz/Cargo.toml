@@ -87,6 +87,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "hashdb_v2_open"
+path = "fuzz_targets/hashdb_v2_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "quarantine_parse"
 path = "fuzz_targets/quarantine_parse.rs"
 test = false

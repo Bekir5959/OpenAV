@@ -178,6 +178,28 @@ fn attr_tag(file: &File) -> io::Result<FILE_ATTRIBUTE_TAG_INFO> {
     Ok(info)
 }
 
+/// `read_exact_at` for Windows: `seek_read` until `buf` is full (it moves the handle's file
+/// position; see `av_fs::read_exact_at`).
+pub(crate) fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+    while !buf.is_empty() {
+        match std::os::windows::fs::FileExt::seek_read(file, buf, offset) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "file ended before the requested range",
+                ));
+            }
+            Ok(n) => {
+                buf = buf.get_mut(n..).unwrap_or_default();
+                offset = offset.saturating_add(n as u64);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Identity of an open handle: `FileIdInfo` (128-bit id), or the classic 64-bit index on file
 /// systems that do not support it (FAT/exFAT).
 pub(crate) fn file_id(file: &File) -> io::Result<FileId> {
@@ -390,6 +412,12 @@ impl Dir {
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             )
         }
+    }
+
+    pub(crate) fn open_child_deny_write(&self, name: &OsStr) -> Result<Opened, OpenError> {
+        // FILE_SHARE_READ only: while we hold the handle nobody can write, rename or delete the
+        // file, so the bytes we validated stay the bytes we read later.
+        self.open_child_with(name, GENERIC_READ, FILE_SHARE_READ)
     }
 
     pub(crate) fn open_child_for_delete(&self, name: &OsStr) -> Result<Opened, OpenError> {

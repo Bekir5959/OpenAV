@@ -14,12 +14,13 @@ use std::time::Instant;
 
 use av_core::{Reputation, ScanLimits, ScanStatus, Verdict};
 use av_scan::engine::{Engine, EngineConfig, ObjectReport};
-use av_scan::hashdb::HashDb;
+use av_scan::hashdb::{DbKind, HashDb};
 use av_scan::yara::{RuleSet, builtin_sources, load_dir};
 use av_sig::SignerList;
 use serde::Serialize;
 
 pub mod behave;
+pub mod hashdb;
 pub mod memscan;
 pub mod quarantine;
 pub mod volume;
@@ -39,10 +40,10 @@ pub struct EngineOptions {
     pub builtin_rules: bool,
     /// Extra rule directories.
     pub rule_dirs: Vec<PathBuf>,
-    /// Optional hash database file.
+    /// Optional hash database file (text or `AVHASHDB` v2 of kind `malicious`, D-72).
     pub hashdb: Option<PathBuf>,
-    /// Optional clean-hash list (hash database text format): listed objects are reported as
-    /// `Known` (reputation only, never a verdict change; D-64).
+    /// Optional clean-hash list (text, or `AVHASHDB` v2 of kind `clean`): listed objects are
+    /// reported as `Known` (reputation only, never a verdict change; D-64, D-72).
     pub clean_hashdb: Option<PathBuf>,
     /// Optional signer list file merged into the bundled list (`docs/RULES.md` §4, D-64).
     pub signers: Option<PathBuf>,
@@ -63,11 +64,10 @@ impl Default for EngineOptions {
     }
 }
 
-/// Reads a hash database text file (`what` names it in errors).
-fn load_hashdb(path: &Path, what: &str) -> Result<HashDb, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("cannot read {what} {}: {e}", path.display()))?;
-    HashDb::parse(&text).map_err(|e| format!("{}: {e}", path.display()))
+/// Opens a hash database file for `slot` (`what` names it in errors): the format is detected
+/// by its magic, a v2 file is fully validated and must have the slot's kind (D-72).
+fn load_hashdb(path: &Path, slot: DbKind, what: &str) -> Result<HashDb, String> {
+    HashDb::open(path, slot).map_err(|e| format!("{what} {}: {e}", path.display()))
 }
 
 /// The bundled signer list plus the optional list file. A list file larger than
@@ -121,11 +121,11 @@ pub fn build_engine(opts: &EngineOptions) -> Result<Engine, String> {
     }
     let hashdb = match &opts.hashdb {
         None => HashDb::new(),
-        Some(p) => load_hashdb(p, "hash database")?,
+        Some(p) => load_hashdb(p, DbKind::Malicious, "hash database")?,
     };
     let clean = match &opts.clean_hashdb {
         None => HashDb::new(),
-        Some(p) => load_hashdb(p, "clean-hash list")?,
+        Some(p) => load_hashdb(p, DbKind::Clean, "clean-hash list")?,
     };
     let config = EngineConfig {
         limits: opts.limits.clone(),
@@ -1203,6 +1203,60 @@ mod tests {
             "{lines:?}"
         );
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// D-72/D-73: `--hashdb` / `--clean-hashdb` take v2 files of their own kind only; a listed
+    /// file is Malicious through a v2 database and the summary counts its records.
+    #[test]
+    fn v2_hash_databases_are_detected_and_kind_checked() {
+        let d = temp_dir("hashdbv2");
+        let listed = b"harmless bytes listed in a v2 database";
+        std::fs::write(d.join("listed.bin"), listed).unwrap();
+        std::fs::write(
+            d.join("list.txt"),
+            format!(
+                "{} Test.V2\n",
+                av_scan::hashdb::to_hex(&av_scan::hashdb::sha256(listed))
+            ),
+        )
+        .unwrap();
+        let db_dir = temp_dir("hashdbv2-db");
+        let bad = db_dir.join("bad.avhashdb");
+        let clean = db_dir.join("clean.avhashdb");
+        hashdb::build(&[d.join("list.txt")], &bad, DbKind::Malicious, 1).unwrap();
+        hashdb::build(&[d.join("list.txt")], &clean, DbKind::Clean, 1).unwrap();
+        std::fs::remove_file(d.join("list.txt")).unwrap();
+        let engine = build_engine(&EngineOptions {
+            hashdb: Some(bad.clone()),
+            clean_hashdb: Some(clean.clone()),
+            ..EngineOptions::default()
+        })
+        .unwrap();
+        let collected = collect_targets(std::slice::from_ref(&d));
+        let mut records = Vec::new();
+        let s = run_scan(&engine, &collected, 1, &mut |r| records.push(r.clone()));
+        assert_eq!((s.hashdb_entries, s.clean_hashdb_entries), (1, 1));
+        assert_eq!(s.malicious, 1);
+        assert_eq!(s.known, 1);
+        let report = records[0].report.as_ref().unwrap();
+        assert!(
+            report
+                .signals
+                .iter()
+                .any(|s| s.id == av_scan::hashdb::HASH_SHA256 && s.reason.contains("Test.V2"))
+        );
+        // Each file in the other slot is refused at start-up.
+        for (hashdb, clean_hashdb) in [(Some(clean.clone()), None), (None, Some(bad.clone()))] {
+            let err = build_engine(&EngineOptions {
+                hashdb,
+                clean_hashdb,
+                ..EngineOptions::default()
+            })
+            .unwrap_err();
+            assert!(err.contains("cannot be used"), "{err}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&db_dir);
     }
 
     #[test]
