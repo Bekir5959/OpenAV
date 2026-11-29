@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Volume-root heuristics for `av-cli watch --devices` (ATT&CK T1091, replication through
 //! removable media).
 //!

@@ -38,6 +38,7 @@ It writes logs and `summary.tsv` to `target/audit/` (git-ignored) and prints a t
 | Sanitizers | `cargo +nightly test` with `-Zsanitizer=address` and C/C++ compiled with `-fsanitize=address,undefined` |
 | C/C++ first-party | `cppcheck`, `clang-tidy` (bugprone, cert, clang-analyzer, performance) — skipped when there is none |
 | C/C++ vendored | informational `cppcheck` over UnRAR in `unrar_sys` (not a gate; we do not patch upstream) |
+| Licensing | `reuse lint` (every file has SPDX licence and copyright information, via header or `REUSE.toml`; D-63) |
 | Other files | `actionlint`, `taplo fmt --check`, `markdownlint` when installed |
 | Malware safety | no committed executables/archives, no literal EICAR string in tracked files |
 
@@ -70,8 +71,12 @@ Read the logs, then review these areas yourself:
    timeout/limit, widened allowlist, `continue-on-error`, or platform skip is a **High** finding
    unless the commit message documents an intentional behaviour change and the new assertion is at
    least as strict. List every changed test expectation in the report, justified or not.
-6. **Supply chain** — new dependencies: license (cargo-deny), maintenance, native code, build
-   scripts that download things.
+6. **Supply chain** — new dependencies: license (cargo-deny; GPL/AGPL/LGPL stay banned for
+   dependencies, D-04), maintenance, native code, build scripts that download things.
+7. **Licensing** (D-63) — the project is AGPL-3.0-or-later with the §7 additional permission in
+   `LICENSE-EXCEPTION`; new first-party files carry the SPDX header (or a `REUSE.toml` entry);
+   third-party files keep their own licence and get no project header; the RAR worker and RAR
+   protocol crates stay `MIT OR Apache-2.0` and must not depend on any AGPL workspace crate.
 
 ## Stage 3 — review agents (pr-review-toolkit)
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Phase 5 acceptance (`docs/PROJECT_BRIEF.md` §8, `docs/PHASE5_PLAN.md`): an obfuscated
 //! PowerShell test script is scanned in its deobfuscated form.
 //!

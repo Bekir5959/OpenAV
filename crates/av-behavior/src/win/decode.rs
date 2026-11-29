@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! ETW consumer callback: decodes `EVENT_RECORD`s into [`RawEvent`]s.
 //!
 //! Properties are fetched **by name**; no payload offset is hard-coded. The event's schema

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Phase 1 acceptance: EICAR is detected in every variant, bombs are bounded, and partial scans
 //! are never reported as complete. Uses only `av_testkit` (EICAR assembled at run time).
 

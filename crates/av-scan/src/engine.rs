@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Scan engine: combines all layers into a per-object report tree.
 //!
 //! For every object (the top-level file, every archive entry and every carved object,

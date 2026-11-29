@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Bounded PE header and base-relocation parser for the image-vs-disk code check.
 //!
 //! Both inputs are hostile: the file on disk can be crafted, and the in-memory headers belong to

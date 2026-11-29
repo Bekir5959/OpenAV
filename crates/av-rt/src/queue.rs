@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Debounce table, deduplicating priority queue and the pending-walk table. Pure data
 //! structures: time is always passed in, nothing here blocks or touches the file system.
 

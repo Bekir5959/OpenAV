@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! The pipeline state machine: every decision about an event or a job is made here, under one
 //! lock, with the current time passed in. No threads, no blocking, no file system access — the
 //! threaded shell lives in `pipeline.rs`. This is what the fake-clock unit tests drive.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! AMSI provider (in-process COM server implementing IAntimalwareProvider). Loaded into every AMSI host process, so it must stay minimal and panic-safe.
 //!
 //! Phase 5 plan: `docs/PHASE5_PLAN.md`. The provider is deliberately lightweight: no YARA-X, no

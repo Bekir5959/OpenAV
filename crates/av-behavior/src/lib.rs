@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Behavior engine: ETW consumer, event normalization, process tree, ATT&CK-tagged rule engine and per-process risk scoring.
 //!
 //! Pure logic is platform-independent; Windows adapters live behind `cfg(windows)`.

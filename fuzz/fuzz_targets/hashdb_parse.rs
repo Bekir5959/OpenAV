@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Fuzz target: `av_scan::hashdb::HashDb::parse` must never panic; a successfully parsed
 //! database must only contain entries that are reported by `check` on their own digest.
 #![no_main]

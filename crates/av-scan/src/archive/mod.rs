@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Archive/container extraction: zip, 7z, rar (unrar_sys, C++), tar, gzip.
 //!
 //! CONTRACT (Phase 1, frozen): the signatures of `EntryMeta`, `Flow`, `ArchiveOutcome` and

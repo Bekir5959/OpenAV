@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! File-system change events produced by real-time sensors (Phase 3) and consumed by the
 //! real-time pipeline. Platform-neutral contract shared by `av-device`/`av-fs` sensors and `av-rt`.
 

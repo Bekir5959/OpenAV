@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Unix implementation of the safe primitives: `openat` + `O_NOFOLLOW` component by component
 //! (Linux: `openat2(RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)` first), identity from
 //! `fstat`, removal with `unlinkat` relative to the verified parent directory, advisory locks

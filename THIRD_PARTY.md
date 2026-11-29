@@ -2,8 +2,12 @@
 
 Everything in this repository that comes from somewhere else: code, data, standards, tools and
 ideas. First-party source code (`crates/`, `fuzz/fuzz_targets/`, `rules/`, `docs/`) is original
-work under the project licence (MIT OR Apache-2.0); **no third-party source code is copied into
-it**. Licence policy and its enforcement: `deny.toml` (cargo-deny) and `docs/DECISIONS.md` D-04.
+work under the project licence, **AGPL-3.0-or-later** with the AGPL v3 §7 additional permission in
+[`LICENSE-EXCEPTION`](LICENSE-EXCEPTION) (D-63; commits up to the tag `last-mit-apache` are
+MIT OR Apache-2.0); **no third-party source code is copied into it**. Licence and copyright of
+every file are recorded with SPDX headers and [`REUSE.toml`](REUSE.toml); licence texts are in
+[`LICENSES/`](LICENSES/). Dependency licence policy and its enforcement: `deny.toml` (cargo-deny)
+and `docs/DECISIONS.md` D-04 (unchanged: no GPL/AGPL/LGPL dependencies).
 
 Last updated: 2026-11-28 (from `Cargo.lock` / `fuzz/Cargo.lock`).
 
@@ -11,7 +15,7 @@ Last updated: 2026-11-28 (from `Cargo.lock` / `fuzz/Cargo.lock`).
 
 | Component | Version | Arrives via | Licence | Notes |
 |---|---|---|---|---|
-| **UnRAR** (C++, Alexander Roshal) | 7.1 | the `unrar_sys` 0.5.8 crate, which vendors 83 `.cpp` / 64 `.hpp` files and compiles them with the `cc` crate | **UnRAR licence** (freeware, not OSI) — full text in [`licenses/UnRAR-license.txt`](licenses/UnRAR-license.txt) | Used only to *read* RAR archives (D-19, D-20). The licence forbids using the source to build a RAR-compatible archiver or re-create the RAR compression algorithm; the project contains no such code (the test kit only writes uncompressed RAR5 headers). `unrar_sys` declares `MIT OR Apache-2.0` for its Rust code, which cargo-deny sees; the UnRAR licence is tracked here manually. Not patched by this project. |
+| **UnRAR** (C++, Alexander Roshal) | 7.1 | the `unrar_sys` 0.5.8 crate, which vendors 83 `.cpp` / 64 `.hpp` files and compiles them with the `cc` crate | **UnRAR licence** (freeware, not OSI) — full text in [`licenses/UnRAR-license.txt`](licenses/UnRAR-license.txt) | Used only to *read* RAR archives (D-19, D-20). The licence forbids using the source to build a RAR-compatible archiver or re-create the RAR compression algorithm; the project contains no such code (the test kit only writes uncompressed RAR5 headers). `unrar_sys` declares `MIT OR Apache-2.0` for its Rust code, which cargo-deny sees; the UnRAR licence is tracked here manually. Not patched by this project. Combining it with the AGPL code is allowed by permission (b) of [`LICENSE-EXCEPTION`](LICENSE-EXCEPTION) (D-63); it is planned to move into the separate, `MIT OR Apache-2.0` program `av-rar-worker` (`docs/RAR_WORKER_PLAN.md`). The licence text is also in `LICENSES/LicenseRef-UnRAR.txt` (REUSE). |
 
 ## 2. Rust crates (Cargo dependencies)
 

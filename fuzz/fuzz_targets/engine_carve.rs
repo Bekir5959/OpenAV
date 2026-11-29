@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Fuzz target: the engine paths of overlay carving and padding removal (Phase 1.5 WP A,
 //! D-55..D-58) — `Engine::scan_bytes` on a minimal PE whose overlay, section slack or
 //! certificate table is the fuzz input, with small limits so that caps, the trim and nested
@@ -208,7 +210,10 @@ fn check_duplicates(report: &ObjectReport) {
                 .find(|(p, sha, _)| p == first && *sha == node.sha256)
                 .expect("duplicate_of names an earlier object with the same content");
             if *incomplete {
-                assert!(node.incomplete(), "duplicate of an incomplete subtree looks complete");
+                assert!(
+                    node.incomplete(),
+                    "duplicate of an incomplete subtree looks complete"
+                );
             }
         }
         let path: Vec<String> = path.iter().map(|s| (*s).to_string()).collect();

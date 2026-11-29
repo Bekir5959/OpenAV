@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Scan engine: SHA-256 hash DB, YARA-X, file type detection, bounded archive extraction, PE
 //! analysis, overlay carving, padding removal and file name tricks. Handles untrusted input;
 //! inside the service it runs only in the worker process (in Phase 1 it runs in-process inside

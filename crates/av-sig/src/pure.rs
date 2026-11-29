@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Pure-Rust inspection of an embedded Authenticode signature (every platform).
 //!
 //! The input is hostile. Nothing here verifies a certificate chain or a signature value; the

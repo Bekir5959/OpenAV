@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Fuzz target for the remaining binary parsers behind the Windows sensors (`av-device`):
 //! `FILE_NOTIFY_INFORMATION` chains (`ReadDirectoryChangesW`, content produced by the remote
 //! server on network shares), `STORAGE_DEVICE_DESCRIPTOR` and device-notification event data.

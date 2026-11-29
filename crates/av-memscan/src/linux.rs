@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Linux development backend over `/proc/<pid>/maps` and `/proc/<pid>/mem`.
 //!
 //! Like the Phase 3 inotify sensor this exists so the scanner logic can be exercised end to end on

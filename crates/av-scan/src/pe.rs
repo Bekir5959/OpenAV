@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! PE structural analysis (goblin + our own sanity checks).
 //!
 //! CONTRACT (Phase 1, frozen): the signatures of `PeFacts`, `PeReport` and `analyze_pe` do not

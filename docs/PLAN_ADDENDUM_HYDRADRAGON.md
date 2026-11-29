@@ -15,6 +15,13 @@
 > verified on crates.io/GitHub on 2026-11-28 by research agents; unverified facts carry **[?]**.
 > Emulator licensing follows option **"A"** (decided 2026-11-28): the product stays MIT/Apache;
 > Unicorn may only run as a **separate, optional GPLv2 helper process** (see item 12).
+>
+> **Update (D-63):** the project licence is now AGPL-3.0-or-later (with a §7 additional permission
+> for Windows components and UnRAR); "MIT OR Apache-2.0" and "the product stays MIT/Apache" above
+> and the "(MIT OR Apache-2.0)" licence of `av-emu` in H-12 are superseded. The Unicorn helper stays
+> a separate GPL-2.0 program (aggregate, P-HD-2), but it can no longer link `av-emu` "under the MIT
+> arm": the protocol it speaks must come from a permissive protocol crate (as `av-rar-proto` for
+> RAR, `docs/RAR_WORKER_PLAN.md`) — to be decided in the Phase 6.5 plan.
 
 Legend — **Status**: ✅ present (verified in code) · 🟡 partial / planned but not implemented · ❌ absent.
 **4Q** = THREAT_MODEL questions: **E**vasion · **W**eaponization · **F**ailure · **B**lind spot.

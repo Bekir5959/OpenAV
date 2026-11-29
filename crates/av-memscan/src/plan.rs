@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Chunk planner: splits a region into bounded, overlapping read windows.
 //!
 //! With a step of `chunk - overlap`, every byte range of length `<= overlap` lies completely inside

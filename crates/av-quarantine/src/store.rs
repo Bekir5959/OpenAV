@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! The quarantine store: a directory of encrypted items plus the store key.
 //!
 //! Layout (all inside the store root):

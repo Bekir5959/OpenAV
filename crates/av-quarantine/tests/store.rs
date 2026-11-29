@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Acceptance tests for the quarantine store (`docs/PHASE2_PLAN.md` §2.3): round trip,
 //! symlink/junction redirection attacks, tampering, no-overwrite restore.
 //!

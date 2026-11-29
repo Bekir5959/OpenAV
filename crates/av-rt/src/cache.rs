@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Verdict cache: (file key, size, mtime[, inode + ctime]) → last outcome.
 //!
 //! Rules (THREAT_MODEL T-38, cache poisoning):

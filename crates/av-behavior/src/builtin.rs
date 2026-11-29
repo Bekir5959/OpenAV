@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! The built-in behaviour rule pack: `rules/behavior/*.toml`, embedded at compile time (the
 //! same way `av-scan` embeds its built-in YARA rules), so `av-cli behave` works without a rule
 //! directory. A test keeps this list in sync with the directory.

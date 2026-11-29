@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! File name tricks: RTLO/bidi control characters, double extensions, padded extensions, system
 //! process names in the wrong directory, homoglyph/look-alike names.
 //!

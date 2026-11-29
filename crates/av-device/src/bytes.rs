@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Bounds-checked little-endian readers for the binary parsers in this crate.
 
 /// Reads `N` bytes at `off`, or `None` when the range is out of bounds or overflows.

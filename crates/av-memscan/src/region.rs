@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Memory regions: protection decoding, classification and heuristic signals.
 
 use av_core::{Signal, SignalSource};

@@ -6,7 +6,9 @@ members = ["crates/*", "simulators/av-sim"]
 version = "0.0.1"
 edition = "2024"
 rust-version = "1.95"
-license = "MIT OR Apache-2.0"
+# Inherited by every workspace crate (LICENSE, LICENSE-EXCEPTION; docs/DECISIONS.md D-63). Only the
+# planned RAR worker and RAR protocol crates set `license = "MIT OR Apache-2.0"` themselves.
+license = "AGPL-3.0-or-later"
 publish = false
 
 # Shared dependency versions are pinned here.

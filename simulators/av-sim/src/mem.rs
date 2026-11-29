@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! `mem-decrypt`: the Phase 6 memory-scanner simulator.
 //!
 //! The EICAR test string exists in this source and in the executable **only XOR-encrypted**

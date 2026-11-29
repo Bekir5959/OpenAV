@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! `av-cli behave`: live behaviour monitoring (Phase 4, `docs/PHASE4_PLAN.md`).
 //!
 //! Runs the ETW sensor (`av_behavior::win`, Windows only, needs an elevated administrator),

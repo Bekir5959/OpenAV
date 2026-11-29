@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Fuzz target: `av_device::parse_motw` is a total function over arbitrary `Zone.Identifier`
 //! bytes — it must never panic, must respect its size caps and must be deterministic.
 #![no_main]

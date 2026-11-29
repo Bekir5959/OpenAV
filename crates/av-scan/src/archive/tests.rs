@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Tests for `archive::walk`. EICAR comes only from `av_testkit::eicar()`; nothing here is ever
 //! executed and extracted content never touches the disk (only compressed RAR containers do).
 

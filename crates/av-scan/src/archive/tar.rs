@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! TAR via the `tar` crate. Only regular-file content is read; links, devices and directories
 //! carry no content and nothing is ever unpacked to disk.
 

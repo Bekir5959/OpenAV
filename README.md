@@ -74,8 +74,21 @@ and [docs/PRIVACY.md](docs/PRIVACY.md).
 
 Real malware never enters this repository and is never run on the host machine. To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
-## License
+## Contributing
 
-MIT or Apache-2.0, at your option ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)).
+See [CONTRIBUTING.md](CONTRIBUTING.md): outside contributions use the Developer Certificate of
+Origin (`git commit -s`), there is no CLA, and new first-party files carry an SPDX licence header.
+
+## Third-party components
+
 Third-party components (Rust crates, the vendored UnRAR C++ code and its licence, imported
-tooling, data and references) are listed in [THIRD_PARTY.md](THIRD_PARTY.md).
+tooling, data and references) are listed in [THIRD_PARTY.md](THIRD_PARTY.md); licence texts are
+in [LICENSES/](LICENSES/), [licenses/](licenses/) and [.claude/licenses/](.claude/licenses/).
+
+## Lisans
+
+[![AGPL v3](https://www.gnu.org/graphics/agplv3-with-text-162x68.png)](https://www.gnu.org/licenses/agpl-3.0.html)
+
+Bu proje [GNU AGPL-3.0-or-later](LICENSE) lisansı ile sunulmaktadır; ek izinler için [LICENSE-EXCEPTION](LICENSE-EXCEPTION) dosyasına bakın.
+`last-mit-apache` etiketine kadar olan sürümler MIT OR Apache-2.0 lisanslıdır.
+Üçüncü taraf bileşenler (UnRAR, Unicorn vb.) kendi lisanslarına tabidir.

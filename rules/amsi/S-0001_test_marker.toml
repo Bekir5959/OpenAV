@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 # Project AMSI test marker: a harmless string used to prove end to end that content reaches the
 # provider after PowerShell has deobfuscated it (Phase 5 acceptance, AMTSO-style testability).
 # The marker is not malicious; severity is high only so that the blocking mode can be exercised

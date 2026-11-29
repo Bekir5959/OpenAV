@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! The shipped rule pack (`rules/behavior/`): every rule's positive scenarios must raise it and
 //! every negative scenario must not. Scenarios are synthetic event streams (platform-neutral);
 //! the test names come from each rule's `tests.positive` / `tests.negative`.

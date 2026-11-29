@@ -13,7 +13,8 @@ version = 2
 confidence-threshold = 0.93
 # Some allowed licenses are pre-approved for planned dependencies; do not warn when unused.
 unused-allowed-license = "allow"
-# GPL/AGPL/LGPL are banned (must not taint shipped binaries). MPL-2.0 approved (2026-11-28).
+# This list applies to *dependencies* only. GPL/AGPL/LGPL stay banned for dependencies (D-04,
+# unchanged by the relicensing in D-63). MPL-2.0 approved (2026-11-28).
 allow = [
     "MIT",
     "Apache-2.0",
@@ -29,10 +30,21 @@ allow = [
     # bzip2 license (permissive, BSD-style): libbz2-rs-sys, the pure-Rust bzip2 used by zip/sevenz-rust2 (D-28).
     "bzip2-1.0.6",
 ]
-# NOTE: unrar_sys declares MIT OR Apache-2.0 but vendors UnRAR under the UnRAR license,
-# which cargo-deny cannot see. Tracked manually: docs/DECISIONS.md D-20.
+# Exceptions tracked by hand (cargo-deny cannot see them, so none is listed in `exceptions`):
+# - UnRAR: unrar_sys declares MIT OR Apache-2.0 but vendors the UnRAR C++ source under the UnRAR
+#   licence (freeware, not OSI-approved; text in licenses/UnRAR-license.txt). Linking it with our
+#   AGPL code is allowed by the additional permission in LICENSE-EXCEPTION (AGPL v3 section 7).
+#   It is to move into a separate, permissively licensed program (av-rar-worker, MIT OR
+#   Apache-2.0, never linked with an AGPL crate): docs/DECISIONS.md D-20, D-63.
+# - Unicorn (planned, Phase 6.5): GPL-2.0, only as the separate optional helper program
+#   av-emu-unicorn in its own repository/workspace, distributed alongside as an aggregate, never
+#   linked and never a dependency of this workspace (D-50, P-HD-2). It therefore never appears in
+#   this dependency graph.
 exceptions = []
 
+# Our own crates are not checked by the allow list above: they are publish = false, and their
+# licence is AGPL-3.0-or-later with the LICENSE-EXCEPTION permission (D-63) — except the RAR
+# worker/protocol crates, which are MIT OR Apache-2.0.
 [licenses.private]
 ignore = true
 

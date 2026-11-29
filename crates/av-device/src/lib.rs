@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Real-time sensors for Windows (Phase 3, `docs/PHASE3_PLAN.md`): USN change journal,
 //! `ReadDirectoryChangesW`, Mark-of-the-Web and device arrival.
 //!

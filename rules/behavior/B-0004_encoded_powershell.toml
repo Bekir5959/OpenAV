@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 # PowerShell started with an encoded command: hides the script from casual inspection.
 [[rule]]
 id = "B-0004"

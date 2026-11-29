@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! The built-in script rule pack: `rules/amsi/*.toml`, embedded at compile time. The provider
 //! never reads rule files at run time (it runs inside every AMSI host process). A test keeps this
 //! list in sync with the directory.

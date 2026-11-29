@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Bounded per-session condition memory (multi-condition rules split across scans).
 //!
 //! PowerShell submits every command and script block of one runspace under the same

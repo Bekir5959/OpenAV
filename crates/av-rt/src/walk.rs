@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Bounded, read-only directory enumeration for rescans and volume walks.
 //!
 //! Symbolic links, junctions and other non-regular entries are never followed or reported;

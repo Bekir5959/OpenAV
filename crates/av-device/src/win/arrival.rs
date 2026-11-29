@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Device-arrival sensor: `CM_Register_Notification` for volume interfaces, plus volume
 //! classification (`IOCTL_STORAGE_QUERY_PROPERTY`, `GetDriveTypeW`).
 

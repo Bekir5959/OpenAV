@@ -19,7 +19,10 @@ first ~45 body lines) and pattern-scanned in full.
 | https://github.com/anthropics/claude-plugins-official (`plugins/pr-review-toolkit`) | `0fbfda5a91f4adc311daca25acc99132f40f0b6e` | Apache-2.0 | `licenses/claude-plugins-official-LICENSE` |
 | https://github.com/actionbook/rust-skills | `5c40d3ad785193231b7d0dbfb8e1eb447e5edd94` | MIT (declared; see caveat) | `licenses/rust-skills-LICENSE` |
 
-Not third-party: `skills/c-cpp-safety/` was written for this repository.
+Not third-party: `skills/c-cpp-safety/`, `skills/audit/` and `skills/docs/` were written for this
+repository (AGPL-3.0-or-later, like the rest of the project; D-63). The imported files keep the
+licences above and carry no project SPDX header; their licence and copyright are recorded in the
+root `REUSE.toml`.
 
 ---
 
@@ -214,7 +217,7 @@ fetching web content.
 
 | Source | Commit | Licence | Outcome |
 |--------|--------|---------|---------|
-| https://github.com/trailofbits/skills | `149d7b21f4067765b82e67029730b42d228ef4b4` | CC-BY-SA-4.0 | Closest candidates: `c-review`, `modern-cpp`, and `testing-handbook-skills` (`address-sanitizer`, `libfuzzer`, `harness-writing`). Not imported: the share-alike licence is a poor fit next to this repository's MIT/Apache-2.0 files, the material is split over several plugins, and none of it covers Rust<->C FFI or building through the `cc` crate. |
+| https://github.com/trailofbits/skills | `149d7b21f4067765b82e67029730b42d228ef4b4` | CC-BY-SA-4.0 | Closest candidates: `c-review`, `modern-cpp`, and `testing-handbook-skills` (`address-sanitizer`, `libfuzzer`, `harness-writing`). Not imported: the share-alike licence is a poor fit next to this repository's MIT/Apache-2.0 files (the project licence at the time; AGPL-3.0-or-later since D-63), the material is split over several plugins, and none of it covers Rust<->C FFI or building through the `cc` crate. |
 | https://github.com/anthropics/skills | `e4bb5d960d87126ff3b3a8af1a104b7db67560ba` | n/a | Contains no C/C++ skill. |
 
 `skills/c-cpp-safety/SKILL.md` was written for this repository instead.

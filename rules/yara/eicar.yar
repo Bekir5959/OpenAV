@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 // EICAR anti-malware test file detection.
 //
 // The 68-byte EICAR string is written as hex so that this rule file itself is not detected

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 # PowerShell version 2 requested: the v2 engine has no AMSI and no script block logging
 # (T1562.010 downgrade attack).
 [[rule]]

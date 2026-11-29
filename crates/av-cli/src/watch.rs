@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! `av-cli watch`: real-time scanning of directories (Phase 3, `docs/PHASE3_PLAN.md`).
 //!
 //! The platform sensor feeds [`av_rt::Pipeline`]; the pipeline calls [`EngineTarget`], which

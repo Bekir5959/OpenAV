@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! ETW controller side: start, enable, query and stop one real-time session.
 
 use std::mem::{offset_of, size_of};

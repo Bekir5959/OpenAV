@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Windows adapter: the trust decision of the operating system.
 //!
 //! `WinVerifyTrust` evaluates the embedded signature; when the file has none, the system catalog

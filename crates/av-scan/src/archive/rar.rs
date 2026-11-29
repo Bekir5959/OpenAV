@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! RAR 4/5 through our own safe wrapper over `unrar_sys` (vendored UnRAR, C++) — D-19.
 //!
 //! Why not the `unrar` crate: its `read()` buffers a whole entry without any bound and cannot be

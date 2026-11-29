@@ -2,11 +2,14 @@
 
 Rust antivirus / EDR for Windows 10/11 x64 (hobby project, professional standards). Product name is
 undecided; the temporary crate prefix is `av-` ("Kalkan" was a placeholder and is **not** the name).
+Licence: **AGPL-3.0-or-later** with an AGPL v3 §7 additional permission (`LICENSE`,
+`LICENSE-EXCEPTION`; D-63). Commits up to the tag `last-mit-apache` are MIT OR Apache-2.0.
 
 ## 0. Language policy
 
 - Everything is **English**: documentation, code comments, rustdoc, commit messages, PR text, and
-  all communication with sub-agents.
+  all communication with sub-agents. The single exception is the Turkish `## Lisans` section of
+  `README.md`, which is fixed maintainer text (D-63); do not translate or reword it.
 - Never lose existing code or documents: move/archive instead of deleting, and ask before any
   destructive change.
 
@@ -22,6 +25,7 @@ undecided; the temporary crate prefix is `av-` ("Kalkan" was a placeholder and i
 | `docs/RESEARCH.md` | Crate and platform research with sources |
 | `docs/TESTING.md`, `docs/RULES.md` | Test strategy, rule-writing guide |
 | `THIRD_PARTY.md` | All third-party components: crates, UnRAR (licence in `licenses/`), tooling, data, ideas — update when dependencies change |
+| `CONTRIBUTING.md`, `REUSE.toml`, `LICENSES/` | DCO sign-off, SPDX headers, REUSE licence annotations and texts (D-63) |
 | `.claude/THIRD_PARTY.md` | Imported skills/agents, their sources and licenses |
 | `docs/audits/` | Audit reports produced by the `audit` skill (open findings to fix) |
 | `docs/STANDARDS.md` | International standards alignment ("aligned, not certified") and claims we must never make |
@@ -59,7 +63,7 @@ Next (D-50 order): Phase 1.5 (`docs/PHASE1_5_PLAN.md`), then Phase 6.5, then Pha
 | Language | Where | What it does | How it is built |
 |---|---|---|---|
 | **Rust** (edition 2024, MSRV 1.95, toolchain pinned 1.97.0) | `crates/*`, `fuzz/` | All first-party code: engine, service, CLI, drivers later | Cargo workspace |
-| **C++** (third-party only) | inside the `unrar_sys` crate (UnRAR 7.1, 83 `.cpp`/64 `.hpp`) | RAR decompression for `av-scan` | `unrar_sys/build.rs` via the `cc` crate, warnings **disabled** upstream, static link |
+| **C++** (third-party only) | inside the `unrar_sys` crate (UnRAR 7.1, 83 `.cpp`/64 `.hpp`) | RAR decompression for `av-scan` (to move into the separate MIT OR Apache-2.0 program `av-rar-worker`, D-63) | `unrar_sys/build.rs` via the `cc` crate, warnings **disabled** upstream, static link |
 | **Win32 C ABI** | `windows-sys` / `windows` crates | Raw FFI to OS APIs (Windows-only code paths) | Rust bindings, no C compiler |
 | **C ABI exports** | `av-amsi` (cdylib) | COM entry points for the AMSI provider (hand-written vtables, D-48) | Cargo `cdylib` |
 | YARA rule language | `rules/yara/` (Phase 1) | Detection rules compiled by yara-x | yara-x at run time |
@@ -190,6 +194,28 @@ inside the sandboxed worker with the D-19 limits.
 - Callbacks from C must be able to abort work (e.g. budget exhausted) — see D-19 for UnRAR.
 
 **Other languages**: use that language's standard formatter, linter and test tools.
+
+<!-- REUSE-IgnoreStart -->
+
+**Licensing** (D-63)
+- Every new first-party file starts with an SPDX header in its comment syntax (after a `#!` line,
+  if any), e.g. for Rust:
+  `// SPDX-License-Identifier: AGPL-3.0-or-later` and
+  `// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>`.
+  Files without comment syntax go into `REUSE.toml`. Third-party files (`.claude/` imports,
+  `licenses/`, `LICENSES/`) keep their own licence and never get the project header.
+  `reuse lint` must pass.
+- Commits from outside contributors follow the DCO (`Signed-off-by:`, `git commit -s`;
+  `CONTRIBUTING.md`); there is no CLA. The project's own commits (including those made by its
+  agents) need no `Signed-off-by:` line; they carry the `Co-Authored-By:` trailer from §7 instead.
+- Dependencies stay free of GPL/AGPL/LGPL (D-04, `cargo deny check`); our own AGPL licence does
+  not change that.
+- The RAR worker and RAR protocol crates (`av-rar-worker`, `av-rar-proto`, planned in
+  `docs/RAR_WORKER_PLAN.md`) stay `MIT OR Apache-2.0` and must never depend (not even as a
+  dev-dependency) on `av-core`, `av-scan` or any other AGPL crate.
+- Any web/network-facing UI shows the licence and a link to the corresponding source (AGPL §13).
+
+<!-- REUSE-IgnoreEnd -->
 
 **Malware safety**
 - **Never** add a real malware sample to the repository. Tests use the EICAR test string, assembled

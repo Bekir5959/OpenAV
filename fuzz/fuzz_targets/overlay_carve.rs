@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Fuzz target: overlay carving and padding removal helpers (Phase 1.5 WP A, D-55..D-58).
 //!
 //! - `av_scan::carve::next_candidate` terminates, returns strictly increasing offsets inside the

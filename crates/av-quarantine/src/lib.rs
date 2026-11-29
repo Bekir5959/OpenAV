@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Encrypted quarantine with metadata, an audit log and handle-based, junction-safe
 //! move/restore (`docs/PHASE2_PLAN.md` §2.2).
 //!

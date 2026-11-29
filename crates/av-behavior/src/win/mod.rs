@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Windows ETW real-time behaviour sensor (Phase 4, `docs/PHASE4_PLAN.md`, D-47).
 //!
 //! Two real-time sessions, both named after [`EtwConfig::session_name`] (a stale session with the

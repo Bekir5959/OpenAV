@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! End-to-end test of `av-cli watch` (Phase 3 acceptance criterion: a newly written EICAR is
 //! caught within seconds). Linux only: uses the inotify development sensor.
 #![cfg(target_os = "linux")]

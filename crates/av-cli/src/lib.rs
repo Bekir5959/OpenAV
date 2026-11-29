@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Command-line scanner: builds the engine, walks the given paths (never following symlinks or
 //! junctions), scans every file — and on Windows every NTFS alternate data stream — on a pool of
 //! worker threads, and produces per-file records plus a summary.

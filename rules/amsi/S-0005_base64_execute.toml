@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 # Base64-decoded content executed dynamically: a common obfuscation layer (T1027, T1140).
 [[rule]]
 id = "S-0005"

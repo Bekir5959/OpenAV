@@ -3,6 +3,7 @@
 > Status: Phase 1 (static CLI scanner) implemented; Windows runtime checks (System32 FP run, ADS, WinVerifyTrust) still to be executed on a Windows VM. The rationale for the technology choices is in `docs/RESEARCH.md`.
 > Principle: **Rust is the primary language** (memory safety + speed). No Python, including for ML training. C/C++ is accepted only as a side component (e.g. `unrar`, LightGBM at training time); C/C++ code that touches untrusted data always runs inside the low-privilege worker and is listed in `docs/DECISIONS.md`.
 > Language policy (D-23): documentation, code comments and agent communication are in English.
+> Licence (D-63): AGPL-3.0-or-later with an additional permission under AGPL v3 §7 (`LICENSE-EXCEPTION`: Windows/SDK/WDK components and UnRAR). Only the planned RAR worker and RAR protocol crates are `MIT OR Apache-2.0`.
 
 ---
 
@@ -11,7 +12,7 @@
 Which language lives where in this repository:
 
 - **Rust — all first-party code.** A single Cargo workspace (edition 2024, MSRV 1.90, toolchain pinned to 1.97.0). The crates under `crates/` are: `av-core`, `av-scan`, `av-sig`, `av-ml`, `av-train`, `av-behavior`, `av-memscan`, `av-amsi` (cdylib), `av-ransom`, `av-quarantine`, `av-device`, `av-rt`, `av-update`, `av-worker`, `av-sandbox`, `av-fs`, `av-ipc`, `av-service`, `av-agent`, `av-cli`, `av-llm` and `av-testkit` (test-only).
-- **C++ — third-party only.** The UnRAR 7.1 source is vendored inside the `unrar_sys` crate (83 `.cpp` / 64 `.hpp` files). It is compiled by that crate's `build.rs` through the `cc` crate with warnings disabled, and linked statically into `av-scan` for RAR extraction. The FFI declarations are hand-written (no bindgen). This code runs only inside the low-privilege worker (D-03, D-19). Known issue: its `build.rs` uses the host-side `cfg!(windows)` instead of `CARGO_CFG_TARGET_OS`, which breaks cross-compilation (a Linux→Windows build tries to link pthread).
+- **C++ — third-party only.** The UnRAR 7.1 source is vendored inside the `unrar_sys` crate (83 `.cpp` / 64 `.hpp` files). It is compiled by that crate's `build.rs` through the `cc` crate with warnings disabled, and linked statically into `av-scan` for RAR extraction. The FFI declarations are hand-written (no bindgen). This code runs only inside the low-privilege worker (D-03, D-19). Planned (D-63, `docs/RAR_WORKER_PLAN.md`): UnRAR moves out of `av-scan` into the separate, permissively licensed program `av-rar-worker`, reached over the `av-rar-proto` pipe protocol; until then the in-process combination is covered by `LICENSE-EXCEPTION`. Known issue: its `build.rs` uses the host-side `cfg!(windows)` instead of `CARGO_CFG_TARGET_OS`, which breaks cross-compilation (a Linux→Windows build tries to link pthread).
 - **Win32 C ABI.** Reached through the `windows-sys` / `windows` crates: raw FFI to OS APIs, on Windows-only code paths.
 - **C ABI exports.** `av-amsi` (cdylib) exports the COM entry points `DllGetClassObject`, `DllCanUnloadNow`, `DllRegisterServer` and `DllUnregisterServer`; the COM vtables are hand-written over `windows-sys` (D-48) and every export/method is wrapped in `catch_unwind`.
 - **Pure-Rust replacements, chosen deliberately** instead of C libraries: `libbz2-rs-sys` (the bzip2 C API implemented in Rust), `miniz_oxide` (deflate), `lzma-rust2` (xz/LZMA).
@@ -58,6 +59,11 @@ Which language lives where in this repository:
  Optional (Phase 10, test VM only): minifilter driver
 ```
 
+**User interface and AGPL §13 (D-63).** The project is AGPL-3.0-or-later. Any web- or
+network-facing user interface (the Phase 12 UI, a remote console or anything else users reach over
+a network) must show a line with the licence and a link to the corresponding source of the running
+version. The local `av-tray` UI should show the same line in its "About" view.
+
 ---
 
 ## 3. Crates and responsibilities
@@ -78,6 +84,8 @@ Which language lives where in this repository:
 | `av-rt` | lib | **Implemented (Phase 3):** engine-independent real-time pipeline — per-file debounce (FileRef or path), bounded priority queue (removable/virtual volume, MotW, executable types first; fairness pop), verdict cache with invalidation/taint (T-38), global rate limit (T-37), bounded walks for `Overflow`/`VolumeArrived`, never-silent drops (counted + rescans), `Metrics`; Linux inotify development sensor | pure (+ Linux inotify) | `av-core`, `serde`, `rustix` |
 | `av-update` | lib | Ed25519-signed packages, monotonic version, expiry, freeze protection | pure | `ed25519-dalek`, `sha2` |
 | `av-worker` | bin | low-privilege parsing worker; requests over stdin/handles, structured responses | win + pure | `av-scan`, `av-ml` |
+| `av-rar-proto` | lib | **Planned (D-63):** generic "archive in, entries out" pipe protocol between `av-scan` and the RAR worker; `MIT OR Apache-2.0` | pure | — (std only) |
+| `av-rar-worker` | bin + lib | **Planned (D-63):** separate program holding UnRAR and the D-19/D-35 wrapper (moved from `av-scan`); `MIT OR Apache-2.0`, never depends on an AGPL crate; launched by `av-sandbox` in the service | win + pure | `av-rar-proto`, `unrar_sys`, `tempfile` |
 | `av-sandbox` | lib | AppContainer profile, mitigation policies, job object, handle list | win | `windows-sys` |
 | `av-fs` | lib | **Implemented:** no-follow open of files/directories (Unix `openat2`/`O_NOFOLLOW` walk; Windows `FILE_FLAG_OPEN_REPARSE_POINT` + final-path verification), `FileId`, `SafeDir::create_new/open_child/remove_child_if_same`, delete by handle (POSIX semantics on Windows), ADS enumeration, `final_path`, `protected_system_roots` | win + pure | `rustix`, `windows-sys` |
 | `av-ipc` | lib | named pipe server/client, SDDL, client verification, message schema | win + pure | `tokio`, `serde` |

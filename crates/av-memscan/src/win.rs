@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Windows backend: `VirtualQueryEx` / `ReadProcessMemory` on a handle opened with
 //! `PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ`. Nothing here can write to, suspend or
 //! inject into the target. Protected (PPL) processes are detected first and skipped.

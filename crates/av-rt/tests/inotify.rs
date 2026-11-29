@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Linux integration tests: the real inotify sensor feeding the real pipeline on a temp dir.
 //!
 //! No malware is involved: the scan target is a recorder and files contain filler bytes.

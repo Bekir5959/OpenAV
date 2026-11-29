@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Phase 4 acceptance test: "all simulators are detected" (`docs/PHASE4_PLAN.md` §4).
 //!
 //! Starts the real ETW sensor (`av_behavior::win::run_etw_sensor`) with the built-in rule pack

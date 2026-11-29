@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Bounded process tree keyed by [`ProcessKey`] (pid + start time, so PID reuse cannot confuse two
 //! process instances).
 //!

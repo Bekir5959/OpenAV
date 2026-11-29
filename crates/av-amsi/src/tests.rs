@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Rule-pack tests: every built-in script rule against its named positive and negative fixtures,
 //! plus evaluation/record bounds. Fixtures are assembled at run time from fragments, so no
 //! AMSI-bypass string or test marker is stored whole in the source.

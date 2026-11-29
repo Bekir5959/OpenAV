@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! The store master key and how it is kept on disk.
 //!
 //! The master key is 32 random bytes from the OS CSPRNG. It is never used to encrypt directly:

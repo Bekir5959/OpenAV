@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Fuzz target: the ETW property decoders (`av_behavior::etw_decode`) and the record
 //! normalizer (`av_behavior::etw::Normalizer`). The decoders must never panic and must respect
 //! their caps; the normalizer, driven by a byte-coded stream of decoded records with tiny

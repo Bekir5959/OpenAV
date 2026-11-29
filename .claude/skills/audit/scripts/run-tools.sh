@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 # Runs every available static/dynamic analysis tool for each language in the repo and writes
 # logs plus a machine-readable summary to $OUT (default: target/audit). Local only: it never
 # sends data anywhere and never executes sample files. Tools that are missing are reported as
@@ -148,6 +150,10 @@ else
     --suppress=missingIncludeSystem "$VENDOR" > "$OUT/vendor-unrar-cppcheck.log" 2>&1
   printf 'vendor-unrar-cppcheck\tINFO (%s findings)\t%s\n' "$(grep -c ': \(warning\|error\|portability\)' "$OUT/vendor-unrar-cppcheck.log" || true)" "$OUT/vendor-unrar-cppcheck.log" >> "$SUMMARY"
 fi
+
+# ---------------------------------------------------------------- licensing (D-63)
+# Every file needs licence + copyright information (SPDX header or REUSE.toml).
+if have reuse; then run reuse-lint reuse lint; else skip reuse-lint "reuse not installed"; fi
 
 # ---------------------------------------------------------------- other files
 if have actionlint; then run yaml-actionlint actionlint; else skip yaml-actionlint "actionlint not installed"; fi

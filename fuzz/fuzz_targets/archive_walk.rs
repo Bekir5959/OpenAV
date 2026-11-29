@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Fuzz target: `av_scan::archive::walk` must never panic, never exceed the budget and must
 //! terminate, for every container kind. Byte 0 selects the container kind, byte 1 drives the
 //! sink's behavior (when to return `Flow::Stop`).

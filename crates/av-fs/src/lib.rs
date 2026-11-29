@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Safe file primitives for remediation code (Phase 2, `docs/PHASE2_PLAN.md` §2.1) and NTFS
 //! alternate data stream enumeration (Phase 1).
 //!

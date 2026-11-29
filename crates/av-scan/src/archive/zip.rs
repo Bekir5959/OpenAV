@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! ZIP and ZIP-based containers (OOXML, JAR, APK, MSIX) via the `zip` crate.
 //!
 //! The central directory is iterated lazily ([`ZipIterable`]), so an archive that declares

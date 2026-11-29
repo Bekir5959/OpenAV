@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Normalized behaviour events: the contract between the sensors (Windows ETW consumer, synthetic
 //! test sources) and the engine (process tree, rules, scoring). Phase 4, `docs/PHASE4_PLAN.md`.
 //!

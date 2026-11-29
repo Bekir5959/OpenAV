@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Harmless behaviour simulators (Phase 4 acceptance: "all simulators are detected").
 //!
 //! **Never shipped** (`publish = false`, not part of any distribution package). Each subcommand

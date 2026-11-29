@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! The behaviour engine: consumes [`Event`]s in time order, keeps the [`ProcessTree`] current,
 //! evaluates the [`RuleSet`] with bounded per-rule, per-process partial-match state, and turns
 //! rule hits into [`Alert`]s carrying an `av_core::Signal` (source `Behavior`) and a per-process

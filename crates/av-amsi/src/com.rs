@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! In-process COM server: `IClassFactory` and `IAntimalwareProvider(2)` with hand-written
 //! vtables over `windows-sys` (D-48), plus the four DLL exports.
 //!

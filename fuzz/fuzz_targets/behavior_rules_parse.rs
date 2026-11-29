@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Fuzz target: `av_behavior::parse_rules_bytes` (behaviour rule TOML) must never panic on
 //! arbitrary bytes; every accepted rule satisfies the schema invariants; and a set built from
 //! accepted rules can evaluate a small fixed event stream without panicking, with every alert

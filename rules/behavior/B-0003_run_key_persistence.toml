@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 # A value written under a Run/RunOnce key starts a program at every logon (T1547.001).
 [[rule]]
 id = "B-0003"

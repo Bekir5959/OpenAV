@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! String normalization and field matchers for behaviour rules.
 //!
 //! Every value coming from a sensor is untrusted. Matching is **case-insensitive** for every

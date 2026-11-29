@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Phase 1.5 work package B: identical objects scanned once (H-10, D-59) and match byte ranges
 //! as evidence (H-11, D-60). Uses only `av_testkit` (EICAR assembled at run time, synthetic PE
 //! images, in-memory archives); nothing is executed.

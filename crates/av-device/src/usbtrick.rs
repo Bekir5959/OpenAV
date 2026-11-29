@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Heuristics for the root directory of a freshly arrived removable volume.
 //!
 //! Two classic USB-worm patterns are flagged from a plain directory listing (no file content is

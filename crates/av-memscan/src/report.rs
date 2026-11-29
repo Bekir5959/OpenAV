@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Per-process reports and the run summary. Reports carry addresses, sizes, protections, rule ids
 //! and reasons only — never memory contents (THREAT_MODEL: a memory scanner must not become a
 //! secret dumper).

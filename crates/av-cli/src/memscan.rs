@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! `av-cli memscan`: process memory scanning (Phase 6). Passive: report only — nothing is ever
 //! written to, suspended in or terminated in a scanned process.
 

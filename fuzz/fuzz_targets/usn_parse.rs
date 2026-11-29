@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Fuzz target for the USN change-journal parsers of `av-device`: record framing of
 //! `FSCTL_READ_USN_JOURNAL` output (USN_RECORD_V2/V3, other versions stepped over) and
 //! `USN_JOURNAL_DATA`. They must never panic, read out of bounds or loop without consuming input.

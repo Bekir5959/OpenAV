@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Bounded parser for Linux `/proc/<pid>/maps` (development backend).
 //!
 //! The text is produced by the kernel, but path names come from the scanned process (it can map

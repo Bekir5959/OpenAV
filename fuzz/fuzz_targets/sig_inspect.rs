@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Fuzz target: `av_sig::inspect_embedded` must never panic or abort on hostile PE images and
 //! certificate tables, must only report a digest match for an input that has a signature, and
 //! `av_sig::to_signals` must only emit `SIG-` signals and never a Benign one without an OS result.

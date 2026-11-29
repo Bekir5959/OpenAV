@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Behaviour rule files (`rules/behavior/*.toml`): schema, loader and validator.
 //!
 //! The schema is documented in `docs/RULES.md` §2 (decision D-46). Rule files are untrusted

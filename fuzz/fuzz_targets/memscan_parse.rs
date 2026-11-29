@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Fuzz target: the `av-memscan` parsers of hostile bytes — PE headers and base relocations (the
 //! image file on disk and the scanned process's in-memory headers), the image-vs-disk code check
 //! (every executable section, relocations recomputed with a load delta), and `/proc/<pid>/maps`

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Append-only audit log of quarantine actions (`<root>/audit.jsonl`).
 //!
 //! One JSON object per line (JSON Lines). Every record carries `prev`, the SHA-256 (hex) of the

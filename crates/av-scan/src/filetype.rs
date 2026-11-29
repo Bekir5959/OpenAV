@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! File type detection (magic bytes + heuristics) and extension consistency.
 //!
 //! CONTRACT (Phase 1, frozen): the signatures of `FileType`, `detect` and `ext_mismatch` do not

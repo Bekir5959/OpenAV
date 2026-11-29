@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 # Download cradle: content fetched from the network and executed in memory (T1059.001, T1105).
 [[rule]]
 id = "S-0004"

@@ -1,0 +1,13 @@
+Additional permission under GNU AGPL version 3 section 7
+
+If you modify this Program, or any covered work, by linking or combining
+it with (a) components of the Microsoft Windows operating system, the
+Windows SDK or the Windows Driver Kit (WDK), including their libraries,
+headers and runtime components, or (b) the UnRAR library by Alexander
+Roshal (or a modified version of that library), containing parts covered
+by the terms of their respective licenses, the licensors of this Program
+grant you additional permission to convey the resulting work.
+Corresponding Source for a non-source form of such a combination shall
+not include the source code for the parts of the components listed in
+(a), but shall include the source code for the parts of the UnRAR library
+used, as well as that of the covered work.

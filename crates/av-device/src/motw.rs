@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Mark-of-the-Web: the `Zone.Identifier` alternate data stream.
 //!
 //! Browsers, mail clients and (some) archivers attach a small INI-style stream to files that came

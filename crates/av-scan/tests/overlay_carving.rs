@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Phase 1.5 work package A: overlay carving (H-9b, D-55), installer/SFX payloads (D-56) and
 //! trailing-padding removal (H-9a, D-57). Uses only `av_testkit` (EICAR assembled at run time,
 //! synthetic PE images, in-memory archives); nothing is executed.

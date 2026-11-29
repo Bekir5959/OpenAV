@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Fuzz target: `av_scan::names::check_name` must never panic on arbitrary Unicode names, must
 //! only emit well-formed `NAME-` signals, and name tricks alone must never reach `Suspicious`.
 #![no_main]

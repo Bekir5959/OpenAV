@@ -1,0 +1,95 @@
+# REUSE (https://reuse.software) licensing information for files that cannot carry an SPDX header
+# or that come from third parties. First-party source files carry their own SPDX header instead.
+# `reuse lint` must pass (docs/DECISIONS.md D-63).
+version = 1
+
+# ---------------------------------------------------------------- first-party (AGPL-3.0-or-later)
+
+[[annotations]]
+path = [
+    "**/*.md",
+    "**/Cargo.toml",
+    "Cargo.lock",
+    "fuzz/Cargo.lock",
+    "deny.toml",
+    "clippy.toml",
+    "rustfmt.toml",
+    "rust-toolchain.toml",
+    "REUSE.toml",
+    ".cargo/*.toml",
+    ".gitignore",
+    "crates/av-cli/tests/fp_allowlist.txt",
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 Bekir <195922150+Bekir5959@users.noreply.github.com>"
+SPDX-License-Identifier = "AGPL-3.0-or-later"
+
+# ---------------------------------------------------------------- third-party licence texts
+
+[[annotations]]
+path = "licenses/UnRAR-license.txt"
+precedence = "override"
+SPDX-FileCopyrightText = "Alexander Roshal"
+SPDX-License-Identifier = "LicenseRef-UnRAR"
+
+# ---------------------------------------------------------------- imported Claude Code content
+# Copied verbatim; sources, commits and vetting notes in .claude/THIRD_PARTY.md, licence texts in
+# .claude/licenses/. These files keep their own licences and carry no project header.
+
+# obra/superpowers (MIT)
+[[annotations]]
+path = [
+    ".claude/skills/brainstorming/**",
+    ".claude/skills/dispatching-parallel-agents/**",
+    ".claude/skills/executing-plans/**",
+    ".claude/skills/finishing-a-development-branch/**",
+    ".claude/skills/receiving-code-review/**",
+    ".claude/skills/requesting-code-review/**",
+    ".claude/skills/subagent-driven-development/**",
+    ".claude/skills/systematic-debugging/**",
+    ".claude/skills/test-driven-development/**",
+    ".claude/skills/using-git-worktrees/**",
+    ".claude/skills/using-superpowers/**",
+    ".claude/skills/verification-before-completion/**",
+    ".claude/skills/writing-plans/**",
+    ".claude/skills/writing-skills/**",
+    ".claude/licenses/superpowers-LICENSE",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "2025 Jesse Vincent"
+SPDX-License-Identifier = "MIT"
+
+# anthropics/claude-plugins-official, plugins/pr-review-toolkit (Apache-2.0)
+[[annotations]]
+path = [
+    ".claude/agents/**",
+    ".claude/commands/**",
+    ".claude/licenses/claude-plugins-official-LICENSE",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "Anthropic, PBC"
+SPDX-License-Identifier = "Apache-2.0"
+
+# actionbook/rust-skills (MIT, declared upstream; see the caveat in .claude/THIRD_PARTY.md)
+[[annotations]]
+path = [
+    ".claude/skills/rust-router/**",
+    ".claude/skills/m06-error-handling/**",
+    ".claude/skills/m07-concurrency/**",
+    ".claude/skills/m10-performance/**",
+    ".claude/licenses/rust-skills-LICENSE",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "ZhangHanDong and the rust-skills contributors"
+SPDX-License-Identifier = "MIT"
+
+# actionbook/rust-skills `unsafe-checker` (MIT), rules derived from
+# Rust-Coding-Guidelines/rust-coding-guidelines-zh (MIT)
+[[annotations]]
+path = ".claude/skills/unsafe-checker/**"
+precedence = "override"
+SPDX-FileCopyrightText = [
+    "ZhangHanDong and the rust-skills contributors",
+    "2021 Rust Coding Guidelines (Unofficial)",
+]
+SPDX-License-Identifier = "MIT"

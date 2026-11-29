@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Pure helpers for Windows path strings (UTF-16). No OS calls, so they are unit-tested on every
 //! platform even though only the Windows implementation uses them.
 

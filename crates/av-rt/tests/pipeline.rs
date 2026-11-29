@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Threaded pipeline tests with synthetic events (run on every platform): debounce, priority,
 //! overflow accounting, verdict cache, rate limiting, concurrency cap, failure isolation and
 //! shutdown. Deterministic timing rules are covered by the fake-clock unit tests in `core.rs`;

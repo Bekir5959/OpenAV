@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Fuzz target: the AMSI provider's script path (`av_amsi::script`, `av_amsi::deobf`,
 //! `av_amsi::session` and `av_amsi::record`). The first byte selects the mode: content scanning
 //! with the built-in rule pack (decoder, normaliser, both match views, evaluation record), the

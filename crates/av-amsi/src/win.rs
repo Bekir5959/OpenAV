@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Windows side of the provider that is not COM: configuration (HKLM only), the findings log
 //! (restrictive ACL, append-only for users), the Application event-log fallback for lost records,
 //! and COM/AMSI registration used by `av-cli amsi` and `DllRegisterServer`.

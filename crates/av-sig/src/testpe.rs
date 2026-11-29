@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Test-only builders: a minimal PE32/PE32+ image and a **synthetic** Authenticode signature.
 //!
 //! The "signature" is structurally valid CMS with the right Authenticode digest, but its

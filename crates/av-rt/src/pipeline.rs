@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! The threaded shell around [`Core`]: sensor threads, the debounce timer, the walker and the
 //! worker pool.
 

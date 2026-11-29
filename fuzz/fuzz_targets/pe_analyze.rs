@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Fuzz target: `av_scan::pe::analyze_pe` must never panic or abort on malformed PEs, must keep
 //! the overlay range inside the input, must keep facts and status consistent ("not analyzed"
 //! never looks like "clean"), must only emit known `PE-` signals, and PE heuristics alone must

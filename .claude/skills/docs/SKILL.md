@@ -23,7 +23,7 @@ says something the code contradicts, the doc is wrong (or the code is — then r
 
 | File | Keep current |
 |---|---|
-| `README.md` | one-paragraph purpose, status (phase), build/test commands, doc index table, license |
+| `README.md` | one-paragraph purpose, status (phase), build/test commands, doc index table, license (the `## Lisans` section is fixed maintainer text in Turkish — the only non-English text allowed, D-63; do not translate or reword it) |
 | `docs/ARCHITECTURE.md` | **Language map** (every language/native component: where, what it does, how it is built, FFI mechanism), process model, crate table (every crate incl. test-only ones), data flows, dev/test environment |
 | `CLAUDE.md` §2–§4 | language map table, crate table, build/test commands — same facts as ARCHITECTURE, shorter |
 | `docs/COVERAGE.md` | only when detections changed (status, module, rule ID, test ID) |
