@@ -4,6 +4,12 @@
 >
 > Numbering note: D-67, D-68 and D-69 were never assigned (no entry, no reference); the numbers are not reused.
 
+## 2026-11-29 (x) — Protection goals added to the roadmap
+
+| # | Decision | Rationale |
+|---|---|---|
+| D-100 | **Maintainer protection goals enter the roadmap** (`docs/PLAN_ADDENDUM_PROTECTION.md`): P-1 ELAM, Antimalware-PPL and ETW-TI — researched at the start of Phase 10 and prototyped in the test-signing VM if feasible (supersedes the "out of scope" part of D-14 for prototyping; production still needs Microsoft signing/MVI); P-2 ransomware prevention, rollback and a post-infection recovery assistant (Phase 8); P-3 MBR/GPT/VBR/UEFI boot protection (user-mode baseline, backup, restore and ESP checks in Phase 8/9; kernel-mode blocking of raw boot-sector writes reopened as a Phase 10 proposal); P-4 USB-borne threats (removable media in both directions; Phase 3 extension and Phases 8–10); P-5 network worms and lateral movement (rules, exposure checks, network sub-phase, opt-in WFP containment). Kernel-driver items still need the maintainer's go-ahead when Phase 10 starts. | Maintainer requests; each item gets research, threat-model questions, acceptance tests and CI in its phase |
+
 ## 2026-11-29 (w) — Analysis stack and rule sources
 
 | # | Decision | Rationale |
