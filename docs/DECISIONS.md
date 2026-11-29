@@ -224,9 +224,9 @@
 | D-07 | Additional crates approved: `av-train`, `av-sandbox`, `av-fs`, `av-ipc`, `av-agent`. | |
 | D-08 | A separate `av-agent` process in every user session. | Raw Input / clipboard do not work in session 0. |
 | D-09 | **The project has no name yet** (it is not "Kalkan"). Temporary crate prefix `av-`; a bulk rename follows once the name is decided. | |
-| D-10 | **Hardware:** the development machine is an older x86-64 CPU without SSSE3/SSE4.1/AVX (pre-2011 class) running Windows 10; release builds stay on the x86-64-v1 baseline. Heavy work (builds, ML training) runs in a cloud container (≈15 GB RAM, 4 cores, ephemeral disk). | |
-| D-11 | **CPU baseline x86-64-v1.** No `target-cpu=native` or compile-time SSE4/AVX; SIMD only with runtime detection. | The developer's CPU has no SSSE3/SSE4.1/AVX. |
-| D-12 | **Primary target Windows 10 22H2** (the developer's system; this CPU cannot run Windows 11 24H2), Windows 11 secondary. | |
+| D-10 | **Hardware target:** OpenAV must run on older x86-64 CPUs without SSSE3/SSE4.1/AVX (pre-2011 class) under Windows 10; release builds stay on the x86-64-v1 baseline. Heavy work (builds, ML training) runs in cloud build environments. | Reworded 2026-11-29 to project terms (public repository, no contributor details). |
+| D-11 | **CPU baseline x86-64-v1.** No `target-cpu=native` or compile-time SSE4/AVX; SIMD only with runtime detection. | Target CPUs may lack SSSE3/SSE4.1/AVX (D-10). |
+| D-12 | **Primary target Windows 10 22H2** (older CPUs of the D-10 class cannot run Windows 11 24H2), Windows 11 secondary. | |
 | D-13 | No `ort`/ONNX in the agent; our own tree evaluator. For training, LightGBM (`lightgbm3`, C++) is a candidate because of the memory constraint. | `ort` is banned in `deny.toml`. |
 | D-14 | ELAM/PPL/ETW-TI/production-signed drivers are out of scope (they require MVI). The driver runs in the test-signing VM only. | THREAT_MODEL §1. |
 | D-15 | **cargo-xwin is not used in CI.** Windows build/test runs on the `windows-latest` runner (VS preinstalled). xwin is only an optional local convenience; the downloaded CRT/SDK files are never placed in the repository, a public cache or an artifact. | The Microsoft Build Tools terms forbid "sharing/publishing"; using MSVC libraries on Linux is a gray area. |
