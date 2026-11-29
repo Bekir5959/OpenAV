@@ -1,4 +1,4 @@
-# AV Project — Technology Research and Decisions (2026-11-28)
+# OpenAV — Technology Research and Decisions (2026-11-28)
 
 > Compiled from crates.io/docs.rs/GitHub and primary sources. `[?]` = unverified, confirm before use.
 

@@ -1,4 +1,4 @@
-# AV Project — Architecture (DRAFT v0.1)
+# OpenAV — Architecture (DRAFT v0.1)
 
 > Status (2026-11-29): Phases 1–6 and Phase 1.5 (static depth) are implemented; their tests and acceptance checks run on Linux and on the GitHub-hosted Windows CI runner (System32 calibration 0 Malicious / 0 Suspicious, D-45). Phase 1.5 awaits its phase-end audit and the Windows CI run of WP D, WP E and the RAR worker. Components below marked as planned do not exist yet. The rationale for the technology choices is in `docs/RESEARCH.md`.
 > Principle: **Rust is the primary language** (memory safety + speed). No Python, including for ML training. C/C++ is accepted only as a side component (e.g. `unrar`, LightGBM at training time); C/C++ code that touches untrusted data always runs in a separate low-privilege process (UnRAR: `av-rar-worker`, D-80) and is listed in `docs/DECISIONS.md`.

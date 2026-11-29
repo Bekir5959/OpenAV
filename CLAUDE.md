@@ -1,7 +1,7 @@
 # CLAUDE.md — operating manual for Claude Code in this repository
 
-Rust antivirus / EDR for Windows 10/11 x64 (hobby project, professional standards). Product name is
-undecided; the temporary crate prefix is `av-` ("Kalkan" was a placeholder and is **not** the name).
+Rust antivirus / EDR for Windows 10/11 x64 (hobby project, professional standards). Product name:
+**OpenAV** (D-96); the crate prefix stays `av-` ("Kalkan" was a placeholder and is **not** the name).
 Licence: **AGPL-3.0-or-later** with an AGPL v3 §7 additional permission (`LICENSE`,
 `LICENSE-EXCEPTION`; D-63, D-70). Commits before the one titled
 `License: relicense to AGPL-3.0-or-later` are MIT OR Apache-2.0 (no tag marks the boundary).

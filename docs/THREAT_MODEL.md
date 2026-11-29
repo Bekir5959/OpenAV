@@ -1,4 +1,4 @@
-# AV Project — Threat Model (DRAFT v0.1)
+# OpenAV — Threat Model (DRAFT v0.1)
 
 > Status: updated as each module is developed; last update 2026-11-29 (Phase 1.5 and the RAR worker separation). IDs T-01…T-139 are assigned in order of addition (T-129 is not assigned); proposals carry T-HD-* IDs (§6).
 > Source research date: 2026-11-28. Items tagged `[unverified]` must be re-confirmed against a primary source.

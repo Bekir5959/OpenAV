@@ -1,4 +1,4 @@
-# AV Project (name not yet decided)
+# OpenAV
 
 A layered antivirus / EDR for Windows 10/11 (x64), written in **Rust**. A hobby project with a serious engineering standard.
 

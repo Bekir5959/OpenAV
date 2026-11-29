@@ -4,6 +4,12 @@
 >
 > Numbering note: D-67, D-68 and D-69 were never assigned (no entry, no reference); the numbers are not reused.
 
+## 2026-11-29 (s) — Product name
+
+| # | Decision | Rationale |
+|---|---|---|
+| D-96 | **The product is named OpenAV** (supersedes the "name undecided" part of D-09). Crate names keep the `av-` prefix; binaries, paths and identifiers are not renamed by this decision. | The public repository is already published as OpenAV |
+
 ## 2026-11-29 (r) — Audit schedule and agent setup
 
 | # | Decision | Rationale |

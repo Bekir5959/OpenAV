@@ -7,7 +7,7 @@
 # KALKAN (placeholder name) — Windows Antivirus / EDR Project in Rust
 
 > "Kalkan" was a placeholder name used when this brief was written. It is **not** the product name;
-> the name is still undecided (D-09). Crates use the temporary prefix `av-`.
+> the name is still undecided (D-09; since D-96 the product is named **OpenAV**). Crates use the temporary prefix `av-`.
 
 > This file is the project's master brief. Read it first in every session.
 
