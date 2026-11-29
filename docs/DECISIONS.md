@@ -4,6 +4,12 @@
 >
 > Numbering note: D-67, D-68 and D-69 were never assigned (no entry, no reference); the numbers are not reused.
 
+## 2026-11-29 (w) — Analysis stack and rule sources
+
+| # | Decision | Rationale |
+|---|---|---|
+| D-99 | **Analysis stack (maintainer decision; refines D-98).** (a) *Emulation:* `libmwemu` only (Apache-2.0, from crates.io `=1.0.2` — no git dependency, `deny.toml` allows none), with the D-98 (a) constraints; the Windows DLLs it needs are never bundled — the worker uses the host's own System32/SysWOW64 read-only and never triggers libmwemu's Microsoft-symbol-server download path. (b) *Not used:* Speakeasy (depends on Unicorn), Unicorn and Qiling (GPL-2.0; libmwemu suffices), DRAKVUF (licence terms also cover IPC clients). The Speakeasy part of D-98 is withdrawn. (c) *Kept:* `yara-x` (BSD-3-Clause) for signature/rule scanning, `goblin` (MIT) for PE/ELF parsing, `iced-x86` (MIT) through libmwemu. (d) *Rule sources:* Mandiant **capa-rules** (Apache-2.0) for capability detection through an own bounded Rust matcher (Phase 6.5 WP D; the capa engine itself is Python and not used); Florian Roth's **signature-base** YARA rules — licence terms are verified and recorded in THIRD_PARTY.md before any rule is imported; imported rules keep their author/reference metadata and must compile under yara-x (rules that need LOKI/THOR-specific external variables are adapted or skipped and listed), and every imported rule must pass the System32 calibration. (e) *Dynamic analysis:* CAPE Sandbox (GPL-3.0) only as a separate service reached over its REST API (Phase 11), never embedded or linked. | Maintainer decision; keeps the licence boundary (no GPL code linked, no redistributed Microsoft DLLs, no git sources) and the privacy rule |
+
 ## 2026-11-29 (v) — Phase 1.5 phase-end audit fixes
 
 | # | Decision | Rationale |

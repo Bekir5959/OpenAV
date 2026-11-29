@@ -561,6 +561,12 @@ committed):
 | JA4+ fingerprints (beyond JA4 client) | FoxIO licence (restricts monetisation) | Not used; JA3 / JA4 client only (P-HD-10) |
 | Microsoft vulnerable driver blocklist | Microsoft-provided OS policy | Read on the system only; not redistributed |
 | Public stolen/abused code-signing certificate lists (Phase 1.5 signer lists) | Not yet verified | Verify the terms of each list before bundling any entry |
+| `libmwemu` (Phase 6.5 emulation) | Apache-2.0, crates.io 1.0.2 | Linked into the AGPL `av-emu-worker`; its Windows-DLL download path is never used (D-98, D-99) |
+| Windows system DLLs needed by libmwemu | Microsoft software | Never bundled or downloaded by OpenAV; the host's own DLLs are read in place (D-99) |
+| Mandiant capa-rules | Apache-2.0 | Imported with attribution for an own capa-rule matcher (Phase 6.5 WP D); NOTICE/attribution kept |
+| Neo23x0 signature-base (YARA rules) | To be verified before import | Import only after recording the exact licence; keep author/reference metadata; calibration required |
+| CAPE Sandbox | GPL-3.0 | Separate service over REST only (Phase 11); never embedded or linked |
+| Speakeasy, Unicorn, Qiling, DRAKVUF | MIT on GPL-2.0 Unicorn / GPL-2.0 / GPL / IPC-reaching licence | Not used (D-99) |
 
 ## 6. Ideas and references (no code taken)
 

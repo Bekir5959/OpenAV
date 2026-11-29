@@ -1,7 +1,7 @@
 # Phase 6.5 Plan — Emulation (unpacking and write→execute detection)
 
 > Approved as a sub-phase in D-50 (items H-12, H-13, H-14 of `docs/PLAN_ADDENDUM_HYDRADRAGON.md`);
-> engines: `libmwemu` (default) and Speakeasy (optional helper), D-98. Acceptance (addendum H-12/H-14): a packed harmless test program is
+> engine: `libmwemu` (D-98, D-99). Acceptance (addendum H-12/H-14): a packed harmless test program is
 > unpacked by emulation and the unpacked image is rescanned; a synthetic write→execute stub that
 > builds EICAR in memory is detected at `x.exe / <emu-dump:0x…>`; a missing or failing emulator
 > worker gives `Partial` ("emulation unavailable"), never Clean. Passive: emulation only produces
@@ -9,10 +9,9 @@
 
 ## 1. Engines (D-98, supersedes the engine part of D-97)
 
-Two backends behind one permissive protocol (`av-emu-proto`, MIT OR Apache-2.0), each in its own
-process, never linked into the AGPL scanner:
+One backend behind a permissive protocol (`av-emu-proto`, MIT OR Apache-2.0), in its own process:
 
-**1. `libmwemu` — default backend** (crate `libmwemu` 1.0.2, Apache-2.0, MSRV 1.95, pure Rust on
+**`libmwemu`** (crate `libmwemu` 1.0.2, Apache-2.0, MSRV 1.95, pure Rust on
 `iced-x86`/`goblin`), run inside the AGPL program `av-emu-worker`. Constraints that make it fit the
 project rules (from the 1.0.2 source, 2026-11-29):
 - **No network, ever:** its only network code (`emu/winver.rs`, `ureq` + TLS, Microsoft symbol
@@ -34,19 +33,15 @@ project rules (from the 1.0.2 source, 2026-11-29):
 - W→X detection via `Hooks::on_memory_write` + `on_pre_instruction` (and `Maps::drain_code_writes`);
   dumps via `Maps::read_bytes` of written-then-executed regions.
 
-**2. Speakeasy (Mandiant) — optional second backend** (`speakeasy-emulator` 2.1.0, MIT, Python ≥
-3.10, CPU engine `unicorn` ≥ 2.1.4 which is **GPL-2.0**). Because of unicorn it is used only as a
-**separate helper program, never linked and never required for a verdict** (the P-HD-2 aggregate
-rule): an adapter script `tools/speakeasy-helper/` (our code, **MIT** so it stays GPL-2.0
-compatible) speaks `av-emu-proto` (JSON frames) over pipes, runs `Speakeasy().load_module/
-run_module/get_report` with `--limits-*` budgets, and returns `memory.dynamic_code_contents` /
-`final_contents` regions as dumps. Python is allowed **only** for this optional helper (the "no
-Python" rule of the brief stays for the product). Not shipped in the default install; the user
-installs Python + `speakeasy-emulator` and enables the helper by an absolute path in the
-configuration. Unknown APIs in Speakeasy return 1 by default — results are therefore one signal
-source, and disagreements between the backends are reported, not resolved.
+**Not used (D-99):** Speakeasy, Unicorn and Qiling (Unicorn-based, GPL-2.0; libmwemu is enough),
+DRAKVUF (its licence terms also reach programs talking to it over IPC). Dynamic detonation of whole
+samples belongs to Phase 11 and uses **CAPE Sandbox** (GPL-3.0) only as a separate server reached
+over its REST API, never embedded.
 
-Both backends: emulation is never a decisive source; unsupported instruction/API, budget exhaustion
+**Dependency source:** `libmwemu` comes from crates.io (`libmwemu = "=1.0.2"`, the published
+upstream `mwemu` crate), not as a git dependency — `deny.toml` allows no git sources.
+
+Emulation is never a decisive source; unsupported instruction/API, budget exhaustion
 or a missing backend give `Partial` ("emulation unavailable" / reason), never Clean.
 
 ## 2. Work packages
@@ -56,7 +51,7 @@ or a missing backend give `Partial` ("emulation unavailable" / reason), never Cl
 | A | `av-emu-proto` (MIT OR Apache-2.0, std only): framed request/response protocol — file bytes + limits (instructions, wall time, memory, dumps, trace entries) in; events (W→X, self-modification, exception, unsupported, budget), bounded dumps and a bounded API trace out; facts only, never verdicts; a JSON frame encoding so the Python helper can implement it | `av-emu-proto` |
 | B | `av-emu-worker` (AGPL bin) with the `libmwemu` backend: maps-folder setup from the host's DLLs, the constraints above, W→X tracking, dumps; launched by `av-scan` like the RAR worker (absolute path, watchdog, double budget enforcement, sandbox hook for Phase 9, never-silent fallback) | `av-emu-worker`, `av-scan` |
 | C | Engine stage `Emulation` (skippable by the H-1 gate, D-84; cost-ordered — only PE objects with packer signals or high-entropy code): dumps become child objects `<emu-dump:0xADDR>` scanned by the full pipeline; signals `EMU-WX-EXEC` (Suspicious, source `Emulation`, never Malicious alone), `EMU-UNPACKED-CLEAN` (Info, H-14: caps `PE-PACKER-*` when the unpacked image is clean; never turns Malicious into Clean), `VIRUS-SELF-DECRYPT` (H-13, Suspicious) | `av-scan`, `av-core` |
-| D | Speakeasy helper: `tools/speakeasy-helper/` (MIT Python adapter), configuration (`EngineConfig::emulators`), selection (libmwemu first; Speakeasy when configured, as a second opinion or fallback), CI step installing `speakeasy-emulator` | `tools/`, `av-scan`, CI |
+| D | Capability rules (capa-rules, Apache-2.0): a bounded Rust matcher for the subset of the capa rule format that static features and the emulation API trace can feed (API calls, strings, numbers, bytes, characteristics), rules imported with attribution; matches become `CAPA-*` signals (Info/Suspicious, never decisive) and explain what a sample does | `av-scan`, `rules/capa/` |
 | E | H-13 static candidate finder: entry point in the last section, or host `call/jmp rel32` into the last/added section → emulate from the candidate with tight budgets | `av-scan::pe` |
 
 ## 3. Tests and acceptance
@@ -79,8 +74,8 @@ or a missing backend give `Partial` ("emulation unavailable" / reason), never Cl
 - Fuzz targets: `emu_proto_decode` (scanner side, both encodings), `emu_worker_run` (libmwemu in
   the worker on arbitrary bytes with small budgets: the worker never hangs past its budget, every
   crash becomes `Partial`).
-- Speakeasy helper: protocol round trip and the W→X stub through the helper, `#[ignore = "needs
-  speakeasy-emulator"]` and run as a blocking CI step after `pip install speakeasy-emulator`.
+- capa matcher: positive and negative test per supported feature kind; imported rules that use
+  unsupported features are listed (never silently dropped); fuzz target `capa_rules_parse`.
 - No-network check: a test pins `winver == None` and that no libmwemu download API is called.
 - System32 calibration stays 0 Malicious / 0 Suspicious (emulation runs only on packer-flagged
   objects; record the count of emulated System32 files).
