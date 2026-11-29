@@ -15,7 +15,8 @@ echo "== crate-level docs"
 for f in crates/*/src/lib.rs crates/*/src/main.rs; do
   [ -f "$f" ] || continue
   # The first lines are the SPDX licence header (D-63); the crate docs follow it.
-  grep -v '^// SPDX-' "$f" | head -1 | grep -q '^//!' || { echo "MISSING crate docs: $f"; fail=1; }
+  # awk stops at the first non-SPDX line (no SIGPIPE under pipefail on long files).
+  awk '!/^\/\/ SPDX-/ { print; exit }' "$f" | grep -q '^//!' || { echo "MISSING crate docs: $f"; fail=1; }
 done
 
 echo "== relative Markdown links"
