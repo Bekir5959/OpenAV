@@ -763,9 +763,10 @@ mod tests {
     /// Audit finding L-1 (D-90): `timestamp_unix` must be the signing time from the verified
     /// counter-signature (timestamp), not the verification time. Of the candidates with an
     /// embedded, timestamped signature installed on the machine (the Windows CI runner has
-    /// several), at least one must report a time, and every reported time must lie well in the
-    /// past (more than 30 days before now and after 2000-01-01). A reader that returned the
-    /// verification time ("now") or never a time fails here.
+    /// several), at least one must report a time; every reported time must lie in the past (more
+    /// than one day before now and after 2000-01-01) and must be identical when the file is
+    /// verified again two seconds later. A reader that returned the verification time ("now")
+    /// or never a time fails here.
     #[test]
     fn timestamped_signature_reports_a_past_signing_time() {
         let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
@@ -816,10 +817,25 @@ mod tests {
             !timestamped.is_empty(),
             "no candidate with an OS-verified timestamp: {seen:#?}"
         );
+        // A signing time is fixed: verifying again later must report exactly the same second,
+        // whereas a verification time ("now") would move.
+        std::thread::sleep(std::time::Duration::from_millis(2_100));
         for (path, at) in &timestamped {
             assert!(
-                *at < now - 30 * 86_400 && *at > 946_684_800,
+                *at < now - 86_400 && *at > 946_684_800,
                 "{}: signing time {at} is not a plausible past timestamp (now {now})",
+                path.display()
+            );
+            let file = File::open(path).unwrap();
+            let again = match verify_os(&file, path) {
+                TrustResult::Signed { timestamp_unix, .. } => timestamp_unix,
+                other => panic!("{}: second verification changed: {other:?}", path.display()),
+            };
+            assert_eq!(
+                again,
+                Some(*at),
+                "{}: the reported time moved between two verifications, so it is not the \
+                 signing time",
                 path.display()
             );
         }
