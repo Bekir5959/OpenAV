@@ -21,7 +21,7 @@ Licence: **AGPL-3.0-or-later** with an AGPL v3 §7 additional permission (`LICEN
 | `docs/DECISIONS.md` | **Authoritative decision log** — wins over everything else below |
 | `docs/PROJECT_BRIEF.md` | Original project brief: goals, attack surface, roadmap (phases 0–12) |
 | `docs/ARCHITECTURE.md` | Process model, crates, data flows, language map |
-| `docs/THREAT_MODEL.md` | Threat model (T-01…T-147, proposals T-HD-*); update it for every new module |
+| `docs/THREAT_MODEL.md` | Threat model (T-01…T-151, proposals T-HD-*); update it for every new module |
 | `docs/COVERAGE.md` | MITRE ATT&CK coverage map; update when detections change |
 | `docs/RESEARCH.md` | Crate and platform research with sources |
 | `docs/TESTING.md`, `docs/RULES.md` | Test strategy, rule-writing guide |
@@ -66,7 +66,9 @@ findings are fixed (D-88..D-94) and Windows CI is green (run 27; report
 `docs/RAR_WORKER_PLAN.md`), whose Windows CI runs are green. The VIRUSKOV addendum is accepted (D-71).
 Phase 6.5 (emulation, `docs/PHASE6_5_PLAN.md`, D-98/D-99) is in progress: WP A (`av-emu-proto`,
 D-102) and WP B (scanner client `av-scan::emu`, D-103; the libmwemu worker `av-emu-worker`,
-D-105..D-109) are implemented; WP C–E follow.
+D-105..D-109) are implemented; WP C (engine stage `Emulation`, `<emu-dump:0x…>` children,
+`EMU-WX-EXEC` / `EMU-UNPACKED-CLEAN`, D-110..D-112) is implemented, its Windows CI acceptance
+(real worker, UPX case) is still to run; WP D–E follow.
 Next: finish Phase 6.5, then Phase 7 (`docs/PHASE7_PLAN.md`)
 and Phase 8; the next independent audit follows Phase 8 (D-95). Maintainer protection goals are in
 `docs/PLAN_ADDENDUM_PROTECTION.md` (D-100, D-101).
@@ -105,7 +107,7 @@ paths, never re-resolved paths.
 | Crate | Kind | Responsibility |
 |---|---|---|
 | `av-core` | lib | Signal, Verdict, `decide` (per-source caps, dedup by (source,id), decisive sources), `Budget`/`BudgetReader`, `ScanStatus`, `Reputation` |
-| `av-scan` | lib | Hash DB (text + `AVHASHDB` v2), YARA-X, file type, bounded archive walk (zip/7z/tar/gz; rar through the `av-rar-worker` process, `EngineConfig::rar_worker`), PE analysis, overlay/slack/certificate carving and padding removal, identical objects scanned once, TLSH family list, icon pHash, cost-ordered stages with allow-only early exit, name tricks; `emu` client of the separate emulator worker (`emu::emulate`, not yet an engine stage) |
+| `av-scan` | lib | Hash DB (text + `AVHASHDB` v2), YARA-X, file type, bounded archive walk (zip/7z/tar/gz; rar through the `av-rar-worker` process, `EngineConfig::rar_worker`), PE analysis, overlay/slack/certificate carving and padding removal, identical objects scanned once, TLSH family list, icon pHash, cost-ordered stages with allow-only early exit, name tricks; `emu` client of the separate emulator worker (`emu::emulate`) and the emulation stage (`EngineConfig::emulation`, dumps as `<emu-dump:0x…>` children, D-110) |
 | `av-sig` | lib | Authenticode: WinVerifyTrust + catalog (Windows), pure-Rust digest check, signer thumbprints and signer lists (`rules/signers/`) |
 | `av-ml` / `av-train` | lib / bin | EMBER-style features, native tree evaluator / Rust training pipeline |
 | `av-behavior` | lib | ETW consumer, process tree, ATT&CK-tagged rules, scoring |

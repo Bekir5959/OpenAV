@@ -212,3 +212,45 @@ The target CPU baseline is x86-64-v1 (SSE2). Release binaries must also run on o
   maps-folder-creating, guest-file-system or endpoint API.
 - Fuzz target `emu_worker_run` (raw bytes into `emulate` with tiny budgets; no panic escapes,
   budgets and caps hold, the outcome round-trips through the worker's frame writer).
+
+## 13. Engine emulation stage (Phase 6.5 WP C, D-110..D-112)
+
+- `crates/av-scan/tests/emulation.rs` with the in-process **fake worker** of
+  `tests/support/fake_emu.rs` (a thread that speaks the real `av-emu-proto` session and answers
+  with facts the test chooses), on every host: a packed-looking PE whose dump is the EICAR string
+  is Malicious with the detection at `x.exe / <emu-dump:0x140001080>` and `EMU-WX-EXEC` on the PE;
+  gating (a PE without a packing indication, a non-PE, an allow-listed PE — `emulation` recorded in
+  `skipped_stages` — and a `Known` packed PE are never emulated); the per-scan cap (six candidates,
+  cap 4: four emulated, two `Partial` with the cap reason; cap 0 = off); `EngineConfig::default()`
+  has no emulation; a missing or refusing worker and, off Windows, the real program are `Partial`
+  with the reason, never evidence; less time before the scan deadline than the client's grace →
+  `Partial`; dumps are never emulated again (also a packed member of a zip inside a dump);
+  `EMU-UNPACKED-CLEAN` caps exactly the packer indicators (a `UPX0`-named W+X PE: 35 points
+  statically, 10 with a clean dump → Clean; still 35 and `Partial` when the dump budget cut the
+  dumps (D-112); a Malicious dump leaves the packer points untouched); identical packed members are
+  emulated once.
+- **Real worker, Windows only** (`#[cfg(windows)]`, normal test step): the testkit write → execute
+  PE (x64 and x86) is Malicious with the EICAR detection at `x.exe / <emu-dump:0x…>`. Debug
+  builds of the emulator are slow, so these tests raise the wall clock to 60 s and the memory to
+  1 GiB (as WP B's `tests/binary.rs`); the release defaults (3 s, 512 MiB) run in the System32
+  calibration. **On Linux development hosts packed PEs are `Partial`** ("emulation unavailable on
+  this platform: PE images are emulated only on Windows"; test
+  `real_worker_program_off_windows_is_partial_with_the_platform_reason`) — PE emulation needs the
+  host's own Windows DLLs (D-107 (d)).
+- **UPX acceptance** (`upx_packed_test_program_unpacks_clean`, `#[ignore = "needs the upx tool"]`,
+  blocking Windows CI step "Emulation acceptance (UPX-packed test program)"): the own test program
+  `crates/av-scan/examples/upx_target.rs` is packed at test time with the official `upx` (CI:
+  release 4.2.4, SHA-256 verified; `AV_UPX` names the tool, otherwise `upx` from `PATH`; the
+  packed file is never committed) and must give `EMU-WX-EXEC`, an `<emu-dump:0x…>` child,
+  `EMU-UNPACKED-CLEAN` and a Clean verdict with `PE-PACKER-SECTION` present. Local run on
+  Windows: `cargo build -p av-emu-worker --release; cargo build -p av-scan --example upx_target
+  --release; cargo test -p av-scan --release --test emulation upx -- --ignored`.
+- Dedup: `dedup_evidence.rs::dedup_on_and_off_agree_with_emulation` (packed fixtures, nested and
+  duplicated, caps 1/2/4, depth and entry limits; dumps include a zip holding the sample itself,
+  which is emulated outside a dump and never inside one) compares every report with and without
+  the duplicate cache; the `engine_carve` fuzz target runs with the fake worker (shape 4: a W+X
+  PE) and checks the cap, that nothing below a dump is emulated, and the D-62 comparison.
+- `av-core`: `emulation_is_capped_and_never_decisive`. `av-cli`: the CLI engine has the stage on
+  with its defaults; the skipped-stage text names `emulation`. The System32 calibration builds the
+  release worker first, prints every emulated file with its `EMU-*` signals and dump verdicts, and
+  must stay at 0 Malicious / 0 Suspicious.

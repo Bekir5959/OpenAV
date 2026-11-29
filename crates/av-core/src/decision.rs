@@ -77,6 +77,10 @@ impl Default for Policy {
                 // Fuzzy hashing (D-75): a TLSH near match (40) reaches `Suspicious` alone by
                 // design, never `Malicious`; the source is not decisive.
                 (SignalSource::Fuzzy, 40),
+                // Emulation (D-110, D-112): never `Suspicious` alone. Its current signals are
+                // Info (`EMU-WX-EXEC`, `EMU-UNPACKED-CLEAN`); the cap bounds any later scored
+                // emulation fact (WP E) to a corroborating vote.
+                (SignalSource::Emulation, 10),
             ],
         }
     }
@@ -608,6 +612,44 @@ mod tests {
             &p,
         );
         assert_eq!((m.verdict, m.score), (Verdict::Suspicious, 40));
+    }
+
+    /// D-110, D-112: scored emulation facts (none today; WP E) are capped at 10, never decisive, never
+    /// `Suspicious` alone, and below the threshold next to the PE source's cap (35) only when
+    /// the packer indicators were capped by `EMU-UNPACKED-CLEAN`.
+    #[test]
+    fn emulation_is_capped_and_never_decisive() {
+        let p = Policy::default();
+        let wx = sig_src(SignalSource::Emulation, 10, "EMU-WX-EXEC");
+        let alone = decide(std::slice::from_ref(&wx), &p);
+        assert_eq!((alone.verdict, alone.score), (Verdict::Clean, 10));
+        let flood = decide(
+            &[
+                wx.clone(),
+                sig_src(SignalSource::Emulation, 90, "EMU-OTHER"),
+                sig_full(
+                    SignalSource::Emulation,
+                    Direction::Malicious,
+                    100,
+                    100,
+                    "EMU-MAL",
+                ),
+            ],
+            &p,
+        );
+        assert_eq!((flood.verdict, flood.score), (Verdict::Clean, 10));
+        let info = Signal::new(
+            SignalSource::Emulation,
+            Direction::Info,
+            Confidence::new(100),
+            0,
+            "EMU-UNPACKED-CLEAN",
+            "test",
+        );
+        assert_eq!(decide(&[info], &p).score, 0);
+        // PE heuristics at their cap plus emulation reach `Suspicious` (corroboration).
+        let pe = sig_src(SignalSource::Pe, 35, "PE-PACKER-SECTION");
+        assert_eq!(decide(&[pe, wx], &p).verdict, Verdict::Suspicious);
     }
 
     #[test]

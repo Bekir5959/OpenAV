@@ -7,8 +7,10 @@
 //! the sample and its limits over the worker's stdin (`av-emu-proto` frames, "sample in, facts
 //! out") and collects what comes back over its stdout: events (write → execute,
 //! self-modification, exceptions, unsupported instructions or APIs, exhausted budgets), a bounded
-//! API trace, bounded memory dumps and the final status. The worker reports facts; this module
-//! never turns them into signals or verdicts (that is the engine stage of WP C).
+//! API trace, bounded memory dumps and the final status. The worker reports facts; [`emulate`]
+//! never turns them into signals or verdicts. The engine's emulation stage (Phase 6.5 WP C,
+//! D-110) does, with the `EMU-*` signal constructors of this module, and scans every dump as an
+//! `<emu-dump:0x…>` child object.
 //!
 //! Everything the worker sends is treated as hostile:
 //! - **Double enforcement.** Every limit the worker can be checked against is checked here again:
@@ -67,6 +69,51 @@ pub const EMU_GRACE: Duration = Duration::from_secs(2);
 
 /// Most distinct reasons recorded in one outcome; the rest are counted in a last reason.
 pub const MAX_REASONS: usize = 32;
+
+/// Execution reached memory the sample wrote itself during emulation (Phase 6.5 WP C, D-110).
+/// Source `Emulation`, **Info** (0 points, D-112): every unpacker (UPX included) writes its
+/// payload and then runs it, and the stage only emulates objects whose PE analysis already
+/// reported packing, so write → execute repeats that evidence instead of adding to it. It
+/// explains where the `<emu-dump:0x…>` children come from; the verdict comes from scanning them.
+pub const EMU_WX_EXEC_ID: &str = "EMU-WX-EXEC";
+/// Info (Phase 6.5 WP C, D-110, H-14): emulation dumped what the sample wrote and then ran,
+/// and every dump scanned `Clean` and complete; the packer indicators of the PE analysis are
+/// then capped together at [`UNPACKED_CLEAN_PACKER_CAP`] points. Never lowers a signal of
+/// another source and never turns a Malicious or Suspicious child into anything else.
+pub const EMU_UNPACKED_CLEAN_ID: &str = "EMU-UNPACKED-CLEAN";
+/// Most points the PE packer indicators ([`crate::pe::PACKER_SECTION_ID`],
+/// [`crate::pe::HIGH_ENTROPY_CODE_ID`], [`crate::pe::FEW_IMPORTS_ID`],
+/// [`crate::pe::WX_SECTION_ID`], [`crate::pe::ENTRY_OUTSIDE_ID`]) contribute together once
+/// [`EMU_UNPACKED_CLEAN_ID`] applies.
+pub const UNPACKED_CLEAN_PACKER_CAP: u16 = 10;
+
+/// `EMU-WX-EXEC` for `regions` write → execute regions, the first one executed at `first`.
+#[must_use]
+pub fn wx_exec_signal(regions: usize, first: u64) -> av_core::Signal {
+    av_core::Signal::info(
+        av_core::SignalSource::Emulation,
+        EMU_WX_EXEC_ID,
+        format!(
+            "emulation executed {regions} memory region(s) the sample had written itself (first \
+             at 0x{first:X}); legitimate packers do this too"
+        ),
+    )
+    .with_attack(["T1027.002", "T1140"])
+}
+
+/// `EMU-UNPACKED-CLEAN` for `dumps` dumps that all scanned clean.
+#[must_use]
+pub fn unpacked_clean_signal(dumps: usize) -> av_core::Signal {
+    av_core::Signal::info(
+        av_core::SignalSource::Emulation,
+        EMU_UNPACKED_CLEAN_ID,
+        format!(
+            "all {dumps} memory dump(s) of what the sample unpacked and ran during emulation \
+             scanned clean; the packer indicators count at most {UNPACKED_CLEAN_PACKER_CAP} \
+             points together"
+        ),
+    )
+}
 
 /// Where the emulator worker comes from.
 #[derive(Clone)]

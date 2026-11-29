@@ -372,3 +372,24 @@ added = "2026-11-29"                  # optional, YYYY-MM-DD
   signature.
 - Limits: 1 MiB per file, 4,096 entries per set and across all loaded sets, 256 characters per
   text field, unique ids; unknown keys are errors.
+
+## 8. Emulation signals (`EMU-*`, no rule file)
+
+Phase 6.5 WP C (H-14), decision D-110. The engine's emulation stage has no rule file: it turns
+the facts of the separate emulator worker (`av-emu-worker`, D-107) into signals of source
+`emulation` (policy cap 10, never decisive) and scans every memory dump as a child object
+`<emu-dump:0xADDR>` with the full pipeline (hash database, YARA, PE analysis, carving); a dump is
+never emulated again. The stage runs only for a whole PE/MZ object that the allow-only early exit
+did not stop, that carries a packing indication of the PE analysis (`PE-PACKER-SECTION`,
+`PE-HIGH-ENTROPY-CODE`, `PE-WX-SECTION` or `PE-ENTRY-OUTSIDE`) and whose reputation is
+`unknown`, at most `EmulationConfig::max_per_scan` (default 4) times per scanned file.
+
+| ID | Direction / confidence / score | Meaning |
+|---|---|---|
+| `EMU-WX-EXEC` | Info / 100 / 0, T1027.002, T1140 | Emulated execution reached memory the sample had written itself (write → execute). Every unpacker does this, UPX included, and only objects the PE analysis already flagged as packed are emulated, so it adds no points (D-112): it explains the `<emu-dump:0x…>` children, whose scan decides. |
+| `EMU-UNPACKED-CLEAN` | Info / 100 / 0 | At least one dump exists, none was cut by the dump budgets, and every dump scanned Clean and complete. The PE packer indicators (`PE-PACKER-SECTION`, `PE-HIGH-ENTROPY-CODE`, `PE-FEW-IMPORTS`, `PE-WX-SECTION`, `PE-ENTRY-OUTSIDE`) then count at most 10 points together; they stay in the report with their direction and say so in their reason. Signals of other sources are never lowered, and a Malicious or Suspicious dump is not clean. |
+
+A detection inside a dump keeps the ID and source of the layer that made it (for example
+`EICAR_TEST_FILE` on `x.exe / <emu-dump:0x140001080>`); the PE's verdict is the worst of its own
+decision and its children's, as for every container. `VIRUS-SELF-DECRYPT` (H-13) is not emitted
+by this stage: it needs the infector candidate finder of WP E and is specified there.

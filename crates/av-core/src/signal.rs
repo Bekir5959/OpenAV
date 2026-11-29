@@ -39,6 +39,12 @@ pub enum SignalSource {
     /// Fuzzy hashing (D-75): the object's TLSH digest is close to a family list entry. Capped
     /// at 40 and never decisive: a near match alone is `Suspicious` at most, never `Malicious`.
     Fuzzy,
+    /// Emulation facts (Phase 6.5, D-110): execution of memory the sample wrote itself
+    /// (`EMU-WX-EXEC`) and the clean-unpacked note (`EMU-UNPACKED-CLEAN`, `Info`). Capped at 10
+    /// and never decisive: legitimate packers write and then execute their payload too, so
+    /// emulation alone never reaches `Suspicious`. Detections in emulation dumps keep the
+    /// source of the layer that made them (YARA, hash) on the dump's own child object.
+    Emulation,
 }
 
 /// Direction of a signal.

@@ -15,7 +15,7 @@ use std::time::Instant;
 use av_core::{Reputation, ScanLimits, ScanStatus, Verdict};
 use av_scan::archive::RarWorker;
 use av_scan::emu::EmuWorker;
-use av_scan::engine::{Engine, EngineConfig, ObjectReport};
+use av_scan::engine::{EmulationConfig, Engine, EngineConfig, ObjectReport};
 use av_scan::hashdb::{DbKind, HashDb};
 use av_scan::yara::{RuleSet, builtin_sources, load_dir};
 use av_sig::SignerList;
@@ -153,8 +153,11 @@ pub fn build_engine(opts: &EngineOptions) -> Result<Engine, String> {
         // (D-80); without it they are reported as not scanned.
         rar_worker: RarWorker::beside_current_exe(),
         // The emulator worker is likewise `av-emu-worker` next to this executable, never one on
-        // PATH (D-103, D-108); the emulation stage that uses it comes with Phase 6.5 WP C.
+        // PATH (D-103, D-108). The emulation stage runs with its default cap and limits
+        // (D-110); without the worker, or off Windows, packed-looking PEs are reported as
+        // incomplete, never silently complete.
         emu_worker: EmuWorker::beside_current_exe(),
+        emulation: Some(EmulationConfig::default()),
         fuzzy_families: fuzzy::load_fuzzy_families(opts.fuzzy_families.as_deref())?,
         icon_references: fuzzy::load_icon_references(opts.icon_references.as_deref())?,
         ..EngineConfig::default()
@@ -683,8 +686,9 @@ pub fn reputation_text(record: &FileRecord) -> Option<String> {
     })
 }
 
-/// The skipped-stages part of a human label (H-1, D-84): `skipped fuzzy, icon (clean_hash)`
-/// when the allow-only early exit skipped stages of the top-level object; `None` otherwise.
+/// The skipped-stages part of a human label (H-1, D-84): `skipped fuzzy, icon, emulation
+/// (clean_hash)` when the allow-only early exit skipped stages of the top-level object; `None`
+/// otherwise.
 #[must_use]
 pub fn skipped_text(record: &FileRecord) -> Option<String> {
     let report = record.report.as_ref()?;
@@ -748,10 +752,12 @@ mod tests {
         d
     }
 
-    /// D-108: both worker programs come from next to this executable, never from PATH.
+    /// D-108: both worker programs come from next to this executable, never from PATH; the
+    /// emulation stage is on with its default cap and limits (D-110).
     #[test]
     fn workers_are_located_beside_the_executable() {
         let engine = build_engine(&EngineOptions::default()).unwrap();
+        assert_eq!(engine.config().emulation, Some(EmulationConfig::default()));
         assert_eq!(engine.config().emu_worker, EmuWorker::beside_current_exe());
         assert_eq!(engine.config().rar_worker, RarWorker::beside_current_exe());
         assert!(matches!(
@@ -1297,7 +1303,8 @@ mod tests {
             json[0]["report"]["skipped_stages"],
             serde_json::json!([
                 {"stage": "fuzzy", "allow": "clean_hash"},
-                {"stage": "icon", "allow": "clean_hash"}
+                {"stage": "icon", "allow": "clean_hash"},
+                {"stage": "emulation", "allow": "clean_hash"}
             ])
         );
         assert!(json[0]["report"].get("tlsh").is_none());
@@ -1307,7 +1314,7 @@ mod tests {
         assert!(json[2]["report"].get("skipped_stages").is_none());
         assert_eq!(
             skipped_text(&records[0]).as_deref(),
-            Some("skipped fuzzy, icon (clean_hash)")
+            Some("skipped fuzzy, icon, emulation (clean_hash)")
         );
         assert_eq!(skipped_text(&records[1]), None);
         assert_eq!(skipped_text(&records[2]), None);
@@ -1465,7 +1472,8 @@ mod tests {
     /// False-positive calibration (Phase 1 acceptance, D-22): scans the directory in
     /// `AV_FP_CORPUS` (e.g. `C:\Windows\System32`) with the full engine and requires 0 Malicious
     /// and every Suspicious SHA-256 to be listed in `tests/fp_allowlist.txt`. Prints a histogram
-    /// of signal IDs. Fails (does not skip) when the variable or directory is missing.
+    /// of signal IDs and how many files were emulated (D-110; the worker program of the same
+    /// profile must be built). Fails (does not skip) when the variable or directory is missing.
     #[test]
     #[ignore = "needs AV_FP_CORPUS (run on Windows against System32)"]
     fn fp_corpus_calibration() {
@@ -1483,7 +1491,13 @@ mod tests {
                     .to_lowercase()
             })
             .collect();
-        let engine = build_engine(&EngineOptions::default()).unwrap();
+        // D-110: the emulation stage runs with the default cap and limits through the worker
+        // program built in this profile (`cargo build -p av-emu-worker --release` before the
+        // step); a missing program fails the run instead of making every packed file Partial.
+        let worker = EmuWorker::Program(av_testkit::emu::emu_worker_program());
+        let engine = build_engine(&EngineOptions::default())
+            .unwrap()
+            .with_emu_worker(worker.clone());
         let collected = collect_targets(&[dir]);
         let mut histogram = std::collections::BTreeMap::<String, u64>::new();
         let mut unexpected = Vec::new();
@@ -1513,12 +1527,30 @@ mod tests {
         // PE/MZ objects for the pass with allow lists below.
         let mut skipped = std::collections::BTreeMap::<String, u64>::new();
         let mut first_pass = std::collections::BTreeMap::<String, (String, Verdict)>::new();
+        // D-110: every top-level file whose scan started an emulation, with the emulation
+        // signals and dump verdicts of its tree, for the review of each run.
+        let mut emulated = Vec::new();
+        let mut emulations = 0u64;
         let summary = run_scan(&engine, &collected, 4, &mut |r| {
             if let Some(text) = reputation_text(r) {
                 *reputation.entry(text).or_default() += 1;
             }
             if let Some(rep) = &r.report {
                 count_skipped(rep, &mut skipped);
+                let started = rep.stats.as_ref().map_or(0, |s| s.emulations);
+                if started > 0 {
+                    emulations += started;
+                    let mut facts = Vec::new();
+                    rep.walk(&mut |path, n| {
+                        for s in n.signals.iter().filter(|s| s.id.starts_with("EMU-")) {
+                            facts.push(format!("{} {}", s.id, path.join(" / ")));
+                        }
+                        if n.name.starts_with("<emu-dump:") {
+                            facts.push(format!("{:?} {}", n.verdict, path.join(" / ")));
+                        }
+                    });
+                    emulated.push(format!("{} ({started}): {}", r.path, facts.join("; ")));
+                }
                 if matches!(
                     rep.file_type,
                     av_scan::filetype::FileType::Pe | av_scan::filetype::FileType::Mz
@@ -1612,6 +1644,14 @@ mod tests {
             println!("{n:>8}  {basis}");
         }
         print_skipped("without allow lists", &skipped);
+        println!(
+            "emulation: {} files emulated, {emulations} emulations (cap {:?} per file):",
+            emulated.len(),
+            engine.config().emulation.map(|c| c.max_per_scan)
+        );
+        for line in &emulated {
+            println!("  {line}");
+        }
         assert!(summary.scanned > 0, "no files scanned");
         assert_eq!(
             summary.malicious, 0,
@@ -1631,6 +1671,7 @@ mod tests {
         }
         let allow_engine = build_engine(&EngineOptions::default())
             .unwrap()
+            .with_emu_worker(worker)
             .with_clean_hashdb(HashDb::parse(&list).unwrap());
         let pe_targets = Collected {
             targets: collected

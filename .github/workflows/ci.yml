@@ -70,10 +70,36 @@ jobs:
       - run: cargo test --workspace --locked --no-fail-fast
       # Phase 1 acceptance (D-22): no Malicious and no unlisted Suspicious result on System32.
       # Blocking since the first reviewed run (21,523 files, 0 Malicious, 0 Suspicious; D-45).
+      # Since Phase 6.5 WP C (D-110) with the emulation stage: the release worker program is
+      # built first and the run prints how many files were emulated.
       - name: System32 false-positive calibration
         env:
           AV_FP_CORPUS: C:\Windows\System32
-        run: cargo test -p av-cli --release --locked fp_corpus_calibration -- --ignored --nocapture
+        run: |
+          cargo build -p av-emu-worker --release --locked
+          cargo test -p av-cli --release --locked fp_corpus_calibration -- --ignored --nocapture
+      # Phase 6.5 WP C acceptance, UPX case (D-110): an own test program packed with the official
+      # upx (pinned release, SHA-256 verified before use; the tool is only run, never shipped) is
+      # emulated by the real worker; its unpacked image must scan clean (EMU-UNPACKED-CLEAN, no
+      # Suspicious from the packer heuristics alone). Blocking.
+      - name: Emulation acceptance (UPX-packed test program)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '4.2.4'
+          $sha256 = '22e9ef20e4c72aad85e32c71cbc9c086436c179456382aa75c0c24868456a671'
+          $zip = Join-Path $env:RUNNER_TEMP "upx-$version-win64.zip"
+          Invoke-WebRequest -Uri "https://github.com/upx/upx/releases/download/v$version/upx-$version-win64.zip" -OutFile $zip
+          $actual = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
+          if ($actual -ne $sha256) { throw "upx archive checksum mismatch: $actual" }
+          Expand-Archive -Path $zip -DestinationPath $env:RUNNER_TEMP -Force
+          $env:AV_UPX = Join-Path $env:RUNNER_TEMP "upx-$version-win64\upx.exe"
+          cargo build -p av-emu-worker --release --locked
+          if ($LASTEXITCODE -ne 0) { throw "worker build failed" }
+          cargo build -p av-scan --example upx_target --release --locked
+          if ($LASTEXITCODE -ne 0) { throw "test program build failed" }
+          cargo test -p av-scan --release --locked --test emulation upx_packed_test_program_unpacks_clean -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { throw "UPX emulation acceptance failed" }
       # Phase 4 acceptance (D-47): every harmless av-sim simulator is detected by the live ETW
       # sensor + behaviour engine (GitHub Windows runners are administrators). Blocking.
       - name: Behaviour simulators acceptance (ETW)

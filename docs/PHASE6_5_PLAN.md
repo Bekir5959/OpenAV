@@ -15,8 +15,16 @@
 > images on Windows with the host DLLs, W→X tracking with dumps, budgets, the D-105 (b) guard test,
 > the testkit write→execute stubs, `EngineConfig::emu_worker` (D-107..D-109) and the
 > `emu_worker_run` fuzz target. Its acceptance (testkit stub → W→X event + EICAR dump through the
-> real worker and client) passes on Linux; the Windows PE tests run in the Windows CI test step.
-> WP C–E have not started. The JSON frame encoding of WP A is dropped (D-102 (e)).
+> real worker and client) passes on Linux; the Windows PE tests (x64 and x86 with the host DLLs, through the worker
+> process) and the stdio isolation test pass on the Windows CI runner (run 29).
+> WP C is implemented (D-110..D-112): the engine stage `Emulation` (gated on whole PE/MZ objects
+> with a packing indication and `Unknown` reputation, ≤ 4 per file, skipped by the H-1 gate),
+> `<emu-dump:0x…>` children scanned by the full pipeline and never emulated again,
+> `SignalSource::Emulation` (cap 10), `EMU-WX-EXEC` (Info), `EMU-UNPACKED-CLEAN`, `Partial` for every
+> candidate that cannot be emulated, dedup and fuzz coverage; its Linux tests pass with a fake
+> worker, the real-worker acceptance and the UPX case run on the Windows CI runner (still to be
+> run). `VIRUS-SELF-DECRYPT` moves to WP E (D-111 (d)). WP D–E have not started. The JSON frame
+> encoding of WP A is dropped (D-102 (e)).
 
 ## 1. Engines (D-98, supersedes the engine part of D-97)
 
@@ -64,7 +72,7 @@ or a missing backend give `Partial` ("emulation unavailable" / reason), never Cl
 |---|---|---|
 | A | `av-emu-proto` (MIT OR Apache-2.0, std only): framed request/response protocol — file bytes + limits (instructions, wall time, memory, dumps, trace entries) in; events (W→X, self-modification, exception, unsupported, budget), bounded dumps and a bounded API trace out; facts only, never verdicts; a JSON frame encoding so the Python helper can implement it | `av-emu-proto` |
 | B | `av-emu-worker` (AGPL bin) with the `libmwemu` backend: maps-folder setup from the host's DLLs, the constraints above, W→X tracking, dumps; launched by `av-scan` like the RAR worker (absolute path, watchdog, double budget enforcement, sandbox hook for Phase 9, never-silent fallback) | `av-emu-worker`, `av-scan` |
-| C | Engine stage `Emulation` (see the WP C refresh below; skippable by the H-1 gate, D-84; cost-ordered — only packed-looking PE objects with Unknown reputation): dumps become child objects `<emu-dump:0xADDR>` scanned by the full pipeline; signals `EMU-WX-EXEC` (weak corroboration, source `Emulation`, never Suspicious alone), `EMU-UNPACKED-CLEAN` (Info, H-14: caps `PE-PACKER-*` when the unpacked image is clean; never turns Malicious into Clean), `VIRUS-SELF-DECRYPT` (H-13, Suspicious) | `av-scan`, `av-core` |
+| C | Engine stage `Emulation` (see the WP C refresh below; skippable by the H-1 gate, D-84; cost-ordered — only packed-looking PE objects with Unknown reputation): dumps become child objects `<emu-dump:0xADDR>` scanned by the full pipeline; signals `EMU-WX-EXEC` (Info, source `Emulation`, D-112), `EMU-UNPACKED-CLEAN` (Info, H-14: caps `PE-PACKER-*` when the unpacked image is clean; never turns Malicious into Clean), `VIRUS-SELF-DECRYPT` (H-13, Suspicious) | `av-scan`, `av-core` |
 | D | Capability rules (capa-rules, Apache-2.0): a bounded Rust matcher for the subset of the capa rule format that static features and the emulation API trace can feed (API calls, strings, numbers, bytes, characteristics), rules imported with attribution; matches become `CAPA-*` signals (Info/Suspicious, never decisive) and explain what a sample does | `av-scan`, `rules/capa/` |
 | E | H-13 static candidate finder: entry point in the last section, or host `call/jmp rel32` into the last/added section → emulate from the candidate with tight budgets | `av-scan::pe` |
 
@@ -80,8 +88,8 @@ Checked against the code after WP B (`av-scan::emu`, `av-emu-worker`, the H-1 `S
   `EngineConfig` limits (instructions, wall time ≈ 3 s, memory, dumps, dump bytes); the top-level
   deadline still bounds everything.
 - **Write→execute alone is not suspicious:** legitimate packers (UPX) also write and then execute
-  their payload. `EMU-WX-EXEC` is therefore a weak corroborating signal (source `Emulation`, low
-  score, never Suspicious alone); the verdict comes from scanning the dumps — each dump becomes a
+  their payload. `EMU-WX-EXEC` is therefore no evidence of its own (source `Emulation`, Info since
+  D-112); the verdict comes from scanning the dumps — each dump becomes a
   child `<emu-dump:0xADDR>` scanned by the full pipeline (hash, YARA, PE analysis, carving), but
   **dumps are not emulated again** in Phase 6.5 (no recursion). `EMU-UNPACKED-CLEAN` (Info) when
   every dump scans clean caps the `PE-PACKER-*` contribution (H-14); it never lowers a Malicious or

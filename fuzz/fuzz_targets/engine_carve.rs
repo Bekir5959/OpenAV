@@ -7,7 +7,8 @@
 //!
 //! Byte 0 selects the shape: 0 = overlay, 1 = section slack (`SizeOfRawData` raised over the
 //! input), 2 = certificate table (security directory over the input), 3 = overlay followed by
-//! padding (trim path), anything else = the raw input as the whole file.
+//! padding (trim path), 4 = overlay of a PE with a writable and executable section (a packing
+//! indication: the emulation stage runs), anything else = the raw input as the whole file.
 //!
 //! Invariants: never panics; at most `max_objects` carved objects and `max_bytes` carved bytes
 //! per file; every carved child lies inside its parent; no parent has two identical carved
@@ -33,19 +34,33 @@
 //! no result of those stages; a Malicious object never has skipped stages; and the reports
 //! with and without the cache are identical as above (skipped stages, TLSH and icon hash
 //! included).
+//!
+//! Phase 6.5 WP C (D-110): the emulation stage is on, served by an in-process fake worker that
+//! speaks the real protocol and answers every sample with two write → execute dumps taken from
+//! its bytes (its overlay and its headers). At most `MAX_EMULATIONS` emulations per scan;
+//! nothing at or below an `<emu-dump:…>` object carries an emulation signal (dumps are never
+//! emulated again); the D-62 comparison above includes the dumps.
 #![no_main]
 
-use std::sync::OnceLock;
+use std::io::{self, BufReader, PipeReader, PipeWriter};
+use std::sync::{Arc, OnceLock};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use av_core::{
     Direction, MAX_EVIDENCE_PER_OBJECT, MAX_EVIDENCE_PER_SIGNAL, ReputationBasis, ScanLimits,
     Verdict,
 };
+use av_emu_proto::{
+    Done, DumpStart, Event, FromWorker, MAX_DATA, Status, ToWorker, VERSION, read_message,
+    write_message,
+};
+use av_scan::archive::{WorkerConnection, WorkerControl};
 use av_scan::carve::{CarveKind, CarveLimits};
+use av_scan::emu::{EmuWorker, EmuWorkerLauncher};
 use av_scan::engine::{
-    AllowSource, DUPLICATE_NAME_BYTES, DUPLICATE_PATH_NAMES, DedupLimits, Engine, EngineConfig,
-    ObjectReport, Origin, Stage,
+    AllowSource, DUPLICATE_NAME_BYTES, DUPLICATE_PATH_NAMES, DedupLimits, EmulationConfig, Engine,
+    EngineConfig, ObjectReport, Origin, Stage,
 };
 use av_scan::hashdb::{HashDb, parse_sha256_hex};
 use av_scan::yara::RuleSet;
@@ -54,6 +69,7 @@ use libfuzzer_sys::fuzz_target;
 const MAX_OBJECTS: u32 = 8;
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_ENTRIES: u64 = 64;
+const MAX_EMULATIONS: u32 = 3;
 const OVERLAY_AT: usize = 0x400;
 /// Most JSON bytes a duplicate reference may add over listing the copy without the cache:
 /// `duplicate_of` (≤ 4 names of ≤ 64 bytes plus `…`, each byte JSON-escaped to ≤ 6 bytes:
@@ -101,8 +117,104 @@ fn config() -> EngineConfig {
             min_padding: 4096,
             max_padding_scan: 1024 * 1024,
         },
+        emu_worker: EmuWorker::Launcher(Arc::new(FakeWorker)),
+        emulation: Some(EmulationConfig {
+            max_per_scan: MAX_EMULATIONS,
+            ..EmulationConfig::default()
+        }),
         ..EngineConfig::default()
     }
+}
+
+/// In-process stand-in for the emulator worker (D-110): one thread per emulation speaking the
+/// real protocol; it answers with two write → execute dumps cut from the sample.
+#[derive(Debug)]
+struct FakeWorker;
+
+impl EmuWorkerLauncher for FakeWorker {
+    fn launch(&self) -> io::Result<WorkerConnection> {
+        let (worker_in, client_out) = io::pipe()?;
+        let (client_in, worker_out) = io::pipe()?;
+        let handle = std::thread::spawn(move || serve(worker_in, worker_out));
+        Ok(WorkerConnection {
+            to_worker: Box::new(client_out),
+            from_worker: Box::new(client_in),
+            control: Box::new(FakeControl(Some(handle))),
+        })
+    }
+}
+
+struct FakeControl(Option<JoinHandle<()>>);
+
+impl WorkerControl for FakeControl {
+    fn try_wait(&mut self) -> Option<String> {
+        self.0
+            .as_ref()
+            .is_none_or(JoinHandle::is_finished)
+            .then(|| self.wait())
+    }
+
+    fn kill(&mut self) {}
+
+    fn wait(&mut self) -> String {
+        if let Some(handle) = self.0.take() {
+            let _ = handle.join();
+        }
+        "exited".to_owned()
+    }
+}
+
+fn serve(input: PipeReader, mut output: PipeWriter) {
+    let mut input = BufReader::new(input);
+    let mut recv = || read_message::<ToWorker, _>(&mut input).ok();
+    let Some(ToWorker::Hello { .. }) = recv() else {
+        return;
+    };
+    let mut send = |msg: FromWorker| write_message(&mut output, &msg).is_ok();
+    send(FromWorker::HelloAck {
+        version: VERSION,
+        worker_version: "fuzz fake".to_owned(),
+    });
+    let Some(ToWorker::Request(request)) = recv() else {
+        return;
+    };
+    let mut sample = Vec::new();
+    loop {
+        match recv() {
+            Some(ToWorker::Data(chunk)) => sample.extend_from_slice(&chunk),
+            Some(ToWorker::End) => break,
+            _ => return,
+        }
+    }
+    let overlay = sample.get(OVERLAY_AT..).unwrap_or_default();
+    let overlay = &overlay[..overlay.len().min(64 * 1024)];
+    let headers = &sample[..sample.len().min(0x200)];
+    let mut dumps: Vec<(u64, &[u8])> = Vec::new();
+    for (address, data) in [(0x1_4000_2000_u64, overlay), (0x1_4000_0000, headers)] {
+        if !data.is_empty() && dumps.len() < request.limits.max_dumps as usize {
+            dumps.push((address, data));
+        }
+    }
+    for (address, data) in &dumps {
+        send(FromWorker::Event(Event::WriteExecute {
+            address: *address,
+            size: data.len() as u64,
+        }));
+    }
+    for (address, data) in dumps {
+        send(FromWorker::DumpStart(DumpStart {
+            address,
+            len: data.len() as u64,
+        }));
+        for chunk in data.chunks(MAX_DATA) {
+            send(FromWorker::DumpData(chunk.to_vec()));
+        }
+    }
+    send(FromWorker::Done(Done {
+        status: Status::Exited,
+        instructions: 1,
+        detail: String::new(),
+    }));
 }
 
 fn put16(b: &mut [u8], at: usize, v: u16) {
@@ -222,6 +334,12 @@ fuzz_target!(|data: &[u8]| {
             d.resize(d.len() + pad, rest.last().copied().unwrap_or(0));
             d
         }
+        4 => {
+            let mut d = pe(rest);
+            // `.text` characteristics: code | execute | read | write.
+            put32(&mut d, 0x58 + 240 + 36, 0xE000_0020);
+            d
+        }
         _ => rest.to_vec(),
     };
     let e = engine();
@@ -233,13 +351,15 @@ fuzz_target!(|data: &[u8]| {
     check(&report, &mut carved, &mut objects);
     assert!(carved.0 <= MAX_OBJECTS, "{} carved objects", carved.0);
     assert!(carved.1 <= MAX_BYTES, "{} carved bytes", carved.1);
-    // Top level + carved objects + archive entries, each possibly with a `<trimmed>` child.
-    let bound = 2 * (1 + MAX_OBJECTS as usize + MAX_ENTRIES as usize);
+    // Top level + carved objects + archive entries + two dumps per emulation, each possibly
+    // with a `<trimmed>` child.
+    let bound = 2 * (1 + MAX_OBJECTS as usize + MAX_ENTRIES as usize + 2 * MAX_EMULATIONS as usize);
     assert!(objects <= bound, "{objects} objects");
     if mentions(&report, "overlay carving stopped") {
         assert!(report.incomplete());
     }
     check_duplicates(&report);
+    check_emulation(&report);
 
     // D-62: the cache changes nothing but the duplicate references and the statistics.
     let off_engine = engine_without_cache();
@@ -288,6 +408,20 @@ fuzz_target!(|data: &[u8]| {
     }
     compare(&on, &on, &off, &mut vec![on.name.clone()]);
 });
+
+/// The emulation stage's guarantees (D-110): bounded per scan, never below a dump.
+fn check_emulation(report: &ObjectReport) {
+    let started = report.stats.as_ref().map_or(0, |s| s.emulations);
+    assert!(started <= u64::from(MAX_EMULATIONS), "{started} emulations");
+    report.walk(&mut |path, n| {
+        if path.iter().any(|p| p.starts_with("<emu-dump:")) {
+            assert!(
+                n.signals.iter().all(|s| !s.id.starts_with("EMU-")),
+                "emulation below a dump: {path:?}"
+            );
+        }
+    });
+}
 
 /// The early-exit gate's guarantees for one object (D-84).
 fn check_skip(n: &ObjectReport) {

@@ -693,7 +693,10 @@ Used only by `.github/workflows/ci.yml`; not distributed with the software.
 Tools run in CI or audits (not distributed): rustup/Cargo toolchain, cargo-deny, cargo-audit
 (RustSec advisory database, CC0-1.0), cargo-fuzz/libFuzzer, cargo-cyclonedx (SBOM job;
 Apache-2.0), `reuse` (REUSE lint in the `audit` skill; GPL-3.0-or-later, run only, never linked),
-clang-tidy, cppcheck.
+clang-tidy, cppcheck, and UPX 4.2.4 (`upx-4.2.4-win64.zip` from the official GitHub release,
+SHA-256 verified; GPL-2.0-or-later with the UPX stub exception; run only by the Windows CI step
+"Emulation acceptance (UPX-packed test program)" to pack an own test program at test time,
+never linked, shipped or committed; D-111 (g)).
 
 ## 5. Data, standards and specifications
 

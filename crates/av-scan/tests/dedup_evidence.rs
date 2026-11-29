@@ -25,6 +25,9 @@ use av_scan::pe::{BLOAT_ID, OVERLAY_ID};
 use av_scan::yara::{RuleSet, RuleSource};
 use av_testkit as tk;
 
+#[path = "support/fake_emu.rs"]
+mod fake_emu;
+
 const EICAR_ID: &str = "EICAR_TEST_FILE";
 const EICAR_EMBEDDED_ID: &str = "EICAR_EMBEDDED";
 
@@ -87,6 +90,7 @@ fn zip_with_1000_identical_clean_members_is_scanned_once() {
             duplicates: 999,
             dedup_rescans: 0,
             dedup_uncached: 0,
+            emulations: 0,
         }
     );
     assert_eq!(r.children[0].duplicate_of, None);
@@ -172,6 +176,7 @@ fn full_dedup_cache_scans_normally_and_counts() {
             duplicates: 1,
             dedup_rescans: 0,
             dedup_uncached: 2,
+            emulations: 0,
         }
     );
     let verdicts: Vec<Verdict> = r.children.iter().map(|c| c.verdict).collect();
@@ -807,4 +812,94 @@ fn dedup_on_and_off_agree_on_fixtures() {
             }
         }
     }
+}
+
+/// A packed-looking PE (the testkit write → execute PE: W+X section), distinct per `tag`.
+fn packed_pe(tag: u8) -> Vec<u8> {
+    let mut pe = tk::emu::write_execute_pe(tk::authenticode::Bits::Pe64);
+    pe[tk::authenticode::SECTION_OFFSET + tk::emu::STUB_LEN + 1] = tag;
+    pe
+}
+
+/// Fake emulation facts: a dump that is EICAR for odd tags and clean bytes otherwise, plus a
+/// dump holding a zip with the sample itself (a packed PE inside a dump, which is never
+/// emulated, while the same bytes outside a dump are).
+fn varied_dumps(sample: &[u8]) -> fake_emu::Facts {
+    let tag = sample
+        .get(tk::authenticode::SECTION_OFFSET + tk::emu::STUB_LEN + 1)
+        .copied()
+        .unwrap_or(0);
+    let first: Vec<u8> = if tag % 2 == 1 {
+        tk::eicar()
+    } else {
+        b"clean unpacked bytes".to_vec()
+    };
+    let second = tk::zip(&[("in.exe", sample)]);
+    let mut facts = fake_emu::Facts::unpacked(0x1000, &first);
+    let more = fake_emu::Facts::unpacked(0x2000, &second);
+    facts.events.extend(more.events);
+    facts.dumps.extend(more.dumps);
+    facts
+}
+
+/// D-110 (Phase 6.5 WP C): with the emulation stage on, dedup still changes nothing but the
+/// duplicate references and the statistics — emulation results (signals, `<emu-dump:…>`
+/// children, `Partial` reasons of the per-scan cap) are content results, and the cap is
+/// charged for a duplicate exactly as a fresh scan would use it.
+#[test]
+fn dedup_on_and_off_agree_with_emulation() {
+    let (p0, p1, p2) = (packed_pe(0), packed_pe(1), packed_pe(2));
+    let inner = tk::zip(&[("p0.exe", &p0), ("p2.exe", &p2)]);
+    let six: Vec<(String, Vec<u8>)> = (0..6)
+        .map(|i| (format!("m{i}.exe"), packed_pe(i % 3)))
+        .collect();
+    let six_refs: Vec<(&str, &[u8])> = six
+        .iter()
+        .map(|(n, d)| (n.as_str(), d.as_slice()))
+        .collect();
+    let fixtures: Vec<(&str, Vec<u8>)> = vec![
+        ("p0.exe", p0.clone()),
+        ("p1.exe", p1.clone()),
+        (
+            "mix.zip",
+            tk::zip(&[
+                ("a.exe", &p0),
+                ("b.exe", &p0),
+                ("c.exe", &p1),
+                ("inner.zip", &inner),
+                ("d.zip", &inner),
+            ]),
+        ),
+        ("six.zip", tk::zip(&six_refs)),
+    ];
+    let mut emulated = 0;
+    for depth in [1, 2, 3, 8] {
+        for max_per_scan in [1, 2, 4] {
+            for entries in [3, 1000] {
+                let (worker, _) = fake_emu::fake_worker(varied_dumps);
+                let mut config = depth_limited_config(depth);
+                config.limits.max_entries = entries;
+                config.emu_worker = worker;
+                config.emulation = Some(av_scan::engine::EmulationConfig {
+                    max_per_scan,
+                    ..av_scan::engine::EmulationConfig::default()
+                });
+                for (name, data) in &fixtures {
+                    let on = assert_same_as_without_dedup(&config, name, data);
+                    assert!(stats(&on).emulations <= u64::from(max_per_scan));
+                    emulated += stats(&on).emulations;
+                    // Nothing below a dump is ever emulated.
+                    on.walk(&mut |path, n| {
+                        if path.iter().any(|p| p.starts_with("<emu-dump:")) {
+                            assert!(
+                                n.signals.iter().all(|s| !s.id.starts_with("EMU-")),
+                                "{path:?}"
+                            );
+                        }
+                    });
+                }
+            }
+        }
+    }
+    assert!(emulated > 0, "the fixtures were emulated");
 }

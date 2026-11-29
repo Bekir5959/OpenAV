@@ -632,8 +632,8 @@ fn write_record(
             Some(l) => {
                 // Clean records show their reputation: `clean (unknown)`,
                 // `clean (known: os_signature)` (D-64), and the stages the allow-only early
-                // exit skipped: `clean (known: clean_hash; skipped fuzzy, icon (clean_hash))`
-                // (D-84).
+                // exit skipped: `clean (known: clean_hash; skipped fuzzy, icon, emulation
+                // (clean_hash))` (D-84).
                 let l = match (reputation_text(record), skipped_text(record)) {
                     (Some(rep), Some(skip)) if l.trim_end() == "clean" => {
                         format!("clean ({rep}; {skip})")

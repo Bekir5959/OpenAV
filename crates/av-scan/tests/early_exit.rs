@@ -158,7 +158,7 @@ fn ids(r: &ObjectReport) -> Vec<&str> {
 }
 
 fn skipped(allow: AllowSource) -> Vec<SkippedStage> {
-    [Stage::Fuzzy, Stage::Icon]
+    [Stage::Fuzzy, Stage::Icon, Stage::Emulation]
         .into_iter()
         .map(|stage| SkippedStage { stage, allow })
         .collect()
@@ -205,7 +205,8 @@ fn assert_ran(r: &ObjectReport) {
 // ---------------------------------------------------------------------------------------------
 
 /// The fixed stage order and the skippable set (design §2.6): carving and the container walk
-/// are never skippable in Phase 1.5; ML and emulation are reserved, skippable names.
+/// are never skippable in Phase 1.5; ML is a reserved, skippable name; emulation (Phase 6.5
+/// WP C, D-110) is skipped together with fuzzy and icon.
 #[test]
 fn stage_order_and_skippable_set() {
     let names: Vec<&str> = Stage::ALL.iter().map(|s| s.as_str()).collect();
@@ -234,7 +235,10 @@ fn stage_order_and_skippable_set() {
         skippable,
         [Stage::Fuzzy, Stage::Icon, Stage::Ml, Stage::Emulation]
     );
-    assert_eq!(Stage::SKIPPABLE_NOW, [Stage::Fuzzy, Stage::Icon]);
+    assert_eq!(
+        Stage::SKIPPABLE_NOW,
+        [Stage::Fuzzy, Stage::Icon, Stage::Emulation]
+    );
     // Every never-skippable stage comes before every skippable one.
     let first_skippable = Stage::ALL.iter().position(|s| s.skippable()).unwrap();
     assert!(Stage::ALL[first_skippable..].iter().all(|s| s.skippable()));
@@ -737,7 +741,8 @@ fn skipped_stages_are_serialized_only_when_present() {
         v["skipped_stages"],
         serde_json::json!([
             {"stage": "fuzzy", "allow": "clean_hash"},
-            {"stage": "icon", "allow": "clean_hash"}
+            {"stage": "icon", "allow": "clean_hash"},
+            {"stage": "emulation", "allow": "clean_hash"}
         ])
     );
     let v = serde_json::to_value(scan(&e, "other.exe", &masquerade_exe()[..512])).unwrap();

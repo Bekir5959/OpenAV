@@ -5,7 +5,8 @@
 //! For every object (the top-level file, every archive entry and every carved object,
 //! recursively): hash DB → file type + extension check → name tricks → trailing-padding check
 //! (PE/MZ) → YARA-X → PE analysis (PE/MZ) → overlay carving (PE) → container walk (recursion
-//! with a shared [`Budget`]) → early-exit gate → TLSH fuzzy hash (PE/MZ) → icon pHash (PE/MZ).
+//! with a shared [`Budget`]) → early-exit gate → TLSH fuzzy hash (PE/MZ) → icon pHash (PE/MZ)
+//! → emulation (packed-looking PE/MZ with `Unknown` reputation, when configured).
 //! Each object gets its own [`av_core::decide`] result; a container's verdict is the worst of
 //! its own verdict and its children's verdicts (never the sum), and scan completeness is reported
 //! separately as [`ScanStatus`] (D-21).
@@ -107,7 +108,7 @@
 //! **Cost-ordered stages and the allow-only early exit** (H-1, D-84..D-87). The stages run in
 //! the fixed order of [`Stage`]; hash, file type, names, YARA, PE, signature, carving and the
 //! container walk are never skippable. Once per whole PE/MZ object, after the container walk and
-//! before the first skippable stage (`Fuzzy`, then `Icon`; later ML and emulation), a gate
+//! before the first skippable stage (`Fuzzy`, `Icon`, then `Emulation`; later ML), a gate
 //! decides whether those stages run: it passes only with an [`AllowSource`] (a whole-object
 //! clean-hash hit, or an OS-verified `trusted` signer) **and** no Malicious/Suspicious signal so
 //! far, a `Complete` status, Clean and completely scanned children and no `pua` /
@@ -119,6 +120,18 @@
 //! gate outcome, otherwise it is scanned again ([`ScanStats::dedup_rescans`]).
 //! [`Engine::definitions_fingerprint`] identifies everything a report depends on besides the
 //! bytes, so caches of results (`av-rt`) can tell results made with other lists apart.
+//!
+//! **Emulation** (Phase 6.5 WP C, D-110, D-111). When [`EngineConfig::emulation`] is set, a whole
+//! PE/MZ object that passed the gate's checks without being allow-listed, carries a packing
+//! indication of the PE analysis and has `Unknown` reputation is emulated in the separate worker
+//! ([`crate::emu`]), at most [`EmulationConfig::max_per_scan`] times per top-level file. Every
+//! dump becomes the child `<emu-dump:0xADDR>` ([`emu_dump_name`]), scanned by the full pipeline
+//! but never emulated again (nor anything below it). `EMU-WX-EXEC` (source `Emulation`, Info)
+//! marks write → execute; `EMU-UNPACKED-CLEAN` (Info), when every dump scanned clean, caps the
+//! packer indicators at [`emu::UNPACKED_CLEAN_PACKER_CAP`] points. A candidate that cannot be
+//! emulated (cap, deadline, no PE emulation on this host, worker missing, budget, unsupported)
+//! is `Partial` with the reason. Emulation results are content results: a duplicate (D-59) takes
+//! them over and is charged its emulations under the cap.
 //!
 //! The engine is `Send + Sync`; YARA scanners are per thread ([`Engine::scanner`]).
 
@@ -132,8 +145,8 @@ use std::time::Duration;
 
 use av_core::{
     Budget, Direction, Evidence, LimitHit, MAX_EVIDENCE_PER_OBJECT, Policy, PolicyError,
-    Reputation, ReputationBasis, ScanLimits, ScanStatus, Signal, Verdict, cap_object_evidence,
-    decide, limit_signal,
+    Reputation, ReputationBasis, ScanLimits, ScanStatus, Signal, SignalSource, Verdict,
+    cap_object_evidence, decide, limit_signal,
 };
 use av_sig::{OsTrust, SignerList};
 use serde::Serialize;
@@ -141,6 +154,7 @@ use sha2::{Digest, Sha256};
 
 use crate::archive::{self, Flow};
 use crate::carve::{self, CarveKind, CarveLimits, Carved, PaddingTrim, RegionCarver, TrailingRun};
+use crate::emu::{self, EmuBudget, EmuEvent, EmuLimits, EmuRequest, EmuWorker};
 use crate::filetype::{self, FileType};
 use crate::fuzzy::{self, FamilyList, TlshDigest};
 use crate::hashdb::{HashDb, Lookup, Sha256Digest, sha256, to_hex};
@@ -161,6 +175,13 @@ const READ_CHUNK: usize = 1024 * 1024;
 #[must_use]
 pub fn overlay_name(offset: usize) -> String {
     format!("<overlay:0x{offset:X}>")
+}
+
+/// Name of the child object that holds the emulation dump taken at emulated address
+/// `address`: `<emu-dump:0x401000>` (D-110).
+#[must_use]
+pub fn emu_dump_name(address: u64) -> String {
+    format!("<emu-dump:0x{address:X}>")
 }
 
 /// Name of a carved child: `<slack:0x…>` for section slack, `<cert:0x…>` for unverified
@@ -195,9 +216,13 @@ pub struct EngineConfig {
     /// `av-rar-worker` next to the running executable; it is never searched on `PATH`.
     pub rar_worker: archive::RarWorker,
     /// Where the separate emulator worker program comes from (D-103, D-108). The default is
-    /// `av-emu-worker` next to the running executable; it is never searched on `PATH`. Wired
-    /// ahead of the engine's emulation stage (Phase 6.5 WP C), which is its only user.
-    pub emu_worker: crate::emu::EmuWorker,
+    /// `av-emu-worker` next to the running executable; it is never searched on `PATH`. Used by
+    /// the emulation stage (Phase 6.5 WP C, D-110).
+    pub emu_worker: EmuWorker,
+    /// The emulation stage (D-110): `None` — the default — turns it off (nothing is emulated
+    /// and nothing is reported); embedders that ship the worker program set
+    /// `Some(EmulationConfig::default())`, as `av-cli` does.
+    pub emulation: Option<EmulationConfig>,
     /// TLSH family list (H-8, D-75). The default is **empty**; embedders load
     /// [`FamilyList::bundled`] (and optionally merge a list file), as `av-cli` does.
     pub fuzzy_families: FamilyList,
@@ -216,9 +241,40 @@ impl Default for EngineConfig {
             dedup: DedupLimits::default(),
             signers: SignerList::new(),
             rar_worker: archive::RarWorker::default(),
-            emu_worker: crate::emu::EmuWorker::default(),
+            emu_worker: EmuWorker::default(),
+            emulation: None,
             fuzzy_families: FamilyList::new(),
             icon_references: IconReferences::new(),
+        }
+    }
+}
+
+/// Configuration of the emulation stage (Phase 6.5 WP C, D-110).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EmulationConfig {
+    /// Most emulations per top-level scan (every object of the file together; default 4). An
+    /// object that should be emulated after the cap is reached is `Partial` ("emulation not
+    /// run: limit of … emulations per scan reached"). 0 turns the stage off like
+    /// [`EngineConfig::emulation`] `None`.
+    pub max_per_scan: u32,
+    /// Limits of one emulation, enforced by the worker and re-checked by the client
+    /// ([`crate::emu`]). The wall-clock limit is further lowered so that the emulation and the
+    /// client's grace period [`emu::EMU_GRACE`] end before the top-level scan deadline.
+    pub limits: EmuLimits,
+}
+
+impl Default for EmulationConfig {
+    fn default() -> Self {
+        Self {
+            max_per_scan: 4,
+            limits: EmuLimits {
+                max_instructions: 50_000_000,
+                max_wall_ms: 3_000,
+                max_memory: 512 * 1024 * 1024,
+                max_dumps: 16,
+                max_dump_bytes: 32 * 1024 * 1024,
+                max_trace: 4096,
+            },
         }
     }
 }
@@ -306,6 +362,10 @@ pub struct ScanStats {
     /// object was scanned normally; when an earlier result for the same content is already
     /// remembered, that one stays in use, otherwise later copies are scanned normally too.
     pub dedup_uncached: u64,
+    /// Emulations started in this scan (D-110): at most [`EmulationConfig::max_per_scan`]; a
+    /// duplicate (D-59) takes over the first object's emulation results without emulating
+    /// again.
+    pub emulations: u64,
 }
 
 /// The engine's detection stages in their fixed cost order (H-1, D-84). Every object runs the
@@ -338,7 +398,9 @@ pub enum Stage {
     Icon,
     /// Reserved: the ML vote (Phase 7). Not implemented yet; skippable when it arrives.
     Ml,
-    /// Reserved: emulation (Phase 6.5). Not implemented yet; skippable when it arrives.
+    /// Emulation of packed-looking whole PE/MZ objects with `Unknown` reputation in the
+    /// separate worker; dumps are scanned as `<emu-dump:0x…>` children (Phase 6.5 WP C,
+    /// D-110). Skippable.
     Emulation,
 }
 
@@ -361,7 +423,7 @@ impl Stage {
 
     /// The skippable stages that exist today, in order: what an allow-listed whole PE/MZ
     /// object skips.
-    pub const SKIPPABLE_NOW: [Self; 2] = [Self::Fuzzy, Self::Icon];
+    pub const SKIPPABLE_NOW: [Self; 3] = [Self::Fuzzy, Self::Icon, Self::Emulation];
 
     /// Whether the allow-only early exit may skip this stage. Hash, file type, names, YARA,
     /// PE, signature, carving and the container walk never are.
@@ -423,10 +485,10 @@ pub struct SkippedStage {
 
 /// What an allow-listed object skips through a clean-hash hit: every skippable stage that
 /// exists today.
-const SKIPPED_BY_CLEAN_HASH: [SkippedStage; 2] = skipped_now(AllowSource::CleanHash);
+const SKIPPED_BY_CLEAN_HASH: [SkippedStage; 3] = skipped_now(AllowSource::CleanHash);
 
 /// [`Stage::SKIPPABLE_NOW`] skipped by `allow`.
-const fn skipped_now(allow: AllowSource) -> [SkippedStage; 2] {
+const fn skipped_now(allow: AllowSource) -> [SkippedStage; 3] {
     [
         SkippedStage {
             stage: Stage::Fuzzy,
@@ -434,6 +496,10 @@ const fn skipped_now(allow: AllowSource) -> [SkippedStage; 2] {
         },
         SkippedStage {
             stage: Stage::Icon,
+            allow,
+        },
+        SkippedStage {
+            stage: Stage::Emulation,
             allow,
         },
     ]
@@ -654,15 +720,18 @@ struct Usage {
     unpacked: u64,
     carved_objects: u32,
     carved_bytes: u64,
+    /// Emulations charged against [`EmulationConfig::max_per_scan`] (D-110).
+    emulations: u32,
 }
 
 impl Usage {
-    fn now(budget: &Budget, carve: &CarveState) -> Self {
+    fn now(budget: &Budget, state: &ScanState) -> Self {
         Self {
             entries: budget.entries(),
             unpacked: budget.unpacked(),
-            carved_objects: carve.objects,
-            carved_bytes: carve.bytes,
+            carved_objects: state.carve.objects,
+            carved_bytes: state.carve.bytes,
+            emulations: state.emulations,
         }
     }
 
@@ -672,6 +741,7 @@ impl Usage {
             unpacked: self.unpacked.saturating_sub(before.unpacked),
             carved_objects: self.carved_objects.saturating_sub(before.carved_objects),
             carved_bytes: self.carved_bytes.saturating_sub(before.carved_bytes),
+            emulations: self.emulations.saturating_sub(before.emulations),
         }
     }
 }
@@ -699,14 +769,18 @@ struct DedupKey {
     /// own name): the only child name derived from the parent's name, so copies under names
     /// that derive different member names never share a result (audit finding M-1).
     derived_name: Option<String>,
+    /// Whether the object may be emulated ([`Scope::emulate`]): an object inside an emulation
+    /// dump never is (D-110), so its result differs from a copy outside one.
+    emulate: bool,
 }
 
 impl DedupKey {
-    fn new(digest: Sha256Digest, walk_container: bool, name: &str) -> Self {
+    fn new(digest: Sha256Digest, walk_container: bool, name: &str, emulate: bool) -> Self {
         Self {
             digest,
             walk_container,
             derived_name: gzip_inner_name(name, GZIP_UNNAMED),
+            emulate,
         }
     }
 }
@@ -761,16 +835,19 @@ impl CachedResult {
     /// - the deepest depth check the first walk passed must still pass at the copy's depth
     ///   (otherwise the fresh scan would hit `LIMIT-DEPTH` where the first one did not);
     /// - the budget the first walk consumed must still fit (otherwise the fresh scan would hit
-    ///   an entry, byte or carving limit where the first one did not). All of these counters
-    ///   only grow, so a charge that fits means every limit check of the fresh walk would have
-    ///   passed or failed exactly as in the first walk.
+    ///   an entry, byte or carving limit where the first one did not), and so must the
+    ///   emulations it ran under the per-scan cap (D-110). All of these counters only grow, so
+    ///   a charge that fits means every limit check of the fresh walk would have passed or
+    ///   failed exactly as in the first walk.
     fn reusable_at(
         &self,
         depth: u32,
         budget: &Budget,
-        carve: &CarveState,
+        state: &ScanState,
         limits: &CarveLimits,
+        max_emulations: u32,
     ) -> bool {
+        let carve = &state.carve;
         let complete = self.status.is_complete() && !self.subtree_incomplete;
         let fits_carving = carve
             .objects
@@ -788,10 +865,15 @@ impl CachedResult {
                 .unpacked()
                 .checked_add(self.usage.unpacked)
                 .is_some_and(|n| n <= budget.limits().max_total_unpacked);
+        let fits_emulations = state
+            .emulations
+            .checked_add(self.usage.emulations)
+            .is_some_and(|n| n <= max_emulations);
         (complete || depth >= self.depth)
             && budget.check_depth(depth.saturating_add(self.reach)).is_ok()
             && fits_carving
             && fits_budget
+            && fits_emulations
     }
 
     /// Whether a fresh scan of a copy with the identity results `identity` would skip exactly
@@ -931,6 +1013,9 @@ struct ScanState {
     objects: u64,
     /// Deepest depth check passed so far inside the object being measured (D-62).
     reach: u32,
+    /// Emulations charged against [`EmulationConfig::max_per_scan`]: those started plus those
+    /// a duplicate took over (D-110, D-62).
+    emulations: u32,
 }
 
 impl ScanState {
@@ -942,6 +1027,7 @@ impl ScanState {
             path: Vec::new(),
             objects: 0,
             reach: 0,
+            emulations: 0,
         }
     }
 }
@@ -964,6 +1050,9 @@ struct Scope {
     walk_container: bool,
     /// Start of the object inside the top-level file ([`ObjectReport::file_offset`]).
     file_offset: Option<u64>,
+    /// The emulation stage may run for this object: `false` for an emulation dump and
+    /// everything below it, which are never emulated again (D-110).
+    emulate: bool,
 }
 
 impl Scope {
@@ -972,18 +1061,14 @@ impl Scope {
         whole: true,
         walk_container: true,
         file_offset: Some(0),
+        emulate: true,
     };
     /// The first `max_file_size` bytes of a larger top-level object.
     const PREFIX: Self = Self {
         whole: false,
         walk_container: true,
         file_offset: Some(0),
-    };
-    /// An archive member (decompressed: no file offset).
-    const MEMBER: Self = Self {
-        whole: true,
-        walk_container: true,
-        file_offset: None,
+        emulate: true,
     };
 }
 
@@ -1024,6 +1109,8 @@ struct Node<'n> {
     content_gate: bool,
     /// Stages skipped by the early exit ([`ObjectReport::skipped_stages`]).
     skipped_stages: Vec<SkippedStage>,
+    /// The emulation stage may run for this object and its children ([`Scope::emulate`]).
+    emulate: bool,
 }
 
 /// Reputation from a clean-hash hit or the signature's basis (D-64). A flagged signer
@@ -1121,19 +1208,30 @@ impl Engine {
         self
     }
 
+    /// Replaces the emulator worker location ([`EngineConfig::emu_worker`]; embedder seam —
+    /// the Phase 9 sandbox launcher — and tests that use a worker built elsewhere). Like the
+    /// RAR worker location it is not part of [`Engine::definitions_fingerprint`]: an
+    /// unavailable worker only yields incomplete results.
+    #[must_use]
+    pub fn with_emu_worker(mut self, worker: EmuWorker) -> Self {
+        self.config.emu_worker = worker;
+        self
+    }
+
     /// In-process identity of everything besides the scanned bytes that a report depends on
     /// (D-86): SHA-256 over the fingerprints of the rule pack ([`RuleSet::fingerprint`]), the
     /// malicious hash database and the clean-hash list ([`HashDb::fingerprint`]), the signer
     /// list ([`SignerList::fingerprint`]), the TLSH family list ([`FamilyList::fingerprint`]),
     /// the icon reference set ([`IconReferences::fingerprint`]) and the decision policy, scan,
-    /// carving and YARA limits. Two engines with the same value give the same report for the
+    /// carving, YARA and emulation limits. Two engines with the same value give the same report for the
     /// same bytes (time limits aside), with the same stages skipped; any list, database or
     /// policy change gives a different value. A verdict cache keys its entries with it, so an
     /// entry made before an update — possibly with stages skipped that the new lists would run —
     /// is never served afterwards (`av-rt`, `ScanTarget::definitions`). Not covered: the
     /// [`TrustProvider`] (an embedder that replaces it must also drop its caches) and the RAR
-    /// worker location (a missing worker only produces incomplete results, which are not
-    /// cached). Computed once per engine; never stored on disk.
+    /// and emulator worker locations (a missing worker only produces incomplete results, which
+    /// are not cached; an embedder that swaps in another working emulator worker must drop its
+    /// caches too). Computed once per engine; never stored on disk.
     #[must_use]
     pub fn definitions_fingerprint(&self) -> [u8; 32] {
         *self.definitions.get_or_init(|| {
@@ -1152,8 +1250,12 @@ impl Engine {
             part(&config.icon_references.fingerprint());
             part(
                 format!(
-                    "{:?}|{:?}|{:?}|{:?}",
-                    config.policy, config.limits, config.carve, config.yara_timeout
+                    "{:?}|{:?}|{:?}|{:?}|{:?}",
+                    config.policy,
+                    config.limits,
+                    config.carve,
+                    config.yara_timeout,
+                    config.emulation
                 )
                 .as_bytes(),
             );
@@ -1389,6 +1491,7 @@ impl Engine {
             identity_len: 0,
             content_gate: false,
             skipped_stages: Vec::new(),
+            emulate: true,
         };
         // H-1 (D-88): the padded file's own signature, before the trim (see
         // `Engine::scan_content`). The file is not in memory: the embedded signature is
@@ -1588,30 +1691,33 @@ impl Engine {
             && scope.whole
             && walk.state.dedup.enabled()
             && identity.failures.is_empty())
-        .then(|| DedupKey::new(digest, scope.walk_container, name));
-        let ScanState {
-            dedup,
-            carve,
-            stats,
-            reach,
-            ..
-        } = &mut *walk.state;
+        .then(|| DedupKey::new(digest, scope.walk_container, name, scope.emulate));
+        let state = &mut *walk.state;
         if let Some(key) = &key
-            && let Some(first) = dedup.entries.get(key)
+            && let Some(first) = state.dedup.entries.get(key)
         {
             // H-1 (D-84): the copy's own identity decides its early exit; a remembered result
             // stands in only when the copy would skip exactly the same stages.
-            if first.reusable_at(depth, walk.budget, carve, &self.config.carve)
-                && first.skip_agrees(&identity)
+            if first.reusable_at(
+                depth,
+                walk.budget,
+                state,
+                &self.config.carve,
+                self.config.emulation.map_or(0, |c| c.max_per_scan),
+            ) && first.skip_agrees(&identity)
                 && walk
                     .budget
                     .try_charge(first.usage.entries, first.usage.unpacked)
             {
                 // D-62: the copy costs what the first object's walk cost.
-                carve.objects = carve.objects.saturating_add(first.usage.carved_objects);
-                carve.bytes = carve.bytes.saturating_add(first.usage.carved_bytes);
-                *reach = (*reach).max(depth.saturating_add(first.reach));
-                stats.duplicates = stats.duplicates.saturating_add(1);
+                state.carve.objects = state
+                    .carve
+                    .objects
+                    .saturating_add(first.usage.carved_objects);
+                state.carve.bytes = state.carve.bytes.saturating_add(first.usage.carved_bytes);
+                state.emulations = state.emulations.saturating_add(first.usage.emulations);
+                state.reach = state.reach.max(depth.saturating_add(first.reach));
+                state.stats.duplicates = state.stats.duplicates.saturating_add(1);
                 return self.duplicate(
                     name,
                     data.len() as u64,
@@ -1622,14 +1728,14 @@ impl Engine {
                     scope,
                 );
             }
-            stats.dedup_rescans = stats.dedup_rescans.saturating_add(1);
+            state.stats.dedup_rescans = state.stats.dedup_rescans.saturating_add(1);
         }
         let outer_reach = std::mem::replace(&mut walk.state.reach, depth);
-        let before = Usage::now(walk.budget, &walk.state.carve);
+        let before = Usage::now(walk.budget, walk.state);
         let report = self.scan_content(
             walk, name, data, depth, origin, scope, digest, file_type, identity,
         );
-        let usage = Usage::now(walk.budget, &walk.state.carve).since(before);
+        let usage = Usage::now(walk.budget, walk.state).since(before);
         let reach = walk.state.reach;
         walk.state.reach = outer_reach.max(reach);
         if let Some(key) = key {
@@ -1810,6 +1916,7 @@ impl Engine {
             identity_len,
             content_gate: false,
             skipped_stages: Vec::new(),
+            emulate: scope.emulate,
         };
 
         if scope.whole
@@ -1898,6 +2005,7 @@ impl Engine {
                 None => {
                     self.stage_fuzzy(walk, data, &mut node);
                     self.stage_icon(walk, data, &mut node);
+                    self.stage_emulation(walk, data, depth, &mut node);
                 }
             }
         }
@@ -1953,6 +2061,113 @@ impl Engine {
         }
         node.signals
             .extend(icon::icon_signal(&scan, &self.config.icon_references));
+    }
+
+    /// Emulation stage (Phase 6.5 WP C, D-110). Runs, in cost order, only for an object that
+    /// may be emulated ([`Scope::emulate`]: never an emulation dump or anything below one),
+    /// carries a packing indication of the PE analysis ([`packing_indicated`]) and has
+    /// [`Reputation::Unknown`]; the caller only calls it for whole PE/MZ objects the early-exit
+    /// gate did not stop. An object that should be emulated but cannot be — the per-scan cap
+    /// is reached, too little time is left before the scan deadline, PE emulation is not
+    /// available on this host, the worker is missing or fails, a budget runs out, something is
+    /// unsupported — is `Partial` with the reason, never silently skipped.
+    ///
+    /// Facts become signals here: `EMU-WX-EXEC` when execution reached memory the sample wrote,
+    /// every dump becomes the child `<emu-dump:0xADDR>` scanned by the full pipeline (without
+    /// emulation), and when every dump scanned `Clean` and complete (and none was cut by the
+    /// dump budgets) `EMU-UNPACKED-CLEAN` caps the PE packer indicators
+    /// ([`cap_packer_signals`]).
+    fn stage_emulation(
+        &self,
+        walk: &mut Walk<'_, '_>,
+        data: &[u8],
+        depth: u32,
+        node: &mut Node<'_>,
+    ) {
+        let Some(config) = &self.config.emulation else {
+            return;
+        };
+        if !node.emulate || config.max_per_scan == 0 || !packing_indicated(&node.signals) {
+            return;
+        }
+        let (reputation, _) =
+            reputation_of(node.clean_hash, node.signature_basis, node.signer_flagged);
+        if reputation != Reputation::Unknown {
+            return;
+        }
+        if walk.state.emulations >= config.max_per_scan {
+            node.partial(format!(
+                "emulation not run: limit of {} emulations per scan reached",
+                config.max_per_scan
+            ));
+            return;
+        }
+        if matches!(self.config.emu_worker, EmuWorker::Program(_)) && !PE_EMULATION_HOST {
+            node.partial(EMULATION_PLATFORM_REASON.to_owned());
+            return;
+        }
+        let limits = match emulation_limits(config.limits, walk.budget) {
+            Ok(limits) => limits,
+            Err(why) => {
+                node.partial(format!("emulation not run: {why}"));
+                return;
+            }
+        };
+        walk.state.emulations = walk.state.emulations.saturating_add(1);
+        walk.state.stats.emulations = walk.state.stats.emulations.saturating_add(1);
+        let request = EmuRequest {
+            kind: emu::SampleKind::Image,
+            arch: emu::Arch::Auto,
+            limits,
+        };
+        let outcome = emu::emulate(&self.config.emu_worker, data, &request);
+        for reason in outcome.status.reasons() {
+            node.partial(reason.clone());
+        }
+        let mut wx = outcome.write_execute();
+        if let Some((first, _)) = wx.next() {
+            let regions = wx.count().saturating_add(1);
+            node.signals.push(emu::wx_exec_signal(regions, first));
+        }
+        if outcome.dumps.is_empty() {
+            return;
+        }
+        let child_depth = depth.saturating_add(1);
+        if let Err(hit) = Self::check_child_depth(walk, child_depth) {
+            node.signals.extend(limit_signal(hit));
+            node.partial(format!("emulation dumps not scanned: {hit}"));
+            return;
+        }
+        let scope = Scope {
+            whole: true,
+            walk_container: true,
+            file_offset: None,
+            emulate: false,
+        };
+        let mut all_clean = !outcome.events.iter().any(|e| {
+            matches!(
+                e,
+                EmuEvent::BudgetExhausted(EmuBudget::Dumps | EmuBudget::DumpBytes)
+            )
+        });
+        for dump in &outcome.dumps {
+            let name = emu_dump_name(dump.address);
+            let child = self.scan_object(
+                walk,
+                &name,
+                &dump.data,
+                child_depth,
+                Origin::default(),
+                scope,
+            );
+            all_clean &= child.verdict == Verdict::Clean && !child.incomplete();
+            node.children.push(child);
+        }
+        if all_clean {
+            node.signals
+                .push(emu::unpacked_clean_signal(outcome.dumps.len()));
+            cap_packer_signals(&mut node.signals);
+        }
     }
 
     /// The pure inspection of the embedded signature of `data`: in memory, or — for an object
@@ -2020,6 +2235,7 @@ impl Engine {
             return;
         }
         let parent_name = node.name;
+        let emulate = node.emulate;
         let mut children = Vec::new();
         let outcome = archive::walk_with(
             node.file_type,
@@ -2037,13 +2253,20 @@ impl Engine {
                     budget: b,
                     state: &mut *walk.state,
                 };
+                // An archive member: decompressed, so without a file offset.
+                let scope = Scope {
+                    whole: true,
+                    walk_container: true,
+                    file_offset: None,
+                    emulate,
+                };
                 let mut child = self.scan_object(
                     &mut inner,
                     child_name.as_deref().unwrap_or(&meta.name),
                     &read.data,
                     child_depth,
                     Origin::default(),
-                    Scope::MEMBER,
+                    scope,
                 );
                 child.status = child.status.merge(read_status);
                 children.push(child);
@@ -2087,6 +2310,7 @@ impl Engine {
                     whole,
                     walk_container: true,
                     file_offset: node.file_offset,
+                    emulate: node.emulate,
                 };
                 let mut child = self.scan_object(
                     walk,
@@ -2246,6 +2470,7 @@ impl Engine {
             file_offset: node
                 .file_offset
                 .and_then(|base| base.checked_add(offset as u64)),
+            emulate: node.emulate,
         };
         let mut child = self.scan_object(walk, &name, bytes, depth, Origin::default(), scope);
         child.carved = Some(Carved {
@@ -2337,6 +2562,80 @@ fn early_exit(node: &mut Node<'_>) -> Option<AllowSource> {
             .iter()
             .any(|s| s.id == av_sig::SIG_SIGNER_TRUSTED);
     trusted_signer.then_some(AllowSource::TrustedSigner)
+}
+
+/// Whether PE images can be emulated by the worker program on this host: the worker loads
+/// them with the host's own Windows DLLs, so only on Windows (D-107 (d)).
+const PE_EMULATION_HOST: bool = cfg!(windows);
+
+/// `Partial` reason of a packed-looking PE on a host without PE emulation (D-110).
+pub const EMULATION_PLATFORM_REASON: &str =
+    "emulation unavailable on this platform: PE images are emulated only on Windows";
+
+/// The PE indicators that make an object a candidate for emulation (D-110): a packer section
+/// name, high-entropy code, a writable and executable section, an entry point outside the
+/// code.
+const PACKING_INDICATORS: [&str; 4] = [
+    pe::PACKER_SECTION_ID,
+    pe::HIGH_ENTROPY_CODE_ID,
+    pe::WX_SECTION_ID,
+    pe::ENTRY_OUTSIDE_ID,
+];
+
+/// Whether the PE analysis found a packing indication ([`PACKING_INDICATORS`]).
+fn packing_indicated(signals: &[Signal]) -> bool {
+    signals
+        .iter()
+        .any(|s| s.source == SignalSource::Pe && PACKING_INDICATORS.contains(&s.id.as_str()))
+}
+
+/// Caps the PE packer indicators ([`PACKING_INDICATORS`] and [`pe::FEW_IMPORTS_ID`]) at
+/// [`emu::UNPACKED_CLEAN_PACKER_CAP`] points together, in signal order, once
+/// `EMU-UNPACKED-CLEAN` applies (H-14, D-110). A lowered signal keeps its direction, evidence
+/// and ID and says why in its reason; no signal of another source is touched.
+fn cap_packer_signals(signals: &mut [Signal]) {
+    let mut left = i32::from(emu::UNPACKED_CLEAN_PACKER_CAP);
+    for s in signals.iter_mut().filter(|s| {
+        s.source == SignalSource::Pe
+            && (PACKING_INDICATORS.contains(&s.id.as_str()) || s.id == pe::FEW_IMPORTS_ID)
+            && is_harmful(s)
+    }) {
+        let keep = s.score.clamp(0, left);
+        left = left.saturating_sub(keep);
+        if keep < s.score {
+            s.reason = format!(
+                "{} (counted {keep} of {} points: {} applies)",
+                s.reason,
+                s.score,
+                emu::EMU_UNPACKED_CLEAN_ID
+            );
+            s.score = keep;
+        }
+    }
+}
+
+/// The limits of one emulation: the configured ones, with the wall clock lowered so that the
+/// emulation plus the client's grace period end before the scan deadline. `Err` (a `Partial`
+/// reason) when the deadline has passed or is too close for any emulation.
+fn emulation_limits(configured: EmuLimits, budget: &Budget) -> Result<EmuLimits, String> {
+    budget
+        .check_deadline()
+        .map_err(|hit| format!("{hit} exceeded"))?;
+    let Some(left) = budget.remaining_time() else {
+        return Ok(configured);
+    };
+    let usable = left.saturating_sub(emu::EMU_GRACE);
+    let ms = u64::try_from(usable.as_millis()).unwrap_or(u64::MAX);
+    if ms == 0 {
+        return Err(format!(
+            "less than {} s left before the scan deadline",
+            emu::EMU_GRACE.as_secs()
+        ));
+    }
+    Ok(EmuLimits {
+        max_wall_ms: configured.max_wall_ms.min(ms),
+        ..configured
+    })
 }
 
 /// PE analysis, signature checks, carving and padding removal apply to these types.
@@ -2722,7 +3021,7 @@ mod tests {
     /// L-7: the cost estimate counts capacities, allocation overhead and table slack.
     #[test]
     fn cache_cost_estimate_is_conservative() {
-        let key = DedupKey::new([0u8; 32], true, "a.gz");
+        let key = DedupKey::new([0u8; 32], true, "a.gz", true);
         let mut big = String::with_capacity(4096);
         big.push('p');
         let path = vec![big];

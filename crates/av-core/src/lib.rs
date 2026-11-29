@@ -20,6 +20,7 @@
 //! | `NAME-` | file name tricks |
 //! | `LIMIT-` | scan limits |
 //! | `B-` | behaviour rules (`av-behavior`) |
+//! | `EMU-` | emulation facts (`av-scan` emulation stage, source `Emulation`, D-110) |
 //! | `MEM-` | process memory heuristics (`av-memscan`, source `Memory`; YARA hits in memory keep their rule name) |
 //!
 //! Other IDs are not signal IDs: `S-` AMSI script rules (`av-amsi` findings log), `USB-`
