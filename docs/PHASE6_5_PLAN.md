@@ -73,7 +73,7 @@ or a missing backend give `Partial` ("emulation unavailable" / reason), never Cl
 | A | `av-emu-proto` (MIT OR Apache-2.0, std only): framed request/response protocol — file bytes + limits (instructions, wall time, memory, dumps, trace entries) in; events (W→X, self-modification, exception, unsupported, budget), bounded dumps and a bounded API trace out; facts only, never verdicts; a JSON frame encoding so the Python helper can implement it | `av-emu-proto` |
 | B | `av-emu-worker` (AGPL bin) with the `libmwemu` backend: maps-folder setup from the host's DLLs, the constraints above, W→X tracking, dumps; launched by `av-scan` like the RAR worker (absolute path, watchdog, double budget enforcement, sandbox hook for Phase 9, never-silent fallback) | `av-emu-worker`, `av-scan` |
 | C | Engine stage `Emulation` (see the WP C refresh below; skippable by the H-1 gate, D-84; cost-ordered — only packed-looking PE objects with Unknown reputation): dumps become child objects `<emu-dump:0xADDR>` scanned by the full pipeline; signals `EMU-WX-EXEC` (Info, source `Emulation`, D-112), `EMU-UNPACKED-CLEAN` (Info, H-14: caps `PE-PACKER-*` when the unpacked image is clean; never turns Malicious into Clean), `VIRUS-SELF-DECRYPT` (H-13, Suspicious) | `av-scan`, `av-core` |
-| D | Capability rules (capa-rules, Apache-2.0): a bounded Rust matcher for the subset of the capa rule format that static features and the emulation API trace can feed (API calls, strings, numbers, bytes, characteristics), rules imported with attribution; matches become `CAPA-*` signals (Info/Suspicious, never decisive) and explain what a sample does | `av-scan`, `rules/capa/` |
+| D | Capability rules (capa-rules, Apache-2.0; see the WP D refresh below): a bounded Rust matcher for the subset of the capa rule format that static features and the emulation API trace can feed (API calls, strings, numbers, bytes, characteristics), rules imported with attribution; matches become `CAPA-*` signals (Info/Suspicious, never decisive) and explain what a sample does | `av-scan`, `rules/capa/` |
 | E | H-13 static candidate finder: entry point in the last section, or host `call/jmp rel32` into the last/added section → emulate from the candidate with tight budgets | `av-scan::pe` |
 
 ### WP C refresh (2026-11-29, before implementation)
@@ -109,6 +109,66 @@ Checked against the code after WP B (`av-scan::emu`, `av-emu-worker`, the H-1 `S
   official `upx` at test time, `#[ignore = "needs the upx tool"]`, blocking CI step on Windows after
   installing upx) unpacks to a clean dump → `EMU-UNPACKED-CLEAN`, no Suspicious from packer
   heuristics alone.
+
+### WP D refresh (2026-11-29, before implementation)
+
+Checked against the code after WP C and a survey of capa-rules (commit `ffd03fc`, 2026-11-06;
+capa 10.0.0 source for the matching semantics):
+
+- **Licence and import:** capa-rules is Apache-2.0 (`LICENSE.txt`, no NOTICE file, no per-file
+  headers; every rule has `meta.authors`). The main (non-`nursery/`) folders are vendored
+  **unmodified** at a pinned commit under `rules/capa/` (REUSE annotation `Apache-2.0`, upstream
+  copyright, `THIRD_PARTY.md` entry with commit and URL); `authors`, `references`, `att&ck` and
+  `mbc` are kept and shown with every match. `nursery/` (no examples, untested upstream) and
+  `malware-family/` are not imported in WP D. `lib: true` rules are evaluated only as dependencies
+  and never reported; `internal/limitation` rules are analysis notes, not detections.
+- **What feeds the matcher:** (a) static whole-file facts of a PE object — imports, exports,
+  section names, format/arch/os, and bounded ASCII/UTF-16LE strings; (b) the emulation API trace
+  of `av-scan::emu` — API names in call order with the caller address, **without arguments**
+  (`av-emu-proto` `ApiCall { caller, name }`) and without thread IDs (one emulated thread).
+  Call-scope `number`/`string` features therefore cannot be fed yet; extending the protocol with
+  bounded arguments is a separate decision once it is known what libmwemu exposes at its API hook.
+- **Supported subset (tier 1):** rules whose static scope is `file` or whose dynamic scope is
+  `call`, `span of calls` or `file`, using only `api`, `string` (exact and `/regex/i`),
+  `substring`, `bytes`, `number` (static file facts only), `section`, `import`, `export`, `os`,
+  `arch`, `format`, `match` (rule names and namespaces), `count(…)`, and `and` / `or` / `not` /
+  `N or more` / `optional` with `description`. Everything else (`mnemonic`, `operand`, `offset`,
+  instruction/basic-block/function characteristics, .NET features, `com/*`, `unsupported`
+  dynamic scope, rules depending on unsupported rules) is **not matched and listed**: loading
+  reports the exact set of skipped rules with the first unsupported feature, `av-cli rules check`
+  prints it, and a test pins the counts so an upstream bump is a visible diff. Function and basic
+  block rules are not approximated as file-scope rules (that would lose locality and create
+  false positives).
+- **Semantics equal to capa for the subset:** rules ordered topologically over `match`
+  dependencies, a namespace target depending on every rule in that namespace (namespaces take
+  precedence over names, as in capa); a cycle drops the rules involved and lists them; a match
+  adds the rule name and all its ancestor namespaces as match features; `count()` counts distinct
+  locations (call addresses / string offsets), `min == 0` with no location is true; API names
+  match without the DLL part and with or without the `A`/`W` suffix; exact strings compare the
+  whole string, regexes search with `.`-matches-newline (`(?s)`) and `(?i)` for `/i`; a
+  `span of calls` is the 20 calls up to each call, unordered, overlapping spans of the same rule
+  reported once.
+- **Bounds:** the Rust `regex` crate (linear time, already in the tree through `yara-x`) with a
+  compiled-size limit; a rule whose regex does not compile is listed as unsupported; per-object
+  limits on strings (count and length), trace entries (the emulation limit) and matcher work,
+  deadline-aware; exhaustion → `Partial` with a reason. The YAML parser is one maintained,
+  pure-Rust crate admitted through `cargo deny`/`cargo audit` (no `serde_yaml`, which is
+  unmaintained); rule files are bundled data but still parsed with size/depth limits and fuzzed
+  (`capa_rules_parse`, plus `capa_match` over random facts).
+- **Signals:** new `SignalSource::Capability`, never decisive. In WP D every capa match is
+  `Info` (`CAPA-<rule name slug>` with namespace, ATT&CK/MBC and authors in the reason): it
+  explains what a sample does and records evidence for Phase 7/8 and the calibration, but adds
+  no points. Scoring selected capabilities is decided later with calibration data (System32 and
+  a benign corpus), not in WP D.
+- **Where it runs:** static file-scope rules on every whole PE/MZ object (skippable by the H-1
+  gate like `fuzzy`/`icon`: `skipped_stages` gains `capabilities`); dynamic rules on the trace of
+  an emulation that ran (WP C). Results are content results (dedup cache, differential test and
+  fuzz invariant unchanged).
+- **Acceptance for WP D:** positive and negative test per supported feature kind and per
+  statement; `match` over names and namespaces including a `lib` rule; `count()` and span
+  semantics; the testkit write → execute stub's trace matches a small own test rule; the pinned
+  skipped-rule counts; the System32 calibration stays 0/0 and prints the most frequent capability
+  matches.
 
 ## 3. Tests and acceptance
 
