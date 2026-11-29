@@ -274,6 +274,11 @@ fn cargo(args: &[&str]) -> String {
         .arg("--locked")
         .arg("--manifest-path")
         .arg(&manifest)
+        // CI sets CARGO_TERM_COLOR=always; ANSI escapes in `cargo tree` output would be parsed as
+        // licence text. Plain output is part of what this test parses.
+        .arg("--color")
+        .arg("never")
+        .env("CARGO_TERM_COLOR", "never")
         .output()
         .expect("run cargo");
     assert!(
