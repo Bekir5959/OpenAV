@@ -19,6 +19,7 @@ av-quarantine = { path = "../crates/av-quarantine" }
 av-device = { path = "../crates/av-device" }
 av-behavior = { path = "../crates/av-behavior" }
 av-amsi = { path = "../crates/av-amsi" }
+av-memscan = { path = "../crates/av-memscan" }
 
 # Standalone workspace so the root workspace does not try to include this crate.
 [workspace]
@@ -114,6 +115,13 @@ bench = false
 [[bin]]
 name = "amsi_script"
 path = "fuzz_targets/amsi_script.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "memscan_parse"
+path = "fuzz_targets/memscan_parse.rs"
 test = false
 doc = false
 bench = false

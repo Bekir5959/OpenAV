@@ -8,6 +8,7 @@
 //! av-cli watch [--format human|jsonl] [--initial-scan] [--for-secs N] [--workers N]
 //!             [--devices] <DIR>...
 //! av-cli behave [--format human|jsonl] [--rules DIR] [--events] [--for-secs N]   (Windows, admin)
+//! av-cli memscan (--pid N | --all) [--format human|jsonl] [--rules DIR]... [--no-builtin-rules]
 //! av-cli amsi register [--dll FILE] [--block] | unregister | status          (Windows, admin)
 //! av-cli rules check <DIR>      (YARA *.yar and behaviour *.toml; also DIR/yara, DIR/behavior)
 //! av-cli version
@@ -25,6 +26,7 @@ use av_cli::behave::{
     BehaveOptions, BehaveRecord, alert_line, platform_devices, platform_sensor, platform_stop_flag,
     run_behave,
 };
+use av_cli::memscan::{Target as MemTarget, human_lines, human_summary, run_memscan};
 use av_cli::quarantine;
 use av_cli::watch::{WatchOptions, WatchRecord, run_watch};
 use av_cli::{
@@ -138,6 +140,25 @@ enum Command {
     Amsi {
         #[command(subcommand)]
         command: AmsiCommand,
+    },
+    /// Scan process memory with the YARA rules plus memory heuristics (passive: report only;
+    /// Windows; the Linux development backend reads only direct child processes).
+    Memscan {
+        /// Process id to scan.
+        #[arg(long, required_unless_present = "all", conflicts_with = "all")]
+        pid: Option<u32>,
+        /// Scan every process except this one (Windows).
+        #[arg(long)]
+        all: bool,
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = Format::Human)]
+        format: Format,
+        /// Extra YARA rule directory (repeatable).
+        #[arg(long = "rules")]
+        rule_dirs: Vec<PathBuf>,
+        /// Do not load the built-in rule pack.
+        #[arg(long)]
+        no_builtin_rules: bool,
     },
     /// Rule pack utilities.
     Rules {
@@ -334,6 +355,20 @@ fn main() -> ExitCode {
             for_secs,
         } => run_behave_command(&mut out, format, rules_dir, events, for_secs),
         Command::Amsi { command } => run_amsi_command(&mut out, command),
+        Command::Memscan {
+            pid,
+            all,
+            format,
+            rule_dirs,
+            no_builtin_rules,
+        } => {
+            let target = match (pid, all) {
+                (Some(p), false) => MemTarget::Pid(p),
+                (None, true) => MemTarget::All,
+                _ => return fail("give exactly one of --pid N or --all"),
+            };
+            run_memscan_command(&mut out, &target, format, rule_dirs, no_builtin_rules)
+        }
         Command::Rules {
             command: RulesCommand::Check { dir },
         } => match av_cli::check_rules(&dir) {
@@ -598,6 +633,67 @@ fn run_quarantine(
             }
         },
     }
+}
+
+fn run_memscan_command(
+    out: &mut impl Write,
+    target: &MemTarget,
+    format: Format,
+    rule_dirs: Vec<PathBuf>,
+    no_builtin_rules: bool,
+) -> ExitCode {
+    let engine = match build_engine(&EngineOptions {
+        builtin_rules: !no_builtin_rules,
+        rule_dirs,
+        ..EngineOptions::default()
+    }) {
+        Ok(e) => e,
+        Err(e) => return fail(&e),
+    };
+    let mut output_failures: u64 = 0;
+    let result = run_memscan(
+        target,
+        engine.rules(),
+        &av_memscan::MemScanLimits::default(),
+        &mut |report| {
+            let written = match format {
+                Format::Human => human_lines(report)
+                    .iter()
+                    .all(|line| writeln!(out, "{line}").is_ok()),
+                Format::Jsonl => match serde_json::to_string(&serde_json::json!({
+                    "record": "process",
+                    "process": report,
+                })) {
+                    Ok(line) => writeln!(out, "{line}").is_ok(),
+                    Err(_) => false,
+                },
+            };
+            if !written {
+                output_failures = output_failures.saturating_add(1);
+            }
+        },
+    );
+    let summary = match result {
+        Ok(s) => s,
+        Err(e) => return fail(&e),
+    };
+    let written = match format {
+        Format::Human => writeln!(out, "{}", human_summary(&summary)),
+        Format::Jsonl => match serde_json::to_string(&serde_json::json!({
+            "record": "summary",
+            "summary": summary,
+        })) {
+            Ok(line) => writeln!(out, "{line}"),
+            Err(e) => Err(std::io::Error::other(e)),
+        },
+    }
+    .and_then(|()| out.flush())
+    .is_ok();
+    if output_failures > 0 || !written {
+        eprintln!("error: report records could not be written");
+        return ExitCode::from(3);
+    }
+    ExitCode::from(summary.exit_code())
 }
 
 fn run_behave_command(

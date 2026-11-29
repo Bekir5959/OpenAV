@@ -32,4 +32,17 @@ the Windows CI job with `-- --ignored`) starts the ETW sensor and engine in-proc
 subcommand, requires the exact rule id for each positive case and no B-0002 alert for
 `shadow-list`, then runs every `--undo`.
 
+## `av-sim mem-decrypt` (Phase 6, memory scanner)
+
+`av-sim mem-decrypt --i-am-in-a-vm --dir <TEST-DIR>` holds the EICAR test string only
+XOR-encrypted (in the source and the executable), prints `pid=<pid> stage=encrypted`, waits for a
+stdin line, decrypts the string directly into a private read/write page and a second private page
+that is then switched to read/execute, prints both address ranges (`stage=decrypted rw=… rx=…`),
+waits again, then overwrites both pages with zeros and frees them. The pages are **never
+executed**; every wait ends after 120 s or when stdin closes. Windows (`VirtualAlloc`/
+`VirtualProtect`) and Linux (`mmap`/`mprotect`). The acceptance test
+(`simulators/av-sim/tests/memscan_acceptance.rs`) drives it: no YARA hit before decryption,
+`EICAR_EMBEDDED` in both regions and `MEM-PRIVATE-EXEC` on the RX page afterwards — a normal test on
+Linux (dev backend), a blocking step of the Windows CI job with `-- --ignored`.
+
 Planned: fake ransomware (reversible XOR), fake persistence (harmless Run key), fake USB spreading, fake infostealer (reading a fake browser DB).

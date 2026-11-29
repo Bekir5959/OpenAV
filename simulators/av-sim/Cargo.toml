@@ -1,6 +1,6 @@
 [package]
 name = "av-sim"
-description = "Harmless behaviour simulators for the Phase 4 acceptance test (never shipped)"
+description = "Harmless simulators for the Phase 4 (behaviour) and Phase 6 (memory scanner) acceptance tests (never shipped)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,12 +14,25 @@ path = "src/main.rs"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
+    "Win32_System_Memory",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
 ] }
 
+# Anonymous mappings for `mem-decrypt` on Linux.
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.6", features = ["mm"] }
+
 [dev-dependencies]
 av-behavior = { path = "../../crates/av-behavior" }
+# Phase 6 acceptance (tests/memscan_acceptance.rs): the memory scanner with the real YARA rule
+# set. av-scan builds UnRAR C++ for the target, so av-sim's test targets are excluded from the
+# Linux-hosted Windows type-check; its lib and bin are still checked there (D-51).
+av-core = { path = "../../crates/av-core" }
+av-memscan = { path = "../../crates/av-memscan" }
+av-scan = { path = "../../crates/av-scan" }
+av-testkit = { path = "../../crates/av-testkit" }
+serde_json.workspace = true
 tempfile = "3.27.0"
 
 [lints]

@@ -18,6 +18,7 @@ use av_scan::yara::{RuleSet, builtin_sources, load_dir};
 use serde::Serialize;
 
 pub mod behave;
+pub mod memscan;
 pub mod quarantine;
 pub mod volume;
 pub mod watch;

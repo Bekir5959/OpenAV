@@ -20,6 +20,7 @@ av-rt = { path = "../av-rt" }
 av-device = { path = "../av-device" }
 av-behavior = { path = "../av-behavior" }
 av-amsi = { path = "../av-amsi" }
+av-memscan = { path = "../av-memscan" }
 serde.workspace = true
 serde_json.workspace = true
 clap = { version = "4.5", features = ["derive"] }

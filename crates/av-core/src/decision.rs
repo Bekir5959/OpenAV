@@ -62,6 +62,10 @@ impl Default for Policy {
                 // trusted image stays monitored (P-HD-6) because hollowed/injected trusted
                 // binaries are a common disguise. The cap still bounds a flood of rule hits.
                 (SignalSource::Behavior, 130),
+                // Memory heuristics (D-51): JIT engines legitimately own private executable and
+                // even RWX memory, so these indicators alone stay below `Suspicious`; only a YARA
+                // hit (decisive source) or another corroborating source raises the verdict.
+                (SignalSource::Memory, 35),
             ],
         }
     }
@@ -491,6 +495,36 @@ mod tests {
         ));
         let d = decide(&with_benign, &p);
         assert_eq!((d.verdict, d.score), (Verdict::Malicious, 100));
+    }
+
+    #[test]
+    fn memory_heuristics_are_capped_below_suspicious() {
+        let p = Policy::default();
+        let all = [
+            sig_src(SignalSource::Memory, 10, "MEM-PRIVATE-EXEC"),
+            sig_src(SignalSource::Memory, 15, "MEM-RWX"),
+            sig_src(SignalSource::Memory, 10, "MEM-EXEC-UNBACKED"),
+            sig_src(SignalSource::Memory, 25, "MEM-CODE-MODIFIED"),
+        ];
+        let d = decide(&all, &p);
+        assert_eq!((d.verdict, d.score), (Verdict::Clean, 35));
+        // Not decisive even as a Malicious-direction signal.
+        let m = decide(
+            &[sig_full(
+                SignalSource::Memory,
+                Direction::Malicious,
+                100,
+                100,
+                "MEM-X",
+            )],
+            &p,
+        );
+        assert_eq!((m.verdict, m.score), (Verdict::Clean, 35));
+        // Corroborated by an embedded-EICAR-style YARA hit (40 points) it is Suspicious.
+        let mut with_yara = all.to_vec();
+        with_yara.push(sig_src(SignalSource::Yara, 40, "EICAR_EMBEDDED"));
+        let d = decide(&with_yara, &p);
+        assert_eq!((d.verdict, d.score), (Verdict::Suspicious, 75));
     }
 
     #[test]

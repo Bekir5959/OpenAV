@@ -59,6 +59,11 @@ jobs:
         run: cargo build -p av-amsi --locked
       - name: AMSI provider acceptance (obfuscated PowerShell)
         run: cargo test -p av-cli --locked --test amsi_acceptance -- --ignored --nocapture
+      # Phase 6 acceptance (D-51): av-sim mem-decrypt decrypts the XOR-encrypted EICAR string into
+      # a private RW and a private RX page; the memory scanner must report EICAR_EMBEDDED in both
+      # regions and MEM-PRIVATE-EXEC on the RX page (and no YARA hit before decryption). Blocking.
+      - name: Memory scanner acceptance (payload decrypted in memory)
+        run: cargo test -p av-sim --locked --test memscan_acceptance -- --ignored --nocapture
 
   msrv:
     name: MSRV 1.95 (check)

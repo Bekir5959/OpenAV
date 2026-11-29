@@ -275,6 +275,7 @@ dependencies = [
  "av-core",
  "av-device",
  "av-fs",
+ "av-memscan",
  "av-quarantine",
  "av-rt",
  "av-scan",
@@ -325,6 +326,12 @@ version = "0.0.1"
 [[package]]
 name = "av-memscan"
 version = "0.0.1"
+dependencies = [
+ "av-core",
+ "serde",
+ "serde_json",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "av-ml"
@@ -415,6 +422,12 @@ name = "av-sim"
 version = "0.0.1"
 dependencies = [
  "av-behavior",
+ "av-core",
+ "av-memscan",
+ "av-scan",
+ "av-testkit",
+ "rustix 1.1.6",
+ "serde_json",
  "tempfile",
  "windows-sys 0.61.2",
 ]

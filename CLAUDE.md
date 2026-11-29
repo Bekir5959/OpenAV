@@ -45,7 +45,12 @@ detected on the Windows CI runner via real ETW) passes.
 Phase 5 (AMSI provider: `av-amsi` in-process COM server with literal script rules S-0001…,
 `av-cli amsi register|unregister|status`, plan `docs/PHASE5_PLAN.md`) is implemented; its
 acceptance test (obfuscated PowerShell scanned deobfuscated) is a blocking Windows CI step that
-has not run yet. Next: Phase 6 per `docs/PROJECT_BRIEF.md` §8.
+has not run yet.
+Phase 6 (memory scanner: `av-memscan` region scan with YARA per region, memory heuristics and the
+main-image code check, `av-cli memscan`, `av-sim mem-decrypt`, plan `docs/PHASE6_PLAN.md`) is
+implemented; its acceptance test (payload decrypted in memory caught by YARA) passes on Linux via
+the `/proc` development backend and is a blocking Windows CI step that has not run yet.
+Next: Phase 7 per `docs/PROJECT_BRIEF.md` §8.
 
 ## 2. Language map
 
@@ -82,7 +87,7 @@ paths, never re-resolved paths.
 | `av-sig` | lib | Authenticode: WinVerifyTrust + catalog (Windows), pure-Rust digest check |
 | `av-ml` / `av-train` | lib / bin | EMBER-style features, native tree evaluator / Rust training pipeline |
 | `av-behavior` | lib | ETW consumer, process tree, ATT&CK-tagged rules, scoring |
-| `av-memscan` | lib | Process memory scanning |
+| `av-memscan` | lib | Process memory scanning: bounded region reads + pluggable YARA matcher, memory heuristics, main-image code check; Windows backend, Linux `/proc` dev backend |
 | `av-amsi` | cdylib + rlib | AMSI provider (COM) |
 | `av-ransom` | lib | Canaries, entropy/magic counters, backup and rollback |
 | `av-quarantine` | lib | Encrypted, handle-based, junction-safe quarantine |
@@ -108,7 +113,8 @@ Other directories: `fuzz/` (cargo-fuzz targets, separate workspace), `rules/`, `
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo check --workspace --all-targets --target x86_64-pc-windows-msvc --exclude av-scan --exclude av-cli  # Windows type-check (D-29, D-36)
+cargo check --workspace --all-targets --target x86_64-pc-windows-msvc --exclude av-scan --exclude av-cli --exclude av-sim  # Windows type-check (D-29, D-36, D-51)
+cargo check -p av-sim --lib --bins --target x86_64-pc-windows-msvc       # av-sim's tests need av-scan (D-51)
 cargo +1.95 check --workspace --all-targets                             # MSRV (D-30)
 cargo deny check                                                        # licenses, bans, advisories, sources
 cargo audit --deny warnings                                             # RustSec advisories (also: -f fuzz/Cargo.lock)

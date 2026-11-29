@@ -1,11 +1,29 @@
 [package]
 name = "av-memscan"
-description = "Process memory scanning: VirtualQueryEx/ReadProcessMemory + YARA-X and image-vs-memory comparison"
+description = "Process memory scanning: bounded region enumeration and reads, pluggable YARA matcher, memory heuristics, image-vs-disk code check"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+
+# The YARA engine is passed in as a `Matcher` (av-cli wires `av_scan::yara::YaraScanner`), so this
+# crate does not depend on av-scan and stays type-checkable for the Windows target on Linux (D-51).
+[dependencies]
+av-core.workspace = true
+serde.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+serde_json.workspace = true
 
 [lints]
 workspace = true

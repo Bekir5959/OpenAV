@@ -26,6 +26,9 @@ pub enum SignalSource {
     Ml,
     /// Behaviour rule engine (`av-behavior`): a rule matched the runtime activity of a process.
     Behavior,
+    /// Process memory heuristics (`av-memscan`): private/RWX/unbacked executable memory,
+    /// modified code sections. YARA hits in memory keep the `Yara` source.
+    Memory,
 }
 
 /// Direction of a signal.

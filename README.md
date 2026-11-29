@@ -29,6 +29,8 @@ target/release/av-cli watch --initial-scan --for-secs 60 --format jsonl <dir>
 target/release/av-cli behave --for-secs 60              # Windows, elevated: live behaviour alerts (ETW)
 target/release/av-cli behave --format jsonl --events    # also every normalized event as JSON Lines
 target/release/av-cli amsi register | status | unregister  # Windows, elevated: AMSI provider (passive)
+target/release/av-cli memscan --pid 1234               # Windows: scan one process's memory (YARA + heuristics, passive)
+target/release/av-cli memscan --all --format jsonl     # Windows: every readable process; protected ones are skipped
 ```
 
 Exit codes: `0` clean, `1` suspicious found, `2` malicious found, `3` errors only. Symlinks and

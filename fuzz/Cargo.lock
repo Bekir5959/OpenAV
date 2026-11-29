@@ -249,10 +249,20 @@ dependencies = [
  "av-behavior",
  "av-core",
  "av-device",
+ "av-memscan",
  "av-quarantine",
  "av-scan",
  "av-sig",
  "libfuzzer-sys",
+]
+
+[[package]]
+name = "av-memscan"
+version = "0.0.1"
+dependencies = [
+ "av-core",
+ "serde",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

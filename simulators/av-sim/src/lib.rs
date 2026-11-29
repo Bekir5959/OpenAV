@@ -12,6 +12,7 @@
 //! | `encoded-ps` | `powershell -NoProfile -EncodedCommand <Write-Output av-sim>` | B-0004 |
 //! | `rename-burst` | creates 25 marked files in `<dir>` and renames them to `*.avsimlocked` | B-0005 |
 //! | `certutil-dryrun` | `certutil -urlcache -f http://127.0.0.1:9/av-sim <dir>\x` — refused if anything listens on that port | B-0006 |
+//! | `mem-decrypt` | decrypts the XOR-encrypted EICAR string into a private RW page and a private RX page, waits on stdin, then wipes and frees both (Phase 6, [`mem`]) | `EICAR_EMBEDDED` (memory YARA) + `MEM-PRIVATE-EXEC` |
 //!
 //! Safety rules (`simulators/README.md`): every subcommand refuses to run without
 //! `--i-am-in-a-vm` and `--dir <existing test directory>`, touches only files it created itself
@@ -24,6 +25,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+pub mod mem;
 
 /// First bytes of every file a simulator creates; only files starting with it are touched.
 pub const MARKER: &[u8] = b"AV-SIM HARMLESS TEST FILE v1\n";
@@ -65,10 +68,13 @@ pub enum Command {
     CertutilDryrun,
     /// Internal: the second stage run by the `WINWORD.EXE` copy.
     OfficeChildStage2,
+    /// Phase 6: payload decrypted only in memory (memory scanner acceptance, [`mem`]).
+    MemDecrypt,
 }
 
 impl Command {
-    /// The public subcommands, in acceptance-test order.
+    /// The Phase 4 behaviour subcommands, in acceptance-test order (`mem-decrypt` is driven by
+    /// its own Phase 6 acceptance test).
     pub const ALL: [Self; 7] = [
         Self::OfficeChild,
         Self::ShadowList,
@@ -91,6 +97,7 @@ impl Command {
             Self::RenameBurst => "rename-burst",
             Self::CertutilDryrun => "certutil-dryrun",
             Self::OfficeChildStage2 => "office-child-stage2",
+            Self::MemDecrypt => "mem-decrypt",
         }
     }
 
@@ -99,7 +106,7 @@ impl Command {
     pub fn parse(s: &str) -> Option<Self> {
         Self::ALL
             .into_iter()
-            .chain([Self::OfficeChildStage2])
+            .chain([Self::OfficeChildStage2, Self::MemDecrypt])
             .find(|c| c.name() == s)
     }
 }
@@ -116,7 +123,7 @@ pub struct Invocation {
 }
 
 /// Usage text.
-pub const USAGE: &str = "usage: av-sim <office-child|shadow-list|shadow-delete-dryrun|run-key|encoded-ps|rename-burst|certutil-dryrun> --i-am-in-a-vm --dir <TEST-DIR> [--undo]\n\
+pub const USAGE: &str = "usage: av-sim <office-child|shadow-list|shadow-delete-dryrun|run-key|encoded-ps|rename-burst|certutil-dryrun|mem-decrypt> --i-am-in-a-vm --dir <TEST-DIR> [--undo]\n\
 Harmless behaviour simulators for testing the behaviour engine. Run only in a disposable VM.";
 
 /// Parses the arguments (without the program name). Requires `--i-am-in-a-vm` and `--dir`.
@@ -398,6 +405,7 @@ pub fn run(inv: &Invocation) -> Result<String, String> {
     let dir = validate_dir(&inv.dir)?;
     let name = inv.command.name();
     match (inv.command, inv.undo) {
+        (Command::MemDecrypt, false) => mem::run_interactive(),
         (Command::RenameBurst, false) => rename_burst(&dir)
             .map(|n| format!("{name}: renamed {n} marked files to .{LOCKED_EXTENSION}"))
             .map_err(|e| format!("{name}: {e}")),
@@ -420,7 +428,8 @@ pub fn run(inv: &Invocation) -> Result<String, String> {
             | Command::ShadowDeleteDryrun
             | Command::EncodedPs
             | Command::CertutilDryrun
-            | Command::OfficeChildStage2,
+            | Command::OfficeChildStage2
+            | Command::MemDecrypt,
             true,
         ) => Ok(format!(
             "{name} --undo: nothing to undo (no persistent change)"
@@ -626,7 +635,7 @@ mod platform {
             Command::RunKey | Command::ShadowList | Command::EncodedPs => {
                 run_plan(command, dir, false)
             }
-            Command::RenameBurst => Err(format!("{name}: handled elsewhere")),
+            Command::RenameBurst | Command::MemDecrypt => Err(format!("{name}: handled elsewhere")),
         }
     }
 
