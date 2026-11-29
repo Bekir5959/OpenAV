@@ -13,3 +13,7 @@
 
 # Claude Code agent worktrees (local only)
 /.claude/worktrees/
+
+# Local agent working files (escalation briefs, scratch plans); never committed.
+/.claude/escalations/
+/.claude/plan.md

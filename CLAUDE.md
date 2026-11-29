@@ -265,7 +265,16 @@ Phase 9).
   acceptance passes, and the result is written to `docs/audits/`. Work packages inside a phase
   (e.g. Phase 1.5 WP C–E) do not get separate audits: the phase-end audit covers all of them
   together. The review model may also be used for research and planning. No phase is shortened
-  or skipped to save time.
+  or skipped to save time. (This per-phase audit is stricter than a generic "every three phases"
+  cadence and takes precedence in this repository.)
+- **Agents:** do small things yourself (reading, grep, edits, running tests, short research);
+  delegate only broad code searches, long background research, escalations and audits. At most
+  two agents run at a time, agents never start agents, and never two Fable agents at once. The
+  phase-end review uses the `fable-auditor` agent when available (see the `audit` skill).
+- **Escalation:** if the same error comes back twice, or two different approaches fail, do not try
+  a third time: write `.claude/escalations/<date>-<topic>.md` (goal, error output, what was tried
+  and why it failed, relevant files) and hand it to the `fable-solver` agent (or a Fable agent
+  with that brief).
 
 ## 6. Claude Code setup in this repo
 

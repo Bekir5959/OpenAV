@@ -1,6 +1,6 @@
 ---
 name: audit
-description: Full multi-language security and quality audit of this antivirus repository. Runs every available tool per language (Rust - fmt, clippy, tests, cargo-audit, cargo-deny, rustdoc, fuzz build/smoke runs, ASan; C/C++ - clang-tidy, cppcheck, ASan/UBSan tests; YAML/TOML/Markdown linters), inventories unsafe code and FFI boundaries, checks that every parser has a fuzz target, checks malware-safety rules, then runs the pr-review-toolkit agents for a full review and reports findings ordered by severity. Use before opening a PR, after large changes, or when the user asks for an audit/review/security check.
+description: Full multi-language security and quality audit of this antivirus repository. Runs every available tool per language (Rust - fmt, clippy, tests, cargo-audit, cargo-deny, rustdoc, fuzz build/smoke runs, ASan; C/C++ - clang-tidy, cppcheck, ASan/UBSan tests; YAML/TOML/Markdown linters), inventories unsafe code and FFI boundaries, checks that every parser has a fuzz target, checks malware-safety rules, then runs one independent read-only review on a different model (the `fable-auditor` agent, diff-scoped) and reports findings ordered by severity. Use before opening a PR, after large changes, or when the user asks for an audit/review/security check.
 ---
 
 # Audit
@@ -14,8 +14,10 @@ All output (report, agent prompts, summary) is in **English**; summarize for the
 ## Scope
 
 - Default: whole repository.
-- `audit diff` / when on a feature branch: focus review agents on `git diff <base>...HEAD`, but
-  still run the tool stage on the whole workspace (tools are cheap, regressions hide anywhere).
+- `audit diff <base>` / phase-end audits: the review stage looks only at `git diff <base>..HEAD`
+  and the code it touches, where `<base>` is the commit before the first audited change (record it
+  in the audit report); the tool stage still runs on the whole workspace (tools are cheap,
+  regressions hide anywhere).
 - `audit quick`: tool stage with `--quick` (no sanitizers, no fuzz runs, no vendored cppcheck).
 
 ## Stage 1 — tools (deterministic)
@@ -83,29 +85,43 @@ Read the logs, then review these areas yourself:
    the RAR worker and RAR protocol crates stay `MIT OR Apache-2.0` and must not depend on any AGPL
    workspace crate.
 
-## Stage 3 — review agents (pr-review-toolkit)
+## Stage 3 — independent review (one agent)
 
-Launch these agents from `.claude/agents/` **in parallel** (one message, multiple Agent calls).
-Brief each in English with: the scope (files or diff range), this project's rules (point them at
-`CLAUDE.md` §5 and `docs/DECISIONS.md`), and ask for findings with file:line, severity and a
-concrete failure scenario. Do not pass them your own conclusions. Tell `code-reviewer` and
-`pr-test-analyzer` explicitly to check whether any test was weakened to make it pass (§5 "Test
-integrity") and to report it as High.
+Agent budget (`CLAUDE.md` §5, "Agents"): at most **2 agents at a time**, agents
+never start agents, never two Fable agents at once, and do small things yourself. Stages 1, 2 and 4
+are done by you, not delegated.
 
-| Agent | Focus here |
-|---|---|
-| `code-reviewer` | correctness, project-rule violations, security bugs |
-| `silent-failure-hunter` | swallowed errors, `unwrap_or_default` on security paths, ignored `Result`s, fail-open behavior |
-| `type-design-analyzer` | invariants in `av-core` types (Signal, Budget, ScanStatus, Policy), illegal states |
-| `pr-test-analyzer` | missing tests: limits, malformed input, EICAR variants, Windows-only paths |
-| `comment-analyzer` | stale or wrong comments/rustdoc, docs that contradict code |
-| `code-simplifier` | only after the above; optional |
+Run **one** read-only review on a different model than the one that wrote the code:
 
-The imported agents carry TypeScript-flavoured examples; tell them the codebase is Rust.
+1. If the `fable-auditor` agent is available (user-level `~/.claude/agents/fable-auditor.md`),
+   call it with: the base commit, the phases / work packages covered, the relevant section of the
+   phase plan (`docs/PHASE*_PLAN.md` or `.claude/plan.md`), this project's rules (`CLAUDE.md` §5,
+   `docs/DECISIONS.md`), and the Stage 1 tool results. Ask for its standard format
+   `[CRITICAL/IMPORTANT/MINOR] file:line — problem — why it is wrong — proposed fix`, with unsure
+   items marked "suspected", and "clean" if there is nothing.
+2. Otherwise call `general-purpose` with `model: fable` and the same brief, read-only (no edits,
+   commits or pushes; scratch `CARGO_TARGET_DIR` under the scratchpad).
+
+The brief always includes these checks: tests weakened, deleted, skipped or hard-coded to pass
+(CLAUDE.md §5 "Test integrity" — report as High/IMPORTANT), leftover placeholders/TODO/fake code,
+swallowed errors and fail-open paths, never-silent gaps (Clean + Complete without scanning),
+attacker-controlled input that crashes, hangs or bypasses detection, licence boundary (AGPL vs the
+permissive RAR crates), and inconsistencies between phases. Do not pass it your own conclusions.
+
+The imported pr-review-toolkit agents (`code-reviewer`, `silent-failure-hunter`,
+`type-design-analyzer`, `pr-test-analyzer`, `comment-analyzer`, `code-simplifier`) are optional
+extras for a narrow question, used one at a time within the 2-agent limit — not a parallel fan-out.
+They carry TypeScript-flavoured examples; tell them the codebase is Rust.
+
+If a finding cannot be fixed after two different attempts, follow the escalation rule: write
+`.claude/escalations/<date>-<topic>.md` (goal, error output, what was tried and why it failed,
+relevant files) and hand it to `fable-solver`.
 
 ## Stage 4 — report
 
-Verify every agent finding against the code before including it (agents can be wrong). Then write
+Verify every agent finding against the code before including it (agents can be wrong). Map
+CRITICAL/IMPORTANT/MINOR to the severities below. CRITICAL and IMPORTANT findings are fixed before
+the phase counts as done; MINOR ones are listed for the maintainer. Then write
 the report (default `target/audit/REPORT.md`; commit it to `docs/audits/<date>.md` only if the user
 asks) with this structure:
 
