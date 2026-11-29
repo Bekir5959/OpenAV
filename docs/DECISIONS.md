@@ -4,6 +4,12 @@
 >
 > Numbering note: D-67, D-68 and D-69 were never assigned (no entry, no reference); the numbers are not reused.
 
+## 2026-11-29 (u) — Phase 6.5 engines: libmwemu and Speakeasy
+
+| # | Decision | Rationale |
+|---|---|---|
+| D-98 | **Phase 6.5 uses `libmwemu` (default) and Speakeasy (optional) as emulation backends; supersedes the engine choice of D-97** (plan `docs/PHASE6_5_PLAN.md` §1). (a) `libmwemu` 1.0.2 (Apache-2.0) runs in the AGPL program `av-emu-worker`, one emulation per process: never sets `winver` nor calls its download APIs (no network; a test pins it; no network capability under the service), uses a read-only view of the host's own System32/SysWOW64 DLLs (nothing Microsoft-owned is redistributed), redirects its own stdout/stderr to the null device and keeps the protocol on a duplicated handle, contains panics (`catch_unwind`, process boundary, budgets, watchdog → `Partial`). (b) Speakeasy (`speakeasy-emulator`, MIT; CPU engine `unicorn`, GPL-2.0) runs only as an optional, separately installed helper program behind an MIT Python adapter (`tools/speakeasy-helper/`) speaking the permissive `av-emu-proto` over pipes — never linked, never shipped by default, never required for a verdict (P-HD-2). Python is allowed only for this helper; the product stays Rust. (c) Emulation is never decisive; unsupported code, budget exhaustion or a missing backend give `Partial`. | Maintainer decision to use these two engines; the constraints keep the privacy rule (no network), the licence boundary (no GPL linked into AGPL code, no redistributed Windows DLLs) and the never-silent and no-panic rules |
+
 ## 2026-11-29 (t) — Phase 6.5 engine
 
 | # | Decision | Rationale |
