@@ -1,0 +1,54 @@
+# Phase 1.5 Plan — Static depth (HydraDragon addendum, D-50)
+
+> Approved in D-50. Runs after Phase 6 and before Phase 6.5. Items come from
+> `docs/PLAN_ADDENDUM_HYDRADRAGON.md` (H-1, H-2, H-5, H-6, H-8, H-9, H-10, H-11); ideas only, no
+> code taken from that project. Same process as every phase: plan, implementation, independent
+> audit on a different model, fixes, Windows CI acceptance, audit report.
+
+## 1. Scope (work packages, in order)
+
+| WP | Item | What | Crate |
+|---|---|---|---|
+| A | H-9b | **Overlay carving**: data after the last section (excluding the certificate table) is scanned as a child object; embedded PE/archive magics in the overlay become child objects (`<overlay:0x…>`); known signed SFX stubs (7-Zip, WinRAR, Inno, NSIS) produce no signal but their payload is still scanned | `av-scan::pe`, `engine` |
+| A | H-9a | **Trailing-padding trim**: a PE ending in > N MiB of one repeated byte is rescanned without the padding (`<trimmed>` child, status records the trim), signal `PE-BLOAT` (low score) | `av-scan::pe`, `engine` |
+| B | H-10 | **Identical archive members scanned once**: per-top-level cache keyed by member SHA-256; duplicates reference the first report (`duplicate_of`), bounded | `av-scan::engine` |
+| B | H-11 | **Match byte ranges**: YARA signals carry bounded `evidence {offset, length, pattern_id}` (never the bytes); PE heuristics carry section/overlay offsets; report schema version bump | `av-core`, `av-scan::yara`, `av-cli` |
+| C | H-2 | **Reputation axis**: `Reputation { Known, Unknown }` next to `Verdict` and `ScanStatus` (D-21 pattern); Unknown = no allow-list hit, no valid signature; never an alarm, only an input for prioritisation (real-time queue, emulation selection) | `av-core`, `av-scan`, `av-cli` |
+| C | H-5 | **Signer lists**: bundled list format (subject, issuer, serial, thumbprint, category `trusted / pua / revoked-malicious`); malicious thumbprint → `SIG-SIGNER-BLOCKLIST` (decisive only on exact thumbprint), PUA → Suspicious, trusted → allow source for H-1 only | `av-sig`, data file |
+| D | H-6 | **Hash DB v2**: sorted 32-byte records + BinaryFuse16 front filter (`xorf`, MIT), built offline, mmap'd read-only; old text format still accepted (converted on load) | `av-scan::hashdb` |
+| D | H-1 | **Cost-ordered stages with allow-only early exit**: hash/YARA always run; an allow source (clean-hash list, trusted signer) may skip only expensive stages (later ML/emulation, deep recursion) and only with zero harmful score so far; skipped stages recorded | `av-scan::engine` |
+| E | H-8 | **TLSH** fuzzy hash (`tlsh2`, Apache-2.0/BSD-3) against a signed family list → Suspicious by distance band (never decisive); **icon pHash** for EXEs with document-like icons (`PE-ICON-MASQUERADE`), own small DCT, no `image` crate | `av-scan::fuzzy`, `pe` |
+
+## 2. Design rules
+
+- Every new parser (overlay carving, icon extraction, hash DB v2 index, signer list) is bounded
+  (`av_core::Budget`), `clippy::indexing_slicing`-clean and gets a fuzz target.
+- No new signal may reach Malicious alone except exact hash/thumbprint matches (decisive
+  sources stay Hash/Yara + exact signer block-list).
+- Report changes are additive and versioned (`SCHEMA_VERSION`); the CLI's exit codes do not change.
+- System32 calibration (D-22/D-45) must stay at 0 Malicious / 0 Suspicious after every WP.
+
+## 3. Threat-model questions (to be written into THREAT_MODEL.md per WP)
+
+Evasion: pseudo-random padding instead of zeros; payload split across overlay chunks; re-signing
+with a fresh certificate; TLSH-aware padding. Weaponization: poisoned allow-lists or signer lists
+(signed updates in Phase 9); crafted overlays/icons attacking the parsers (fuzzing, worker).
+Failure: legitimate installers with large overlays (SFX allow-list), document-like icons in real
+tools (Suspicious only), mmap'd DB changed underneath (verify before mapping, write-deny sharing).
+Blind spots: encrypted overlays (Phase 6.5 emulation), catalog-signed files without an embedded
+signer.
+
+## 4. Tests and acceptance
+
+- WP A: EICAR appended to a minimal PE overlay → detected at `x.exe / <overlay:0x…>`; a 300 MiB
+  zero-padded PE → trimmed and detected within budget; signed SFX fixture → no signal, payload
+  still scanned.
+- WP B: zip with 1,000 identical members → one YARA scan (counter), duplicates listed; EICAR
+  report shows offset 0 / length 68.
+- WP C: unsigned clean file → Clean + Unknown; signed clean → Clean + Known; block-listed test
+  signer → Malicious.
+- WP D: 10 M synthetic hashes: lookup ≤ 2 µs median, RSS < 64 MB, zero false matches; allow-listed
+  clean file skips expensive stages, EICAR in an allow-listed signed file is still Malicious.
+- WP E: TLSH of a fixture and its 1-byte variant within the threshold; EXE fixture with a PDF-like
+  icon → `PE-ICON-MASQUERADE`.
+- Acceptance: all of the above, System32 calibration unchanged, Windows CI green.
