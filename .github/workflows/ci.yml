@@ -53,6 +53,12 @@ jobs:
       # sensor + behaviour engine (GitHub Windows runners are administrators). Blocking.
       - name: Behaviour simulators acceptance (ETW)
         run: cargo test -p av-sim --locked --test acceptance -- --ignored --nocapture
+      # Phase 5 acceptance (D-49): an obfuscated PowerShell script is scanned in its deobfuscated
+      # form by the registered av_amsi.dll (passive; the test unregisters it again). Blocking.
+      - name: Build AMSI provider DLL
+        run: cargo build -p av-amsi --locked
+      - name: AMSI provider acceptance (obfuscated PowerShell)
+        run: cargo test -p av-cli --locked --test amsi_acceptance -- --ignored --nocapture
 
   msrv:
     name: MSRV 1.95 (check)

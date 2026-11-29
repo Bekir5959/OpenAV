@@ -1,0 +1,22 @@
+# AMSI bypass through reflection on System.Management.Automation.AmsiUtils (T1562.001): setting
+# amsiInitFailed (or clearing amsiContext/amsiSession) disables AMSI for the PowerShell process.
+[[rule]]
+id = "S-0002"
+name = "AMSI bypass via AmsiUtils reflection"
+description = "Script reaches into the private AmsiUtils class and its state fields."
+attack = ["T1562.001"]
+false_positives = ["Security research or training material that quotes the technique."]
+severity = "critical"
+score = 80
+
+[[rule.condition]]
+name = "amsi_utils"
+any = ["AmsiUtils"]
+
+[[rule.condition]]
+name = "state_field"
+any = ["amsiInitFailed", "amsiContext", "amsiSession"]
+
+[rule.tests]
+positive = ["amsiutils-initfailed", "amsiutils-context"]
+negative = ["amsi-docs", "benign-admin"]

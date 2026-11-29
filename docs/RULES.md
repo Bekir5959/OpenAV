@@ -112,3 +112,46 @@ is capped at 130 and is not decisive (D-46), so two corroborating rules are need
   only and is a bypass for anything that can choose its own file name (THREAT_MODEL T-78).
 - Limits: 256 KiB per file, 256 rules per file, 1024 rules in a set, 16 conditions per rule, 16
   fields per section, 64 patterns per list, 512 bytes per pattern; unknown keys are errors.
+
+## 3. AMSI script rules (`rules/amsi/*.toml`)
+
+Phase 5, decision D-49. Embedded into `av_amsi.dll` at compile time (`av_amsi::builtin`; a test
+keeps the list in sync with the directory) and validated by `av_amsi::script::parse_rules`. The
+provider decodes the AMSI content (UTF-16LE/UTF-8), normalises it (lowercase; `` ` ``, `^` and NUL
+removed; whitespace runs collapsed to one space) and matches every literal with one Aho-Corasick
+pass. Literals are normalised the same way when the rule is loaded, so write them as they appear
+in scripts.
+
+```toml
+[[rule]]
+id = "S-0004"                        # mandatory, `S-` + 4 digits, unique
+name = "PowerShell download cradle"  # mandatory
+description = "..."                  # optional
+attack = ["T1059.001", "T1105"]      # mandatory, non-empty, T1234 or T1234.567
+false_positives = ["Installer one-liners ..."]   # mandatory, non-empty ("none known" allowed)
+severity = "high"                    # low | medium | high | critical; high/critical block when Block = 1
+score = 60                           # 1..=90
+
+[[rule.condition]]                   # 1..=8 conditions; the rule fires when ALL match
+name = "download"                    # unique in the rule
+any = ["DownloadString(", "Net.WebClient"]   # 1..=32 literals; ANY match satisfies the condition
+
+[[rule.condition]]
+name = "execute"
+any = ["Invoke-Expression", "iex(", "| iex"]
+
+[rule.tests]                         # mandatory, both non-empty: named fixtures in av-amsi's tests
+positive = ["cradle-webclient"]
+negative = ["download-to-file"]
+```
+
+- Put the most specific condition first: the excerpt (≤ 256 characters of normalised text, control
+  and bidi characters replaced) is taken around the first condition's first hit.
+- Literals are 3..=128 bytes after normalisation; the matcher is literal-only (no regular
+  expressions) so its cost stays linear in the content size inside every host process.
+- Fixtures are assembled at run time from fragments in `crates/av-amsi/src/tests.rs`, so no
+  AMSI-bypass string is stored whole in the source tree; every rule needs at least one positive
+  and one negative fixture (the closest benign variant).
+- `S-0001` is the project's harmless test marker (AMTSO-style testability, Phase 5 acceptance).
+- Limits: 64 KiB per file, 256 rules, 8 conditions per rule, 32 literals per condition, 32 entries
+  per list, 1024 bytes per text field; unknown keys are errors.

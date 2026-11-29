@@ -41,8 +41,11 @@ Linux via inotify (~0.1 s); the Windows sensors (`ReadDirectoryChangesW`, USN, d
 MotW) have unit tests passing on the Windows CI runner.
 Phase 4 (behaviour engine: process tree, TOML rules B-0001…B-0006, scoring; own ETW sensor;
 `av-cli behave`; `simulators/av-sim`) is implemented; its acceptance test (every simulator
-detected on the Windows CI runner via real ETW) passes. Next: Phase 5 (AMSI provider) per
-`docs/PROJECT_BRIEF.md` §8.
+detected on the Windows CI runner via real ETW) passes.
+Phase 5 (AMSI provider: `av-amsi` in-process COM server with literal script rules S-0001…,
+`av-cli amsi register|unregister|status`, plan `docs/PHASE5_PLAN.md`) is implemented; its
+acceptance test (obfuscated PowerShell scanned deobfuscated) is a blocking Windows CI step that
+has not run yet. Next: Phase 6 per `docs/PROJECT_BRIEF.md` §8.
 
 ## 2. Language map
 
@@ -51,7 +54,7 @@ detected on the Windows CI runner via real ETW) passes. Next: Phase 5 (AMSI prov
 | **Rust** (edition 2024, MSRV 1.95, toolchain pinned 1.97.0) | `crates/*`, `fuzz/` | All first-party code: engine, service, CLI, drivers later | Cargo workspace |
 | **C++** (third-party only) | inside the `unrar_sys` crate (UnRAR 7.1, 83 `.cpp`/64 `.hpp`) | RAR decompression for `av-scan` | `unrar_sys/build.rs` via the `cc` crate, warnings **disabled** upstream, static link |
 | **Win32 C ABI** | `windows-sys` / `windows` crates | Raw FFI to OS APIs (Windows-only code paths) | Rust bindings, no C compiler |
-| **C ABI exports** (planned) | `av-amsi` (cdylib) | COM entry points for the AMSI provider | Cargo `cdylib` |
+| **C ABI exports** | `av-amsi` (cdylib) | COM entry points for the AMSI provider (hand-written vtables, D-48) | Cargo `cdylib` |
 | YARA rule language | `rules/yara/` (Phase 1) | Detection rules compiled by yara-x | yara-x at run time |
 | TOML / YAML / Markdown | config, `.github/workflows/`, docs | Build config, CI, documentation | — |
 

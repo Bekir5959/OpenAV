@@ -1,0 +1,22 @@
+# PowerShell version 2 requested: the v2 engine has no AMSI and no script block logging
+# (T1562.010 downgrade attack).
+[[rule]]
+id = "S-0007"
+name = "PowerShell v2 downgrade"
+description = "A script starts PowerShell with -Version 2 (or an abbreviation of it)."
+attack = ["T1562.010"]
+false_positives = ["Legacy scripts that still require the PowerShell 2.0 engine (deprecated, removed from current Windows)."]
+severity = "medium"
+score = 40
+
+[[rule.condition]]
+name = "powershell"
+any = ["powershell"]
+
+[[rule.condition]]
+name = "version_2"
+any = ["-version 2", "-versio 2", "-versi 2", "-vers 2", "-ver 2", "-ve 2", "-v 2"]
+
+[rule.tests]
+positive = ["downgrade-v2", "downgrade-abbrev"]
+negative = ["version-check", "benign-admin"]

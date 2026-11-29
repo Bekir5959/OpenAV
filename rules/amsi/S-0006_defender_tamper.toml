@@ -1,0 +1,24 @@
+# Microsoft Defender preferences weakened from a script (T1562.001).
+[[rule]]
+id = "S-0006"
+name = "Defender protection disabled or excluded"
+description = "Set-MpPreference/Add-MpPreference disables a protection feature or adds an exclusion."
+attack = ["T1562.001"]
+false_positives = ["Administrators adding documented exclusions (build servers, databases)."]
+severity = "high"
+score = 60
+
+[[rule.condition]]
+name = "cmdlet"
+any = ["Set-MpPreference", "Add-MpPreference"]
+
+[[rule.condition]]
+name = "weakening"
+any = [
+    "DisableRealtimeMonitoring", "DisableIOAVProtection", "DisableScriptScanning",
+    "DisableBehaviorMonitoring", "ExclusionPath", "ExclusionProcess", "ExclusionExtension",
+]
+
+[rule.tests]
+positive = ["defender-disable-rtm", "defender-exclusion"]
+negative = ["defender-get-pref", "benign-admin"]

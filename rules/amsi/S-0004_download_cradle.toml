@@ -1,0 +1,28 @@
+# Download cradle: content fetched from the network and executed in memory (T1059.001, T1105).
+[[rule]]
+id = "S-0004"
+name = "PowerShell download cradle"
+description = "A web download (WebClient, Invoke-WebRequest, Invoke-RestMethod) combined with dynamic execution."
+attack = ["T1059.001", "T1105"]
+false_positives = [
+    "Installer one-liners that pipe a downloaded script into Invoke-Expression (package managers, vendor bootstrap scripts).",
+]
+severity = "high"
+score = 60
+
+[[rule.condition]]
+name = "download"
+any = [
+    "DownloadString(", "DownloadString (", "DownloadData(", "DownloadData (",
+    "Invoke-WebRequest", "Invoke-RestMethod", "Net.WebClient",
+]
+
+[[rule.condition]]
+name = "execute"
+any = [
+    "Invoke-Expression", "iex(", "iex (", "|iex", "| iex", "iex $", "[ScriptBlock]::Create",
+]
+
+[rule.tests]
+positive = ["cradle-webclient", "cradle-iwr-pipe"]
+negative = ["download-to-file", "benign-admin"]

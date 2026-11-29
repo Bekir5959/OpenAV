@@ -1,0 +1,23 @@
+# Base64-decoded content executed dynamically: a common obfuscation layer (T1027, T1140).
+[[rule]]
+id = "S-0005"
+name = "Base64-decoded content executed"
+description = "FromBase64String output is passed to Invoke-Expression or a script block."
+attack = ["T1027", "T1140", "T1059.001"]
+false_positives = ["Deployment scripts that embed a Base64 payload and execute it (rare; review the source)."]
+severity = "high"
+score = 50
+
+[[rule.condition]]
+name = "base64"
+any = ["FromBase64String"]
+
+[[rule.condition]]
+name = "execute"
+any = [
+    "Invoke-Expression", "iex(", "iex (", "|iex", "| iex", "iex $", "[ScriptBlock]::Create",
+]
+
+[rule.tests]
+positive = ["base64-iex", "base64-scriptblock"]
+negative = ["base64-decode-only", "benign-admin"]

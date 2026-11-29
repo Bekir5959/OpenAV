@@ -1,0 +1,26 @@
+# In-memory patching of amsi.dll (T1562.001): resolve AmsiScanBuffer, make the page writable and
+# overwrite the function prologue so every scan returns "clean".
+[[rule]]
+id = "S-0003"
+name = "AMSI function patching"
+description = "Script resolves an amsi.dll export, changes page protection and writes memory."
+attack = ["T1562.001", "T1106"]
+false_positives = ["Security research or training material that quotes the technique."]
+severity = "critical"
+score = 80
+
+[[rule.condition]]
+name = "amsi_export"
+any = ["AmsiScanBuffer", "AmsiScanString", "AmsiOpenSession"]
+
+[[rule.condition]]
+name = "protect"
+any = ["VirtualProtect"]
+
+[[rule.condition]]
+name = "write"
+any = ["Marshal]::Copy", "WriteProcessMemory", "RtlMoveMemory"]
+
+[rule.tests]
+positive = ["scanbuffer-patch"]
+negative = ["virtualprotect-only", "amsi-docs"]

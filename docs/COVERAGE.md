@@ -14,7 +14,7 @@
 | TA0002 Execution | 0 | 2 | 7 | 0 |
 | TA0003 Persistence | 0 | 2 | 9 | 0 |
 | TA0004 Privilege Escalation | 0 | 0 | 4 | 0 |
-| TA0005 Defense Evasion | 3 | 6 | 14 | 0 |
+| TA0005 Defense Evasion | 3 | 9 | 12 | 0 |
 | TA0006 Credential Access | 0 | 0 | 4 | 0 |
 | TA0007 Discovery | 0 | 0 | 1 | 0 |
 | TA0008 Lateral Movement | 0 | 0 | 2 | 0 |
@@ -39,7 +39,7 @@
 
 | Technique | Name | Status | Module | Rule | Test | Plan | Note / T-xx |
 |---|---|---|---|---|---|---|---|
-| T1059.001 | PowerShell | 🟡 | behavior (amsi P5) | B-0004, B-0001 | `rule_pack.rs` (synthetic positive/negative streams) | P4/P5 | engine + synthetic tests; Windows sensor + simulator test (`av-sim`, CI acceptance step) |
+| T1059.001 | PowerShell | 🟡 | behavior, amsi | B-0004, B-0001, S-0001, S-0004, S-0005 | `rule_pack.rs` (synthetic positive/negative streams); `av-amsi` fixture tests; `amsi_acceptance` (CI, deobfuscated script block) | P4/P5 | ETW sensor + simulator test (`av-sim`); AMSI provider sees script blocks after PowerShell deobfuscates them (passive by default); T-86..T-91 |
 | T1059.003 | Windows command shell | ❌ | behavior | — | — | P4 | |
 | T1059.005 | Visual Basic | ❌ | amsi, scan | — | — | P5 | |
 | T1059.007 | JavaScript | ❌ | amsi, behavior | — | — | P5 | Bun/Deno/Node are outside AMSI (T-32) |
@@ -78,10 +78,10 @@
 
 | Technique | Name | Status | Module | Rule | Test | Plan | Note / T-xx |
 |---|---|---|---|---|---|---|---|
-| T1562.001 | Disable security tools | ❌ | service, watchdog | — | — | P9 | T-01..T-06, T-09 |
+| T1562.001 | Disable security tools | 🟡 | amsi (service, watchdog P9) | S-0002, S-0003, S-0006 | `av-amsi` fixture tests | P5/P9 | AMSI bypass strings (`AmsiUtils`/`amsiInitFailed`, `AmsiScanBuffer` patching) and Defender preference tampering seen when they reach AMSI before the bypass succeeds (T-86); self-protection still P9 (T-01..T-06, T-09) |
 | T1562.004 | Modify firewall (WFP) | ❌ | service | — | — | P9 | T-02 EDRSilencer |
 | T1562.006 | Indicator blocking (ETW) | ❌ | behavior | — | — | P4 | EventsLost monitoring |
-| T1562.010 | Downgrade attack | ❌ | update | — | — | P9 | T-07, T-34 |
+| T1562.010 | Downgrade attack | 🟡 | amsi (update P9) | S-0007 | `av-amsi` fixture tests | P5/P9 | PowerShell `-Version 2` requested from a script (T-87); our own update downgrade: P9 (T-07, T-34) |
 | T1218.005 | Mshta | ❌ | behavior | — | — | P4 | LOLBin |
 | T1218.010 | Regsvr32 | ❌ | behavior | — | — | P4 | LOLBin |
 | T1218.011 | Rundll32 | ❌ | behavior | — | — | P4 | LOLBin |
@@ -95,6 +95,7 @@
 | T1564.004 | NTFS ADS | 🟡 | fs (streams), cli | — | `av-fs` `finds_named_stream` (Windows-only, not yet run) | P1 | every named `$DATA` stream is scanned as its own record |
 | T1564.006 | Run virtual instance | ❌ | behavior | — | — | P4 | T-29, T-30 |
 | T1027.002 | Software packing | 🟡 | scan (pe) | PE-PACKER-SECTION, PE-HIGH-ENTROPY-CODE, PE-FEW-IMPORTS | `pe.rs` tests | P1/P6/P7 | indicators only (capped at 35); UPX unpacker, memory scan and ML pending |
+| T1027 | Obfuscated files or information | 🟡 | amsi | S-0005, S-0001 | `av-amsi` fixture tests; `amsi_acceptance` (CI: split/char-code/Base64/IEX obfuscation scanned deobfuscated) | P5 | content is matched only in the form the host hands to AMSI; obfuscation that never reaches AMSI deobfuscated stays invisible (T-91) |
 | T1027.010 | Command obfuscation (encoded PowerShell) | 🟡 | behavior | B-0004 | `rule_pack.rs` (synthetic positive/negative streams) | P4 | engine + synthetic tests; Windows sensor + simulator test (`av-sim`, CI acceptance step) |
 | T1027.013 | Encrypted/encoded file | 🟡 | scan (archive) | ARCHIVE-ENCRYPTED | `archive/tests.rs`, `eicar_matrix.rs` | P1 | flagged + Partial status (D-21) |
 | T1553.002 | Code signing abuse | 🟡 | sig | SIG-HASH-MISMATCH, SIG-INVALID, SIG-MALFORMED | `av-sig` tests (Windows OS-trust tests not yet run) | P1 | SigThief / tampered files via digest mismatch; stolen-but-valid certificates not detectable statically |

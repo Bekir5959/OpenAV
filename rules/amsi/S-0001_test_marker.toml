@@ -1,0 +1,20 @@
+# Project AMSI test marker: a harmless string used to prove end to end that content reaches the
+# provider after PowerShell has deobfuscated it (Phase 5 acceptance, AMTSO-style testability).
+# The marker is not malicious; severity is high only so that the blocking mode can be exercised
+# with harmless input.
+[[rule]]
+id = "S-0001"
+name = "Project AMSI test marker"
+description = "The project's harmless AMSI test marker string reached the provider."
+attack = ["T1059.001"]
+false_positives = ["none known (the marker exists only for testing this product)"]
+severity = "high"
+score = 50
+
+[[rule.condition]]
+name = "marker"
+any = ["AV-AMSI-TEST-MARKER-6D1F0C"]
+
+[rule.tests]
+positive = ["marker-plain", "marker-utf16"]
+negative = ["marker-partial", "benign-admin"]

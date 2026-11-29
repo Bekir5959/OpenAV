@@ -18,6 +18,7 @@ av-sig = { path = "../crates/av-sig" }
 av-quarantine = { path = "../crates/av-quarantine" }
 av-device = { path = "../crates/av-device" }
 av-behavior = { path = "../crates/av-behavior" }
+av-amsi = { path = "../crates/av-amsi" }
 
 # Standalone workspace so the root workspace does not try to include this crate.
 [workspace]
@@ -106,6 +107,13 @@ bench = false
 [[bin]]
 name = "etw_decode"
 path = "fuzz_targets/etw_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "amsi_script"
+path = "fuzz_targets/amsi_script.rs"
 test = false
 doc = false
 bench = false

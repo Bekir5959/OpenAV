@@ -8,6 +8,7 @@
 //! av-cli watch [--format human|jsonl] [--initial-scan] [--for-secs N] [--workers N]
 //!             [--devices] <DIR>...
 //! av-cli behave [--format human|jsonl] [--rules DIR] [--events] [--for-secs N]   (Windows, admin)
+//! av-cli amsi register [--dll FILE] [--block] | unregister | status          (Windows, admin)
 //! av-cli rules check <DIR>      (YARA *.yar and behaviour *.toml; also DIR/yara, DIR/behavior)
 //! av-cli version
 //! ```
@@ -132,6 +133,12 @@ enum Command {
         #[arg(long)]
         for_secs: Option<u64>,
     },
+    /// AMSI provider registration (Windows, elevated administrator). Changes system settings:
+    /// only ever runs when invoked explicitly.
+    Amsi {
+        #[command(subcommand)]
+        command: AmsiCommand,
+    },
     /// Rule pack utilities.
     Rules {
         #[command(subcommand)]
@@ -139,6 +146,25 @@ enum Command {
     },
     /// Print version, rule and limit information.
     Version,
+}
+
+#[derive(Subcommand)]
+enum AmsiCommand {
+    /// Register the provider DLL (COM InprocServer32, ThreadingModel Both) and the AMSI provider
+    /// key, and create the findings log with its restrictive ACL. Prints every change.
+    Register {
+        /// Absolute path of `av_amsi.dll` (default: next to this executable). It must live in a
+        /// directory only administrators can write: every AMSI host process loads it.
+        #[arg(long)]
+        dll: Option<PathBuf>,
+        /// Return "detected" to the host for high/critical findings (default: passive, report only).
+        #[arg(long)]
+        block: bool,
+    },
+    /// Remove the AMSI provider key, the COM registration and the configuration (the log is kept).
+    Unregister,
+    /// Show the registration, the configuration and the log path.
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -307,6 +333,7 @@ fn main() -> ExitCode {
             events,
             for_secs,
         } => run_behave_command(&mut out, format, rules_dir, events, for_secs),
+        Command::Amsi { command } => run_amsi_command(&mut out, command),
         Command::Rules {
             command: RulesCommand::Check { dir },
         } => match av_cli::check_rules(&dir) {
@@ -659,6 +686,59 @@ fn run_behave_command(
         return ExitCode::from(3);
     }
     ExitCode::from(summary.exit_code())
+}
+
+#[cfg(windows)]
+fn run_amsi_command(out: &mut impl Write, command: AmsiCommand) -> ExitCode {
+    let result = match command {
+        AmsiCommand::Register { dll, block } => {
+            let dll = match dll {
+                Some(d) => d,
+                None => match std::env::current_exe() {
+                    Ok(exe) => exe.with_file_name("av_amsi.dll"),
+                    Err(e) => return fail(&format!("cannot locate av-cli.exe: {e}")),
+                },
+            };
+            av_amsi::win::register(&dll, block)
+        }
+        AmsiCommand::Unregister => av_amsi::win::unregister(),
+        AmsiCommand::Status => {
+            let st = av_amsi::win::status();
+            let log = st
+                .config
+                .log_path
+                .as_ref()
+                .map_or_else(|| "(none)".to_owned(), |p| p.display().to_string());
+            Ok(vec![
+                format!("clsid: {}", av_amsi::CLSID_STR),
+                format!("dll: {}", st.dll.as_deref().unwrap_or("(not registered)")),
+                format!(
+                    "threading_model: {}",
+                    st.threading_model.as_deref().unwrap_or("(none)")
+                ),
+                format!("provider_registered: {}", st.provider_registered),
+                format!(
+                    "mode: {}",
+                    if st.config.block { "block" } else { "passive" }
+                ),
+                format!("log_path: {log}"),
+            ])
+        }
+    };
+    match result {
+        Ok(lines) => {
+            for line in lines {
+                let _ = writeln!(out, "{}", display_safe(&line));
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(&e),
+    }
+}
+
+#[cfg(not(windows))]
+fn run_amsi_command(_out: &mut impl Write, _command: AmsiCommand) -> ExitCode {
+    fail("the AMSI provider is Windows-only")
 }
 
 fn fail(message: &str) -> ExitCode {
