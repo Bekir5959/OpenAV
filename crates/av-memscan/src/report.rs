@@ -25,6 +25,9 @@ pub struct RegionReport {
     pub label: Option<String>,
     /// Bytes handed to the matcher (overlap counted once).
     pub bytes_scanned: u64,
+    /// Bytes on kernel-confirmed guard pages inside this region (no data there; not a gap).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub guard_bytes: u64,
     /// Matcher hits and heuristics for this region.
     pub signals: Vec<Signal>,
     /// Scan status of this region.
@@ -43,10 +46,17 @@ impl RegionReport {
             kind: region.kind,
             label: region.label.clone(),
             bytes_scanned: 0,
+            guard_bytes: 0,
             signals: Vec::new(),
             status: ScanStatus::Complete,
         }
     }
+}
+
+/// `serde` helper: omit zero counters.
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes fields by reference
+fn is_zero(v: &u64) -> bool {
+    *v == 0
 }
 
 /// Outcome of the main image's image-vs-disk check.
@@ -153,6 +163,9 @@ pub struct ProcessReport {
     pub regions_partial: u64,
     /// Bytes handed to the matcher.
     pub bytes_scanned: u64,
+    /// Bytes skipped inside scanned regions because the kernel confirmed them as guard pages
+    /// (they hold no data; counted so the skip is never silent).
+    pub guard_bytes: u64,
     /// Main image check.
     pub image_check: ImageCheck,
     /// Regions with signals or an incomplete status.
@@ -187,6 +200,7 @@ impl ProcessReport {
             regions_over_budget: 0,
             regions_partial: 0,
             bytes_scanned: 0,
+            guard_bytes: 0,
             image_check: ImageCheck::NotApplicable {
                 reason: "process not scanned".to_owned(),
             },

@@ -28,5 +28,9 @@ windows-sys = { version = "0.61.2", features = [
 [dev-dependencies]
 serde_json.workspace = true
 
+# Test-only: `mmap`/`madvise(MADV_GUARD_INSTALL)` to build a guard page for the dev backend test.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = "0.2"
+
 [lints]
 workspace = true

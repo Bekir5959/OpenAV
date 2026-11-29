@@ -2,6 +2,12 @@
 
 > The decisions here take precedence over conflicting items in `docs/PROJECT_BRIEF.md` (the original project brief, formerly the root `CLAUDE.md`). Sections are ordered newest first; new decisions are added with the next D-number and existing entries are never rewritten (later decisions supersede earlier ones).
 
+## 2026-11-29 (e) — Memory scanner: kernel guard pages
+
+| # | Decision | Rationale |
+|---|---|---|
+| D-54 | **Guard pages inside readable regions are not gaps.** When a page read fails, the memory source may classify it as a guard page, but only from an authoritative kernel answer: the Linux development backend reads `/proc/<pid>/pagemap` and checks `PM_GUARD_REGION` (bit 58, `MADV_GUARD_INSTALL` guard regions, Linux 6.15+). Such pages do not make the region `partial`; their bytes are counted in `guard_bytes` (region and process report), so the skip is never silent. Every other unreadable page, and every page on kernels or backends without that answer, stays a `partial` gap. The Windows backend keeps its D-51 behaviour (`PAGE_GUARD` regions are unscannable by protection). | glibc now places thread-stack guards with `MADV_GUARD_INSTALL`: the page stays inside an `rw-` mapping, but reading it fails with `EIO`, so every process with a thread looked partially scanned on the Linux CI runner. A guard region holds no data (installing it discards the pages, and the target faults on access), so it cannot hide a payload; treating it as a gap would make every clean scan look incomplete and train users to ignore `partial`. |
+
 ## 2026-11-29 (d) — Phase 6 audit fixes (memory scanner)
 
 | # | Decision | Rationale |

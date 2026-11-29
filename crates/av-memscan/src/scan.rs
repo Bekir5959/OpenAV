@@ -154,6 +154,17 @@ pub trait MemorySource {
     /// Reads `buf.len()` bytes at `address`.
     fn read(&mut self, address: u64, buf: &mut [u8]) -> ReadOutcome;
 
+    /// Whether the page at `page` (page-aligned) is a guard page according to the kernel: it is
+    /// part of a readable-looking region but holds no data and faults in the target as well
+    /// (Linux `MADV_GUARD_INSTALL` guard regions, which glibc uses for thread-stack guards).
+    /// Asked only for pages whose read failed. Implementations return `true` only on an
+    /// authoritative answer from the kernel; anything else (no support, lookup error) is `false`,
+    /// so the page stays an unreadable gap and the region stays partial.
+    fn is_guard_page(&mut self, page: u64) -> bool {
+        let _ = page;
+        false
+    }
+
     /// Path of the main PE image file. `Ok(None)`: the backend has no image-vs-disk check.
     ///
     /// # Errors
@@ -228,29 +239,37 @@ fn push_run(runs: &mut Vec<(usize, usize)>, start: usize, end: usize) {
     }
 }
 
+/// What [`read_chunk`] got.
+#[derive(Debug, Default)]
+pub(crate) struct ChunkRead {
+    /// Readable byte runs `(start, end)` within the buffer.
+    pub(crate) runs: Vec<(usize, usize)>,
+    /// Byte runs on kernel-confirmed guard pages: no data exists there, so they are not a gap.
+    pub(crate) guard: Vec<(usize, usize)>,
+    /// Why some bytes were unreadable, if any were (guard pages excluded).
+    pub(crate) problem: Option<String>,
+}
+
 /// Reads `buf` at `address`. After a short or failed read the rest is retried page by page,
 /// skipping only the unreadable pages, so one bad page does not hide the rest of the chunk.
-/// Returns the readable byte runs and, if anything was unreadable, why.
-fn read_chunk(
-    source: &mut dyn MemorySource,
-    address: u64,
-    buf: &mut [u8],
-) -> (Vec<(usize, usize)>, Option<String>) {
+/// Unreadable pages that the source confirms as guard pages are counted separately and do not
+/// make the chunk partial.
+pub(crate) fn read_chunk(source: &mut dyn MemorySource, address: u64, buf: &mut [u8]) -> ChunkRead {
     let n = buf.len();
-    let mut runs = Vec::new();
+    let mut out = ChunkRead::default();
     let mut error = match source.read(address, buf) {
         ReadOutcome::Full => {
-            push_run(&mut runs, 0, n);
-            return (runs, None);
+            push_run(&mut out.runs, 0, n);
+            return out;
         }
         ReadOutcome::Partial(got) => {
-            push_run(&mut runs, 0, got.min(n));
+            push_run(&mut out.runs, 0, got.min(n));
             format!("partial read ({} of {n} bytes)", got.min(n))
         }
         ReadOutcome::Failed(e) => e,
     };
-    let mut pos = runs.last().map_or(0, |r| r.1);
-    let first_unreadable = address.saturating_add(pos as u64);
+    let mut pos = out.runs.last().map_or(0, |r| r.1);
+    let mut first_unreadable = None;
     let mut unreadable = 0usize;
     let page = usize::try_from(PAGE_SIZE).unwrap_or(4096);
     while pos < n {
@@ -259,7 +278,12 @@ fn read_chunk(
         let to_boundary =
             usize::try_from(PAGE_SIZE.saturating_sub(abs % PAGE_SIZE)).unwrap_or(page);
         let skip_to = pos.saturating_add(to_boundary).min(n);
-        unreadable = unreadable.saturating_add(skip_to.saturating_sub(pos));
+        if source.is_guard_page(abs.saturating_sub(abs % PAGE_SIZE)) {
+            push_run(&mut out.guard, pos, skip_to);
+        } else {
+            first_unreadable.get_or_insert(abs);
+            unreadable = unreadable.saturating_add(skip_to.saturating_sub(pos));
+        }
         pos = skip_to;
         // Then read page by page until the next failure.
         while pos < n {
@@ -269,12 +293,12 @@ fn read_chunk(
             };
             match source.read(address.saturating_add(pos as u64), slot) {
                 ReadOutcome::Full => {
-                    push_run(&mut runs, pos, end);
+                    push_run(&mut out.runs, pos, end);
                     pos = end;
                 }
                 ReadOutcome::Partial(got) => {
                     let got = got.min(end.saturating_sub(pos));
-                    push_run(&mut runs, pos, pos.saturating_add(got));
+                    push_run(&mut out.runs, pos, pos.saturating_add(got));
                     pos = pos.saturating_add(got);
                     error = format!("partial read at {:#x}", address.saturating_add(pos as u64));
                     break;
@@ -286,10 +310,12 @@ fn read_chunk(
             }
         }
     }
-    let reason = format!(
-        "read failed at {first_unreadable:#x}: {unreadable} of {n} bytes unreadable ({error})"
-    );
-    (runs, Some(reason))
+    if let Some(first) = first_unreadable {
+        out.problem = Some(format!(
+            "read failed at {first:#x}: {unreadable} of {n} bytes unreadable ({error})"
+        ));
+    }
+    out
 }
 
 /// Runs the matcher on `data` within the process deadline.
@@ -413,6 +439,7 @@ pub fn scan_process(
         }
         let mut counted_until = 0u64;
         let mut scanned_until = 0u64;
+        let mut guard_until = 0u64;
         let mut reached_end = false;
         let mut last_ids: Vec<(SignalSource, String)> = Vec::new();
         let mut plan = chunks(to_scan, limits.chunk_size, limits.overlap).peekable();
@@ -436,12 +463,27 @@ pub fn scan_process(
                 break;
             };
             let address = region.base.saturating_add(offset);
-            let (runs, problem) = read_chunk(source, address, prepare(&mut buf, n));
+            let ChunkRead {
+                runs,
+                guard,
+                problem,
+            } = read_chunk(source, address, prepare(&mut buf, n));
             if let Some(problem) = problem {
                 partial = true;
                 rr.status = rr.status.with_partial(problem);
             }
             counted_until = offset.saturating_add(len);
+            for &(s, e) in &guard {
+                let (g0, g1) = (
+                    offset.saturating_add(s as u64),
+                    offset.saturating_add(e as u64),
+                );
+                // Chunks overlap: count every guard byte once.
+                rr.guard_bytes = rr
+                    .guard_bytes
+                    .saturating_add(g1.saturating_sub(g0.max(guard_until)));
+                guard_until = guard_until.max(g1);
+            }
             let mut chunk_ids = Vec::new();
             for &(s, e) in &runs {
                 let Some(data) = buf.get(s..e) else {
@@ -518,6 +560,7 @@ pub fn scan_process(
         }
         report.regions_scanned = report.regions_scanned.saturating_add(1);
         report.bytes_scanned = report.bytes_scanned.saturating_add(rr.bytes_scanned);
+        report.guard_bytes = report.guard_bytes.saturating_add(rr.guard_bytes);
         if partial {
             report.regions_partial = report.regions_partial.saturating_add(1);
         }
@@ -853,6 +896,8 @@ mod tests {
         fail_from: u64,
         /// Unreadable address ranges `[start, end)` (to simulate a no-access page).
         holes: Vec<(u64, u64)>,
+        /// Pages (within `holes`) that the fake kernel reports as guard pages.
+        guards: Vec<u64>,
         image: Result<Option<PathBuf>, String>,
         location: ImageLocation,
         incomplete: Option<String>,
@@ -888,6 +933,9 @@ mod tests {
             } else {
                 ReadOutcome::Partial(avail)
             }
+        }
+        fn is_guard_page(&mut self, page: u64) -> bool {
+            self.guards.contains(&page)
         }
         fn image_path(&mut self) -> Result<Option<PathBuf>, String> {
             self.image.clone()
@@ -945,6 +993,7 @@ mod tests {
         Fake {
             fail_from: memory.len() as u64,
             holes: Vec::new(),
+            guards: Vec::new(),
             regions,
             memory,
             image: Ok(None),
@@ -1246,6 +1295,50 @@ mod tests {
         assert!(
             reasons.contains("read failed at 0x1000: 4096 of 12288 bytes unreadable"),
             "{reasons}"
+        );
+    }
+
+    #[test]
+    fn guard_pages_are_counted_not_gaps_but_other_holes_stay_partial() {
+        let mut mem = vec![0u8; 0x4000];
+        mem[0x2100..0x2100 + NEEDLE.len()].copy_from_slice(NEEDLE);
+        let limits = MemScanLimits {
+            chunk_size: 0x1800,
+            overlap: 0x800,
+            ..MemScanLimits::default()
+        };
+        // Page 0x1000 is a kernel-confirmed guard page: complete, counted once despite overlap.
+        let mut src = fake(
+            mem.clone(),
+            vec![region(0, 0x4000, "rw-", RegionKind::Private)],
+        );
+        src.holes = vec![(0x1000, 0x2000)];
+        src.guards = vec![0x1000];
+        let r = scan_process(1, &mut src, &mut matcher(), &limits, &Policy::default());
+        assert_eq!(r.verdict, Verdict::Malicious);
+        assert!(!r.incomplete(), "{:?}", r.status);
+        assert_eq!(r.regions_partial, 0);
+        assert_eq!((r.guard_bytes, r.bytes_scanned), (0x1000, 0x3000));
+        let reported = r.regions.iter().find(|rr| rr.base == 0).unwrap();
+        assert_eq!(reported.guard_bytes, 0x1000);
+        let json = serde_json::to_string(reported).unwrap();
+        assert!(json.contains(r#""guard_bytes":4096"#), "{json}");
+
+        // A second hole the source does not confirm still makes the region partial.
+        let mut src = fake(mem, vec![region(0, 0x4000, "rw-", RegionKind::Private)]);
+        src.holes = vec![(0x1000, 0x2000), (0x3000, 0x4000)];
+        src.guards = vec![0x1000];
+        let r = scan_process(1, &mut src, &mut matcher(), &limits, &Policy::default());
+        assert!(r.incomplete());
+        assert_eq!((r.regions_partial, r.guard_bytes), (1, 0x1000));
+        let reasons = r.regions[0].status.reasons().join("; ");
+        assert!(
+            reasons.contains("read failed at 0x3000: 4096 of"),
+            "{reasons}"
+        );
+        assert!(
+            !reasons.contains("0x1000"),
+            "guard page reported as a gap: {reasons}"
         );
     }
 
