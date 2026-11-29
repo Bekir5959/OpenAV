@@ -12,6 +12,7 @@ path = [
     "Cargo.lock",
     "fuzz/Cargo.lock",
     "deny.toml",
+    "fuzz/deny.toml",
     "clippy.toml",
     "rustfmt.toml",
     "rust-toolchain.toml",
@@ -24,22 +25,22 @@ precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 Bekir <195922150+Bekir5959@users.noreply.github.com>"
 SPDX-License-Identifier = "AGPL-3.0-or-later"
 
-# ---------------------------------------------------------------- third-party licence texts
-# `LICENSES/*` (REUSE licence texts) and the root `LICENSE` / `LICENSE-EXCEPTION` are exempt from
-# REUSE annotation. `licenses/UnRAR-license.txt` is a second copy of `LICENSES/LicenseRef-UnRAR.txt`
-# (byte-identical to `vendor/unrar/license.txt` in `unrar_sys` 0.5.8, UnRAR 7.1).
-
-[[annotations]]
-path = "licenses/UnRAR-license.txt"
-precedence = "override"
-SPDX-FileCopyrightText = "Alexander Roshal"
-SPDX-License-Identifier = "LicenseRef-UnRAR"
+# ---------------------------------------------------------------- licence texts
+# All licence texts live in `LICENSES/` (REUSE layout; D-70), next to the project licence in the
+# root `LICENSE` / `LICENSE-EXCEPTION`; all of these are exempt from REUSE annotation.
+# `LICENSES/LicenseRef-UnRAR.txt` is byte-identical to `vendor/unrar/license.txt` in `unrar_sys`
+# 0.5.8 (UnRAR 7.1); no repository file is under that licence, so the SPDX snippet quoting its
+# paragraph 2 in THIRD_PARTY.md section 1 is what references it for `reuse lint`. The upstream
+# licence files of the imported tooling below are the standard texts in `LICENSES/MIT.txt` and
+# `LICENSES/Apache-2.0.txt`; their copyright lines are recorded in the annotations below and in
+# .claude/THIRD_PARTY.md.
 
 # ---------------------------------------------------------------- imported Claude Code content
-# Copied verbatim; sources, commits and vetting notes in .claude/THIRD_PARTY.md, licence texts in
-# .claude/licenses/. These files keep their own licences and carry no project header.
+# Copied verbatim; sources, commits, copyright notices and vetting notes in .claude/THIRD_PARTY.md,
+# licence texts in LICENSES/. These files keep their own licences and carry no project header.
 
-# obra/superpowers (MIT)
+# obra/superpowers (MIT; the upstream LICENSE is the standard MIT text, LICENSES/MIT.txt, with the
+# copyright holder and year recorded below)
 [[annotations]]
 path = [
     ".claude/skills/brainstorming/**",
@@ -56,20 +57,19 @@ path = [
     ".claude/skills/verification-before-completion/**",
     ".claude/skills/writing-plans/**",
     ".claude/skills/writing-skills/**",
-    ".claude/licenses/superpowers-LICENSE",
 ]
 precedence = "override"
 SPDX-FileCopyrightText = "2025 Jesse Vincent"
 SPDX-License-Identifier = "MIT"
 
 # anthropics/claude-plugins-official, plugins/pr-review-toolkit (Apache-2.0). The upstream LICENSE
-# (repository root and plugin directory, identical) carries no copyright line; the holder below is
-# the plugin author as declared in plugins/pr-review-toolkit/.claude-plugin/plugin.json.
+# (repository root and plugin directory, both byte-identical to LICENSES/Apache-2.0.txt) carries no
+# copyright line; the holder below is the plugin author as declared in
+# plugins/pr-review-toolkit/.claude-plugin/plugin.json.
 [[annotations]]
 path = [
     ".claude/agents/**",
     ".claude/commands/**",
-    ".claude/licenses/claude-plugins-official-LICENSE",
 ]
 precedence = "override"
 SPDX-FileCopyrightText = "Anthropic"
@@ -83,7 +83,6 @@ path = [
     ".claude/skills/m06-error-handling/**",
     ".claude/skills/m07-concurrency/**",
     ".claude/skills/m10-performance/**",
-    ".claude/licenses/rust-skills-LICENSE",
 ]
 precedence = "override"
 SPDX-FileCopyrightText = "ZhangHanDong and the rust-skills contributors"

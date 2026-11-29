@@ -88,6 +88,13 @@ jobs:
         with:
           command: check
           arguments: --all-features
+      # The separate fuzz/ workspace has its own config: the root policy plus an NCSA exception for
+      # libfuzzer-sys only (fuzz/deny.toml, docs/DECISIONS.md D-70).
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - name: cargo-deny (fuzz workspace)
+        run: cargo deny --manifest-path fuzz/Cargo.toml --config fuzz/deny.toml check
 
   audit:
     name: cargo-audit

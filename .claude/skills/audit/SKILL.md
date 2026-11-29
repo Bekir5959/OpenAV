@@ -31,7 +31,7 @@ It writes logs and `summary.tsv` to `target/audit/` (git-ignored) and prints a t
 
 | Area | Checks |
 |---|---|
-| Rust | `cargo fmt --check`, `clippy -D warnings`, `cargo test`, Windows type-check (`x86_64-pc-windows-msvc`), `cargo deny check`, `cargo audit`, `cargo doc -D warnings` |
+| Rust | `cargo fmt --check`, `clippy -D warnings`, `cargo test`, Windows type-check (`x86_64-pc-windows-msvc`), `cargo deny check` (and for `fuzz/` with `fuzz/deny.toml`), `cargo audit`, `cargo doc -D warnings` |
 | Unsafe | inventory of every `unsafe` occurrence (`unsafe-inventory.txt`); the `clippy::undocumented_unsafe_blocks` lint enforces `// SAFETY:` comments |
 | FFI | first-party `extern "C"`/`no_mangle` items, `-sys` crates, crates with native builds via cc/cmake/bindgen (`ffi-surface.txt`) |
 | Fuzzing | parser crates without fuzz coverage, doc references to non-existent targets (`fuzz-coverage.txt`), `cargo +nightly fuzz build`, short runs of each target |
@@ -75,8 +75,10 @@ Read the logs, then review these areas yourself:
    dependencies, D-04), maintenance, native code, build scripts that download things.
 7. **Licensing** (D-63) — the project is AGPL-3.0-or-later with the §7 additional permission in
    `LICENSE-EXCEPTION`; new first-party files carry the SPDX header (or a `REUSE.toml` entry);
-   third-party files keep their own licence and get no project header; the RAR worker and RAR
-   protocol crates stay `MIT OR Apache-2.0` and must not depend on any AGPL workspace crate.
+   third-party files keep their own licence and get no project header; licence texts live only in
+   `LICENSES/` (plus the root `LICENSE` and `LICENSE-EXCEPTION`; D-70: no second licence folder);
+   the RAR worker and RAR protocol crates stay `MIT OR Apache-2.0` and must not depend on any AGPL
+   workspace crate.
 
 ## Stage 3 — review agents (pr-review-toolkit)
 

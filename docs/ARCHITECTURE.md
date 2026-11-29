@@ -3,7 +3,7 @@
 > Status: Phase 1 (static CLI scanner) implemented; Windows runtime checks (System32 FP run, ADS, WinVerifyTrust) still to be executed on a Windows VM. The rationale for the technology choices is in `docs/RESEARCH.md`.
 > Principle: **Rust is the primary language** (memory safety + speed). No Python, including for ML training. C/C++ is accepted only as a side component (e.g. `unrar`, LightGBM at training time); C/C++ code that touches untrusted data always runs inside the low-privilege worker and is listed in `docs/DECISIONS.md`.
 > Language policy (D-23): documentation, code comments and agent communication are in English.
-> Licence (D-63): AGPL-3.0-or-later with an additional permission under AGPL v3 §7 (`LICENSE-EXCEPTION`: Windows/SDK/WDK components and UnRAR). Only the planned RAR worker and RAR protocol crates are `MIT OR Apache-2.0`.
+> Licence (D-63): AGPL-3.0-or-later with an additional permission under AGPL v3 §7 (`LICENSE-EXCEPTION`: Windows/SDK/WDK components, the MSVC runtime libraries and UnRAR; D-70). Only the planned RAR worker and RAR protocol crates are `MIT OR Apache-2.0`.
 
 ---
 

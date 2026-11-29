@@ -15,9 +15,15 @@ first ~45 body lines) and pattern-scanned in full.
 
 | Source | Commit | Licence (SPDX) | Licence text |
 |--------|--------|----------------|--------------|
-| https://github.com/obra/superpowers | `22f0b463e7a5e579904dd6211a520321035526f7` | MIT | `licenses/superpowers-LICENSE` |
-| https://github.com/anthropics/claude-plugins-official (`plugins/pr-review-toolkit`) | `0fbfda5a91f4adc311daca25acc99132f40f0b6e` | Apache-2.0 | `licenses/claude-plugins-official-LICENSE` |
-| https://github.com/actionbook/rust-skills | `5c40d3ad785193231b7d0dbfb8e1eb447e5edd94` | MIT (declared; see caveat) | `licenses/rust-skills-LICENSE` |
+| https://github.com/obra/superpowers | `22f0b463e7a5e579904dd6211a520321035526f7` | MIT | `LICENSES/MIT.txt` (copyright notice in section 1) |
+| https://github.com/anthropics/claude-plugins-official (`plugins/pr-review-toolkit`) | `0fbfda5a91f4adc311daca25acc99132f40f0b6e` | Apache-2.0 | `LICENSES/Apache-2.0.txt` (section 2) |
+| https://github.com/actionbook/rust-skills | `5c40d3ad785193231b7d0dbfb8e1eb447e5edd94` | MIT (declared; see caveat) | `LICENSES/MIT.txt` (declarations and inferred copyright notice in section 3) |
+
+All licence texts are in the root `LICENSES/` folder (REUSE layout, the project's only licence
+folder; D-70). Until D-70 the upstream licence files were kept as separate copies in a
+`licenses` folder under `.claude/`; they were removed because each is the standard SPDX text already in
+`LICENSES/`, and the copyright notices and importer notes they carried are recorded in this file
+and in `REUSE.toml`.
 
 Not third-party: `skills/c-cpp-safety/`, `skills/audit/` and `skills/docs/` were written for this
 repository (AGPL-3.0-or-later, like the rest of the project; D-63). The imported files keep the
@@ -30,8 +36,8 @@ root `REUSE.toml`.
 
 <!-- REUSE-IgnoreStart -->
 
-Copyright (c) 2025 Jesse Vincent (upstream `LICENSE`, byte-identical to
-`licenses/superpowers-LICENSE`).
+Copyright (c) 2025 Jesse Vincent (upstream `LICENSE`: the standard MIT text of
+`LICENSES/MIT.txt` with this copyright line).
 
 <!-- REUSE-IgnoreEnd -->
 
@@ -116,8 +122,8 @@ references dangle):
 
 Plugin author: Anthropic (`.claude-plugin/plugin.json`). The plugin directory
 carries its own `LICENSE`, identical to the repository's and to the standard
-Apache-2.0 text (`licenses/claude-plugins-official-LICENSE` is byte-identical
-to both and to `LICENSES/Apache-2.0.txt`). Neither file contains a copyright
+Apache-2.0 text (both are byte-identical to `LICENSES/Apache-2.0.txt`).
+Neither file contains a copyright
 line, so `REUSE.toml` records the declared plugin author ("Anthropic") as the
 copyright holder.
 
@@ -160,10 +166,28 @@ plugin has no hooks.
 `README.md` (badge on line 8, "License" section on lines 339-341),
 `.claude-plugin/plugin.json` (`"license": "MIT"`) and `metadata.json`
 (`"license": "MIT"`), author `ZhangHanDong`.
-`licenses/rust-skills-LICENSE` records those declarations verbatim together
-with the standard MIT text; its copyright line is inferred, not copied from
-upstream. If a licence file from upstream is required, remove the five
-directories listed below.
+Because upstream ships no licence text, the standard MIT text
+(`LICENSES/MIT.txt`) applies, with the copyright line inferred from the
+declared author ("ZhangHanDong and the rust-skills contributors", recorded in
+`REUSE.toml`) and not copied from an upstream file. If a licence file from
+upstream is required, remove the five directories listed below.
+
+The declarations, quoted verbatim (formerly kept in the importer's note at the
+top of the former `rust-skills-LICENSE` copy, removed by D-70):
+
+```text
+README.md line 8:
+  [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+README.md lines 339-341:
+  ## License
+  MIT License - see [LICENSE](LICENSE) for details.
+.claude-plugin/plugin.json:
+  "author": { "name": "ZhangHanDong", "url": "https://github.com/ZhangHanDong" },
+  "license": "MIT",
+metadata.json:
+  "author": "ZhangHanDong",
+  "license": "MIT",
+```
 
 <!-- REUSE-IgnoreStart -->
 
@@ -248,7 +272,7 @@ The importing agent read most files in full but only pattern-scanned some long r
 The lead then ran an additional automated review over **all 136 imported files**:
 
 (The import itself holds 131 files — 53 superpowers, 71 rust-skills, 7 pr-review-toolkit — plus
-the three licence files in `licenses/`.)
+the three licence-file copies then kept under `.claude/`, removed by D-70.)
 
 - network/exfiltration/exec patterns (curl, wget, fetch, webhooks, `/dev/tcp`, base64 decode,
   `eval`, `child_process`, shell-rc edits, `sudo`, silent global installs, piped installers):

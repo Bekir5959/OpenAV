@@ -48,16 +48,26 @@ and relicensed `MIT OR Apache-2.0` by the copyright holder at that point. It may
 
 1. `av-rar-worker` and `av-rar-proto` never depend — normally, as build dependency **or as
    dev-dependency** — on `av-core`, `av-scan` or any other AGPL workspace crate.
-2. Their resolved dependency graph contains no GPL/AGPL/LGPL licence and no native code other
+2. Their resolved dependency graph contains no package that is usable only under a GPL/AGPL/LGPL
+   licence (a permissive `OR` choice is fine, see below) and no native code other
    than `unrar_sys` (plus the Rust standard library and `windows-sys`/`libc`-style bindings).
 3. AGPL crates may depend on `av-rar-proto` (that direction is fine); only `av-scan` (client),
    `fuzz/` and tests use it.
 
 Enforcement: an integration test `crates/av-rar-worker/tests/licence_boundary.rs` runs
 `cargo metadata --format-version 1` (via `env!("CARGO")`), walks the resolved graph of both crates
-for all targets and fails if any package is a workspace member other than the two, or declares a
-licence containing `GPL`. A blocking CI step repeats it with
-`cargo tree -p av-rar-worker -e normal,build --target all --prefix none --format '{p} {l}'`.
+for all targets and fails if any package is a workspace member other than the two, or if its
+declared licence leaves no permissive choice. The licence field is evaluated as an **SPDX
+expression**, not searched for the text `GPL`: `OR` offers a choice (the expression passes when at
+least one alternative passes), `AND` requires every part to pass, and `WITH` exceptions are judged
+together with their licence. A package passes when some choice consists only of permissive
+licences (the root `deny.toml` allow list), e.g. `r-efi` (`MIT OR Apache-2.0 OR
+LGPL-2.1-or-later`) passes through its MIT or Apache-2.0 option; a package whose every choice
+needs a GPL/AGPL/LGPL licence, or an unknown or unparsable expression, fails (D-70). A blocking CI
+step repeats the check on the output of
+`cargo tree -p av-rar-worker -e normal,build --target all --prefix none --format '{p} {l}'`
+with the same SPDX evaluation (for example through the test's evaluator or `cargo deny` with a
+config scoped to the two crates).
 
 ## Protocol sketch (`av-rar-proto`)
 

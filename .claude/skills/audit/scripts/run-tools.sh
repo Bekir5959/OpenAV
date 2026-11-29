@@ -57,7 +57,11 @@ if [ -f Cargo.toml ]; then
     run rust-check-windows cargo check --workspace --all-targets --target x86_64-pc-windows-msvc --exclude av-scan --exclude av-cli --exclude av-sim
     run rust-check-windows-sim cargo check -p av-sim --lib --bins --target x86_64-pc-windows-msvc
   else skip rust-check-windows "rust-std for x86_64-pc-windows-msvc not installed"; fi
-  if cargo_has deny; then run rust-deny cargo deny check; else skip rust-deny "cargo-deny not installed"; fi
+  if cargo_has deny; then
+    run rust-deny cargo deny check
+    # The fuzz/ workspace: root policy plus an NCSA exception for libfuzzer-sys only (D-70).
+    [ -f fuzz/Cargo.toml ] && run rust-deny-fuzz cargo deny --manifest-path fuzz/Cargo.toml --config fuzz/deny.toml check
+  else skip rust-deny "cargo-deny not installed"; fi
   if cargo_has audit; then
     run rust-audit cargo audit --deny warnings
     [ -f fuzz/Cargo.lock ] && run rust-audit-fuzz cargo audit --deny warnings -f fuzz/Cargo.lock

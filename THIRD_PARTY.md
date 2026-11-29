@@ -5,11 +5,12 @@ ideas. First-party material (`crates/`, `simulators/`, `fuzz/` including `fuzz/f
 `rules/`, `docs/`, `.github/`, and the project's own skills
 `.claude/skills/{audit,docs,c-cpp-safety}`) is original work under the project licence,
 **AGPL-3.0-or-later** with the AGPL v3 §7 additional permission in
-[`LICENSE-EXCEPTION`](LICENSE-EXCEPTION) (D-63; commits up to the tag `last-mit-apache` are
-MIT OR Apache-2.0); **no third-party source code is copied into it**. Licence and copyright of
-every file are recorded with SPDX headers and [`REUSE.toml`](REUSE.toml); licence texts are in
-[`LICENSES/`](LICENSES/) (`licenses/UnRAR-license.txt` is a second copy of the UnRAR text;
-`.claude/licenses/` holds the upstream licence files of the imported tooling). The project's own
+[`LICENSE-EXCEPTION`](LICENSE-EXCEPTION) (D-63; commits before the one titled
+`License: relicense to AGPL-3.0-or-later` are MIT OR Apache-2.0, D-70); **no third-party source
+code is copied into it**. Licence and copyright of every file are recorded with SPDX headers and
+[`REUSE.toml`](REUSE.toml); all licence texts are in [`LICENSES/`](LICENSES/), the only licence
+folder (D-70; the copyright notices of the imported tooling are in `REUSE.toml` and
+[`.claude/THIRD_PARTY.md`](.claude/THIRD_PARTY.md)). The project's own
 crates (every `av-*` crate, `av-sim`, the `av-fuzz` package) are first-party and never appear in
 the third-party tables below. Dependency licence policy and its enforcement: `deny.toml` (cargo-deny)
 and `docs/DECISIONS.md` D-04 (unchanged: no GPL/AGPL/LGPL dependencies).
@@ -23,12 +24,34 @@ sources in the Cargo registry).
 
 | Component | Version | Arrives via | Licence | Notes |
 |---|---|---|---|---|
-| **UnRAR** (C++, Alexander Roshal) | 7.1 | the `unrar_sys` 0.5.8 crate, which vendors 83 `.cpp` / 64 `.hpp` files and compiles them with the `cc` crate | **UnRAR licence** (freeware, not OSI) — full text in [`licenses/UnRAR-license.txt`](licenses/UnRAR-license.txt) | Used only to *read* RAR archives (D-19, D-20). The licence forbids using the source to build a RAR-compatible archiver or re-create the RAR compression algorithm; the project contains no such code (the test kit only writes uncompressed RAR5 headers). `unrar_sys` declares `MIT OR Apache-2.0` for its Rust code, which cargo-deny sees; the UnRAR licence is tracked here manually. Not patched by this project. Combining it with the AGPL code is allowed by permission (b) of [`LICENSE-EXCEPTION`](LICENSE-EXCEPTION) (D-63); it is planned to move into the separate, `MIT OR Apache-2.0` program `av-rar-worker` (`docs/RAR_WORKER_PLAN.md`). The licence text is also in `LICENSES/LicenseRef-UnRAR.txt` (REUSE); both copies are byte-identical to `vendor/unrar/license.txt` in the crate. The `unrar_sys` package itself ships no `LICENSE-MIT`/`LICENSE-APACHE` file for its Rust code (texts are in the upstream repository). |
+| **UnRAR** (C++, Alexander Roshal) | 7.1 | the `unrar_sys` 0.5.8 crate, which vendors 83 `.cpp` / 64 `.hpp` files and compiles them with the `cc` crate | **UnRAR licence** (freeware, not OSI) — full text in [`LICENSES/LicenseRef-UnRAR.txt`](LICENSES/LicenseRef-UnRAR.txt) | Used only to *read* RAR archives (D-19, D-20). The licence forbids using the source to build a RAR-compatible archiver or re-create the RAR compression algorithm; the project contains no such code (the test kit only writes uncompressed RAR5 headers). `unrar_sys` declares `MIT OR Apache-2.0` for its Rust code, which cargo-deny sees; the UnRAR licence is tracked here manually. Not patched by this project. Combining it with the AGPL code is allowed by permission (b) of [`LICENSE-EXCEPTION`](LICENSE-EXCEPTION) (D-63); it is planned to move into the separate, `MIT OR Apache-2.0` program `av-rar-worker` (`docs/RAR_WORKER_PLAN.md`). The licence text is byte-identical to `vendor/unrar/license.txt` in the crate. The `unrar_sys` package itself ships no `LICENSE-MIT`/`LICENSE-APACHE` file for its Rust code (texts are in the upstream repository). |
 | ↳ parts of UnRAR under other terms (`vendor/unrar/acknow.txt`) | 7.1 | inside `unrar_sys` | **BSD licence** (Intel Slicing-by-8 CRC32, `crc.cpp`: "Copyright (c) 2004-2006 Intel Corporation"); **public domain** (Szymon Stefanek AES `rijndael.cpp`, Steve Reid SHA-1 `sha1.cpp`, Samuel Neves BLAKE2s `blake2s*.cpp`, Dmitry Shkarin PPMII / Dmitry Subbotin range coder `model.cpp`, `suballoc.cpp`) | The Intel BSD licence requires that binary distributions reproduce its copyright notice, conditions and disclaimer in the documentation: ship `acknow.txt` (or its Intel section) with any binary that contains UnRAR (`av-cli` today, `av-rar-worker` later). All of these are GPL-compatible and covered by permission (b) as parts of "the UnRAR library". |
 | Other C / asm compiled by crate build scripts | — | `wasmtime` (`src/runtime/vm/helpers.c`), `iana-time-zone-haiku` (`implementation.cc`, Haiku targets only, never built here), `cc` (compiler-probe files) | same licence as the crate (`Apache-2.0 WITH LLVM-exception`, `MIT OR Apache-2.0`) | Written by the crates' own authors; no differently licensed vendored code. `libbz2-rs-sys`, `zlib-rs`, `miniz_oxide`, `lzma-rust2`, `ppmd-rust` are Rust ports and compile no C (`libbz2-rs-sys` only ships the `bzlib.h` header, bzip2 licence). |
-| **libFuzzer** (C++, LLVM project) — fuzzing only | LLVM, as vendored by `libfuzzer-sys` 0.4.13 | `libfuzzer-sys` compiles 51 vendored files with `cc` | file headers: `Apache-2.0 WITH LLVM-exception`; the crate declares `(MIT OR Apache-2.0) AND NCSA` (LLVM's pre-2019 licence) | Only in the separate `fuzz/` workspace; never shipped. `NCSA` is not in the `deny.toml` allow list, so `cargo deny --manifest-path fuzz/Cargo.toml --config deny.toml check` fails on it (the main workspace check is unaffected). |
+| **libFuzzer** (C++, LLVM project) — fuzzing only | LLVM, as vendored by `libfuzzer-sys` 0.4.13 | `libfuzzer-sys` compiles 51 vendored files with `cc` | file headers: `Apache-2.0 WITH LLVM-exception`; the crate declares `(MIT OR Apache-2.0) AND NCSA` (LLVM's pre-2019 licence) | Only in the separate `fuzz/` workspace; never shipped. `NCSA` is not in the root `deny.toml` allow list; `fuzz/deny.toml` (same policy) allows it for `libfuzzer-sys` only, and `cargo deny --manifest-path fuzz/Cargo.toml --config fuzz/deny.toml check` runs in CI and in the `audit` skill (D-70). |
 
 <!-- REUSE-IgnoreEnd -->
+
+Paragraph 2 of the UnRAR licence, quoted verbatim from
+[`LICENSES/LicenseRef-UnRAR.txt`](LICENSES/LicenseRef-UnRAR.txt). Its full text has to accompany
+any distribution of modified UnRAR source (this project does not modify it); the quote is marked
+as an SPDX snippet under the UnRAR licence, which also records the use of that licence for
+`reuse lint` now that the text exists only once in `LICENSES/` (D-70):
+
+<!-- SPDX-SnippetBegin -->
+<!-- SPDX-SnippetCopyrightText: Alexander Roshal -->
+<!-- SPDX-License-Identifier: LicenseRef-UnRAR -->
+
+> UnRAR source code may be used in any software to handle
+> RAR archives without limitations free of charge, but cannot be
+> used to develop RAR (WinRAR) compatible archiver and to
+> re-create RAR compression algorithm, which is proprietary.
+> Distribution of modified UnRAR source code in separate form
+> or as a part of other software is permitted, provided that
+> full text of this paragraph, starting from "UnRAR source code"
+> words, is included in license, or in documentation if license
+> is not available, and in source code comments of resulting package.
+
+<!-- SPDX-SnippetEnd -->
 
 ## 2. Rust crates (Cargo dependencies)
 
@@ -58,9 +81,11 @@ Licence notes that cargo-deny cannot see:
   no notice text today; re-check when dependencies change.
 - **Binary distributions** must carry the licence texts and copyright notices of every linked crate
   (MIT, BSD-3-Clause — `yara-x`, `subtle` —, Zlib, bzip2-1.0.6, Apache-2.0, …), the UnRAR licence
-  and `acknow.txt`, and the PSL source pointer above. D-20 calls this bundle
-  `THIRD_PARTY_LICENSES`; it does not exist yet because nothing is distributed in binary form
-  (CI uploads only the SBOM and fuzz crash artifacts).
+  and `acknow.txt` (including the Intel BSD CRC32 notice), and the PSL source pointer above. D-20
+  calls this bundle `THIRD_PARTY_LICENSES`; it does not exist yet because nothing is distributed in
+  binary form (CI uploads only the SBOM and fuzz crash artifacts). Before any binary release it is
+  generated (e.g. with `cargo-about`) and shipped with the binaries; the implementation is deferred
+  to the first release (Phase 9/12, D-70).
 
 "Used for": *product / build* = in the normal or build dependency graph for at least one target
 platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --format-version 1` (or
@@ -438,8 +463,9 @@ table above, except these two:
 ## 3. Claude Code skills, agents and commands
 
 Imported into `.claude/` (development tooling, not part of the product). Sources, pinned commits,
-licences and the vetting notes are in [`.claude/THIRD_PARTY.md`](.claude/THIRD_PARTY.md); licence texts
-are in [`.claude/licenses/`](.claude/licenses/).
+licences, copyright notices and the vetting notes are in
+[`.claude/THIRD_PARTY.md`](.claude/THIRD_PARTY.md); licence texts are in [`LICENSES/`](LICENSES/)
+(`MIT.txt`, `Apache-2.0.txt`).
 
 | Source | Licence | What |
 |---|---|---|

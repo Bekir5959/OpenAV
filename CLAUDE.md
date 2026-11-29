@@ -3,7 +3,8 @@
 Rust antivirus / EDR for Windows 10/11 x64 (hobby project, professional standards). Product name is
 undecided; the temporary crate prefix is `av-` ("Kalkan" was a placeholder and is **not** the name).
 Licence: **AGPL-3.0-or-later** with an AGPL v3 §7 additional permission (`LICENSE`,
-`LICENSE-EXCEPTION`; D-63). Commits up to the tag `last-mit-apache` are MIT OR Apache-2.0.
+`LICENSE-EXCEPTION`; D-63, D-70). Commits before the one titled
+`License: relicense to AGPL-3.0-or-later` are MIT OR Apache-2.0 (no tag marks the boundary).
 
 ## 0. Language policy
 
@@ -24,8 +25,8 @@ Licence: **AGPL-3.0-or-later** with an AGPL v3 §7 additional permission (`LICEN
 | `docs/COVERAGE.md` | MITRE ATT&CK coverage map; update when detections change |
 | `docs/RESEARCH.md` | Crate and platform research with sources |
 | `docs/TESTING.md`, `docs/RULES.md` | Test strategy, rule-writing guide |
-| `THIRD_PARTY.md` | All third-party components: crates, UnRAR (licence in `licenses/`), tooling, data, ideas — update when dependencies change |
-| `CONTRIBUTING.md`, `REUSE.toml`, `LICENSES/` | DCO sign-off, SPDX headers, REUSE licence annotations and texts (D-63) |
+| `THIRD_PARTY.md` | All third-party components: crates, UnRAR (licence in `LICENSES/`), tooling, data, ideas — update when dependencies change |
+| `CONTRIBUTING.md`, `REUSE.toml`, `LICENSES/` | DCO sign-off, SPDX headers, REUSE licence annotations and the only licence-text folder (D-63, D-70) |
 | `.claude/THIRD_PARTY.md` | Imported skills/agents, their sources and licenses |
 | `docs/audits/` | Audit reports produced by the `audit` skill (open findings to fix) |
 | `docs/STANDARDS.md` | International standards alignment ("aligned, not certified") and claims we must never make |
@@ -208,8 +209,9 @@ inside the sandboxed worker with the D-19 limits.
   `// SPDX-License-Identifier: AGPL-3.0-or-later` and
   `// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>`.
   Files without comment syntax go into `REUSE.toml`. Third-party files (`.claude/` imports,
-  `licenses/`, `LICENSES/`) keep their own licence and never get the project header.
-  `reuse lint` must pass.
+  `LICENSES/`) keep their own licence and never get the project header. Licence texts live only
+  in `LICENSES/` (plus the root `LICENSE` and `LICENSE-EXCEPTION`; D-70): never add a second
+  licence folder. `reuse lint` must pass.
 - Commits from outside contributors follow the DCO (`Signed-off-by:`, `git commit -s`;
   `CONTRIBUTING.md`); there is no CLA. The project's own commits (including those made by its
   agents) need no `Signed-off-by:` line; they carry the `Co-Authored-By:` trailer from §7 instead.
