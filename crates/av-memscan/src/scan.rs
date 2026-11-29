@@ -1,24 +1,33 @@
 //! The platform-neutral scan loop over a [`MemorySource`].
 
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use av_core::{Budget, Policy, ScanLimits, ScanStatus, Signal, SignalSource, decide};
 
 use crate::Matcher;
-use crate::pe::{self, CodeCheck, HEADER_BYTES};
+use crate::pe::{self, CodeCheck, CodeDiff, HEADER_BYTES};
 use crate::plan::chunks;
-use crate::region::{ID_CODE_MODIFIED, ID_IMAGE_MISMATCH, Region, RegionKind, region_signals};
+use crate::region::{
+    ID_CODE_MODIFIED, ID_IMAGE_MISMATCH, ID_RELOC_DENSITY, Region, region_signals,
+};
 use crate::report::{ImageCheck, ProcessOutcome, ProcessReport, RegionReport};
+
+/// Read granularity for retries after a short or failed read (the smallest page size).
+pub const PAGE_SIZE: u64 = 4096;
+
+/// Relocated bytes above this share (1/n) of the compared code are flagged ([`ID_RELOC_DENSITY`]).
+const RELOC_DENSITY_DIVISOR: u64 = 4;
 
 /// Budgets for scanning one process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemScanLimits {
     /// Bytes read per chunk.
     pub chunk_size: u64,
-    /// Overlap between consecutive chunks: rule strings up to this length that cross a chunk
-    /// border are still found.
+    /// Overlap between consecutive chunks, and between the end of a region and the start of the
+    /// next one when the two are adjacent: rule strings up to this length (clamped to half a
+    /// chunk) that cross a chunk or region border are still found.
     pub overlap: u64,
     /// Committed regions considered.
     pub max_regions: u64,
@@ -26,7 +35,7 @@ pub struct MemScanLimits {
     pub max_region_bytes: u64,
     /// Bytes scanned per process.
     pub max_process_bytes: u64,
-    /// Wall-clock time per process.
+    /// Wall-clock time per process (the image check, including reading the image file, counts).
     pub max_duration: Duration,
     /// Matcher timeout per chunk.
     pub matcher_timeout: Duration,
@@ -34,9 +43,10 @@ pub struct MemScanLimits {
     pub max_reported_regions: usize,
     /// Largest image file read for the image-vs-disk check.
     pub max_image_file: u64,
-    /// Code bytes compared by the image-vs-disk check.
+    /// Code bytes compared by the image-vs-disk check (all executable sections together; a
+    /// capped comparison is reported as incomplete).
     pub max_code_compare: u32,
-    /// Image regions probed when looking for the main image.
+    /// Image mappings whose backing file is queried when locating the main image.
     pub max_image_probes: usize,
 }
 
@@ -55,6 +65,14 @@ impl Default for MemScanLimits {
             max_code_compare: 32 * 1024 * 1024,
             max_image_probes: 4_096,
         }
+    }
+}
+
+impl MemScanLimits {
+    /// The overlap actually used (the chunk planner clamps it to half a chunk).
+    #[must_use]
+    pub fn effective_overlap(&self) -> u64 {
+        self.overlap.min(self.chunk_size.max(2) / 2)
     }
 }
 
@@ -78,6 +96,22 @@ pub struct RegionList {
     pub truncated: bool,
     /// Lines/entries that could not be decoded (counted, never silently dropped).
     pub malformed: usize,
+    /// The enumeration ended before the end of the address space for another reason (query
+    /// error, no progress, query cap); the rest was not enumerated.
+    pub incomplete: Option<String>,
+}
+
+/// Where the main image is mapped, found without trusting the image's own in-memory headers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImageLocation {
+    /// `ImageBaseAddress` from the process environment block. The target can overwrite it, so
+    /// it is trusted only when [`Self::file_bases`] confirms it or that lookup is unavailable.
+    pub peb_base: Option<u64>,
+    /// Allocation bases of image mappings whose backing file, as recorded by the kernel, is the
+    /// process's image file. `None` if that lookup is unavailable.
+    pub file_bases: Option<Vec<u64>>,
+    /// Why parts of the lookup failed.
+    pub errors: Vec<String>,
 }
 
 /// Why a process could not be opened.
@@ -120,9 +154,19 @@ pub trait MemorySource {
     /// Reads `buf.len()` bytes at `address`.
     fn read(&mut self, address: u64, buf: &mut [u8]) -> ReadOutcome;
 
-    /// Path of the main PE image file, if the backend supports the image-vs-disk check.
-    fn image_path(&mut self) -> Option<PathBuf> {
-        None
+    /// Path of the main PE image file. `Ok(None)`: the backend has no image-vs-disk check.
+    ///
+    /// # Errors
+    /// The backend supports the check but the path could not be obtained.
+    fn image_path(&mut self) -> Result<Option<PathBuf>, String> {
+        Ok(None)
+    }
+
+    /// Locates the main image independently of its in-memory headers, querying at most
+    /// `max_probes` image mappings.
+    fn image_location(&mut self, regions: &[Region], max_probes: usize) -> ImageLocation {
+        let _ = (regions, max_probes);
+        ImageLocation::default()
     }
 }
 
@@ -132,7 +176,143 @@ pub fn region_path(region: &Region) -> String {
     format!("mem:{:#x}-{:#x}", region.base, region.end())
 }
 
+/// The tail of the previous region, kept to find rule strings that cross into the next region.
+#[derive(Debug, Default)]
+struct Carry {
+    /// Last bytes of the previous region (at most the effective overlap).
+    bytes: Vec<u8>,
+    /// End address of the previous region, if it was read completely to its end.
+    end: Option<u64>,
+    /// Signals found in the previous region's last chunk (not re-attributed from the seam).
+    ids: Vec<(SignalSource, String)>,
+}
+
+impl Carry {
+    fn reset(&mut self) {
+        wipe(&mut self.bytes);
+        self.end = None;
+        self.ids.clear();
+    }
+}
+
+/// Overwrites the whole allocation of `buf` with zeros and empties it (best effort: never keep
+/// another process's memory around in this process).
+fn wipe(buf: &mut Vec<u8>) {
+    let cap = buf.capacity();
+    buf.clear();
+    buf.resize(cap, 0);
+    std::hint::black_box(&*buf);
+    buf.clear();
+}
+
+/// Makes `buf` exactly `n` zero bytes long. Growing wipes the old allocation first, so a
+/// reallocation never leaves a stale copy behind.
+fn prepare(buf: &mut Vec<u8>, n: usize) -> &mut [u8] {
+    if n > buf.capacity() {
+        wipe(buf);
+        *buf = Vec::with_capacity(n);
+    }
+    buf.clear();
+    buf.resize(n, 0);
+    buf
+}
+
+/// Adds `run = [start, end)` to `runs`, merging it with an adjacent previous run.
+fn push_run(runs: &mut Vec<(usize, usize)>, start: usize, end: usize) {
+    if end <= start {
+        return;
+    }
+    match runs.last_mut() {
+        Some(last) if last.1 == start => last.1 = end,
+        _ => runs.push((start, end)),
+    }
+}
+
+/// Reads `buf` at `address`. After a short or failed read the rest is retried page by page,
+/// skipping only the unreadable pages, so one bad page does not hide the rest of the chunk.
+/// Returns the readable byte runs and, if anything was unreadable, why.
+fn read_chunk(
+    source: &mut dyn MemorySource,
+    address: u64,
+    buf: &mut [u8],
+) -> (Vec<(usize, usize)>, Option<String>) {
+    let n = buf.len();
+    let mut runs = Vec::new();
+    let mut error = match source.read(address, buf) {
+        ReadOutcome::Full => {
+            push_run(&mut runs, 0, n);
+            return (runs, None);
+        }
+        ReadOutcome::Partial(got) => {
+            push_run(&mut runs, 0, got.min(n));
+            format!("partial read ({} of {n} bytes)", got.min(n))
+        }
+        ReadOutcome::Failed(e) => e,
+    };
+    let mut pos = runs.last().map_or(0, |r| r.1);
+    let first_unreadable = address.saturating_add(pos as u64);
+    let mut unreadable = 0usize;
+    let page = usize::try_from(PAGE_SIZE).unwrap_or(4096);
+    while pos < n {
+        // Skip the rest of the page that could not be read.
+        let abs = address.saturating_add(pos as u64);
+        let to_boundary =
+            usize::try_from(PAGE_SIZE.saturating_sub(abs % PAGE_SIZE)).unwrap_or(page);
+        let skip_to = pos.saturating_add(to_boundary).min(n);
+        unreadable = unreadable.saturating_add(skip_to.saturating_sub(pos));
+        pos = skip_to;
+        // Then read page by page until the next failure.
+        while pos < n {
+            let end = pos.saturating_add(page).min(n);
+            let Some(slot) = buf.get_mut(pos..end) else {
+                break;
+            };
+            match source.read(address.saturating_add(pos as u64), slot) {
+                ReadOutcome::Full => {
+                    push_run(&mut runs, pos, end);
+                    pos = end;
+                }
+                ReadOutcome::Partial(got) => {
+                    let got = got.min(end.saturating_sub(pos));
+                    push_run(&mut runs, pos, pos.saturating_add(got));
+                    pos = pos.saturating_add(got);
+                    error = format!("partial read at {:#x}", address.saturating_add(pos as u64));
+                    break;
+                }
+                ReadOutcome::Failed(e) => {
+                    error = e;
+                    break;
+                }
+            }
+        }
+    }
+    let reason = format!(
+        "read failed at {first_unreadable:#x}: {unreadable} of {n} bytes unreadable ({error})"
+    );
+    (runs, Some(reason))
+}
+
+/// Runs the matcher on `data` within the process deadline.
+fn run_matcher(
+    matcher: &mut dyn Matcher,
+    data: &[u8],
+    budget: &Budget,
+    limits: &MemScanLimits,
+) -> (Vec<Signal>, ScanStatus) {
+    let timeout = budget
+        .remaining_time()
+        .map_or(limits.matcher_timeout, |t| t.min(limits.matcher_timeout));
+    matcher.scan(data, timeout)
+}
+
+fn has_signal(signals: &[Signal], s: &Signal) -> bool {
+    signals
+        .iter()
+        .any(|have| have.source == s.source && have.id == s.id)
+}
+
 /// Scans one opened process.
+#[allow(clippy::too_many_lines)]
 pub fn scan_process(
     pid: u32,
     source: &mut dyn MemorySource,
@@ -141,6 +321,7 @@ pub fn scan_process(
     policy: &Policy,
 ) -> ProcessReport {
     let started = Instant::now();
+    let deadline = started.checked_add(limits.max_duration);
     let mut report = ProcessReport::not_scanned(pid, ProcessOutcome::Scanned);
     report.status = ScanStatus::Complete;
     let max_regions = usize::try_from(limits.max_regions).unwrap_or(usize::MAX);
@@ -158,7 +339,10 @@ pub fn scan_process(
         }
     };
     let image_path = source.image_path();
-    report.image = image_path.as_ref().map(|p| p.display().to_string());
+    report.image = match &image_path {
+        Ok(Some(p)) => Some(p.display().to_string()),
+        _ => None,
+    };
     if list.truncated {
         report.status = report.status.with_partial(format!(
             "more than {max_regions} regions; the rest was not enumerated"
@@ -170,6 +354,11 @@ pub fn scan_process(
             list.malformed
         ));
     }
+    if let Some(reason) = &list.incomplete {
+        report.status = report.status.with_partial(format!(
+            "region enumeration ended early ({reason}); the rest was not enumerated"
+        ));
+    }
 
     let mut budget = Budget::new(ScanLimits {
         max_total_unpacked: limits.max_process_bytes,
@@ -177,8 +366,11 @@ pub fn scan_process(
         max_duration: limits.max_duration,
         ..ScanLimits::default()
     });
+    let overlap = usize::try_from(limits.effective_overlap()).unwrap_or(usize::MAX);
     let mut all_signals: Vec<Signal> = Vec::new();
     let mut buf: Vec<u8> = Vec::new();
+    let mut seam: Vec<u8> = Vec::new();
+    let mut carry = Carry::default();
     let mut matcher_incomplete: u64 = 0;
     let mut stop: Option<String> = None;
 
@@ -191,6 +383,7 @@ pub fn scan_process(
             .map(|s| at(s, &path))
             .collect();
         if let Some(reason) = region.unscannable_reason() {
+            carry.reset();
             report.regions_unscannable = report.regions_unscannable.saturating_add(1);
             rr.status = ScanStatus::unscanned(reason);
             finish_region(&mut report, &mut all_signals, rr, limits, false);
@@ -202,11 +395,13 @@ pub fn scan_process(
             stop = Some(format!("process budget exhausted ({hit})"));
         }
         if stop.is_some() {
+            carry.reset();
             report.regions_over_budget = report.regions_over_budget.saturating_add(1);
             rr.status = ScanStatus::unscanned("process budget exhausted");
             finish_region(&mut report, &mut all_signals, rr, limits, false);
             continue;
         }
+        let continues = carry.end == Some(region.base) && !carry.bytes.is_empty();
         let to_scan = region.size.min(limits.max_region_bytes);
         let mut partial = false;
         if to_scan < region.size {
@@ -217,7 +412,12 @@ pub fn scan_process(
             ));
         }
         let mut counted_until = 0u64;
-        for (offset, len) in chunks(to_scan, limits.chunk_size, limits.overlap) {
+        let mut scanned_until = 0u64;
+        let mut reached_end = false;
+        let mut last_ids: Vec<(SignalSource, String)> = Vec::new();
+        let mut plan = chunks(to_scan, limits.chunk_size, limits.overlap).peekable();
+        while let Some((offset, len)) = plan.next() {
+            let last = plan.peek().is_none();
             if let Err(hit) = budget.check_deadline() {
                 stop = Some(format!("process budget exhausted ({hit})"));
             } else if let Err(hit) =
@@ -235,52 +435,86 @@ pub fn scan_process(
                 rr.status = rr.status.with_partial("chunk does not fit in memory");
                 break;
             };
-            buf.clear();
-            buf.resize(n, 0);
             let address = region.base.saturating_add(offset);
-            let got = match source.read(address, &mut buf) {
-                ReadOutcome::Full => n,
-                ReadOutcome::Partial(got) => {
-                    partial = true;
-                    rr.status = rr
-                        .status
-                        .with_partial(format!("partial read at {address:#x}: {got} of {n} bytes"));
-                    got.min(n)
-                }
-                ReadOutcome::Failed(e) => {
-                    partial = true;
-                    rr.status = rr
-                        .status
-                        .with_partial(format!("read failed at {address:#x}: {e}"));
-                    0
-                }
-            };
+            let (runs, problem) = read_chunk(source, address, prepare(&mut buf, n));
+            if let Some(problem) = problem {
+                partial = true;
+                rr.status = rr.status.with_partial(problem);
+            }
             counted_until = offset.saturating_add(len);
-            let Some(data) = buf.get(..got).filter(|d| !d.is_empty()) else {
-                continue;
-            };
-            rr.bytes_scanned = rr.bytes_scanned.saturating_add(if offset == 0 {
-                got as u64
-            } else {
-                (got as u64).saturating_sub(limits.overlap)
-            });
-            let timeout = budget
-                .remaining_time()
-                .map_or(limits.matcher_timeout, |t| t.min(limits.matcher_timeout));
-            let (signals, status) = matcher.scan(data, timeout);
-            if !status.is_complete() {
-                matcher_incomplete = matcher_incomplete.saturating_add(1);
-                rr.status = rr.status.merge(status);
-            }
-            for s in signals {
-                if !rr
-                    .signals
-                    .iter()
-                    .any(|have| have.source == s.source && have.id == s.id)
-                {
-                    rr.signals.push(at(s, &path));
+            let mut chunk_ids = Vec::new();
+            for &(s, e) in &runs {
+                let Some(data) = buf.get(s..e) else {
+                    continue;
+                };
+                let run_start = offset.saturating_add(s as u64);
+                let run_end = offset.saturating_add(e as u64);
+                // Count every byte once although chunks overlap (the overlap actually used).
+                rr.bytes_scanned = rr
+                    .bytes_scanned
+                    .saturating_add(run_end.saturating_sub(run_start.max(scanned_until)));
+                scanned_until = scanned_until.max(run_end);
+                let (signals, status) = run_matcher(matcher, data, &budget, limits);
+                if !status.is_complete() {
+                    matcher_incomplete = matcher_incomplete.saturating_add(1);
+                    rr.status = rr.status.merge(status);
+                }
+                for s in signals {
+                    chunk_ids.push((s.source, s.id.clone()));
+                    if !has_signal(&rr.signals, &s) {
+                        rr.signals.push(at(s, &path));
+                    }
                 }
             }
+            // Rule strings that start in the previous, adjacent region and end in this one.
+            if offset == 0
+                && continues
+                && let Some(&(0, e)) = runs.first()
+                && let Some(head) = buf.get(..e.min(overlap))
+            {
+                seam.clear();
+                seam.extend_from_slice(&carry.bytes);
+                seam.extend_from_slice(head);
+                let seam_path = format!(
+                    "mem:{:#x}-{:#x}",
+                    region.base.saturating_sub(carry.bytes.len() as u64),
+                    region.base.saturating_add(head.len() as u64)
+                );
+                let (signals, status) = run_matcher(matcher, &seam, &budget, limits);
+                if !status.is_complete() {
+                    matcher_incomplete = matcher_incomplete.saturating_add(1);
+                    rr.status = rr.status.merge(status);
+                }
+                for s in signals {
+                    let known = carry
+                        .ids
+                        .iter()
+                        .any(|(src, id)| *src == s.source && *id == s.id);
+                    if !known && !has_signal(&rr.signals, &s) {
+                        rr.signals.push(at(s, &seam_path));
+                    }
+                }
+            }
+            if last {
+                last_ids = chunk_ids;
+                reached_end = to_scan == region.size
+                    && runs.last().is_some_and(|&(_, e)| e == n)
+                    && stop.is_none();
+                if reached_end {
+                    let tail = runs
+                        .last()
+                        .and_then(|&(s, e)| buf.get(s.max(e.saturating_sub(overlap))..e))
+                        .unwrap_or_default();
+                    wipe(&mut carry.bytes);
+                    carry.bytes.extend_from_slice(tail);
+                }
+            }
+        }
+        if reached_end {
+            carry.end = Some(region.end());
+            carry.ids = last_ids;
+        } else {
+            carry.reset();
         }
         report.regions_scanned = report.regions_scanned.saturating_add(1);
         report.bytes_scanned = report.bytes_scanned.saturating_add(rr.bytes_scanned);
@@ -289,9 +523,9 @@ pub fn scan_process(
         }
         finish_region(&mut report, &mut all_signals, rr, limits, true);
     }
-    // Best effort: do not keep another process's memory around in this process.
-    buf.fill(0);
-    std::hint::black_box(&buf);
+    wipe(&mut buf);
+    wipe(&mut seam);
+    carry.reset();
 
     if let Some(reason) = stop {
         report.status = report.status.with_partial(reason);
@@ -309,14 +543,28 @@ pub fn scan_process(
     }
 
     report.image_check = match image_path {
-        Some(p) => image_check(source, &list.regions, &p, limits),
-        None => ImageCheck::NotApplicable {
+        Ok(Some(p)) => image_check(source, &list.regions, &p, limits, deadline),
+        Ok(None) => ImageCheck::NotApplicable {
             reason: "backend has no PE image check".to_owned(),
         },
+        Err(e) => ImageCheck::Failed {
+            reason: format!("image path unavailable: {e}"),
+        },
     };
-    if let Some(s) = image_signal(&report.image_check) {
-        all_signals.push(s);
+    match &report.image_check {
+        ImageCheck::Failed { reason } => {
+            report.status = report
+                .status
+                .with_partial(format!("main image check failed: {reason}"));
+        }
+        ImageCheck::Incomplete { reason, .. } => {
+            report.status = report
+                .status
+                .with_partial(format!("main image check incomplete: {reason}"));
+        }
+        _ => {}
     }
+    all_signals.extend(image_signals(&report.image_check));
     let d = decide(&all_signals, policy);
     report.verdict = d.verdict;
     report.score = d.score;
@@ -354,26 +602,61 @@ fn finish_region(
     }
 }
 
-fn image_signal(check: &ImageCheck) -> Option<Signal> {
+/// Heuristic signals from the image check (source `Memory`, capped below `Suspicious`).
+fn image_signals(check: &ImageCheck) -> Vec<Signal> {
+    let mut out = Vec::new();
+    let (compared, relocated) = match check {
+        ImageCheck::Unmodified {
+            compared,
+            relocated,
+            ..
+        }
+        | ImageCheck::Modified {
+            compared,
+            relocated,
+            ..
+        }
+        | ImageCheck::Incomplete {
+            compared,
+            relocated,
+            ..
+        } => (*compared, *relocated),
+        _ => (0, 0),
+    };
+    if compared > 0 && relocated > compared / RELOC_DENSITY_DIVISOR {
+        out.push(
+            Signal::suspicious(
+                SignalSource::Memory,
+                40,
+                15,
+                ID_RELOC_DENSITY,
+                format!(
+                    "main image file relocates {relocated} of {compared} compared code bytes \
+                     (abnormal density: crafted to make code look relocated)"
+                ),
+            )
+            .with_attack(vec!["T1027".to_owned()]),
+        );
+    }
     match check {
         ImageCheck::Modified {
             differing,
             first_difference_rva,
             ..
-        } => Some(
+        } => out.push(
             Signal::suspicious(
                 SignalSource::Memory,
                 60,
                 25,
                 ID_CODE_MODIFIED,
                 format!(
-                    "main image code section differs from the file on disk ({differing} bytes, \
-                     first at RVA {first_difference_rva:#x}): hook, patch or module stomping"
+                    "main image code differs from the file on disk ({differing} bytes, first at \
+                     RVA {first_difference_rva:#x}): hook, patch or module stomping"
                 ),
             )
             .with_attack(vec!["T1055".to_owned(), "T1027.002".to_owned()]),
         ),
-        ImageCheck::HeaderMismatch { reason } => Some(
+        ImageCheck::HeaderMismatch { reason } => out.push(
             Signal::suspicious(
                 SignalSource::Memory,
                 60,
@@ -383,93 +666,170 @@ fn image_signal(check: &ImageCheck) -> Option<Signal> {
             )
             .with_attack(vec!["T1055.012".to_owned()]),
         ),
-        _ => None,
+        _ => {}
+    }
+    out
+}
+
+/// Reads the image file through a handle opened without following links (av-fs), at most `max`
+/// bytes, stopping at the process deadline.
+fn read_image_file(path: &Path, max: u64, deadline: Option<Instant>) -> Result<Vec<u8>, String> {
+    let safe = av_fs::open_file_no_follow(&av_fs::verbatim_exact(path), false)
+        .map_err(|e| format!("cannot open image file without following links: {e}"))?;
+    let mut file: &std::fs::File = safe.file();
+    let mut data = Vec::new();
+    let mut chunk = vec![0u8; 1 << 20];
+    loop {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err("process time budget exhausted while reading the image file".to_owned());
+        }
+        let n = match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n.min(chunk.len()),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("cannot read image file: {e}")),
+        };
+        if (data.len() as u64).saturating_add(n as u64) > max {
+            return Err(format!("image file larger than {max} bytes"));
+        }
+        data.extend_from_slice(chunk.get(..n).unwrap_or_default());
+    }
+    Ok(data)
+}
+
+/// Picks the main image base from an [`ImageLocation`], or the check result when it cannot.
+fn locate_main_image(loc: &ImageLocation) -> Result<u64, ImageCheck> {
+    match (loc.peb_base, loc.file_bases.as_deref()) {
+        (Some(peb), Some(files)) if files.contains(&peb) => Ok(peb),
+        (Some(peb), Some([])) => Err(ImageCheck::HeaderMismatch {
+            reason: format!(
+                "no image mapping of the image file exists; the PEB image base {peb:#x} points \
+                 elsewhere (hollowed or unmapped main image)"
+            ),
+        }),
+        (Some(peb), Some(files)) => Err(ImageCheck::HeaderMismatch {
+            reason: format!(
+                "the PEB image base {peb:#x} is not the mapping of the image file ({:#x})",
+                files.first().copied().unwrap_or(0)
+            ),
+        }),
+        (Some(peb), None) => Ok(peb),
+        (None, Some([only])) => Ok(*only),
+        (None, Some([])) => Err(ImageCheck::HeaderMismatch {
+            reason: "no image mapping of the image file exists (hollowed or unmapped main image)"
+                .to_owned(),
+        }),
+        (None, _) => Err(ImageCheck::Failed {
+            reason: format!(
+                "main image base unknown ({})",
+                if loc.errors.is_empty() {
+                    "backend gave no location".to_owned()
+                } else {
+                    loc.errors.join("; ")
+                }
+            ),
+        }),
     }
 }
 
-/// Reads at most `max` bytes of a file; `None` if it is larger or unreadable.
-fn read_file_bounded(path: &std::path::Path, max: u64) -> Result<Vec<u8>, String> {
-    let file = std::fs::File::open(path).map_err(|e| format!("cannot open image file: {e}"))?;
-    let mut data = Vec::new();
-    file.take(max.saturating_add(1))
-        .read_to_end(&mut data)
-        .map_err(|e| format!("cannot read image file: {e}"))?;
-    if data.len() as u64 > max {
-        return Err(format!("image file larger than {max} bytes"));
-    }
-    Ok(data)
+fn from_diff(d: CodeDiff) -> (u64, u64, u64) {
+    (d.compared, d.masked, d.relocated)
 }
 
 fn image_check(
     source: &mut dyn MemorySource,
     regions: &[Region],
-    path: &std::path::Path,
+    path: &Path,
     limits: &MemScanLimits,
+    deadline: Option<Instant>,
 ) -> ImageCheck {
-    let disk = match read_file_bounded(path, limits.max_image_file) {
+    let disk = match read_image_file(path, limits.max_image_file, deadline) {
         Ok(d) => d,
         Err(reason) => return ImageCheck::Failed { reason },
     };
-    let disk_h = match pe::parse_headers(&disk) {
-        Ok(h) => h,
-        Err(e) => {
-            return ImageCheck::Failed {
-                reason: format!("image file: {e}"),
-            };
-        }
-    };
-    // Find the main image: an executable (non-DLL) image mapping, preferring one whose headers
-    // describe the file on disk.
-    let mut first_exe: Option<(u64, Vec<u8>)> = None;
-    let mut matching: Option<(u64, Vec<u8>)> = None;
-    let candidates = regions.iter().filter(|r| {
-        r.kind == RegionKind::Image && r.base == r.allocation_base && r.protection.read
-    });
-    for r in candidates.take(limits.max_image_probes) {
-        let mut hdr = vec![0u8; HEADER_BYTES];
-        if source.read(r.base, &mut hdr) != ReadOutcome::Full {
-            continue;
-        }
-        let Ok(h) = pe::parse_headers(&hdr) else {
-            continue;
-        };
-        if h.is_dll {
-            continue;
-        }
-        if h.time_date_stamp == disk_h.time_date_stamp && h.size_of_image == disk_h.size_of_image {
-            matching = Some((r.base, hdr));
-            break;
-        }
-        if first_exe.is_none() {
-            first_exe = Some((r.base, hdr));
-        }
-    }
-    let Some((base, hdr)) = matching.or(first_exe) else {
+    if let Err(e) = pe::parse_headers(&disk) {
         return ImageCheck::Failed {
-            reason: "main image not found among the image mappings".to_owned(),
+            reason: format!("image file: {e}"),
         };
-    };
-    let mut read_code = |rva: u32, len: u32| -> Option<Vec<u8>> {
-        let mut v = vec![0u8; usize::try_from(len).ok()?];
-        (source.read(base.saturating_add(u64::from(rva)), &mut v) == ReadOutcome::Full).then_some(v)
-    };
-    match pe::check_image(&hdr, &disk, limits.max_code_compare, &mut read_code) {
-        CodeCheck::Unmodified(d) => ImageCheck::Unmodified {
-            compared: d.compared,
-            masked: d.masked,
-        },
-        CodeCheck::Modified(d) => ImageCheck::Modified {
-            compared: d.compared,
-            masked: d.masked,
-            differing: d.differing,
-            first_difference_rva: disk_h
-                .code_section()
-                .map_or(0, |c| u64::from(c.virtual_address))
-                .saturating_add(d.first_difference.unwrap_or(0)),
-        },
-        CodeCheck::HeaderMismatch(reason) => ImageCheck::HeaderMismatch { reason },
-        CodeCheck::Failed(reason) => ImageCheck::Failed { reason },
     }
+    // The base comes from the PEB and the kernel's record of mapped files, never from the
+    // in-memory headers: a hollowed image can wipe or forge those.
+    let location = source.image_location(regions, limits.max_image_probes);
+    let base = match locate_main_image(&location) {
+        Ok(b) => b,
+        Err(check) => return check,
+    };
+    let mut hdr = [0u8; HEADER_BYTES];
+    let mismatch = match source.read(base, &mut hdr) {
+        ReadOutcome::Full => match pe::parse_headers(&hdr) {
+            Ok(h) if h.is_dll => Some(format!(
+                "the image at the main image base {base:#x} is marked as a DLL"
+            )),
+            Ok(_) => None,
+            Err(e) => Some(format!(
+                "no parseable image at the main image base {base:#x}: {e}"
+            )),
+        },
+        ReadOutcome::Partial(_) | ReadOutcome::Failed(_) => Some(format!(
+            "headers at the main image base {base:#x} are unreadable"
+        )),
+    };
+    let result = if let Some(reason) = mismatch {
+        ImageCheck::HeaderMismatch { reason }
+    } else {
+        let mut read = |rva: u32, out: &mut [u8]| -> Result<(), String> {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Err("process time budget exhausted".to_owned());
+            }
+            match source.read(base.saturating_add(u64::from(rva)), out) {
+                ReadOutcome::Full => Ok(()),
+                ReadOutcome::Partial(n) => {
+                    Err(format!("partial read ({n} of {} bytes)", out.len()))
+                }
+                ReadOutcome::Failed(e) => Err(e),
+            }
+        };
+        match pe::check_image(
+            &hdr,
+            &disk,
+            base,
+            u64::from(limits.max_code_compare),
+            &mut read,
+        ) {
+            CodeCheck::Unmodified(d) => {
+                let (compared, masked, relocated) = from_diff(d);
+                ImageCheck::Unmodified {
+                    compared,
+                    masked,
+                    relocated,
+                }
+            }
+            CodeCheck::Modified(d) => {
+                let (compared, masked, relocated) = from_diff(d);
+                ImageCheck::Modified {
+                    compared,
+                    masked,
+                    relocated,
+                    differing: d.differing,
+                    first_difference_rva: d.first_difference_rva.unwrap_or(0),
+                }
+            }
+            CodeCheck::Incomplete(d, reason) => {
+                let (compared, masked, relocated) = from_diff(d);
+                ImageCheck::Incomplete {
+                    compared,
+                    masked,
+                    relocated,
+                    reason,
+                }
+            }
+            CodeCheck::HeaderMismatch(reason) => ImageCheck::HeaderMismatch { reason },
+            CodeCheck::Failed(reason) => ImageCheck::Failed { reason },
+        }
+    };
+    hdr.fill(0);
+    std::hint::black_box(&hdr);
+    result
 }
 
 #[cfg(test)]
@@ -480,7 +840,7 @@ fn image_check(
 )]
 mod tests {
     use super::*;
-    use crate::region::{ID_PRIVATE_EXEC, Protection};
+    use crate::region::{ID_PRIVATE_EXEC, Protection, RegionKind};
     use av_core::Verdict;
 
     const NEEDLE: &[u8] = b"TEST-NEEDLE-0123456789";
@@ -491,7 +851,11 @@ mod tests {
         memory: Vec<u8>,
         /// Reads at or above this address fail (to simulate a partial copy).
         fail_from: u64,
-        image: Option<PathBuf>,
+        /// Unreadable address ranges `[start, end)` (to simulate a no-access page).
+        holes: Vec<(u64, u64)>,
+        image: Result<Option<PathBuf>, String>,
+        location: ImageLocation,
+        incomplete: Option<String>,
     }
 
     impl MemorySource for Fake {
@@ -501,13 +865,20 @@ mod tests {
                 regions: self.regions.iter().take(max).cloned().collect(),
                 truncated,
                 malformed: 0,
+                incomplete: self.incomplete.clone(),
             })
         }
         fn read(&mut self, address: u64, buf: &mut [u8]) -> ReadOutcome {
             let start = address as usize;
-            let avail = (self.fail_from as usize)
-                .saturating_sub(start)
-                .min(buf.len());
+            let mut limit = self.fail_from;
+            for &(h0, h1) in &self.holes {
+                if address >= h0 && address < h1 {
+                    limit = address;
+                } else if h0 > address {
+                    limit = limit.min(h0);
+                }
+            }
+            let avail = (limit as usize).saturating_sub(start).min(buf.len());
             if avail == 0 {
                 return ReadOutcome::Failed("simulated".to_owned());
             }
@@ -518,8 +889,11 @@ mod tests {
                 ReadOutcome::Partial(avail)
             }
         }
-        fn image_path(&mut self) -> Option<PathBuf> {
+        fn image_path(&mut self) -> Result<Option<PathBuf>, String> {
             self.image.clone()
+        }
+        fn image_location(&mut self, _: &[Region], _: usize) -> ImageLocation {
+            self.location.clone()
         }
     }
 
@@ -570,9 +944,12 @@ mod tests {
     fn fake(memory: Vec<u8>, regions: Vec<Region>) -> Fake {
         Fake {
             fail_from: memory.len() as u64,
+            holes: Vec::new(),
             regions,
             memory,
-            image: None,
+            image: Ok(None),
+            location: ImageLocation::default(),
+            incomplete: None,
         }
     }
 
@@ -735,18 +1112,178 @@ mod tests {
     }
 
     #[test]
-    fn image_check_flags_a_patched_main_image() {
-        let code: Vec<u8> = (0..256u32).map(|i| (i % 251) as u8).collect();
-        let disk = pe::build_test_image(&code, &[0x1008], 42);
-        let dir = std::env::temp_dir().join(format!("av-memscan-img-{}", std::process::id()));
+    fn early_end_of_region_enumeration_is_incomplete() {
+        let mut src = fake(
+            vec![0u8; 0x100],
+            vec![region(0, 0x100, "rw-", RegionKind::Private)],
+        );
+        src.incomplete = Some("VirtualQueryEx failed at 0x5000 (error 5)".to_owned());
+        let r = scan_process(
+            1,
+            &mut src,
+            &mut matcher(),
+            &small_limits(),
+            &Policy::default(),
+        );
+        assert!(r.incomplete());
+        let reasons = r.status.reasons().join("; ");
+        assert!(
+            reasons.contains("region enumeration ended early (VirtualQueryEx failed at 0x5000"),
+            "{reasons}"
+        );
+    }
+
+    #[test]
+    fn finds_a_needle_split_across_adjacent_regions() {
+        let mut mem = vec![0u8; 0x200];
+        // RW region ends at 0x100, RX region starts there: the string straddles the boundary.
+        mem[0x100 - 10..0x100 + 12].copy_from_slice(NEEDLE);
+        let regions = vec![
+            region(0, 0x100, "rw-", RegionKind::Private),
+            region(0x100, 0x100, "r-x", RegionKind::Private),
+        ];
+        let mut src = fake(mem.clone(), regions);
+        let r = scan_process(
+            1,
+            &mut src,
+            &mut matcher(),
+            &small_limits(),
+            &Policy::default(),
+        );
+        assert_eq!(r.verdict, Verdict::Malicious);
+        assert!(r.status.is_complete(), "{:?}", r.status);
+        assert_eq!(r.bytes_scanned, 0x200);
+        let hit: Vec<_> = r
+            .regions
+            .iter()
+            .flat_map(|rr| rr.signals.iter().map(move |s| (rr.base, s)))
+            .filter(|(_, s)| s.id == "NEEDLE")
+            .collect();
+        assert_eq!(hit.len(), 1);
+        // Attributed to the second region, located at the seam (last/first 32 overlap bytes).
+        assert_eq!(hit[0].0, 0x100);
+        assert_eq!(hit[0].1.path, ["mem:0xe0-0x120"]);
+
+        // Not adjacent (a gap between the regions): the halves are never joined.
+        let mut gap = vec![0u8; 0x200];
+        gap[0x100 - 10..0x100].copy_from_slice(&NEEDLE[..10]);
+        gap[0x110..0x110 + 12].copy_from_slice(&NEEDLE[10..]);
+        let mut src = fake(
+            gap.clone(),
+            vec![
+                region(0, 0x100, "rw-", RegionKind::Private),
+                region(0x110, 0xF0, "r-x", RegionKind::Private),
+            ],
+        );
+        let r = scan_process(
+            1,
+            &mut src,
+            &mut matcher(),
+            &small_limits(),
+            &Policy::default(),
+        );
+        assert_eq!(r.verdict, Verdict::Clean);
+        // Adjacent but separated by an unscannable region: not joined either.
+        let mut src = fake(
+            gap,
+            vec![
+                region(0, 0x100, "rw-", RegionKind::Private),
+                region(0x100, 0x10, "---", RegionKind::Private),
+                region(0x110, 0xF0, "r-x", RegionKind::Private),
+            ],
+        );
+        let r = scan_process(
+            1,
+            &mut src,
+            &mut matcher(),
+            &small_limits(),
+            &Policy::default(),
+        );
+        assert_eq!(r.verdict, Verdict::Clean);
+
+        // A string entirely inside the first region's tail stays attributed to that region only.
+        let mut tail = vec![0u8; 0x200];
+        tail[0xE0..0xE0 + NEEDLE.len()].copy_from_slice(NEEDLE);
+        let mut src = fake(
+            tail,
+            vec![
+                region(0, 0x100, "rw-", RegionKind::Private),
+                region(0x100, 0x100, "rw-", RegionKind::Private),
+            ],
+        );
+        let r = scan_process(
+            1,
+            &mut src,
+            &mut matcher(),
+            &small_limits(),
+            &Policy::default(),
+        );
+        let bases: Vec<u64> = r
+            .regions
+            .iter()
+            .filter(|rr| rr.signals.iter().any(|s| s.id == "NEEDLE"))
+            .map(|rr| rr.base)
+            .collect();
+        assert_eq!(bases, [0]);
+    }
+
+    #[test]
+    fn an_unreadable_page_does_not_hide_the_rest_of_the_chunk() {
+        let mut mem = vec![0u8; 0x3000];
+        mem[0x2100..0x2100 + NEEDLE.len()].copy_from_slice(NEEDLE);
+        let mut src = fake(mem, vec![region(0, 0x3000, "rw-", RegionKind::Private)]);
+        src.holes = vec![(0x1000, 0x2000)];
+        let limits = MemScanLimits {
+            chunk_size: 0x4000,
+            overlap: 32,
+            ..MemScanLimits::default()
+        };
+        let r = scan_process(1, &mut src, &mut matcher(), &limits, &Policy::default());
+        assert_eq!(r.verdict, Verdict::Malicious);
+        assert!(r.incomplete());
+        assert_eq!((r.regions_partial, r.bytes_scanned), (1, 0x2000));
+        let reasons = r.regions[0].status.reasons().join("; ");
+        assert!(
+            reasons.contains("read failed at 0x1000: 4096 of 12288 bytes unreadable"),
+            "{reasons}"
+        );
+    }
+
+    #[test]
+    fn bytes_scanned_uses_the_overlap_actually_used() {
+        let mut src = fake(
+            vec![0u8; 0x100],
+            vec![region(0, 0x100, "rw-", RegionKind::Private)],
+        );
+        // An overlap above half a chunk is clamped by the planner; every byte counts once.
+        let limits = MemScanLimits {
+            chunk_size: 64,
+            overlap: 100,
+            ..MemScanLimits::default()
+        };
+        let r = scan_process(1, &mut src, &mut matcher(), &limits, &Policy::default());
+        assert_eq!(r.bytes_scanned, 0x100);
+        assert!(r.status.is_complete());
+    }
+
+    /// A process whose main image (`code` at RVA 0x1000, one DIR64 relocation at each RVA in
+    /// `relocs`) is mapped at 0x10000 and correctly relocated; returns the file path, the memory
+    /// and the regions.
+    fn mapped_image(code: &[u8], relocs: &[u32], tag: &str) -> (PathBuf, Vec<u8>, Vec<Region>) {
+        let disk = pe::build_test_image(code, relocs, 42);
+        let dir = std::env::temp_dir().join(format!("av-memscan-img-{}-{tag}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("main.exe");
         std::fs::write(&path, &disk).unwrap();
-        // Map the image at 0x10000: headers + code at RVA 0x1000.
         let mut mem = vec![0u8; 0x13000];
         mem[0x10000..0x10200].copy_from_slice(&disk[..0x200]);
-        mem[0x11000..0x11100].copy_from_slice(&code);
-        mem[0x11008..0x11010].copy_from_slice(&7u64.to_le_bytes()); // relocated pointer
+        mem[0x11000..0x11000 + code.len()].copy_from_slice(code);
+        let delta = 0x10000u64.wrapping_sub(pe::TEST_IMAGE_BASE);
+        for &rva in relocs {
+            let at = 0x10000 + rva as usize;
+            let v = u64::from_le_bytes(mem[at..at + 8].try_into().unwrap()).wrapping_add(delta);
+            mem[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        }
         let regions = vec![
             region(0x10000, 0x1000, "r--", RegionKind::Image),
             Region {
@@ -754,34 +1291,58 @@ mod tests {
                 ..region(0x11000, 0x1000, "r-x", RegionKind::Image)
             },
         ];
-        let mut src = fake(mem.clone(), regions.clone());
-        src.image = Some(path.clone());
-        let r = scan_process(
-            1,
-            &mut src,
-            &mut matcher(),
-            &small_limits(),
-            &Policy::default(),
-        );
+        (path, mem, regions)
+    }
+
+    fn located(mem: Vec<u8>, regions: Vec<Region>, path: &Path) -> Fake {
+        let mut src = fake(mem, regions);
+        src.image = Ok(Some(path.to_path_buf()));
+        src.location = ImageLocation {
+            peb_base: Some(0x10000),
+            file_bases: Some(vec![0x10000]),
+            errors: Vec::new(),
+        };
+        src
+    }
+
+    fn scan_fake(src: &mut Fake) -> ProcessReport {
+        scan_process(1, src, &mut matcher(), &small_limits(), &Policy::default())
+    }
+
+    #[test]
+    fn image_check_flags_a_patched_main_image() {
+        let code: Vec<u8> = (0..256u32).map(|i| (i % 251) as u8).collect();
+        let (path, mem, regions) = mapped_image(&code, &[0x1008], "patch");
+        let r = scan_fake(&mut located(mem.clone(), regions.clone(), &path));
         assert_eq!(
             r.image_check,
             ImageCheck::Unmodified {
                 compared: 256,
-                masked: 8
+                masked: 0,
+                relocated: 8
             }
         );
         assert!(r.reasons.is_empty());
-        // Inline patch in the code section.
-        mem[0x11020] ^= 0xFF;
-        let mut src = fake(mem, regions);
-        src.image = Some(path);
-        let r = scan_process(
-            1,
-            &mut src,
-            &mut matcher(),
-            &small_limits(),
-            &Policy::default(),
+        assert!(r.status.is_complete(), "{:?}", r.status);
+        // A patched pointer in the relocated slot.
+        let mut slot = mem.clone();
+        slot[0x11008..0x11010].copy_from_slice(&7u64.to_le_bytes());
+        let r = scan_fake(&mut located(slot, regions.clone(), &path));
+        assert!(
+            matches!(
+                r.image_check,
+                ImageCheck::Modified {
+                    first_difference_rva: 0x1008,
+                    ..
+                }
+            ),
+            "{:?}",
+            r.image_check
         );
+        // Inline patch in the code section.
+        let mut patched = mem;
+        patched[0x11020] ^= 0xFF;
+        let r = scan_fake(&mut located(patched, regions, &path));
         assert!(matches!(
             r.image_check,
             ImageCheck::Modified {
@@ -796,6 +1357,110 @@ mod tests {
             Verdict::Clean,
             "a heuristic alone never convicts"
         );
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn hollowed_or_tampered_main_images_are_flagged_never_silent() {
+        let code: Vec<u8> = (0..256u32).map(|i| (i % 251) as u8).collect();
+        let (path, mem, regions) = mapped_image(&code, &[0x1008], "hollow");
+        let mismatch = |r: &ProcessReport| {
+            assert!(
+                matches!(r.image_check, ImageCheck::HeaderMismatch { .. }),
+                "{:?}",
+                r.image_check
+            );
+            assert_eq!(r.reasons, [ID_IMAGE_MISMATCH]);
+        };
+        // Wiped MZ/PE headers at the PEB image base.
+        let mut wiped = mem.clone();
+        wiped[0x10000..0x10200].fill(0);
+        mismatch(&scan_fake(&mut located(wiped, regions.clone(), &path)));
+        // Headers rewritten to claim a DLL (main-image discovery used to skip DLLs).
+        let mut dll = mem.clone();
+        dll[0x10000 + 0x84 + 19] |= 0x20;
+        mismatch(&scan_fake(&mut located(dll, regions.clone(), &path)));
+        // Header page made inaccessible.
+        let mut src = located(mem.clone(), regions.clone(), &path);
+        src.holes = vec![(0x10000, 0x11000)];
+        mismatch(&scan_fake(&mut src));
+        // The PEB points at memory that is not a mapping of the image file.
+        let mut src = located(mem.clone(), regions.clone(), &path);
+        src.location.file_bases = Some(Vec::new());
+        mismatch(&scan_fake(&mut src));
+        let mut src = located(mem.clone(), regions.clone(), &path);
+        src.location.file_bases = Some(vec![0x40000]);
+        mismatch(&scan_fake(&mut src));
+        // A failed check makes the scan incomplete (never a clean, complete result).
+        let mut src = located(mem.clone(), regions.clone(), &path);
+        src.location = ImageLocation {
+            errors: vec!["PEB unreadable".to_owned()],
+            ..ImageLocation::default()
+        };
+        let r = scan_fake(&mut src);
+        assert!(matches!(r.image_check, ImageCheck::Failed { .. }));
+        assert!(r.incomplete());
+        assert!(
+            r.status
+                .reasons()
+                .iter()
+                .any(|s| s.contains("main image check failed") && s.contains("PEB unreadable"))
+        );
+        // The image path query failed: Failed with the error, not "not applicable".
+        let mut src = located(mem, regions, &path);
+        src.image = Err("QueryFullProcessImageNameW failed (error 31)".to_owned());
+        let r = scan_fake(&mut src);
+        assert_eq!(
+            r.image_check,
+            ImageCheck::Failed {
+                reason: "image path unavailable: QueryFullProcessImageNameW failed (error 31)"
+                    .to_owned()
+            }
+        );
+        assert!(r.incomplete());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn capped_code_comparison_is_incomplete_and_dense_relocations_are_flagged() {
+        let code: Vec<u8> = (0..256u32).map(|i| (i % 251) as u8).collect();
+        // Relocations over every byte of the code section.
+        let relocs: Vec<u32> = (0..32).map(|i| 0x1000 + 8 * i).collect();
+        let (path, mem, regions) = mapped_image(&code, &relocs, "dense");
+        let r = scan_fake(&mut located(mem.clone(), regions.clone(), &path));
+        assert_eq!(
+            r.image_check,
+            ImageCheck::Unmodified {
+                compared: 256,
+                masked: 0,
+                relocated: 256
+            }
+        );
+        assert_eq!(r.reasons, [ID_RELOC_DENSITY]);
+        // A patch under the relocations is still found.
+        let mut patched = mem.clone();
+        patched[0x11040] ^= 1;
+        let r = scan_fake(&mut located(patched, regions.clone(), &path));
+        assert!(matches!(
+            r.image_check,
+            ImageCheck::Modified {
+                first_difference_rva: 0x1040,
+                ..
+            }
+        ));
+        // Capped comparison.
+        let limits = MemScanLimits {
+            max_code_compare: 100,
+            ..small_limits()
+        };
+        let mut src = located(mem, regions, &path);
+        let r = scan_process(1, &mut src, &mut matcher(), &limits, &Policy::default());
+        assert!(
+            matches!(&r.image_check, ImageCheck::Incomplete { compared: 100, .. }),
+            "{:?}",
+            r.image_check
+        );
+        assert!(r.incomplete());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }

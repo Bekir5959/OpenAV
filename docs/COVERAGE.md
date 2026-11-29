@@ -71,7 +71,7 @@
 |---|---|---|---|---|---|---|---|
 | T1068 | Exploitation (including BYOVD) | ❌ | behavior | — | — | P4 | T-08, T-10, T-11, T-13 |
 | T1548.002 | UAC bypass | ❌ | behavior | — | — | P4 | |
-| T1055 | Process injection | 🟡 | memscan (behavior later) | YARA on every readable region (e.g. EICAR_EMBEDDED), MEM-PRIVATE-EXEC, MEM-RWX, MEM-CODE-MODIFIED, MEM-IMAGE-MISMATCH (T1055.012) | `av-memscan` unit tests; `memscan_acceptance` (Linux dev backend; Windows CI step) | P4/P6 | on-demand scans see only resident, readable memory (T-92); main image code check only (T-93); heuristics capped at 35, only YARA convicts; no ETW-TI (T-25..T-28) |
+| T1055 | Process injection | 🟡 | memscan (behavior later) | YARA on every readable region (e.g. EICAR_EMBEDDED), MEM-PRIVATE-EXEC, MEM-RWX, MEM-CODE-MODIFIED, MEM-IMAGE-MISMATCH (T1055.012; main image located via PEB + mapped-file record, T-98) | `av-memscan` unit tests; `memscan_acceptance` (Linux dev backend; Windows CI step) | P4/P6 | on-demand scans see only resident, readable memory (T-92); main image code check only (T-93); heuristics capped at 35, only YARA convicts; no ETW-TI (T-25..T-28) |
 | T1134 | Access token manipulation | ❌ | behavior | — | — | P4 | T1134.004 (parent-PID spoofing) is not detected as such, but no longer hides an Office parent from B-0001: `parent.*` also matches the real creator (T-72) |
 
 ### TA0005 Defense Evasion
@@ -95,7 +95,7 @@
 | T1564.004 | NTFS ADS | 🟡 | fs (streams), cli | — | `av-fs` `finds_named_stream` (Windows-only, not yet run) | P1 | every named `$DATA` stream is scanned as its own record |
 | T1564.006 | Run virtual instance | ❌ | behavior | — | — | P4 | T-29, T-30 |
 | T1027.002 | Software packing | 🟡 | scan (pe), memscan | PE-PACKER-SECTION, PE-HIGH-ENTROPY-CODE, PE-FEW-IMPORTS; memory: YARA on the unpacked image/regions, MEM-CODE-MODIFIED | `pe.rs` tests; `av-memscan` tests; `memscan_acceptance` | P1/P6/P7 | static indicators capped at 35; the memory scan sees code after it is unpacked in memory (on-demand only); UPX unpacker and ML pending |
-| T1027 | Obfuscated files or information | 🟡 | amsi | S-0005, S-0001 | `av-amsi` fixture tests; `amsi_acceptance` (CI: split/char-code/Base64/IEX obfuscation scanned deobfuscated) | P5 | content is matched only in the form the host hands to AMSI; obfuscation that never reaches AMSI deobfuscated stays invisible (T-91) |
+| T1027 | Obfuscated files or information | 🟡 | amsi, memscan | S-0005, S-0001; memory: MEM-RELOC-DENSITY (image file relocating an abnormal share of its code) | `av-amsi` fixture tests; `av-memscan` scan tests; `amsi_acceptance` (CI: split/char-code/Base64/IEX obfuscation scanned deobfuscated) | P5 | content is matched only in the form the host hands to AMSI; obfuscation that never reaches AMSI deobfuscated stays invisible (T-91) |
 | T1027.010 | Command obfuscation (encoded PowerShell) | 🟡 | behavior | B-0004 | `rule_pack.rs` (synthetic positive/negative streams) | P4 | engine + synthetic tests; Windows sensor + simulator test (`av-sim`, CI acceptance step) |
 | T1027.013 | Encrypted/encoded file | 🟡 | scan (archive) | ARCHIVE-ENCRYPTED | `archive/tests.rs`, `eicar_matrix.rs` | P1 | flagged + Partial status (D-21) |
 | T1553.002 | Code signing abuse | 🟡 | sig | SIG-HASH-MISMATCH, SIG-INVALID, SIG-MALFORMED | `av-sig` tests (Windows OS-trust tests not yet run) | P1 | SigThief / tampered files via digest mismatch; stolen-but-valid certificates not detectable statically |

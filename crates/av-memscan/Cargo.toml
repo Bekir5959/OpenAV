@@ -11,12 +11,15 @@ publish.workspace = true
 # crate does not depend on av-scan and stays type-checkable for the Windows target on Linux (D-51).
 [dependencies]
 av-core.workspace = true
+av-fs = { path = "../av-fs" }
 serde.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
+    "Wdk_System_Threading",
     "Win32_Foundation",
     "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
     "Win32_System_Memory",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",

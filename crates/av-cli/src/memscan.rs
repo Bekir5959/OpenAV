@@ -31,13 +31,19 @@ pub fn run_memscan(
     limits: &MemScanLimits,
     emit: &mut dyn FnMut(&ProcessReport),
 ) -> Result<Summary, String> {
-    let pids = match target {
-        Target::Pid(p) => vec![*p],
+    let list = match target {
+        Target::Pid(p) => platform::ProcessList {
+            pids: vec![*p],
+            truncated: false,
+        },
         Target::All => platform::list_processes()?,
     };
     let policy = Policy::default();
-    let mut summary = Summary::default();
-    for pid in pids {
+    let mut summary = Summary {
+        process_list_truncated: list.truncated,
+        ..Summary::default()
+    };
+    for pid in list.pids {
         let report = if pid == std::process::id() {
             ProcessReport::not_scanned(
                 pid,
@@ -144,19 +150,30 @@ pub fn human_lines(r: &ProcessReport) -> Vec<String> {
     }
     match &r.image_check {
         ImageCheck::NotApplicable { .. } => {}
-        ImageCheck::Unmodified { compared, masked } => out.push(format!(
-            "  image check: code section unmodified ({compared} bytes compared, {masked} relocated)"
+        ImageCheck::Unmodified {
+            compared,
+            masked,
+            relocated,
+        } => out.push(format!(
+            "  image check: code unmodified ({compared} bytes compared, {relocated} relocated, \
+             {masked} masked)"
         )),
         ImageCheck::Modified {
             differing,
             first_difference_rva,
             ..
         } => out.push(format!(
-            "  image check: CODE SECTION MODIFIED ({differing} bytes, first at RVA \
+            "  image check: CODE MODIFIED ({differing} bytes, first at RVA \
              {first_difference_rva:#x})"
         )),
         ImageCheck::HeaderMismatch { reason } => out.push(format!(
             "  image check: HEADERS DO NOT MATCH THE FILE ({})",
+            display_safe(reason)
+        )),
+        ImageCheck::Incomplete {
+            compared, reason, ..
+        } => out.push(format!(
+            "  image check: incomplete after {compared} matching bytes ({})",
             display_safe(reason)
         )),
         ImageCheck::Failed { reason } => {
@@ -177,7 +194,7 @@ pub fn human_lines(r: &ProcessReport) -> Vec<String> {
 pub fn human_summary(s: &Summary) -> String {
     format!(
         "\nprocesses {} | scanned {} | skipped {} | failed {} | clean {} | suspicious {} | \
-         malicious {} | incomplete {} | regions {} | bytes {} | exit {}",
+         malicious {} | incomplete {}{} | regions {} | bytes {} | exit {}",
         s.processes,
         s.scanned,
         s.skipped,
@@ -186,6 +203,11 @@ pub fn human_summary(s: &Summary) -> String {
         s.suspicious,
         s.malicious,
         s.incomplete,
+        if s.process_list_truncated {
+            " | PROCESS LIST TRUNCATED"
+        } else {
+            ""
+        },
         s.regions_scanned,
         s.bytes_scanned,
         s.exit_code()

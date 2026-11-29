@@ -171,20 +171,43 @@ mod platform {
         }
 
         pub(super) fn wipe_and_free(mut self) -> Result<(), String> {
-            if !self.writable {
-                self.protect(PAGE_READWRITE)?;
+            self.release()
+        }
+
+        /// Wipes and frees the allocation once; later calls do nothing. The allocation is freed
+        /// even if it cannot be made writable for the wipe (freeing removes the plaintext too).
+        fn release(&mut self) -> Result<(), String> {
+            if self.ptr.is_null() {
+                return Ok(());
             }
-            for i in 0..self.len {
-                // SAFETY: `i < len` and the page is read/write (ensured above).
-                unsafe { self.ptr.add(i).write_volatile(0) };
+            let writable = if self.writable {
+                Ok(())
+            } else {
+                self.protect(PAGE_READWRITE)
+            };
+            if writable.is_ok() {
+                for i in 0..self.len {
+                    // SAFETY: `i < len` and the page is read/write (ensured above).
+                    unsafe { self.ptr.add(i).write_volatile(0) };
+                }
             }
             // SAFETY: releases this value's own allocation (size 0 with MEM_RELEASE as required);
-            // the pointer is not used afterwards (`self` is consumed and Drop is skipped).
+            // the pointer is cleared right after, so it is never used or freed again.
             let ok = unsafe { VirtualFree(self.ptr.cast::<c_void>(), 0, MEM_RELEASE) };
+            self.ptr = std::ptr::null_mut();
+            self.writable = false;
+            writable?;
             if ok == 0 {
                 return Err("mem-decrypt: VirtualFree failed".to_owned());
             }
             Ok(())
+        }
+    }
+
+    impl Drop for Page {
+        /// Error paths never leave the decrypted test string mapped.
+        fn drop(&mut self) {
+            let _ = self.release();
         }
     }
 }
@@ -249,17 +272,41 @@ mod platform {
         }
 
         pub(super) fn wipe_and_free(mut self) -> Result<(), String> {
-            if !self.writable {
-                self.protect(MprotectFlags::READ | MprotectFlags::WRITE, true)?;
+            self.release()
+        }
+
+        /// Wipes and unmaps the mapping once; later calls do nothing. The mapping is removed
+        /// even if it cannot be made writable for the wipe (unmapping removes the plaintext too).
+        fn release(&mut self) -> Result<(), String> {
+            if self.ptr.is_null() {
+                return Ok(());
             }
-            for i in 0..self.len {
-                // SAFETY: `i < len` and the mapping is read/write (ensured above).
-                unsafe { self.ptr.add(i).write_volatile(0) };
+            let writable = if self.writable {
+                Ok(())
+            } else {
+                self.protect(MprotectFlags::READ | MprotectFlags::WRITE, true)
+            };
+            if writable.is_ok() {
+                for i in 0..self.len {
+                    // SAFETY: `i < len` and the mapping is read/write (ensured above).
+                    unsafe { self.ptr.add(i).write_volatile(0) };
+                }
             }
-            // SAFETY: unmaps exactly this value's own mapping; `self` is consumed, so the pointer
-            // is never used again.
-            unsafe { munmap(self.ptr.cast::<c_void>(), self.len) }
-                .map_err(|e| format!("mem-decrypt: munmap failed: {e}"))
+            // SAFETY: unmaps exactly this value's own mapping; the pointer is cleared right
+            // after, so it is never used or unmapped again.
+            let unmapped = unsafe { munmap(self.ptr.cast::<c_void>(), self.len) }
+                .map_err(|e| format!("mem-decrypt: munmap failed: {e}"));
+            self.ptr = std::ptr::null_mut();
+            self.writable = false;
+            writable?;
+            unmapped
+        }
+    }
+
+    impl Drop for Page {
+        /// Error paths never leave the decrypted test string mapped.
+        fn drop(&mut self) {
+            let _ = self.release();
         }
     }
 }

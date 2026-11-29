@@ -261,6 +261,7 @@ name = "av-memscan"
 version = "0.0.1"
 dependencies = [
  "av-core",
+ "av-fs",
  "serde",
  "windows-sys 0.61.2",
 ]

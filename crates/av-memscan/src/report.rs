@@ -53,35 +53,51 @@ impl RegionReport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum ImageCheck {
-    /// Not performed (backend without PE images, e.g. the Linux development backend).
+    /// Not performed by design (backend without PE images, e.g. the Linux development backend).
     NotApplicable {
         /// Why.
         reason: String,
     },
-    /// The code section matches the file after masking relocations.
+    /// Every executable section matches the file after applying the relocations.
     Unmodified {
         /// Bytes compared.
         compared: u64,
-        /// Bytes masked as relocated.
+        /// Bytes not compared (import address table, relocation types not recomputed).
         masked: u64,
+        /// Compared bytes the loader relocates (checked against file value plus load delta).
+        relocated: u64,
     },
-    /// The code section differs from the file.
+    /// Code differs from the file.
     Modified {
         /// Bytes compared.
         compared: u64,
-        /// Bytes masked as relocated.
+        /// Bytes not compared (import address table, relocation types not recomputed).
         masked: u64,
+        /// Compared bytes the loader relocates.
+        relocated: u64,
         /// Differing bytes.
         differing: u64,
         /// RVA of the first difference.
         first_difference_rva: u64,
     },
-    /// The in-memory headers do not match the image file.
+    /// The compared code matched but not all code was compared (cap or unreadable memory);
+    /// makes the scan incomplete.
+    Incomplete {
+        /// Bytes compared.
+        compared: u64,
+        /// Bytes not compared (import address table, relocation types not recomputed).
+        masked: u64,
+        /// Compared bytes the loader relocates.
+        relocated: u64,
+        /// Why the comparison stopped.
+        reason: String,
+    },
+    /// The in-memory image does not match the image file (headers, location or mapping).
     HeaderMismatch {
         /// Why.
         reason: String,
     },
-    /// The check could not be completed (heuristic; does not make the scan incomplete).
+    /// The check could not be performed; makes the scan incomplete.
     Failed {
         /// Why.
         reason: String,
@@ -210,6 +226,8 @@ pub struct Summary {
     pub regions_scanned: u64,
     /// Bytes scanned.
     pub bytes_scanned: u64,
+    /// The process list was cut at its cap: processes past it were not considered (exit code 3).
+    pub process_list_truncated: bool,
 }
 
 impl Summary {
@@ -235,14 +253,14 @@ impl Summary {
     }
 
     /// Exit code like `av-cli scan`: 2 malicious, 1 suspicious, 3 anything skipped/partial/failed
-    /// with nothing worse found, 0 clean and complete.
+    /// (or a truncated process list) with nothing worse found, 0 clean and complete.
     #[must_use]
     pub fn exit_code(&self) -> u8 {
         if self.malicious > 0 {
             2
         } else if self.suspicious > 0 {
             1
-        } else if self.incomplete > 0 || self.processes == 0 {
+        } else if self.incomplete > 0 || self.processes == 0 || self.process_list_truncated {
             3
         } else {
             0
@@ -279,5 +297,16 @@ mod tests {
         assert_eq!(s.exit_code(), 2);
         let json = serde_json::to_string(&s).unwrap();
         assert!(json.contains("\"malicious\":1"));
+    }
+
+    #[test]
+    fn a_truncated_process_list_is_never_clean() {
+        let mut s = Summary::default();
+        let mut clean = ProcessReport::not_scanned(1, ProcessOutcome::Scanned);
+        clean.status = ScanStatus::Complete;
+        s.add(&clean);
+        assert_eq!(s.exit_code(), 0);
+        s.process_list_truncated = true;
+        assert_eq!(s.exit_code(), 3);
     }
 }

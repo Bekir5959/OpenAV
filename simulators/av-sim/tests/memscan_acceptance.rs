@@ -132,6 +132,9 @@ fn run_acceptance() {
         assert!(yara_ids(r).is_empty(), "YARA hit before decryption: {r:#?}");
     }
     assert!(before.reasons.iter().all(|id| !id.starts_with("EICAR")));
+    // A clean result only counts if memory was actually read, completely.
+    assert!(before.bytes_scanned > 0, "{before:#?}");
+    assert!(before.status.is_complete(), "{:?}", before.status);
 
     sim.next_stage();
     let second = sim.line();
@@ -167,6 +170,8 @@ fn run_acceptance() {
             .all(|s| s.path == [path.clone()])
     );
     assert!(after.verdict >= Verdict::Suspicious, "{after:#?}");
+    assert!(after.bytes_scanned > 0);
+    assert!(after.status.is_complete(), "{:?}", after.status);
     assert!(after.reasons.iter().any(|id| id == RULE));
     // The report never carries the payload bytes.
     let json = serde_json::to_string(&after).unwrap();

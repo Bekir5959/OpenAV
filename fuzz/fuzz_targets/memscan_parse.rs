@@ -1,12 +1,17 @@
 //! Fuzz target: the `av-memscan` parsers of hostile bytes — PE headers and base relocations (the
-//! image file on disk and the scanned process's in-memory headers), the image-vs-disk code check,
-//! and `/proc/<pid>/maps` lines. They must never panic, must respect their caps and must be
-//! deterministic.
+//! image file on disk and the scanned process's in-memory headers), the image-vs-disk code check
+//! (every executable section, relocations recomputed with a load delta), and `/proc/<pid>/maps`
+//! lines. They must never panic, must respect their caps and must be deterministic.
 #![no_main]
 
 use av_memscan::maps::{MAX_LABEL_CHARS, parse_maps};
 use av_memscan::pe::{self, CodeCheck, MAX_RELOCATIONS, MAX_SECTIONS};
 use libfuzzer_sys::fuzz_target;
+
+/// Load address used for the code check (a delta from most `ImageBase` values).
+const LOADED: u64 = 0x7FF6_1234_0000;
+/// Code bytes compared at most.
+const MAX_CODE: u64 = 1 << 16;
 
 fuzz_target!(|data: &[u8]| {
     // PE headers and relocations.
@@ -14,12 +19,15 @@ fuzz_target!(|data: &[u8]| {
         assert!(h.sections.len() <= MAX_SECTIONS);
         assert_eq!(pe::parse_headers(data), Ok(h.clone()));
         if let Some(code) = h.code_section() {
-            let len = code.virtual_size.min(1 << 20);
+            let start = u64::from(code.virtual_address);
+            let len = u64::from(code.virtual_size.min(1 << 20));
             if let Ok(r) = pe::relocations_in(data, &h, code.virtual_address, len, MAX_RELOCATIONS)
             {
                 assert!(r.len() <= MAX_RELOCATIONS);
-                for (off, width) in r {
-                    assert!(off < len.max(1) && (1..=8).contains(&width));
+                assert!(r.windows(2).all(|w| w[0].rva <= w[1].rva), "sorted");
+                for x in r {
+                    assert!((1..=8).contains(&x.width()));
+                    assert!(x.end() > start && x.rva < start.saturating_add(len));
                 }
             }
         }
@@ -28,19 +36,35 @@ fuzz_target!(|data: &[u8]| {
     // Image check: the first half plays the in-memory headers and code, the whole input the file.
     let half = data.len() / 2;
     let (mem, _) = data.split_at(half);
-    let mut read = |rva: u32, len: u32| -> Option<Vec<u8>> {
-        let start = usize::try_from(rva).ok()? % (mem.len() + 1);
-        let end = start.checked_add(usize::try_from(len).ok()?)?;
-        mem.get(start..end).map(<[u8]>::to_vec)
+    let mut read = |rva: u32, buf: &mut [u8]| -> Result<(), String> {
+        let start = usize::try_from(rva).map_err(|e| e.to_string())? % (mem.len() + 1);
+        let end = start.checked_add(buf.len()).ok_or("overflow")?;
+        let src = mem.get(start..end).ok_or("unreadable")?;
+        buf.copy_from_slice(src);
+        Ok(())
     };
-    match pe::check_image(mem, data, 1 << 16, &mut read) {
-        CodeCheck::Unmodified(d) => assert_eq!(d.differing, 0),
+    let first = pe::check_image(mem, data, LOADED, MAX_CODE, &mut read);
+    match &first {
+        CodeCheck::Unmodified(d) => {
+            assert_eq!(d.differing, 0);
+            assert!(d.compared <= MAX_CODE && d.masked <= d.compared);
+            assert!(d.relocated + d.masked <= d.compared);
+        }
         CodeCheck::Modified(d) => {
             assert!(d.differing > 0 && d.differing + d.masked <= d.compared);
-            assert!(d.first_difference.is_some_and(|f| f < d.compared));
+            assert!(d.compared <= MAX_CODE);
+            assert!(d.first_difference_rva.is_some());
+        }
+        CodeCheck::Incomplete(d, _) => {
+            assert_eq!(d.differing, 0);
+            assert!(d.compared > 0 && d.compared <= MAX_CODE);
         }
         CodeCheck::HeaderMismatch(_) | CodeCheck::Failed(_) => {}
     }
+    assert_eq!(
+        pe::check_image(mem, data, LOADED, MAX_CODE, &mut read),
+        first
+    );
 
     // /proc maps.
     let maps = parse_maps(data, 64);

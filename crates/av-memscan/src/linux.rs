@@ -70,6 +70,7 @@ impl MemorySource for ProcMem {
             regions: parsed.regions,
             truncated: parsed.truncated || text.len() as u64 >= MAX_MAPS_BYTES,
             malformed: parsed.malformed,
+            incomplete: None,
         })
     }
 

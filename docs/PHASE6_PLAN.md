@@ -48,13 +48,13 @@
 - **Exit codes** like `scan`: 2 malicious, 1 suspicious, 3 if any process or region was skipped,
   partial or failed and nothing worse was found (also when nothing was scanned), 0 otherwise.
 
-## 3. Threat-model questions (rows T-92…T-96)
+## 3. Threat-model questions (rows T-92…T-98)
 
 | Question | Answer |
 |---|---|
-| Bypass | Payloads encrypted at rest between uses (sleep obfuscation), module stomping inside DLLs other than the main image, guard pages / `PAGE_NOACCESS` toggling, freeing before the scan (race), rule strings longer than the overlap across chunk borders, regions beyond the budgets |
+| Bypass | Payloads encrypted at rest between uses (sleep obfuscation), module stomping inside DLLs other than the main image, guard pages / `PAGE_NOACCESS` toggling, freeing before the scan (race), rule strings longer than the overlap across chunk or adjacent-region borders (shorter ones are found by the overlap and the region seam scan, T-97), regions beyond the budgets (reported `partial`). Closed by the audit fixes (D-53): strings split across adjacent regions; hollowed main images with wiped, forged, DLL-flagged or no-access headers (the base comes from the PEB and the kernel's mapped-file record, T-98); patches inside relocated pointer slots and files that declare relocations over all code (relocations are recomputed, abnormal density is flagged); code in executable sections other than `.text` and code beyond the comparison cap (incomplete, never unmodified); early ends of the region enumeration (partial) |
 | Weaponize | A scanner that reads every process can leak secrets: reports carry addresses, sizes, protections and rule ids only, never bytes; the handle has no write/operation rights; the read buffer is zeroed |
-| Failure | Protected processes, huge processes (budgets, partial status), YARA timeouts, processes exiting mid-scan — all reported, exit code 3 |
+| Failure | Protected processes, huge processes (budgets, partial status), YARA timeouts, processes exiting mid-scan, region enumeration ending early, a truncated process list, an image check that fails or is cut short — all reported, exit code 3 |
 | Blind spot | Kernel memory, PPL processes, memory that is never resident while we scan, other security products whose memory holds signatures (false positives possible; documented) |
 
 ## 4. Tests and acceptance

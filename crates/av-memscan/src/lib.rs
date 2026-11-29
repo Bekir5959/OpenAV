@@ -4,8 +4,9 @@
 //! bounded, overlapping chunks and hands every chunk to a [`Matcher`] (in production the YARA-X
 //! rule set of `av-scan`). Region attributes add low-score heuristic signals (source
 //! [`av_core::SignalSource::Memory`], capped below `Suspicious`); only matcher hits from a decisive
-//! source can convict. For the main image of a Windows process the in-memory code section is
-//! compared with the file on disk after masking relocated bytes.
+//! source can convict. For the main image of a Windows process (located from the PEB and the
+//! kernel's mapped-file record, never from its own headers) every executable section is compared
+//! with the file on disk after applying the relocations (D-53).
 //!
 //! Layout:
 //! - platform-neutral core: [`region`] (classification and heuristics), [`plan`] (chunk/overlap
@@ -36,7 +37,9 @@ mod win;
 
 pub use region::{Protection, Region, RegionKind};
 pub use report::{ImageCheck, ProcessOutcome, ProcessReport, RegionReport, Summary};
-pub use scan::{MemScanLimits, MemorySource, OpenError, ReadOutcome, RegionList, scan_process};
+pub use scan::{
+    ImageLocation, MemScanLimits, MemorySource, OpenError, ReadOutcome, RegionList, scan_process,
+};
 
 /// A content matcher applied to every chunk (normally `av_scan::yara::YaraScanner::scan`).
 ///
@@ -68,6 +71,15 @@ where
 pub mod platform {
     use crate::scan::{MemorySource, OpenError};
 
+    /// Process ids to scan.
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct ProcessList {
+        /// Process ids (this process excluded).
+        pub pids: Vec<u32>,
+        /// The list was cut at the backend's cap; further processes exist but are not listed.
+        pub truncated: bool,
+    }
+
     /// Opens `pid` for memory reading with the platform backend.
     ///
     /// # Errors
@@ -96,7 +108,7 @@ pub mod platform {
     /// # Errors
     /// The enumeration failed or the platform backend cannot scan arbitrary processes (the Linux
     /// development backend only reads this process and its direct children).
-    pub fn list_processes() -> Result<Vec<u32>, String> {
+    pub fn list_processes() -> Result<ProcessList, String> {
         #[cfg(windows)]
         {
             crate::win::list_processes()

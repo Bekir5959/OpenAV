@@ -13,6 +13,8 @@ pub const ID_EXEC_UNBACKED: &str = "MEM-EXEC-UNBACKED";
 pub const ID_CODE_MODIFIED: &str = "MEM-CODE-MODIFIED";
 /// Signal id: the main image's headers do not match the file on disk.
 pub const ID_IMAGE_MISMATCH: &str = "MEM-IMAGE-MISMATCH";
+/// Signal id: the main image file declares relocations over an abnormal share of its code.
+pub const ID_RELOC_DENSITY: &str = "MEM-RELOC-DENSITY";
 
 /// Windows `PAGE_*` protection constants (winnt.h); kept here so the decoding is testable on any
 /// host.
