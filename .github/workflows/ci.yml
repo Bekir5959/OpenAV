@@ -103,6 +103,13 @@ jobs:
       # triple, for which no sanitizer-capable std is installed.
       - run: cargo +nightly fuzz build --target x86_64-unknown-linux-gnu
       - name: Smoke-run every target
+        # The RSS limit (512 MB) is unchanged. AddressSanitizer keeps freed memory in a quarantine
+        # (256 MB by default) to catch use-after-free; that memory counts towards RSS, so a target
+        # whose live heap is ~25 MB (UnRAR allocates a ~21 MB window per open) was killed as
+        # "out of memory" with an empty last input. A 64 MB quarantine still catches
+        # use-after-free of recent frees while the limit measures our real memory use.
+        env:
+          ASAN_OPTIONS: quarantine_size_mb=64
         run: |
           targets=$(cargo +nightly fuzz list)
           if [ -z "$targets" ]; then echo "no fuzz targets found" >&2; exit 1; fi
