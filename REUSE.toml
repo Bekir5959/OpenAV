@@ -56,12 +56,12 @@ SPDX-License-Identifier = "MIT OR Apache-2.0"
 [[annotations]]
 path = [
     ".claude/skills/brainstorming/**",
-    ".claude/skills/dispatching-parallel-agents/**",
+    "docs/archived-skills/dispatching-parallel-agents/**",
     ".claude/skills/executing-plans/**",
     ".claude/skills/finishing-a-development-branch/**",
     ".claude/skills/receiving-code-review/**",
-    ".claude/skills/requesting-code-review/**",
-    ".claude/skills/subagent-driven-development/**",
+    "docs/archived-skills/requesting-code-review/**",
+    "docs/archived-skills/subagent-driven-development/**",
     ".claude/skills/systematic-debugging/**",
     ".claude/skills/test-driven-development/**",
     ".claude/skills/using-git-worktrees/**",
@@ -86,7 +86,7 @@ path = [
     "docs/review-agents/pr-test-analyzer.md",
     "docs/review-agents/silent-failure-hunter.md",
     "docs/review-agents/type-design-analyzer.md",
-    ".claude/commands/**",
+    "docs/review-agents/commands/**",
 ]
 precedence = "override"
 SPDX-FileCopyrightText = "Anthropic"

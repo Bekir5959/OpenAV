@@ -137,7 +137,7 @@ copyright holder.
 | `plugins/pr-review-toolkit/agents/pr-test-analyzer.md` | `docs/review-agents/pr-test-analyzer.md` (moved out of `.claude/agents/` so it is never loaded) |
 | `plugins/pr-review-toolkit/agents/silent-failure-hunter.md` | `docs/review-agents/silent-failure-hunter.md` (moved out of `.claude/agents/` so it is never loaded) |
 | `plugins/pr-review-toolkit/agents/type-design-analyzer.md` | `docs/review-agents/type-design-analyzer.md` (moved out of `.claude/agents/` so it is never loaded) |
-| `plugins/pr-review-toolkit/commands/review-pr.md` | `.claude/commands/review-pr.md` |
+| `plugins/pr-review-toolkit/commands/review-pr.md` | `docs/review-agents/commands/review-pr.md` (moved out of `.claude/commands/`, so `/review-pr` no longer exists) |
 
 ### Not imported
 
@@ -300,6 +300,24 @@ on conflicts (e.g. `rust-router` suggests `rust-version = "1.85"` and clippy ped
 manifests; this project uses MSRV 1.95 (D-30) and the workspace lint set). The project `audit` skill is
 the canonical audit entry point (`rust-router` mentions upstream `/audit` commands that were not
 imported).
+
+## Archived imports (not loaded)
+
+To keep agent use within the project's limits (CLAUDE.md §5 "Agents": at most two agents, no
+parallel review fan-out), these imports were moved out of the directories Claude Code loads; their
+content is unchanged unless noted:
+
+| Import | Archived at | Why |
+|---|---|---|
+| six `pr-review-toolkit` agents | `docs/review-agents/*.md` | the six-agent parallel review is not used (D-95) |
+| `pr-review-toolkit` command `review-pr` | `docs/review-agents/commands/review-pr.md` | it launches those six agents |
+| superpowers `dispatching-parallel-agents` | `docs/archived-skills/dispatching-parallel-agents/` | pushes parallel agent fan-out |
+| superpowers `subagent-driven-development` | `docs/archived-skills/subagent-driven-development/` | one implementer plus reviewers per task |
+| superpowers `requesting-code-review` | `docs/archived-skills/requesting-code-review/` | dispatches a code-reviewer subagent |
+
+**Local modification:** `.claude/skills/executing-plans/SKILL.md` line 245 — the relative link to
+`requesting-code-review/code-reviewer.md` now points to its archived location (the only change to
+an imported file). The other mentions of the archived skills in imported text are left as they are.
 
 ## Updating
 

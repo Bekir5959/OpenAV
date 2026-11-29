@@ -283,14 +283,14 @@ Phase 9).
 
 ## 6. Claude Code setup in this repo
 
-- `.claude/skills/` — project skills `audit` (full multi-language audit + review agents) and `docs`
+- `.claude/skills/` — project skills `audit` (full multi-language audit + one diff-scoped independent review) and `docs`
   (keeps README, ARCHITECTURE and in-code docs current), plus imported skills (superpowers
   workflow skills, selected Rust skills, C/C++ safety). See `.claude/THIRD_PARTY.md`.
 - `.claude/agents/` — the project's four agents (`Explore`, `researcher`, `fable-solver`,
   `fable-auditor`) with restrictive descriptions; `.claude/settings.json` sets the model and agent
   limits. The six imported `pr-review-toolkit` agents are archived in `docs/review-agents/`
-  (not loaded; reference only).
-- `.claude/commands/` — imported slash commands (if any).
+  (not loaded; reference only), together with the `review-pr` command
+  and the superpowers skills that drive parallel agents (`docs/archived-skills/`).
 - Run `/audit` before opening a PR; run `/docs` after changing public APIs or architecture.
 
 ## 7. Git
