@@ -76,7 +76,7 @@
 | JS parser | `boa_parser` 0.22.0 | Unlicense OR MIT | MSRV 1.91 → fits. `oxc_parser` 0.160 needs Rust 1.98 (would need an exact pin ≤ 0.151) |
 | PowerShell parser | `tree-sitter-powershell` | MIT | C core → not proposed; hand-written tokenizer instead |
 | TLS ClientHello | `tls-parser` 0.12.2 | MIT/Apache | Compute JA3 in-house; JA4+ (beyond JA4 client) is under the FoxIO licence → avoid |
-| CIDR / domains | `ipnet` 2.12.2, `prefix-trie` 0.10.2, `psl` 2.1.266 | MIT/Apache | PSL data is MPL-2.0 (allowed) |
+| CIDR / domains | `ipnet` 2.12.2, `prefix-trie` 0.10.2, `psl` 2.1.266 | MIT/Apache | PSL data is MPL-2.0 (allowed); `psl` is already in the tree via `yara-x`, so the MPL-2.0 data is compiled into `av-cli` today (THIRD_PARTY.md §2) |
 | String/URL sets | `fst` | MIT/Unlicense | For sorted string sets, not random hashes |
 | Label noise | — | — | No Rust crate; implement confident learning (Northcutt et al. 2021) clean-room; cleanlab licence [?] |
 

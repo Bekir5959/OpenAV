@@ -28,9 +28,14 @@ root `REUSE.toml`.
 
 ## 1. obra/superpowers (MIT)
 
-Copyright (c) 2025 Jesse Vincent.
+<!-- REUSE-IgnoreStart -->
 
-### Imported (13 skills, 53 files)
+Copyright (c) 2025 Jesse Vincent (upstream `LICENSE`, byte-identical to
+`licenses/superpowers-LICENSE`).
+
+<!-- REUSE-IgnoreEnd -->
+
+### Imported (14 skills, 53 files)
 
 `skills/<name>/` upstream -> `.claude/skills/<name>/` here, same relative paths.
 
@@ -109,8 +114,12 @@ references dangle):
 
 ## 2. anthropics/claude-plugins-official - `plugins/pr-review-toolkit` (Apache-2.0)
 
-Plugin author: Anthropic. The plugin directory carries its own `LICENSE`,
-identical to the repository's.
+Plugin author: Anthropic (`.claude-plugin/plugin.json`). The plugin directory
+carries its own `LICENSE`, identical to the repository's and to the standard
+Apache-2.0 text (`licenses/claude-plugins-official-LICENSE` is byte-identical
+to both and to `LICENSES/Apache-2.0.txt`). Neither file contains a copyright
+line, so `REUSE.toml` records the declared plugin author ("Anthropic") as the
+copyright holder.
 
 ### Imported (6 agents, 1 command)
 
@@ -156,9 +165,17 @@ with the standard MIT text; its copyright line is inferred, not copied from
 upstream. If a licence file from upstream is required, remove the five
 directories listed below.
 
+<!-- REUSE-IgnoreStart -->
+
 `unsafe-checker` states that its rules derive from
 https://github.com/Rust-Coding-Guidelines/rust-coding-guidelines-zh, which is
 MIT licensed (Copyright (c) 2021 Rust Coding Guidelines (Unofficial)).
+
+<!-- REUSE-IgnoreEnd -->
+
+Re-checked 2026-11-29: upstream (`master` and `main`) still has no `LICENSE`
+file; the rust-coding-guidelines-zh `LICENSE` is MIT with the copyright line
+quoted above.
 
 ### Imported (5 skills, 71 files)
 
@@ -230,6 +247,9 @@ The importing agent read most files in full but only pattern-scanned some long r
 (rust-skills `unsafe-checker/rules/*.md`, pattern/example files, `writing-skills` references).
 The lead then ran an additional automated review over **all 136 imported files**:
 
+(The import itself holds 131 files — 53 superpowers, 71 rust-skills, 7 pr-review-toolkit — plus
+the three licence files in `licenses/`.)
+
 - network/exfiltration/exec patterns (curl, wget, fetch, webhooks, `/dev/tcp`, base64 decode,
   `eval`, `child_process`, shell-rc edits, `sudo`, silent global installs, piped installers):
   only benign hits — `writing-skills/render-graphs.js` calls the local Graphviz `dot` binary via
@@ -242,14 +262,18 @@ The lead then ran an additional automated review over **all 136 imported files**
 - The six agents and `commands/review-pr.md` contain no shell commands; `review-pr.md` declares
   `allowed-tools: Bash, Glob, Grep, Read, Task`.
 
+<!-- REUSE-IgnoreStart -->
+
 Derived-content provenance: `unsafe-checker/metadata.json` names
 `Rust-Coding-Guidelines/rust-coding-guidelines-zh` as the rule source; that repository is
 **MIT** licensed ("Copyright (c) 2021 Rust Coding Guidelines (Unofficial)"), compatible with
 redistribution here.
 
+<!-- REUSE-IgnoreEnd -->
+
 Precedence: imported skills are guidance only. The root `CLAUDE.md` and `docs/DECISIONS.md` win
 on conflicts (e.g. `rust-router` suggests `rust-version = "1.85"` and clippy pedantic for new
-manifests; this project uses MSRV 1.90 and the workspace lint set). The project `audit` skill is
+manifests; this project uses MSRV 1.95 (D-30) and the workspace lint set). The project `audit` skill is
 the canonical audit entry point (`rust-router` mentions upstream `/audit` commands that were not
 imported).
 

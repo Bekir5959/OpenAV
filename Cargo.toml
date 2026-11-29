@@ -18,7 +18,8 @@ av-scan = { path = "crates/av-scan" }
 av-sig = { path = "crates/av-sig" }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.154"
-# Behaviour rule files (av-behavior). MIT OR Apache-2.0; parser only, no display/serializer.
+# Behaviour rule files (av-behavior). The `toml` crate is MIT OR Apache-2.0; parser only, no
+# display/serializer.
 toml = { version = "1.1.2", default-features = false, features = ["std", "serde", "parse"] }
 
 [workspace.lints.rust]

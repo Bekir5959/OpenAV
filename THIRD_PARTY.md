@@ -1,21 +1,34 @@
 # Third-party components
 
 Everything in this repository that comes from somewhere else: code, data, standards, tools and
-ideas. First-party source code (`crates/`, `fuzz/fuzz_targets/`, `rules/`, `docs/`) is original
-work under the project licence, **AGPL-3.0-or-later** with the AGPL v3 §7 additional permission in
+ideas. First-party material (`crates/`, `simulators/`, `fuzz/` including `fuzz/fuzz_targets/`,
+`rules/`, `docs/`, `.github/`, and the project's own skills
+`.claude/skills/{audit,docs,c-cpp-safety}`) is original work under the project licence,
+**AGPL-3.0-or-later** with the AGPL v3 §7 additional permission in
 [`LICENSE-EXCEPTION`](LICENSE-EXCEPTION) (D-63; commits up to the tag `last-mit-apache` are
 MIT OR Apache-2.0); **no third-party source code is copied into it**. Licence and copyright of
 every file are recorded with SPDX headers and [`REUSE.toml`](REUSE.toml); licence texts are in
-[`LICENSES/`](LICENSES/). Dependency licence policy and its enforcement: `deny.toml` (cargo-deny)
+[`LICENSES/`](LICENSES/) (`licenses/UnRAR-license.txt` is a second copy of the UnRAR text;
+`.claude/licenses/` holds the upstream licence files of the imported tooling). The project's own
+crates (every `av-*` crate, `av-sim`, the `av-fuzz` package) are first-party and never appear in
+the third-party tables below. Dependency licence policy and its enforcement: `deny.toml` (cargo-deny)
 and `docs/DECISIONS.md` D-04 (unchanged: no GPL/AGPL/LGPL dependencies).
 
-Last updated: 2026-11-28 (from `Cargo.lock` / `fuzz/Cargo.lock`).
+Last updated: 2026-11-29 (from `Cargo.lock` / `fuzz/Cargo.lock`; licence audit of the vendored
+sources in the Cargo registry).
 
 ## 1. Native code built from source
 
+<!-- REUSE-IgnoreStart -->
+
 | Component | Version | Arrives via | Licence | Notes |
 |---|---|---|---|---|
-| **UnRAR** (C++, Alexander Roshal) | 7.1 | the `unrar_sys` 0.5.8 crate, which vendors 83 `.cpp` / 64 `.hpp` files and compiles them with the `cc` crate | **UnRAR licence** (freeware, not OSI) — full text in [`licenses/UnRAR-license.txt`](licenses/UnRAR-license.txt) | Used only to *read* RAR archives (D-19, D-20). The licence forbids using the source to build a RAR-compatible archiver or re-create the RAR compression algorithm; the project contains no such code (the test kit only writes uncompressed RAR5 headers). `unrar_sys` declares `MIT OR Apache-2.0` for its Rust code, which cargo-deny sees; the UnRAR licence is tracked here manually. Not patched by this project. Combining it with the AGPL code is allowed by permission (b) of [`LICENSE-EXCEPTION`](LICENSE-EXCEPTION) (D-63); it is planned to move into the separate, `MIT OR Apache-2.0` program `av-rar-worker` (`docs/RAR_WORKER_PLAN.md`). The licence text is also in `LICENSES/LicenseRef-UnRAR.txt` (REUSE). |
+| **UnRAR** (C++, Alexander Roshal) | 7.1 | the `unrar_sys` 0.5.8 crate, which vendors 83 `.cpp` / 64 `.hpp` files and compiles them with the `cc` crate | **UnRAR licence** (freeware, not OSI) — full text in [`licenses/UnRAR-license.txt`](licenses/UnRAR-license.txt) | Used only to *read* RAR archives (D-19, D-20). The licence forbids using the source to build a RAR-compatible archiver or re-create the RAR compression algorithm; the project contains no such code (the test kit only writes uncompressed RAR5 headers). `unrar_sys` declares `MIT OR Apache-2.0` for its Rust code, which cargo-deny sees; the UnRAR licence is tracked here manually. Not patched by this project. Combining it with the AGPL code is allowed by permission (b) of [`LICENSE-EXCEPTION`](LICENSE-EXCEPTION) (D-63); it is planned to move into the separate, `MIT OR Apache-2.0` program `av-rar-worker` (`docs/RAR_WORKER_PLAN.md`). The licence text is also in `LICENSES/LicenseRef-UnRAR.txt` (REUSE); both copies are byte-identical to `vendor/unrar/license.txt` in the crate. The `unrar_sys` package itself ships no `LICENSE-MIT`/`LICENSE-APACHE` file for its Rust code (texts are in the upstream repository). |
+| ↳ parts of UnRAR under other terms (`vendor/unrar/acknow.txt`) | 7.1 | inside `unrar_sys` | **BSD licence** (Intel Slicing-by-8 CRC32, `crc.cpp`: "Copyright (c) 2004-2006 Intel Corporation"); **public domain** (Szymon Stefanek AES `rijndael.cpp`, Steve Reid SHA-1 `sha1.cpp`, Samuel Neves BLAKE2s `blake2s*.cpp`, Dmitry Shkarin PPMII / Dmitry Subbotin range coder `model.cpp`, `suballoc.cpp`) | The Intel BSD licence requires that binary distributions reproduce its copyright notice, conditions and disclaimer in the documentation: ship `acknow.txt` (or its Intel section) with any binary that contains UnRAR (`av-cli` today, `av-rar-worker` later). All of these are GPL-compatible and covered by permission (b) as parts of "the UnRAR library". |
+| Other C / asm compiled by crate build scripts | — | `wasmtime` (`src/runtime/vm/helpers.c`), `iana-time-zone-haiku` (`implementation.cc`, Haiku targets only, never built here), `cc` (compiler-probe files) | same licence as the crate (`Apache-2.0 WITH LLVM-exception`, `MIT OR Apache-2.0`) | Written by the crates' own authors; no differently licensed vendored code. `libbz2-rs-sys`, `zlib-rs`, `miniz_oxide`, `lzma-rust2`, `ppmd-rust` are Rust ports and compile no C (`libbz2-rs-sys` only ships the `bzlib.h` header, bzip2 licence). |
+| **libFuzzer** (C++, LLVM project) — fuzzing only | LLVM, as vendored by `libfuzzer-sys` 0.4.13 | `libfuzzer-sys` compiles 51 vendored files with `cc` | file headers: `Apache-2.0 WITH LLVM-exception`; the crate declares `(MIT OR Apache-2.0) AND NCSA` (LLVM's pre-2019 licence) | Only in the separate `fuzz/` workspace; never shipped. `NCSA` is not in the `deny.toml` allow list, so `cargo deny --manifest-path fuzz/Cargo.toml --config deny.toml check` fails on it (the main workspace check is unaffected). |
+
+<!-- REUSE-IgnoreEnd -->
 
 ## 2. Rust crates (Cargo dependencies)
 
@@ -24,11 +37,35 @@ binaries. Licences are as declared by each crate; where a crate offers a choice,
 it under a permissive option (for `r-efi`, MIT OR Apache-2.0 — never the LGPL option). Notable
 licences beyond MIT/Apache-2.0: `Apache-2.0 WITH LLVM-exception` (wasmtime/cranelift, via
 `yara-x`), `BSD-3-Clause`, `Zlib`, `Unicode-3.0`, `bzip2-1.0.6` (`libbz2-rs-sys`, D-28), and
-`CC0`/`Unlicense`/`0BSD` options. GPL/AGPL/LGPL-only crates are not allowed (D-04).
+`CC0`/`Unlicense`/`0BSD` options, and MPL-2.0 data inside `psl` (below). GPL/AGPL/LGPL-only crates
+are not allowed (D-04). Every licence in the tree is compatible with distributing the combined work
+under AGPL-3.0-or-later (Apache-2.0 and its LLVM exception are GPLv3-compatible; MPL-2.0 through
+its secondary-licence clause — the Public Suffix List carries no "Incompatible With Secondary
+Licenses" notice); no GPL-2.0-only, EPL, CDDL, SSPL, BUSL or non-commercial licence occurs.
+
+Licence notes that cargo-deny cannot see:
+
+- **`psl` 2.1.266** (via `yara-x`, linked into `av-cli`) declares `MIT/Apache-2.0`, but its
+  generated `src/list.rs` is compiled from the **Public Suffix List**, which is **MPL-2.0**
+  (https://publicsuffix.org/list/public_suffix_list.dat). MPL-2.0 §3.2: a binary distribution must
+  tell recipients how to obtain the Source Code Form of the MPL-covered part (the PSL file and the
+  `psl` crate source) and must not restrict their rights to it.
+- **`unicode-ident`** (`Unicode-3.0` data tables) is used only by proc-macros and build-time code
+  (`proc-macro2`/`syn`); it is not linked into the shipped binaries.
+- **No crate in either lock file ships an Apache-2.0 `NOTICE` file** (checked in the Cargo
+  registry sources; `cfg_aliases` has a `NOTICES.md` with an MIT notice for code taken from
+  `tectonic_cfg_support`, and it is a build-time dependency only). Apache-2.0 §4(d) therefore adds
+  no notice text today; re-check when dependencies change.
+- **Binary distributions** must carry the licence texts and copyright notices of every linked crate
+  (MIT, BSD-3-Clause — `yara-x`, `subtle` —, Zlib, bzip2-1.0.6, Apache-2.0, …), the UnRAR licence
+  and `acknow.txt`, and the PSL source pointer above. D-20 calls this bundle
+  `THIRD_PARTY_LICENSES`; it does not exist yet because nothing is distributed in binary form
+  (CI uploads only the SBOM and fuzz crash artifacts).
 
 "Used for": *product / build* = in the normal or build dependency graph for at least one target
 platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --format-version 1` (or
-`cargo deny list`) when `Cargo.lock` changes.
+`cargo deny list`) when `Cargo.lock` changes, listing only registry packages (`source` is not
+`null`): workspace members and other path crates are first-party and are left out.
 
 | Crate | Version | Licence (as declared) | Used for | Source |
 |---|---|---|---|---|
@@ -389,14 +426,12 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 
 ### Fuzzing workspace only (`fuzz/Cargo.lock`, never shipped)
 
+The `av-fuzz` package depends on the project's own AGPL-3.0-or-later crates (path dependencies,
+first-party, not listed). Every other crate in `fuzz/Cargo.lock` has the same version as in the main
+table above, except these two:
+
 | Crate | Version | Licence (as declared) | Used for | Source |
 |---|---|---|---|---|
-| `av-core` | 0.0.1 | MIT OR Apache-2.0 | fuzzing |  |
-| `av-device` | 0.0.1 | MIT OR Apache-2.0 | fuzzing |  |
-| `av-fs` | 0.0.1 | MIT OR Apache-2.0 | fuzzing |  |
-| `av-quarantine` | 0.0.1 | MIT OR Apache-2.0 | fuzzing |  |
-| `av-scan` | 0.0.1 | MIT OR Apache-2.0 | fuzzing |  |
-| `av-sig` | 0.0.1 | MIT OR Apache-2.0 | fuzzing |  |
 | `jobserver` | 0.1.35 | MIT OR Apache-2.0 | fuzzing | https://github.com/rust-lang/jobserver-rs |
 | `libfuzzer-sys` | 0.4.13 | (MIT OR Apache-2.0) AND NCSA | fuzzing | https://github.com/rust-fuzz/libfuzzer |
 
@@ -427,9 +462,13 @@ Used only by `.github/workflows/ci.yml`; not distributed with the software.
 | `taiki-e/install-action@v2` | Apache-2.0 OR MIT |
 
 Tools run in CI or audits (not distributed): rustup/Cargo toolchain, cargo-deny, cargo-audit
-(RustSec advisory database, CC0-1.0), cargo-fuzz/libFuzzer, clang-tidy, cppcheck.
+(RustSec advisory database, CC0-1.0), cargo-fuzz/libFuzzer, cargo-cyclonedx (SBOM job;
+Apache-2.0), `reuse` (REUSE lint in the `audit` skill; GPL-3.0-or-later, run only, never linked),
+clang-tidy, cppcheck.
 
 ## 5. Data, standards and specifications
+
+<!-- REUSE-IgnoreStart -->
 
 | Item | Use | Terms |
 |---|---|---|
@@ -437,9 +476,22 @@ Tools run in CI or audits (not distributed): rustup/Cargo toolchain, cargo-deny,
 | **MITRE ATT&CK®** | Technique IDs and names in `docs/COVERAGE.md`, rule `attack` metadata | © The MITRE Corporation. This work is reproduced and distributed with the permission of The MITRE Corporation (ATT&CK Terms of Use). |
 | Microsoft Authenticode / PE-COFF, Win32 API documentation | Specifications implemented in `av-sig`, `av-scan::pe`, `av-fs`, `av-device` | Specifications only; bindings come from the `windows-sys` crate |
 | International standards (NIST SP 800-38D / 800-56C, ISO/IEC 29147 / 30111, CVSS, CWE, …) | Cited in `docs/STANDARDS.md`, `docs/CRYPTO_POLICY.md`, `SECURITY.md` | Referenced, not reproduced |
+| **Public Suffix List** | Compiled into the `psl` crate (via `yara-x`), see §2 | MPL-2.0 — binary distributions point to its source |
 
-Planned, not yet used (see `docs/RESEARCH.md`): EMBER2024 dataset (training only, never
-committed), Public Suffix List (MPL-2.0), abuse.ch SSLBL (CC0).
+<!-- REUSE-IgnoreEnd -->
+
+Planned, not yet used (see `docs/RESEARCH.md`, `docs/PLAN_ADDENDUM_HYDRADRAGON.md`; none of it is
+committed):
+
+| Item | Terms as recorded | Consequence |
+|---|---|---|
+| EMBER2024 feature dataset | Apache-2.0 (Hugging Face `joyce8/EMBER2024`) | Training only; never committed |
+| abuse.ch SSL Blacklist (and Feodo Tracker, YARAify) | CC0 per abuse.ch terms of use §3.4 | May be bundled |
+| abuse.ch URLhaus, MalwareBazaar, ThreatFox | abuse.ch terms of use §4: commercial use may need a paid subscription (Spamhaus) | Fetch locally; never redistribute |
+| Tranco top-sites list | No explicit licence; inputs include CC BY-NC / BY-SA lists | Do not redistribute (P-HD-10) |
+| JA4+ fingerprints (beyond JA4 client) | FoxIO licence (restricts monetisation) | Not used; JA3 / JA4 client only (P-HD-10) |
+| Microsoft vulnerable driver blocklist | Microsoft-provided OS policy | Read on the system only; not redistributed |
+| Public stolen/abused code-signing certificate lists (Phase 1.5 signer lists) | Not yet verified | Verify the terms of each list before bundling any entry |
 
 ## 6. Ideas and references (no code taken)
 

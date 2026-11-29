@@ -32,7 +32,9 @@ allow = [
 ]
 # Exceptions tracked by hand (cargo-deny cannot see them, so none is listed in `exceptions`):
 # - UnRAR: unrar_sys declares MIT OR Apache-2.0 but vendors the UnRAR C++ source under the UnRAR
-#   licence (freeware, not OSI-approved; text in licenses/UnRAR-license.txt). Linking it with our
+#   licence (freeware, not OSI-approved; text in LICENSES/LicenseRef-UnRAR.txt, copy in
+#   licenses/UnRAR-license.txt), plus BSD-licensed (Intel CRC32) and public-domain parts listed in
+#   its vendor/unrar/acknow.txt (THIRD_PARTY.md section 1). Linking it with our
 #   AGPL code is allowed by the additional permission in LICENSE-EXCEPTION (AGPL v3 section 7).
 #   It is to move into a separate, permissively licensed program (av-rar-worker, MIT OR
 #   Apache-2.0, never linked with an AGPL crate): docs/DECISIONS.md D-20, D-63.
@@ -40,6 +42,12 @@ allow = [
 #   av-emu-unicorn in its own repository/workspace, distributed alongside as an aggregate, never
 #   linked and never a dependency of this workspace (D-50, P-HD-2). It therefore never appears in
 #   this dependency graph.
+# - psl (via yara-x) declares MIT/Apache-2.0 but compiles in the Public Suffix List data, which is
+#   MPL-2.0 (allowed above; binary distributions must point to its source, THIRD_PARTY.md section 2).
+# - The separate fuzz/ workspace is not covered by the CI cargo-deny step. Checking it with this
+#   file (cargo deny --manifest-path fuzz/Cargo.toml --config deny.toml check) reports one licence
+#   error: libfuzzer-sys declares "(MIT OR Apache-2.0) AND NCSA" (its vendored libFuzzer files say
+#   Apache-2.0 WITH LLVM-exception). It is fuzzing-only and never shipped; NCSA is permissive.
 exceptions = []
 
 # Our own crates are not checked by the allow list above: they are publish = false, and their

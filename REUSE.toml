@@ -25,6 +25,9 @@ SPDX-FileCopyrightText = "2026 Bekir <195922150+Bekir5959@users.noreply.github.c
 SPDX-License-Identifier = "AGPL-3.0-or-later"
 
 # ---------------------------------------------------------------- third-party licence texts
+# `LICENSES/*` (REUSE licence texts) and the root `LICENSE` / `LICENSE-EXCEPTION` are exempt from
+# REUSE annotation. `licenses/UnRAR-license.txt` is a second copy of `LICENSES/LicenseRef-UnRAR.txt`
+# (byte-identical to `vendor/unrar/license.txt` in `unrar_sys` 0.5.8, UnRAR 7.1).
 
 [[annotations]]
 path = "licenses/UnRAR-license.txt"
@@ -59,7 +62,9 @@ precedence = "override"
 SPDX-FileCopyrightText = "2025 Jesse Vincent"
 SPDX-License-Identifier = "MIT"
 
-# anthropics/claude-plugins-official, plugins/pr-review-toolkit (Apache-2.0)
+# anthropics/claude-plugins-official, plugins/pr-review-toolkit (Apache-2.0). The upstream LICENSE
+# (repository root and plugin directory, identical) carries no copyright line; the holder below is
+# the plugin author as declared in plugins/pr-review-toolkit/.claude-plugin/plugin.json.
 [[annotations]]
 path = [
     ".claude/agents/**",
@@ -67,10 +72,11 @@ path = [
     ".claude/licenses/claude-plugins-official-LICENSE",
 ]
 precedence = "override"
-SPDX-FileCopyrightText = "Anthropic, PBC"
+SPDX-FileCopyrightText = "Anthropic"
 SPDX-License-Identifier = "Apache-2.0"
 
-# actionbook/rust-skills (MIT, declared upstream; see the caveat in .claude/THIRD_PARTY.md)
+# actionbook/rust-skills (MIT, declared upstream; see the caveat in .claude/THIRD_PARTY.md: upstream
+# ships no LICENSE file, so the copyright holder below is inferred from the declared author)
 [[annotations]]
 path = [
     ".claude/skills/rust-router/**",
