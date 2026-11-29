@@ -7,7 +7,13 @@
 //!
 //! The detection modules (`filetype`, `names`, `pe`, `archive`, `carve`, `hashdb`, `yara`,
 //! `fuzzy`, `icon`) do not call each other (only `icon` uses the resource walker in `pe`);
-//! [`engine`] combines them into a per-object report tree.
+//! [`engine`] combines them into a per-object report tree. RAR archives are read through the
+//! separate `av-rar-worker` program over the `av-rar-proto` pipe protocol
+//! ([`archive::RarWorker`], D-80); this crate links no UnRAR code.
+//!
+//! Covered by the fuzz targets `filetype_detect`, `archive_walk`, `rar_proto_decode`,
+//! `pe_analyze`, `overlay_carve`, `engine_carve`, `names_check`, `hashdb_parse`, `hashdb_v2_open`,
+//! `pe_icon_extract`, `icon_decode`, `fuzzy_lists_parse` and `tlsh_digest` (`fuzz/README.md`).
 //!
 //! Platform-independent.
 

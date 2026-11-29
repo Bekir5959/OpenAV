@@ -26,7 +26,7 @@ disclosure) and ISO/IEC 30111:2019 (vulnerability handling); it is not a certifi
 
 ## Supported versions
 
-The project is pre-release (phases 1–3 implemented, Windows code paths not yet tested on Windows). Only the latest commit on the development branch receives
+The project is pre-release (phases 1–6 and 1.5 implemented; tested on Linux and on a GitHub-hosted Windows CI runner, not on real end-user machines). Only the latest commit on the development branch receives
 fixes. A support period will be stated with the first release (EU CRA-ready hygiene; the project is
 non-monetised open source and therefore currently outside the CRA's scope).
 

@@ -21,7 +21,7 @@ Licence: **AGPL-3.0-or-later** with an AGPL v3 §7 additional permission (`LICEN
 | `docs/DECISIONS.md` | **Authoritative decision log** — wins over everything else below |
 | `docs/PROJECT_BRIEF.md` | Original project brief: goals, attack surface, roadmap (phases 0–12) |
 | `docs/ARCHITECTURE.md` | Process model, crates, data flows, language map |
-| `docs/THREAT_MODEL.md` | Threat model (T-01…T-42); update it for every new module |
+| `docs/THREAT_MODEL.md` | Threat model (T-01…T-139, proposals T-HD-*); update it for every new module |
 | `docs/COVERAGE.md` | MITRE ATT&CK coverage map; update when detections change |
 | `docs/RESEARCH.md` | Crate and platform research with sources |
 | `docs/TESTING.md`, `docs/RULES.md` | Test strategy, rule-writing guide |
@@ -80,7 +80,7 @@ Next (D-50 order): finish Phase 1.5, then Phase 6.5, then Phase 7 per `docs/PROJ
 
 Cross-language links today: **Rust → C++** only through `unrar_sys` (hand-written `extern "C"`
 declarations, no bindgen), linked into `av-rar-worker` alone (`cargo tree -i unrar_sys`). Deliberately pure-Rust replacements: `libbz2-rs-sys` (bzip2),
-`miniz_oxide` (deflate), `lzma-rust2` (xz/LZMA). Planned: `yara-x` (pure Rust + wasmtime JIT),
+`miniz_oxide` (deflate), `lzma-rust2` (xz/LZMA). `yara-x` (pure Rust + wasmtime JIT) runs the YARA rules in `av-scan`. Planned:
 kernel driver with `windows-drivers-rs` + bindgen over `fltKernel.h` (Phase 10, test-signing VM
 only). Known upstream issue: `unrar_sys/build.rs` uses host `cfg!(windows)` instead of
 `CARGO_CFG_TARGET_OS`, so Linux→Windows cross-builds of `av-rar-worker` link the wrong libraries.
@@ -98,7 +98,7 @@ paths, never re-resolved paths.
 | Crate | Kind | Responsibility |
 |---|---|---|
 | `av-core` | lib | Signal, Verdict, `decide` (per-source caps, dedup by (source,id), decisive sources), `Budget`/`BudgetReader`, `ScanStatus`, `Reputation` |
-| `av-scan` | lib | Hash DB, YARA-X, file type, bounded archive walk (zip/7z/tar/gz; rar through the `av-rar-worker` process, `EngineConfig::rar_worker`), PE analysis, name tricks |
+| `av-scan` | lib | Hash DB (text + `AVHASHDB` v2), YARA-X, file type, bounded archive walk (zip/7z/tar/gz; rar through the `av-rar-worker` process, `EngineConfig::rar_worker`), PE analysis, overlay/slack/certificate carving and padding removal, identical objects scanned once, TLSH family list, icon pHash, cost-ordered stages with allow-only early exit, name tricks |
 | `av-sig` | lib | Authenticode: WinVerifyTrust + catalog (Windows), pure-Rust digest check, signer thumbprints and signer lists (`rules/signers/`) |
 | `av-ml` / `av-train` | lib / bin | EMBER-style features, native tree evaluator / Rust training pipeline |
 | `av-behavior` | lib | ETW consumer, process tree, ATT&CK-tagged rules, scoring |
@@ -115,7 +115,7 @@ paths, never re-resolved paths.
 | `av-fs` | lib | Safe file primitives (`OBJ_DONT_REPARSE`, file IDs, POSIX delete) |
 | `av-ipc` | lib | ACL'd named-pipe IPC with client verification |
 | `av-service` / `av-agent` | bin | Windows service / per-session user agent |
-| `av-cli` | bin | Command-line scanner, JSON report |
+| `av-cli` | bin + lib | Command-line scanner (`scan`, `watch`, `quarantine`, `behave`, `amsi`, `memscan`, `rules check`, `hashdb`, `icon-hash`, `version`), JSON Lines report |
 | `av-llm` | lib | Optional LLM analyst — a single vote that can only raise suspicion |
 | `av-testkit` | lib (test-only) | EICAR generator, in-memory archive builders, synthetic Authenticode images; never shipped |
 

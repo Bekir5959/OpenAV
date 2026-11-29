@@ -1,6 +1,8 @@
 # Decision Log
 
 > The decisions here take precedence over conflicting items in `docs/PROJECT_BRIEF.md` (the original project brief, formerly the root `CLAUDE.md`). Sections are ordered newest first; new decisions are added with the next D-number and existing entries are never rewritten (later decisions supersede earlier ones).
+>
+> Numbering note: D-67, D-68 and D-69 were never assigned (no entry, no reference); the numbers are not reused.
 
 ## 2026-11-29 (q) — Phase 1.5 WP D part 2 (cost-ordered stages, allow-only early exit)
 
@@ -185,6 +187,8 @@
 ## Proposals (awaiting approval) — Addendum (HydraDragon)
 
 > Source: review of the HydraDragonAntivirus project (2026-11-28). **Proposal — awaiting approval;** nothing below changes accepted decisions or the phase order. Details: `docs/PLAN_ADDENDUM_HYDRADRAGON.md`. No D-numbers are assigned until approved; each item below is a proposal.
+>
+> Status note (from later decisions, the proposals below are kept as written): P-HD-1, P-HD-2 and P-HD-3 were approved by D-50; the "product stays MIT OR Apache-2.0" part of P-HD-1 is superseded by D-63; P-HD-6 and P-HD-7 are covered by D-46. The others are still proposals.
 
 | Proposal | Content | Rationale |
 |---|---|---|
@@ -202,6 +206,8 @@
 ## Proposals (awaiting approval) — Addendum (VIRUSKOV)
 
 > Source: review of the public description of the VIRUSKOV / HydraDragon EDR (2026-11-29). **Proposal — awaiting approval;** nothing below changes accepted decisions or the phase order. Details: `docs/PLAN_ADDENDUM_VIRUSKOV.md` (items V-1 … V-12). Ideas only, clean-room; that project's source was not opened. No D-numbers are assigned until approved; each item below is a proposal.
+>
+> Status note (from a later decision, the proposals below are kept as written): P-VK-1 … P-VK-9, P-VK-11 and P-VK-12 were accepted by D-71; P-VK-10 stays a maintainer proposal until Phase 10.
 
 | Proposal | Content | Rationale |
 |---|---|---|

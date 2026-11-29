@@ -5,7 +5,8 @@ A layered antivirus / EDR for Windows 10/11 (x64), written in **Rust**. A hobby 
 > [!WARNING]
 > **Under active development — not ready for use.** Do not install or run this on a real system,
 > and do not rely on it for protection. Phases 1–6 (static scanner, quarantine, user-mode
-> real-time watch, behaviour engine, AMSI provider, memory scanner) are implemented; their tests
+> real-time watch, behaviour engine, AMSI provider, memory scanner) and Phase 1.5 (static depth:
+> overlay carving, hash DB v2, signer lists, TLSH and icon similarity) are implemented; their tests
 > and acceptance checks run on Linux and on a GitHub-hosted Windows runner, but the product has
 > not been tested on real end-user machines. There are no releases, no installer and no support. It runs
 > in passive mode (detect and report; it never deletes files on its own) and is meant to sit next
@@ -14,25 +15,41 @@ A layered antivirus / EDR for Windows 10/11 (x64), written in **Rust**. A hobby 
 > The repository never contains real malware: tests use the EICAR test string, assembled at run
 > time. Please do not submit malware samples (see `SECURITY.md`).
 
-## Usage (Phase 1)
+## Usage
 
 ```sh
-cargo build --release -p av-cli
+cargo build --release -p av-cli -p av-rar-worker        # av-cli reads RAR only through av-rar-worker next to it
 target/release/av-cli scan <path>...                    # human-readable: non-clean files + summary
-target/release/av-cli scan --format jsonl <path>...     # one JSON object per file + summary
-target/release/av-cli scan --hashdb hashes.txt --rules my-rules/ <path>
-target/release/av-cli scan --signers signers.toml --clean-hashdb clean.txt <path>  # extra signer list; known-clean hashes (reputation only)
-target/release/av-cli rules check rules/yara            # validate a rule directory
+target/release/av-cli scan --format jsonl <path>...     # one JSON object per file (object tree, report schema 2) + summary
+target/release/av-cli scan --hashdb hashes.db --rules my-rules/ <path>   # text list or AVHASHDB v2; extra YARA dir (repeatable)
+target/release/av-cli scan --signers signers.toml --clean-hashdb clean.db <path>  # extra signer list; known-clean hashes (reputation and early exit only)
+target/release/av-cli scan --fuzzy-families families.toml --icon-references icons.toml <path>  # extra TLSH family list / icon reference set
+target/release/av-cli scan --no-builtin-rules --threads 4 --max-depth 8 --max-file-size-mb 512 --verbose <path>
+target/release/av-cli rules check rules/                # validate YARA (*.yar) and behaviour (*.toml) rules
+target/release/av-cli hashdb synth --count 1000 --out list.txt                     # synthetic test digests
+target/release/av-cli hashdb build --kind malicious --out hashes.db list.txt...  # text lists -> AVHASHDB v2 (--kind clean for --clean-hashdb)
+target/release/av-cli hashdb verify | info <file>       # validate / describe a database (either format)
+target/release/av-cli hashdb bench hashes.db            # lookup benchmark (median <= 2 us, peak RSS < 64 MB)
+target/release/av-cli icon-hash <file.exe>...           # pHash of each PE's main icon (for building reference sets)
 target/release/av-cli quarantine add <file>             # scan, then move into the encrypted quarantine
-target/release/av-cli quarantine list | restore <id> | purge <id> | audit
+target/release/av-cli quarantine list | restore <id> [--to <path>] | purge <id> | audit
 target/release/av-cli watch <dir>...                    # real-time: scan files as they are written
-target/release/av-cli watch --initial-scan --for-secs 60 --format jsonl <dir>
+target/release/av-cli watch --initial-scan --for-secs 60 --workers 2 --format jsonl <dir>
+target/release/av-cli watch --devices <dir>             # Windows: also scan newly mounted volumes (USB, ISO/VHD)
 target/release/av-cli behave --for-secs 60              # Windows, elevated: live behaviour alerts (ETW)
 target/release/av-cli behave --format jsonl --events    # also every normalized event as JSON Lines
 target/release/av-cli amsi register | status | unregister  # Windows, elevated: AMSI provider (passive)
 target/release/av-cli memscan --pid 1234               # Windows: scan one process's memory (YARA + heuristics, passive)
 target/release/av-cli memscan --all --format jsonl     # Windows: every readable process; protected ones are skipped
+target/release/av-cli version                           # version, rule and limit information
 ```
+
+`watch` takes the same `--rules`, `--no-builtin-rules`, `--hashdb`, `--clean-hashdb`,
+`--signers`, `--fuzzy-families` and `--icon-references` options as `scan`; list formats are in
+[docs/RULES.md](docs/RULES.md). RAR archives are read by the separate `av-rar-worker` program
+(MIT OR Apache-2.0, the only binary that contains UnRAR; D-80), which must sit next to `av-cli`;
+it is never searched on `PATH`. Without it every RAR container is reported as not scanned (an
+error: exit code 3 unless something else was found), never as clean.
 
 Exit codes: `0` clean, `1` suspicious found, `2` malicious found, `3` errors only. Symlinks and
 junctions are never followed; on Windows every NTFS alternate data stream is scanned too.
@@ -48,7 +65,10 @@ junctions are never followed; on Windows every NTFS alternate data stream is sca
 | [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) | Threat model |
 | [docs/COVERAGE.md](docs/COVERAGE.md) | MITRE ATT&CK coverage map |
 | [docs/RESEARCH.md](docs/RESEARCH.md) | Technology research |
-| [docs/RULES.md](docs/RULES.md) · [docs/TESTING.md](docs/TESTING.md) | Rule and testing guides |
+| [docs/RULES.md](docs/RULES.md) · [docs/TESTING.md](docs/TESTING.md) | Rule and list formats, testing guide |
+| [docs/PHASE1_5_PLAN.md](docs/PHASE1_5_PLAN.md) · [docs/RAR_WORKER_PLAN.md](docs/RAR_WORKER_PLAN.md) | Current phase plan, RAR worker separation |
+| [fuzz/README.md](fuzz/README.md) | Fuzz targets |
+| [docs/audits/](docs/audits/) | Audit reports |
 | [docs/VM_SETUP.md](docs/VM_SETUP.md) | Test VM setup |
 
 ## Build
@@ -60,7 +80,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-The toolchain is pinned by `rust-toolchain.toml` (1.97.0); MSRV 1.90.
+The toolchain is pinned by `rust-toolchain.toml` (1.97.0); MSRV 1.95.
 The Windows target is `x86_64-pc-windows-msvc` and the CRT is linked statically. Building on Windows requires the Visual Studio Build Tools;
 **every contributor accepts the Microsoft license terms themselves** (see docs/DECISIONS.md D-15).
 

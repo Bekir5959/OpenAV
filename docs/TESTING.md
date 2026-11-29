@@ -1,4 +1,4 @@
-# Test Strategy (SKELETON)
+# Test Strategy
 
 ## 1. Layers
 
@@ -31,7 +31,31 @@ plain file · inside a ZIP · nested ZIP · 7z · RAR · inside an ADS · long p
 
 The target CPU baseline is x86-64-v1 (SSE2). Release binaries must also run on older x86-64 CPUs without SSSE3/SSE4.1/AVX (pre-2011 class) running Windows 10.
 
-## 5. Hash database v2 (Phase 1.5 WP D, D-72–D-74)
+## 5. Phase 1.5 WP A–C (carving, duplicates and evidence, reputation and signer lists)
+
+- `crates/av-scan/tests/overlay_carving.rs` (WP A, D-55–D-58): EICAR appended to a minimal PE
+  overlay is found at `x.exe / <overlay:0x…>`; embedded PE/zip/7z/RAR objects, section slack and
+  certificate-table bytes become child objects with exact extents; SFX-style fixtures for 7-Zip,
+  WinRAR, Inno and NSIS give no overlay heuristic signal while their payload is still scanned;
+  carving caps make the scan incomplete. The acceptance test
+  `acceptance_300_mib_zero_padded_pe_on_disk_is_trimmed_and_detected` writes a 300 MiB padded PE
+  and requires the `<trimmed>` child to be detected within the default budget without reading the
+  file into memory (Linux and the Windows runner).
+- `crates/av-scan/tests/dedup_evidence.rs` (WP B, D-59–D-62): a zip with 1,000 identical members
+  is scanned once and every duplicate is listed; 1,000 EICAR members are each Malicious; reports
+  are identical with the dedup cache on and off; EICAR evidence is offset 0 / length 68, evidence
+  is capped fairly and carries `file_offset` where the object has a position in the file.
+- `crates/av-scan/tests/reputation_signers.rs` (WP C, D-64–D-66): unsigned clean → Clean +
+  Unknown; an OS-verified signature → Known without changing the verdict; a block-listed test
+  signer is Malicious only when its signature binds the file; PUA signers are Suspicious;
+  look-alike certificates, unverified `not_before` claims and listed secondary or claimed signers
+  never grant trust; trust-provider failures are `Partial` and Unknown; on Windows a System32
+  binary is Known. `av-sig` `signers::tests` cover the list format; the schema test in `av-cli`
+  covers the report fields and labels.
+- Fuzz targets `overlay_carve`, `engine_carve` (also the duplicate, evidence and early-exit
+  invariants), `sig_inspect`, `signer_list_parse`.
+
+## 6. Hash database v2 (Phase 1.5 WP D, D-72–D-74)
 
 - `crates/av-scan/tests/hashdb_v2.rs` (normal tests, debug build): builder/loader round trip at
   1,000,000 synthetic digests (every member found, 1 M non-members missed, zero false matches,
@@ -49,7 +73,7 @@ The target CPU baseline is x86-64-v1 (SSE2). Release binaries must also run on o
   (≈ 1 GB of temporary disk, ≈ 670 MB of RAM for the build).
 - Fuzz target `hashdb_v2_open` (raw images, images with a recomputed body hash, mutated builds).
 
-## 6. TLSH and icon pHash (Phase 1.5 WP E, D-75–D-79)
+## 7. TLSH and icon pHash (Phase 1.5 WP E, D-75–D-79)
 
 - `crates/av-scan/tests/fuzzy_icon.rs` (normal tests): the WP E acceptance — a 64 KiB seeded
   pseudo-random PE and its 1-byte variant are within the TLSH near band of a test list
@@ -71,7 +95,7 @@ The target CPU baseline is x86-64-v1 (SSE2). Release binaries must also run on o
 - Fuzz targets `pe_icon_extract`, `icon_decode`, `fuzzy_lists_parse`, `tlsh_digest`.
 - The System32 calibration prints every `FUZZY-*` / `PE-ICON-*` hit (0/0 with the empty lists).
 
-## 7. Cost-ordered stages and the allow-only early exit (Phase 1.5 WP D part 2, D-84–D-87)
+## 8. Cost-ordered stages and the allow-only early exit (Phase 1.5 WP D part 2, D-84–D-87)
 
 - `crates/av-scan/tests/early_exit.rs` (normal tests): the stage order and skippable set; a
   clean-listed PE skips `fuzzy` and `icon` (no `FUZZY-*` / `PE-ICON-MASQUERADE` although the test
@@ -95,3 +119,19 @@ The target CPU baseline is x86-64-v1 (SSE2). Release binaries must also run on o
   list and requires identical verdicts (design §2.9).
 - Signed fixtures without packed-code heuristics come from
   `av_testkit::authenticode::{minimal_pe_low_entropy, sign_image}`.
+
+## 9. RAR worker (D-80–D-83)
+
+- `cargo test --workspace` builds the `av-rar-worker` program; the RAR tests of `av-scan` and
+  `av-cli` start it from `target/<profile>/` (`av_testkit::rar_worker_program`) and fail if it is
+  missing (D-83).
+- `crates/av-rar-worker/tests/binary.rs`: the program over real pipes (harmless markers, nothing
+  extracted to disk). `crates/av-cli/tests/rar_worker.rs`: `av-cli scan` with the worker next to
+  it detects EICAR inside a RAR5; without it (or with another program in its place) the container
+  is reported as not scanned and the exit code is 3.
+- `crates/av-rar-worker/tests/licence_boundary.rs` (also a CI step): the worker and protocol
+  crates never depend on an AGPL crate (`cargo metadata` and `cargo tree` views; SPDX expressions
+  evaluated), and only `unrar_sys` builds native code.
+- Fuzz targets `rar_proto_decode` (main fuzz workspace: frame decoding and the scanner's client
+  against a replayed hostile worker) and `rar_worker_walk` / `rar_worker_serve` (the worker's own
+  permissive fuzz workspace `crates/av-rar-worker/fuzz`).

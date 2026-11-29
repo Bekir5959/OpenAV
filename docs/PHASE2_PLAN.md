@@ -3,7 +3,7 @@
 > **Status (2026-11-28): implemented.** All §2.3 attack tests pass on Linux with real symlinks
 > (link to protected file, linked ancestor, swap between scan and quarantine incl. hard link,
 > linked restore destination, replaced store root, tampered items, no-overwrite). Windows
-> equivalents (junctions, DPAPI, POSIX delete) are type-checked but not yet executed. CLI:
+> equivalents (junctions, DPAPI, POSIX delete) pass on the Windows CI runner (update 2026-11-29). CLI:
 > `av-cli quarantine add|list|restore|purge|audit`. Decisions D-38, D-39.
 
 > Acceptance criterion (`docs/PROJECT_BRIEF.md` §8): the junction attack test fails (i.e. we are

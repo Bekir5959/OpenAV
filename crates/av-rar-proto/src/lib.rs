@@ -36,6 +36,9 @@
 //!
 //! Both sides treat every frame they receive as hostile. This crate checks the framing and the
 //! field bounds; the order of frames and the budgets are checked by each side's session logic.
+//! Decoding is covered by the `rar_proto_decode` fuzz target (`fuzz/`, both directions and the
+//! scanner's client against a hostile worker) and, on the worker side, by `rar_worker_serve`
+//! (`crates/av-rar-worker/fuzz`).
 
 #![forbid(unsafe_code)]
 // Parses untrusted input: no indexing, checked arithmetic only.

@@ -26,8 +26,8 @@ rustix = { version = "1.1.6", features = ["mm"] }
 [dev-dependencies]
 av-behavior = { path = "../../crates/av-behavior" }
 # Phase 6 acceptance (tests/memscan_acceptance.rs): the memory scanner with the real YARA rule
-# set. av-scan builds UnRAR C++ for the target, so av-sim's test targets are excluded from the
-# Linux-hosted Windows type-check; its lib and bin are still checked there (D-51).
+# set. av-scan links no UnRAR since D-80, so the Linux-hosted Windows type-check covers these
+# test targets too (D-83 supersedes the D-51 exclusion).
 av-core = { path = "../../crates/av-core" }
 av-memscan = { path = "../../crates/av-memscan" }
 av-scan = { path = "../../crates/av-scan" }

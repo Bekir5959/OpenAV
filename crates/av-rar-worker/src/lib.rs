@@ -15,8 +15,8 @@
 //! The container is spooled to a private, randomly named temporary file (UnRAR can only open
 //! paths; D-19, D-35); extracted content never touches the disk and only travels over the pipe.
 //! One archive per process; inside the service the program runs sandboxed (AppContainer + job
-//! object, Phase 9). Parser of untrusted input: covered by the `rar_worker_walk` fuzz target
-//! (`crates/av-rar-worker/fuzz`).
+//! object, Phase 9). Parser of untrusted input: covered by the `rar_worker_walk` and
+//! `rar_worker_serve` fuzz targets (`crates/av-rar-worker/fuzz`).
 
 // Handles untrusted input: use `get` instead of slice indexing.
 #![deny(clippy::indexing_slicing)]

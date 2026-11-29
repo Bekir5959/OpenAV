@@ -20,6 +20,12 @@
 //! | `NAME-` | file name tricks |
 //! | `LIMIT-` | scan limits |
 //! | `B-` | behaviour rules (`av-behavior`) |
+//! | `MEM-` | process memory heuristics (`av-memscan`, source `Memory`; YARA hits in memory keep their rule name) |
+//!
+//! Other IDs are not signal IDs: `S-` AMSI script rules (`av-amsi` findings log), `USB-`
+//! removable-volume findings (`av-cli watch --devices`), and the entry IDs of the signer list
+//! (`SL-…`), the TLSH family list and the icon reference set, which appear only as a signal's
+//! reason or evidence label.
 //!
 //! [`Reputation`] (known / unknown, D-64) is a separate axis next to [`Verdict`] and
 //! [`ScanStatus`]: it never changes a verdict and is never a signal.

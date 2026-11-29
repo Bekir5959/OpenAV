@@ -15,7 +15,7 @@ crates (every `av-*` crate, `av-sim`, the `av-fuzz` package) are first-party and
 the third-party tables below. Dependency licence policy and its enforcement: `deny.toml` (cargo-deny)
 and `docs/DECISIONS.md` D-04 (unchanged: no GPL/AGPL/LGPL dependencies).
 
-Last updated: 2026-11-29 (from `Cargo.lock` / `fuzz/Cargo.lock`; licence audit of the vendored
+Last updated: 2026-11-29 (from `Cargo.lock` / `fuzz/Cargo.lock` / `crates/av-rar-worker/fuzz/Cargo.lock`; licence audit of the vendored
 sources in the Cargo registry).
 
 ## 1. Native code built from source
@@ -498,6 +498,10 @@ table above, except these two:
 |---|---|---|---|---|
 | `jobserver` | 0.1.35 | MIT OR Apache-2.0 | fuzzing | https://github.com/rust-lang/jobserver-rs |
 | `libfuzzer-sys` | 0.4.13 | (MIT OR Apache-2.0) AND NCSA | fuzzing | https://github.com/rust-fuzz/libfuzzer |
+
+The RAR worker's own fuzz workspace (`crates/av-rar-worker/fuzz/Cargo.lock`, `MIT OR Apache-2.0`,
+never shipped) contains only crates listed above, at the same versions (`libfuzzer-sys` and
+`jobserver` from this table, everything else from the main table).
 
 ## 3. Claude Code skills, agents and commands
 

@@ -2,11 +2,11 @@
 
 > **Status (2026-11-28): implemented.** `av-rt` (pipeline), `av-device` (Windows sensors and
 > parsers), `av-cli watch`. Acceptance test passes on Linux (inotify, EICAR detected in ~0.1 s,
-> `crates/av-cli/tests/watch.rs`). Windows sensors are type-checked/clippy-clean only. Deviations
+> `crates/av-cli/tests/watch.rs`). The Windows sensors' unit tests pass on the Windows CI runner (update 2026-11-29). Deviations
 > from the draft below: the cache key has no content hash (the pipeline never opens files; T-38
 > is handled by invalidation, D-41); the CLI uses `ReadDirectoryChangesW`, the USN sensor is left
 > to the elevated service; MotW is used for priority, not yet as a detection signal; USB
-> heuristics (`usb_root_findings`) run on every volume arrival in `watch --devices` (findings `USB-AUTORUN-INF`, `USB-HIDDEN-FOLDER-DECOY`; Windows, unexecuted).
+> heuristics (`usb_root_findings`) run on every volume arrival in `watch --devices` (findings `USB-AUTORUN-INF`, `USB-HIDDEN-FOLDER-DECOY`; Windows, unit-tested on the CI runner, no real device arrival in CI).
 
 > Acceptance criterion (`docs/PROJECT_BRIEF.md` §8): a newly downloaded/copied EICAR is caught
 > within seconds. Passive mode: detect and report (optional auto-quarantine only with explicit

@@ -11,8 +11,9 @@ implemented — decisions D-55 (carving, report schema 2), D-56 (installer/SFX p
 300 MiB acceptance test) pass on Linux; fuzz target `overlay_carve`; threat model T-99–T-104. The
 independent audit's findings (H-1..H-3, M-1..M-4, L-1..L-5, P-2, P-3) are fixed in D-58 (section
 slack, certificate-table validation, exact object extents, quarantine of bloated files, fuzz
-target `engine_carve`; threat model T-105, T-106). Open for WP A: the Windows CI run (System32
-calibration must stay 0/0) and the audit report.
+target `engine_carve`; threat model T-105, T-106). WP A is done: Windows CI passed on the
+implementation and the fix commit (System32 calibration 0/0), report
+`docs/audits/2026-11-29-phase1_5-wpA.md`.
 **WP B** (H-10 identical objects scanned once, H-11 match byte ranges) is implemented —
 decisions D-59 (per-scan duplicate cache: SHA-256 key, bounded, status inheritance, depth-aware
 reuse, `duplicate_of`, `stats`), D-60 (`Evidence` on signals, caps, `file_offset`), D-61 (report
@@ -22,7 +23,8 @@ identical members acceptance) and the schema test in `av-cli` pass on Linux; fuz
 for WP B: independent audit done; its fixes (D-62: the cache changes no result — duplicates
 charged to the budget, depth-aware reuse, derived gzip member names in the key, compact
 `duplicate_of` + `duplicate_of_index`; fair evidence cap; printable labels; memory seam
-counting) pass on Linux; open: Windows CI run, audit report.
+counting) pass on Linux and on the Windows CI runner; the phase-end audit covers WP B (no separate
+WP report).
 **WP C** (H-2 reputation axis, H-5 signer lists; design `docs/PHASE1_5_DESIGN_CDE.md` §1, K-1,
 K-2, §6) is implemented — decisions D-64 (`Reputation`/`ReputationBasis`, SHA-256 thumbprint of
 the signer certificate DER as the only matching key, compiled-in `rules/signers/signers.toml`
@@ -37,8 +39,8 @@ a listed `pua` / `revoked-malicious` signer on any signature, bound or only clai
 `av-cli` pass on Linux; fuzz target `signer_list_parse` added and `sig_inspect` extended; threat
 model T-111–T-115. Deviation from the brief: the pure-path binding rule and the fuzz invariant use
 each signature's own digest result instead of the combined `digest_match` (stricter, D-65 (d)).
-Open for WP C: the Windows CI run (System32 calibration must stay 0/0; the Windows thumbprint and
-timestamp reader is only type-checked on Linux); covered by the phase-end audit (K-9).
+WP C passes on the Windows CI runner (System32 calibration 0/0); covered by the phase-end audit
+(K-9).
 **WP D part 1** (H-6 hash DB v2; design `docs/PHASE1_5_DESIGN_CDE.md` §2.1–§2.5, §2.7–§2.9, K-3,
 K-5–K-7, §6.2, §6.4) is implemented — decisions D-72 (`AVHASHDB` v2 format, **no mmap**: heap
 filter and fan-out table, positioned reads on a filter hit, deny-write handle on Windows, full
@@ -81,8 +83,9 @@ stays 2, CLI label, calibration with and without allow lists requiring identical
 `crates/av-scan/tests/early_exit.rs`, `av-rt` cache and pipeline tests, the schema test in
 `av-cli`; fuzz target `engine_carve` extended with a clean-hash list; threat model T-135–T-139.
 Open for WP D part 2: the Windows CI run (System32 calibration with and without allow lists).
-**Phase 1.5 implementation is complete** (WP A–E); open: the Windows CI run and the one
-phase-end independent audit (K-9) covering all work packages.
+**Phase 1.5 implementation is complete** (WP A–E); open: the Windows CI run of WP D (both parts),
+WP E and the RAR worker separation (D-80..D-83, `docs/RAR_WORKER_PLAN.md`, landed during this
+phase), then the one phase-end independent audit (K-9) covering all work packages.
 
 ## 1. Scope (work packages, in order)
 
