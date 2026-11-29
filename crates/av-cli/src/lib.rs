@@ -5,14 +5,13 @@
 //! The binary (`main.rs`) only parses arguments and prints.
 
 use std::fs::File;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Instant;
 
 use av_core::{ScanLimits, ScanStatus, Verdict};
-use av_scan::engine::{Engine, EngineConfig, ObjectReport, Origin};
+use av_scan::engine::{Engine, EngineConfig, ObjectReport};
 use av_scan::hashdb::HashDb;
 use av_scan::yara::{RuleSet, builtin_sources, load_dir};
 use serde::Serialize;
@@ -24,7 +23,7 @@ pub mod volume;
 pub mod watch;
 
 /// JSON report schema version.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Options that build the engine.
 #[derive(Debug, Clone)]
@@ -375,25 +374,23 @@ fn error_record(path: String, error: String) -> FileRecord {
     }
 }
 
-/// Opens `path` and reads at most `max + 1` bytes (so the engine can tell that the file was
-/// truncated). The handle is returned so later checks (OS signature trust) use the same object.
+/// Opens `path` for scanning. The engine reads through this handle ([`Engine::scan_file`]: at
+/// most `max_file_size` bytes are held in memory; a larger padded PE is measured from its end,
+/// D-57), and later checks (OS signature trust) use the same object.
 ///
 /// With `no_follow`, the file is opened with [`av_fs::open_file_no_follow`]: no component of the
 /// path may be a symlink, junction or other reparse point. The real-time watcher uses this
 /// because its paths come from change events that an attacker can race; the on-demand scan
 /// already refuses links while walking.
-fn read_capped(path: &Path, max: u64, no_follow: bool) -> std::io::Result<(File, Vec<u8>)> {
-    let file = if no_follow {
+fn open_for_scan(path: &Path, no_follow: bool) -> std::io::Result<File> {
+    if no_follow {
         av_fs::open_file_no_follow(path, false)
             .map_err(|e| std::io::Error::other(e.to_string()))?
             .file()
-            .try_clone()?
+            .try_clone()
     } else {
-        File::open(path)?
-    };
-    let mut data = Vec::new();
-    (&file).take(max.saturating_add(1)).read_to_end(&mut data)?;
-    Ok((file, data))
+        File::open(path)
+    }
 }
 
 fn scan_path(
@@ -413,27 +410,17 @@ fn scan_path(
             .unwrap_or_default()
     };
     let parent = path.parent().map(|p| p.to_string_lossy().into_owned());
-    let record = match read_capped(
-        path,
-        engine.config().limits.max_file_size,
-        no_follow && !is_stream,
-    ) {
+    let scanned = open_for_scan(path, no_follow && !is_stream)
+        .and_then(|file| engine.scan_file(scanner, &name, &file, Some(path), parent.as_deref()));
+    let record = match scanned {
         Err(e) => error_record(display, e.to_string()),
-        Ok((file, data)) => {
-            let origin = Origin {
-                path: Some(path),
-                file: Some(&file),
-                parent_dir: parent.as_deref(),
-            };
-            let report = engine.scan_bytes(scanner, &name, &data, origin);
-            FileRecord {
-                kind: "file",
-                path: display,
-                report: Some(report),
-                error: None,
-                duration_ms: 0,
-            }
-        }
+        Ok(report) => FileRecord {
+            kind: "file",
+            path: display,
+            report: Some(report),
+            error: None,
+            duration_ms: 0,
+        },
     };
     FileRecord {
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -857,6 +844,52 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(sv["schema"], SCHEMA_VERSION);
         assert_eq!(sv["rules_fingerprint"].as_str().unwrap().len(), 64);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Report schema 2 (D-55, D-57): carved children carry `carved`, a padded file carries
+    /// `trim`; a padded PE larger than `max_file_size` is read through its handle and detected;
+    /// the exit code is unchanged (2 = malicious).
+    #[test]
+    fn schema_2_reports_carved_objects_and_trimmed_padding() {
+        let d = temp_dir("schema2");
+        let mut f = File::create(d.join("bloated.exe")).unwrap();
+        std::io::Write::write_all(&mut f, &av_testkit::pe(&av_testkit::eicar())).unwrap();
+        f.set_len(10 * 1024 * 1024).unwrap();
+        drop(f);
+        let opts = EngineOptions {
+            limits: ScanLimits {
+                max_file_size: 1024 * 1024,
+                ..ScanLimits::default()
+            },
+            ..EngineOptions::default()
+        };
+        let engine = build_engine(&opts).unwrap();
+        let collected = collect_targets(std::slice::from_ref(&d));
+        let mut records = Vec::new();
+        let s = run_scan(&engine, &collected, 1, &mut |r| records.push(r.clone()));
+        assert_eq!(SCHEMA_VERSION, 2);
+        assert_eq!((s.scanned, s.malicious, s.incomplete), (1, 1, 0));
+        assert_eq!(s.exit_code(), 2);
+        let v: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&records[0]).unwrap()).unwrap();
+        let report = &v["report"];
+        assert_eq!(report["size"], 10 * 1024 * 1024);
+        assert_eq!(report["trim"]["byte"], 0);
+        assert_eq!(report["trim"]["content_size"], 0x400 + 68);
+        assert!(
+            report.get("carved").is_none(),
+            "top-level object is not carved"
+        );
+        let trimmed = &report["children"][0];
+        assert_eq!(trimmed["name"], "<trimmed>");
+        assert_eq!(trimmed["carved"]["kind"], "trimmed");
+        let overlay = &trimmed["children"][0];
+        assert_eq!(overlay["name"], "<overlay:0x400>");
+        assert_eq!(overlay["carved"]["kind"], "overlay");
+        assert_eq!(overlay["carved"]["offset"], 0x400);
+        assert_eq!(overlay["carved"]["length"], 68);
+        assert_eq!(overlay["reasons"][0], "EICAR_TEST_FILE");
         let _ = std::fs::remove_dir_all(&d);
     }
 

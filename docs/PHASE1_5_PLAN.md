@@ -5,6 +5,13 @@
 > code taken from that project. Same process as every phase: plan, implementation, independent
 > audit on a different model, fixes, Windows CI acceptance, audit report.
 
+**Status (2026-11-29):** WP A (H-9b overlay carving, H-9a trailing-padding removal) is
+implemented — decisions D-55 (carving, report schema 2), D-56 (installer/SFX payloads), D-57
+(padding removal, `Engine::scan_file`); tests `crates/av-scan/tests/overlay_carving.rs` (incl. the
+300 MiB acceptance test) pass on Linux; fuzz target `overlay_carve`; threat model T-99–T-104. Open
+for WP A: the Windows CI run (System32 calibration must stay 0/0) and the independent audit.
+WP B–E not started.
+
 ## 1. Scope (work packages, in order)
 
 | WP | Item | What | Crate |

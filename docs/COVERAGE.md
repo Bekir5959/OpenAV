@@ -2,7 +2,7 @@
 
 > Status key: ✅ present · 🟡 partial · ❌ absent · ⛔ out of scope (with rationale)
 > Every row: technique, status, module, rule ID, test ID, related threat scenario (THREAT_MODEL T-xx).
-> Updated at the end of Phase 1 (static scanner); Phase 3 update (2026-11-28): real-time `av-cli watch` re-runs the same static detections when files are written (Linux verified, Windows unexecuted), so rows marked P1/P3 now also apply on write. Phase 4 engine update (2026-11-28): the platform-neutral behaviour engine and rule pack `rules/behavior/` (B-0001…B-0006) are implemented and tested with synthetic event streams; the Windows ETW sensor (`av_behavior::win`) and one harmless `av-sim` simulator per rule exist (WP2) and are exercised by a blocking Windows CI acceptance step; the rows stay 🟡 until that step has passed on Windows. The "Plan" column shows the target phase (P1 = Phase 1, etc.). Phase 1 detections are static (file content and names), so most are 🟡: they catch the artifact, not the behavior.
+> Updated at the end of Phase 1 (static scanner); Phase 3 update (2026-11-28): real-time `av-cli watch` re-runs the same static detections when files are written (Linux verified, Windows unexecuted), so rows marked P1/P3 now also apply on write. Phase 4 engine update (2026-11-28): the platform-neutral behaviour engine and rule pack `rules/behavior/` (B-0001…B-0006) are implemented and tested with synthetic event streams; the Windows ETW sensor (`av_behavior::win`) and one harmless `av-sim` simulator per rule exist (WP2) and are exercised by a blocking Windows CI acceptance step; the rows stay 🟡 until that step has passed on Windows. The "Plan" column shows the target phase (P1 = Phase 1, etc.). Phase 1 detections are static (file content and names), so most are 🟡: they catch the artifact, not the behavior. Phase 1.5 WP A update (2026-11-29): overlay carving and trailing-padding removal add T1027.009 and T1027.001 (D-55–D-57); both stay 🟡 until the Windows CI run (System32 calibration unchanged) has passed.
 
 ## Summary
 
@@ -14,7 +14,7 @@
 | TA0002 Execution | 0 | 2 | 7 | 0 |
 | TA0003 Persistence | 0 | 2 | 9 | 0 |
 | TA0004 Privilege Escalation | 0 | 0 | 4 | 0 |
-| TA0005 Defense Evasion | 3 | 9 | 12 | 0 |
+| TA0005 Defense Evasion | 3 | 11 | 12 | 0 |
 | TA0006 Credential Access | 0 | 0 | 4 | 0 |
 | TA0007 Discovery | 0 | 0 | 1 | 0 |
 | TA0008 Lateral Movement | 0 | 0 | 2 | 0 |
@@ -98,6 +98,8 @@
 | T1027 | Obfuscated files or information | 🟡 | amsi, memscan | S-0005, S-0001 (all S-rules via the deobfuscated view); memory: MEM-RELOC-DENSITY (image file relocating an abnormal share of its code) | `av-amsi` fixture tests incl. obfuscated variants of every rule (`obfuscated_variants_still_match`: concatenation, `-f` format strings, `[char]` casts, backticks); `amsi_acceptance` (CI: split/char-code/Base64/IEX obfuscation scanned deobfuscated); `amsi_acceptance` (CI: split/char-code/Base64/IEX obfuscation scanned deobfuscated) | P5 | content is matched as handed to AMSI and in a second, deobfuscated view (D-52); rules split across commands of one session are completed by the session memory; obfuscation built from variables or that never reaches AMSI deobfuscated stays invisible (T-91); 32-bit hosts are not covered (T-87) |
 | T1027.010 | Command obfuscation (encoded PowerShell) | 🟡 | behavior | B-0004 | `rule_pack.rs` (synthetic positive/negative streams) | P4 | engine + synthetic tests; Windows sensor + simulator test (`av-sim`, CI acceptance step) |
 | T1027.013 | Encrypted/encoded file | 🟡 | scan (archive) | ARCHIVE-ENCRYPTED | `archive/tests.rs`, `eicar_matrix.rs` | P1 | flagged + Partial status (D-21) |
+| T1027.001 | Binary padding | 🟡 | scan (engine, carve, pe) | PE-BLOAT (+ every detection on the `<trimmed>` child) | `overlay_carving.rs` (`acceptance_300_mib_zero_padded_pe_on_disk_is_trimmed_and_detected`, threshold/mixed/non-PE negatives, small-cap file tests), `carve.rs` tests, `overlay_carve` fuzz | P1.5 | a PE ending in > 8 MiB of one repeated byte is rescanned without the padding, also above `max_file_size` (backwards read, D-57); PE-BLOAT 10 stays below Suspicious; pseudo-random or multi-byte padding is not trimmed (prefix scan, Partial) (T-99, T-103) |
+| T1027.009 | Embedded payloads | 🟡 | scan (engine, carve, pe) | detections on `<overlay:0x…>` children (overlay, embedded PE/zip/7z/RAR/gzip/tar/cab) | `overlay_carving.rs` (EICAR appended, embedded zip/PE, both sides of the certificate table, SFX/NSIS/Inno payloads, caps, depth) | P1.5 | data after the image is scanned as its own object and searched for embedded objects (D-55); installer payloads keep being scanned (D-56); NSIS/Inno/cab payload formats are not unpacked, encrypted overlays need emulation (Phase 6.5) (T-100–T-102) |
 | T1553.002 | Code signing abuse | 🟡 | sig | SIG-HASH-MISMATCH, SIG-INVALID, SIG-MALFORMED | `av-sig` tests (Windows OS-trust tests not yet run) | P1 | SigThief / tampered files via digest mismatch; stolen-but-valid certificates not detectable statically |
 | T1553.005 | MotW bypass | ❌ | scan, device | — | `motw` tests, `motw_parse` fuzz | P3 | MotW parsed and used to raise scan priority only (T-64); no detection of MotW removal yet |
 | T1620 | Reflective code loading | 🟡 | memscan | MEM-PRIVATE-EXEC, MEM-EXEC-UNBACKED + YARA over private memory | `av-memscan` unit tests; `memscan_acceptance` (payload decrypted into private RW/RX pages) | P6 | JIT engines own private executable memory too, so the heuristic stays a low-score signal; sleep-obfuscated payloads are missed between callbacks (T-92) |
@@ -167,7 +169,7 @@
 | Technique | Name | Today | Proposed by | Phase | Planned test |
 |---|---|---|---|---|---|
 | T1027.002 | Software packing | 🟡 (PE packer heuristics) | H-12/H-14 emulation unpacking + rescan | 6.5 | UPX-packed own harmless program; packed clean fixture stays clean |
-| T1027.001 | Binary padding | ❌ | H-9a trailing-padding trim + rescan | 1.5 | 300 MiB zero-padded PE fixture |
+| T1027.001 | Binary padding | 🟡 (implemented in Phase 1.5 WP A, D-57; see the Defense Evasion table) | H-9a trailing-padding trim + rescan | 1.5 | 300 MiB zero-padded PE fixture |
 | T1036.008 | Masquerade file type (icon) | ❌ | H-8 icon pHash | 1.5 | EXE with document icon fixture |
 | T1553.002 | Code signing (stolen certs) | 🟡 (Authenticode validity) | H-5 signer block/PUA lists | 1.5 | test-cert block-list fixture |
 | T1055.012 | Process hollowing | ❌ | H-21 staged rule (suspend → write → set context → resume) | 4 | harmless hollowing simulator on own child |

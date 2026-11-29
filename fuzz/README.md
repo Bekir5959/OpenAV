@@ -8,6 +8,7 @@ docs/DECISIONS.md D-25). This crate is a separate Cargo workspace (it needs nigh
 | `filetype_detect` | `av_scan::filetype::{detect, ext_mismatch}` | no panic |
 | `archive_walk` | `av_scan::archive::walk` for zip/7z/rar4/rar5/gzip/tar/ooxml (first byte selects the kind) | no panic, total unpacked bytes ≤ budget, terminates |
 | `pe_analyze` | `av_scan::pe::analyze_pe` | no panic/abort, overlay range inside the input |
+| `overlay_carve` | `av_scan::carve::{next_candidate, trailing_run, trailing_run_reader}`, `av_scan::pe::{analyze_pe_layout, image_extent, recognise_installer}` (overlay carving and padding removal, D-55–D-57) | no panic; candidate offsets strictly increasing inside the window with the claimed magic present; `image_extent` in `1..=len`; in-memory and backwards-reader trailing runs equal a naive count, a scan cap stops with a lower bound; layout present exactly with the facts, regions non-empty, ascending, outside the image and the certificate table; the report equals `analyze_pe` |
 | `names_check` | `av_scan::names::check_name` | no panic on arbitrary Unicode |
 | `hashdb_parse` | `av_scan::hashdb::HashDb::parse` | no panic; every parsed digest is found by `check` |
 | `quarantine_parse` | `av_quarantine::format` (`.q` container, plaintext metadata) and the audit-log parser | no panic on arbitrary bytes with a fixed key |

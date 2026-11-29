@@ -435,9 +435,102 @@ pub fn sevenz_with_dirs(dirs: &[&str], entries: &[(&str, &[u8])]) -> Vec<u8> {
     w.finish().expect("7z finish").into_inner()
 }
 
+/// File offset where [`pe`] puts the overlay (end of the single section's raw data).
+pub const PE_OVERLAY_OFFSET: usize = 0x400;
+
+/// A minimal, valid PE32+ console executable (headers + one low-entropy `.text` section, no
+/// imports, never meant to run) with `overlay` appended after the section data.
+#[must_use]
+pub fn pe(overlay: &[u8]) -> Vec<u8> {
+    pe_signed(overlay, None, &[]).0
+}
+
+/// Like [`pe`], plus an optional fake certificate table (`cert_len` bytes, a `WIN_CERTIFICATE`
+/// header followed by filler; not a real signature) after the overlay, and `after_cert`
+/// appended behind it. Returns the image and the certificate table's file range (empty at the
+/// overlay end when there is none).
+#[must_use]
+pub fn pe_signed(
+    overlay: &[u8],
+    cert_len: Option<usize>,
+    after_cert: &[u8],
+) -> (Vec<u8>, std::ops::Range<usize>) {
+    fn put16(b: &mut [u8], at: usize, v: u16) {
+        b[at..at + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    fn put32(b: &mut [u8], at: usize, v: u32) {
+        b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    let mut out = vec![0u8; PE_OVERLAY_OFFSET];
+    out[..2].copy_from_slice(b"MZ");
+    put32(&mut out, 0x3c, 0x40);
+    out[0x40..0x44].copy_from_slice(b"PE\0\0");
+    let coff = 0x44;
+    put16(&mut out, coff, 0x8664); // AMD64
+    put16(&mut out, coff + 2, 1); // one section
+    put16(&mut out, coff + 16, 240); // optional header size
+    put16(&mut out, coff + 18, 0x0022); // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+    let opt = coff + 20;
+    put16(&mut out, opt, 0x20b); // PE32+
+    out[opt + 2] = 14; // linker version
+    put32(&mut out, opt + 4, 0x200); // SizeOfCode
+    put32(&mut out, opt + 16, 0x1000); // AddressOfEntryPoint
+    put32(&mut out, opt + 20, 0x1000); // BaseOfCode
+    out[opt + 24..opt + 32].copy_from_slice(&0x1_4000_0000u64.to_le_bytes()); // ImageBase
+    put32(&mut out, opt + 32, 0x1000); // SectionAlignment
+    put32(&mut out, opt + 36, 0x200); // FileAlignment
+    put16(&mut out, opt + 40, 6); // OS version
+    put16(&mut out, opt + 48, 6); // subsystem version
+    put32(&mut out, opt + 56, 0x2000); // SizeOfImage
+    put32(&mut out, opt + 60, 0x200); // SizeOfHeaders
+    put16(&mut out, opt + 68, 3); // console subsystem
+    put16(&mut out, opt + 70, 0x8160); // DllCharacteristics
+    out[opt + 72..opt + 80].copy_from_slice(&0x10_0000u64.to_le_bytes()); // stack reserve
+    out[opt + 80..opt + 88].copy_from_slice(&0x1000u64.to_le_bytes()); // stack commit
+    out[opt + 88..opt + 96].copy_from_slice(&0x10_0000u64.to_le_bytes()); // heap reserve
+    out[opt + 96..opt + 104].copy_from_slice(&0x1000u64.to_le_bytes()); // heap commit
+    put32(&mut out, opt + 108, 16); // NumberOfRvaAndSizes
+    let section = opt + 240;
+    out[section..section + 5].copy_from_slice(b".text");
+    put32(&mut out, section + 8, 0x200); // VirtualSize
+    put32(&mut out, section + 12, 0x1000); // VirtualAddress
+    put32(&mut out, section + 16, 0x200); // SizeOfRawData
+    put32(&mut out, section + 20, 0x200); // PointerToRawData
+    put32(&mut out, section + 36, 0x6000_0020); // CODE | EXECUTE | READ
+    let code = [0x55u8, 0x48, 0x89, 0xe5, 0x31, 0xc0, 0x5d, 0xc3];
+    for (i, b) in out[0x200..0x400].iter_mut().enumerate() {
+        *b = code[i % code.len()];
+    }
+    out.extend_from_slice(overlay);
+    let start = out.len();
+    if let Some(len) = cert_len {
+        assert!(len >= 8 && len % 8 == 0, "certificate table length");
+        let mut cert = vec![0x5Au8; len];
+        cert[..4].copy_from_slice(&u32::try_from(len).unwrap().to_le_bytes());
+        cert[4..8].copy_from_slice(&[0x00, 0x02, 0x02, 0x00]); // revision 2.0, PKCS#7
+        out.extend_from_slice(&cert);
+        let security_dir = opt + 112 + 4 * 8;
+        put32(&mut out, security_dir, u32::try_from(start).unwrap());
+        put32(&mut out, security_dir + 4, u32::try_from(len).unwrap());
+    }
+    let cert = start..out.len();
+    out.extend_from_slice(after_cert);
+    (out, cert)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pe_builder_layout() {
+        let image = pe(b"tail");
+        assert!(image.starts_with(b"MZ"));
+        assert_eq!(&image[PE_OVERLAY_OFFSET..], b"tail");
+        let (signed, cert) = pe_signed(b"o", Some(16), b"x");
+        assert_eq!(cert, PE_OVERLAY_OFFSET + 1..PE_OVERLAY_OFFSET + 17);
+        assert_eq!(signed.last(), Some(&b'x'));
+    }
 
     #[test]
     fn eicar_is_68_bytes() {

@@ -19,7 +19,19 @@
 //! | [`MALFORMED_ID`] | Suspicious | 15 | — | claims to be a PE but cannot be parsed |
 //! | [`DOTNET_ID`], [`TLS_CALLBACKS_ID`], [`OVERLAY_ID`] | Info | 0 | — | facts for the report |
 //!
-//! Parser of untrusted input: covered by the `pe_analyze` fuzz target.
+//! Emitted by the [`engine`](crate::engine) through the helpers below (Phase 1.5 WP A); the
+//! output of [`analyze_pe`] itself is unchanged:
+//!
+//! | ID | Direction | Score | ATT&CK | Meaning |
+//! |---|---|---|---|---|
+//! | [`BLOAT_ID`] | Suspicious | 10 | T1027.001 | content ends in > 8 MiB of one repeated byte value; rescanned as `<trimmed>` ([`bloat_signal`], D-57) |
+//! | [`INSTALLER_ID`] | Info | 0 | — | overlay recognised as a 7-Zip SFX, WinRAR SFX, Inno Setup or NSIS payload; [`OVERLAY_HIGH_ENTROPY_ID`] is then dropped, the payload is still carved and scanned ([`recognise_installer`], D-56) |
+//!
+//! [`analyze_pe_layout`] additionally returns the overlay regions (certificate table cut out,
+//! both sides kept) that the engine carves as child objects (D-55); [`image_extent`] bounds an
+//! embedded PE found inside an overlay.
+//!
+//! Parser of untrusted input: covered by the `pe_analyze` and `overlay_carve` fuzz targets.
 
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -50,6 +62,10 @@ pub const DOTNET_ID: &str = "PE-DOTNET";
 pub const TLS_CALLBACKS_ID: &str = "PE-TLS-CALLBACKS";
 /// Info: data after the last section (certificate table excluded).
 pub const OVERLAY_ID: &str = "PE-OVERLAY";
+/// The content ends in a long run of one repeated byte value (binary padding, T1027.001).
+pub const BLOAT_ID: &str = "PE-BLOAT";
+/// Info: the overlay is the payload of a known installer / self-extractor stub.
+pub const INSTALLER_ID: &str = "PE-INSTALLER";
 
 const SCN_CNT_CODE: u32 = 0x0000_0020;
 const SCN_MEM_DISCARDABLE: u32 = 0x0200_0000;
@@ -539,6 +555,27 @@ fn evaluate(data: &[u8], parsed: &Parsed, partial: &mut Vec<String>) -> (PeFacts
 /// See the module documentation for the signal table.
 #[must_use]
 pub fn analyze_pe(data: &[u8], limits: &ScanLimits) -> PeReport {
+    analyze_pe_layout(data, limits).0
+}
+
+/// Where the image ends and which bytes lie outside it, from the parsed headers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeLayout {
+    /// End of the headers and of the last section's raw data (clamped to the analyzed bytes).
+    pub image_end: usize,
+    /// The certificate table, if it lies completely inside the analyzed bytes.
+    pub cert_table: Option<Range<usize>>,
+    /// Data outside the image with the certificate table cut out: up to two non-empty,
+    /// ascending, disjoint ranges (before and after the certificate table). Unlike
+    /// [`PeFacts::overlay`], which reports only the larger side, both sides are kept.
+    pub regions: Vec<Range<usize>>,
+}
+
+/// [`analyze_pe`] plus the [`PeLayout`] (`None` exactly when the facts are `None`). The report
+/// is identical to the one [`analyze_pe`] returns; the layout covers the same analyzed bytes
+/// (at most `limits.max_file_size`).
+#[must_use]
+pub fn analyze_pe_layout(data: &[u8], limits: &ScanLimits) -> (PeReport, Option<PeLayout>) {
     let cap = usize::try_from(limits.max_file_size).unwrap_or(usize::MAX);
     let full_len = data.len();
     let data = data.get(..cap).unwrap_or(data);
@@ -577,11 +614,12 @@ pub fn analyze_pe(data: &[u8], limits: &ScanLimits) -> PeReport {
                     format!("file has a PE signature but cannot be parsed: {error}"),
                 ));
             }
-            return PeReport {
+            let report = PeReport {
                 signals,
                 facts: None,
                 status: ScanStatus::unscanned(format!("PE parse error: {error}")),
             };
+            return (report, None);
         }
     };
 
@@ -589,11 +627,177 @@ pub fn analyze_pe(data: &[u8], limits: &ScanLimits) -> PeReport {
     let status = partial
         .into_iter()
         .fold(ScanStatus::Complete, ScanStatus::with_partial);
-    PeReport {
+    let report = PeReport {
         signals,
         facts: Some(facts),
         status,
+    };
+    (report, Some(layout(data, &parsed)))
+}
+
+/// End of the headers and of the last section's raw data, clamped to `data` (the same end
+/// [`overlay_range`] uses).
+fn image_end_of(data: &[u8], parsed: &Parsed) -> usize {
+    let len = data.len();
+    parsed
+        .sections
+        .iter()
+        .filter(|s| s.raw_size > 0)
+        .map(|s| {
+            to_usize(s.raw_offset)
+                .saturating_add(to_usize(s.raw_size))
+                .min(len)
+        })
+        .fold(to_usize(parsed.size_of_headers).min(len), usize::max)
+}
+
+/// The certificate table's range, if it lies completely inside `data`.
+fn cert_range(data: &[u8], parsed: &Parsed) -> Option<Range<usize>> {
+    let (offset, size) = parsed.cert_table?;
+    let start = to_usize(offset);
+    let end = start.checked_add(to_usize(size))?;
+    (end <= data.len()).then_some(start..end)
+}
+
+fn layout(data: &[u8], parsed: &Parsed) -> PeLayout {
+    let image_end = image_end_of(data, parsed);
+    let cert_table = cert_range(data, parsed);
+    let outside = image_end..data.len();
+    let regions = match &cert_table {
+        Some(cert) => vec![
+            outside.start..cert.start.clamp(outside.start, outside.end),
+            cert.end.clamp(outside.start, outside.end)..outside.end,
+        ],
+        None => vec![outside],
+    };
+    PeLayout {
+        image_end,
+        cert_table,
+        regions: regions.into_iter().filter(|r| !r.is_empty()).collect(),
     }
+}
+
+/// Length of the PE image that starts at `data[0]`: the end of its headers and section raw data,
+/// extended to the end of its certificate table when that lies inside `data` after the
+/// sections. `None` if `data` cannot be parsed as a PE (goblin in permissive mode, imports not
+/// parsed). Never more than `data.len()`, never zero for non-empty `data`.
+#[must_use]
+pub fn image_extent(data: &[u8]) -> Option<usize> {
+    let parsed = parse(data, Depth::NoImports).ok()?;
+    let end = image_end_of(data, &parsed);
+    let end = match cert_range(data, &parsed) {
+        Some(cert) if cert.start >= end => cert.end,
+        _ => end,
+    };
+    Some(end.max(1).min(data.len()))
+}
+
+/// Known installer / self-extractor payloads recognised in an overlay (D-56).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Installer {
+    /// 7-Zip SFX: the overlay starts with a 7z signature, or with the `;!@Install@!UTF-8!`
+    /// configuration block followed (after `;!@InstallEnd@!`, within 64 KiB) by a 7z signature.
+    SevenZipSfx,
+    /// WinRAR SFX: the overlay starts with a RAR 4 or RAR 5 signature.
+    WinRarSfx,
+    /// Inno Setup: the overlay starts with the setup-data identifier `Inno Setup Setup Data (`.
+    InnoSetup,
+    /// NSIS: a `firstheader` (`0xDEADBEEF` + `NullsoftInst` after the 4-byte flags field) at a
+    /// 512-byte aligned offset in the first 64 KiB of the overlay.
+    Nsis,
+}
+
+impl Installer {
+    /// Human-readable name.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::SevenZipSfx => "7-Zip SFX",
+            Self::WinRarSfx => "WinRAR SFX",
+            Self::InnoSetup => "Inno Setup",
+            Self::Nsis => "NSIS",
+        }
+    }
+}
+
+const SEVEN_ZIP_SIG: &[u8] = b"7z\xbc\xaf\x27\x1c";
+const SFX_CONFIG_START: &[u8] = b";!@Install@!UTF-8!";
+const SFX_CONFIG_END: &[u8] = b";!@InstallEnd@!";
+/// The configuration block and the 7z signature after it must lie in this many leading bytes.
+const SFX_CONFIG_MAX: usize = 64 * 1024;
+const INNO_SETUP_ID: &[u8] = b"Inno Setup Setup Data (";
+const NSIS_FIRST_HEADER: &[u8] = b"\xef\xbe\xad\xdeNullsoftInst";
+const NSIS_SEARCH: usize = 64 * 1024;
+
+/// Position of `needle` in `haystack`.
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Recognises the payload of a known installer or self-extractor stub by its markers in the
+/// overlay bytes (see [`Installer`] for the exact markers). Only markers are checked; the stub
+/// code and any certificate are not (there is no signer list yet, WP C).
+///
+/// The engine uses the result **only** to drop the overlay-shape heuristic
+/// [`OVERLAY_HIGH_ENTROPY_ID`] (a compressed installer payload is high-entropy by design); the
+/// overlay is carved and scanned exactly as for any other PE.
+#[must_use]
+pub fn recognise_installer(overlay: &[u8]) -> Option<Installer> {
+    if overlay.starts_with(SEVEN_ZIP_SIG) {
+        return Some(Installer::SevenZipSfx);
+    }
+    if overlay.starts_with(SFX_CONFIG_START) {
+        let head = overlay.get(..SFX_CONFIG_MAX).unwrap_or(overlay);
+        let archive_follows = find(head, SFX_CONFIG_END)
+            .and_then(|at| head.get(at.saturating_add(SFX_CONFIG_END.len())..))
+            .and_then(|rest| find(rest, SEVEN_ZIP_SIG))
+            .is_some();
+        if archive_follows {
+            return Some(Installer::SevenZipSfx);
+        }
+    }
+    if overlay.starts_with(b"Rar!\x1a\x07\x00") || overlay.starts_with(b"Rar!\x1a\x07\x01\x00") {
+        return Some(Installer::WinRarSfx);
+    }
+    if overlay.starts_with(INNO_SETUP_ID) {
+        return Some(Installer::InnoSetup);
+    }
+    let nsis = (0..NSIS_SEARCH).step_by(512).any(|at| {
+        let start = at.saturating_add(4);
+        overlay
+            .get(start..start.saturating_add(NSIS_FIRST_HEADER.len()))
+            .is_some_and(|marker| marker == NSIS_FIRST_HEADER)
+    });
+    nsis.then_some(Installer::Nsis)
+}
+
+/// [`INSTALLER_ID`] (Info) for a recognised installer payload.
+#[must_use]
+pub fn installer_signal(installer: Installer) -> Signal {
+    Signal::info(
+        SignalSource::Pe,
+        INSTALLER_ID,
+        format!(
+            "overlay is a {} payload; overlay-shape heuristics skipped, payload still scanned",
+            installer.name()
+        ),
+    )
+}
+
+/// [`BLOAT_ID`] (Suspicious, confidence 40, score 10, T1027.001): the content ended in `len`
+/// bytes of `byte`, which were removed before the content was scanned again. Stays below the
+/// `Suspicious` threshold on its own (and under the PE source cap of 35).
+#[must_use]
+pub fn bloat_signal(byte: u8, len: u64) -> Signal {
+    Signal::suspicious(
+        SignalSource::Pe,
+        40,
+        10,
+        BLOAT_ID,
+        format!("{len} bytes of trailing padding (byte 0x{byte:02X}) removed before scanning"),
+    )
+    .with_attack(["T1027.001"])
 }
 
 #[cfg(test)]
@@ -1134,6 +1338,137 @@ mod tests {
             );
             assert_eq!(ids(&report), [OVERLAY_ID]);
         }
+    }
+
+    #[test]
+    fn layout_keeps_both_sides_of_the_certificate_table() {
+        let limits = ScanLimits::default();
+        let mut pe = TestPe::new(true);
+        // No overlay, no certificate: no region.
+        let (report, layout) = analyze_pe_layout(&pe.build(), &limits);
+        let layout = layout.unwrap();
+        assert_eq!(report.facts.unwrap().overlay, None);
+        assert_eq!(layout.cert_table, None);
+        assert!(layout.regions.is_empty());
+
+        // Payload before and data after the certificate table: two regions, cert cut out.
+        pe.overlay = b"payload before the signature".to_vec();
+        pe.cert = Some(fake_cert(0x100));
+        pe.trailer = b"appended".to_vec();
+        let built = pe.layout();
+        let cert = built.cert.clone().unwrap();
+        let (report, layout) = analyze_pe_layout(&built.bytes, &limits);
+        let layout = layout.unwrap();
+        assert_eq!(layout.image_end, built.sections_end);
+        assert_eq!(layout.cert_table, Some(cert.clone()));
+        assert_eq!(
+            layout.regions,
+            vec![built.sections_end..cert.start, cert.end..built.bytes.len()]
+        );
+        // `analyze_pe` reports the larger side only, and is unchanged.
+        assert_eq!(
+            report.facts.unwrap().overlay,
+            Some(built.sections_end..cert.start)
+        );
+        assert_eq!(
+            analyze_pe(&built.bytes, &limits).signals,
+            analyze_pe_layout(&built.bytes, &limits).0.signals
+        );
+
+        // Certificate table out of bounds: the whole tail is one region.
+        let mut bytes = built.bytes.clone();
+        bytes.truncate(cert.start + 0x10);
+        let layout = analyze_pe_layout(&bytes, &limits).1.unwrap();
+        assert_eq!(layout.cert_table, None);
+        assert_eq!(layout.regions, vec![built.sections_end..bytes.len()]);
+
+        // Unparsable input: no layout.
+        assert_eq!(analyze_pe_layout(b"MZ", &limits).1, None);
+    }
+
+    #[test]
+    fn image_extent_ends_at_the_image_or_its_certificate() {
+        let mut pe = TestPe::new(false);
+        pe.overlay = b"overlay data".to_vec();
+        let built = pe.layout();
+        assert_eq!(image_extent(&built.bytes), Some(built.sections_end));
+        pe.overlay = Vec::new();
+        pe.cert = Some(fake_cert(0x80));
+        pe.trailer = b"after".to_vec();
+        let built = pe.layout();
+        assert_eq!(image_extent(&built.bytes), built.cert.map(|c| c.end));
+        // Truncated inside the sections: clamped, never beyond the input.
+        let cut = &built.bytes[..built.sections_end - 0x10];
+        assert!(image_extent(cut).is_some_and(|e| e <= cut.len()));
+        assert_eq!(image_extent(b"MZ not a pe"), None);
+        assert_eq!(image_extent(b""), None);
+    }
+
+    #[test]
+    fn installer_markers() {
+        let seven = b"7z\xbc\xaf\x27\x1c\x00\x04rest".to_vec();
+        assert_eq!(recognise_installer(&seven), Some(Installer::SevenZipSfx));
+        let mut config = b";!@Install@!UTF-8!\nTitle=\"x\"\n;!@InstallEnd@!\n".to_vec();
+        config.extend_from_slice(&seven);
+        assert_eq!(recognise_installer(&config), Some(Installer::SevenZipSfx));
+        // Configuration block without an archive after its end marker.
+        let lone = b";!@Install@!UTF-8!\n;!@InstallEnd@!\nno archive".to_vec();
+        assert_eq!(recognise_installer(&lone), None);
+        // Archive signature before the end marker does not count.
+        let mut early = b";!@Install@!UTF-8!\n".to_vec();
+        early.extend_from_slice(&seven);
+        early.extend_from_slice(b";!@InstallEnd@!\n");
+        assert_eq!(recognise_installer(&early), None);
+        // Archive beyond the 64 KiB configuration window.
+        let mut far = b";!@Install@!UTF-8!\n;!@InstallEnd@!\n".to_vec();
+        far.resize(SFX_CONFIG_MAX, b' ');
+        far.extend_from_slice(&seven);
+        assert_eq!(recognise_installer(&far), None);
+
+        assert_eq!(
+            recognise_installer(b"Rar!\x1a\x07\x01\x00..."),
+            Some(Installer::WinRarSfx)
+        );
+        assert_eq!(
+            recognise_installer(b"Rar!\x1a\x07\x00..."),
+            Some(Installer::WinRarSfx)
+        );
+        assert_eq!(
+            recognise_installer(b"Inno Setup Setup Data (6.2.2)\0..."),
+            Some(Installer::InnoSetup)
+        );
+        assert_eq!(recognise_installer(b"xInno Setup Setup Data (6.2.2)"), None);
+
+        for at in [0usize, 512, 64 * 1024 - 512] {
+            let mut nsis = vec![0u8; at + 4];
+            nsis.extend_from_slice(NSIS_FIRST_HEADER);
+            assert_eq!(recognise_installer(&nsis), Some(Installer::Nsis), "{at}");
+        }
+        for at in [1usize, 511, 64 * 1024] {
+            let mut nsis = vec![0u8; at + 4];
+            nsis.extend_from_slice(NSIS_FIRST_HEADER);
+            assert_eq!(recognise_installer(&nsis), None, "{at}");
+        }
+        assert_eq!(recognise_installer(b""), None);
+        assert_eq!(recognise_installer(&noise(4096, 3)), None);
+    }
+
+    #[test]
+    fn helper_signals_stay_below_suspicious() {
+        let bloat = bloat_signal(0, 300 << 20);
+        assert_eq!((bloat.id.as_str(), bloat.score), (BLOAT_ID, 10));
+        assert_eq!(bloat.direction, Direction::Suspicious);
+        let installer = installer_signal(Installer::Nsis);
+        assert_eq!(installer.direction, Direction::Info);
+        assert_eq!(installer.score, 0);
+        // Even together with every other PE heuristic the PE source cap holds.
+        let all = vec![
+            bloat,
+            installer,
+            Signal::suspicious(SignalSource::Pe, 60, 20, WX_SECTION_ID, "x"),
+            Signal::suspicious(SignalSource::Pe, 80, 25, PACKER_SECTION_ID, "x"),
+        ];
+        assert_eq!(decide(&all, &Policy::default()).verdict, Verdict::Clean);
     }
 
     #[test]

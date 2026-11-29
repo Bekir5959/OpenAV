@@ -1,9 +1,10 @@
 //! Scan engine: SHA-256 hash DB, YARA-X, file type detection, bounded archive extraction, PE
-//! analysis and file name tricks. Handles untrusted input; inside the service it runs only in
-//! the worker process (in Phase 1 it runs in-process inside the CLI).
+//! analysis, overlay carving, padding removal and file name tricks. Handles untrusted input;
+//! inside the service it runs only in the worker process (in Phase 1 it runs in-process inside
+//! the CLI).
 //!
-//! The detection modules (`filetype`, `names`, `pe`, `archive`, `hashdb`, `yara`) do not call
-//! each other; [`engine`] combines them into a per-object report tree.
+//! The detection modules (`filetype`, `names`, `pe`, `archive`, `carve`, `hashdb`, `yara`) do
+//! not call each other; [`engine`] combines them into a per-object report tree.
 //!
 //! Platform-independent.
 
@@ -11,6 +12,7 @@
 #![deny(clippy::indexing_slicing)]
 
 pub mod archive;
+pub mod carve;
 pub mod engine;
 pub mod filetype;
 pub mod hashdb;
