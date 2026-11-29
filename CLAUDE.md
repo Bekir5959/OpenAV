@@ -21,7 +21,7 @@ Licence: **AGPL-3.0-or-later** with an AGPL v3 §7 additional permission (`LICEN
 | `docs/DECISIONS.md` | **Authoritative decision log** — wins over everything else below |
 | `docs/PROJECT_BRIEF.md` | Original project brief: goals, attack surface, roadmap (phases 0–12) |
 | `docs/ARCHITECTURE.md` | Process model, crates, data flows, language map |
-| `docs/THREAT_MODEL.md` | Threat model (T-01…T-139, proposals T-HD-*); update it for every new module |
+| `docs/THREAT_MODEL.md` | Threat model (T-01…T-147, proposals T-HD-*); update it for every new module |
 | `docs/COVERAGE.md` | MITRE ATT&CK coverage map; update when detections change |
 | `docs/RESEARCH.md` | Crate and platform research with sources |
 | `docs/TESTING.md`, `docs/RULES.md` | Test strategy, rule-writing guide |
@@ -64,7 +64,10 @@ findings are fixed (D-88..D-94) and Windows CI is green (run 27; report
 `docs/audits/2026-11-29-phase1_5.md`). Since D-63 the project is licensed AGPL-3.0-or-later (with the `LICENSE-EXCEPTION`
 §7 permission); UnRAR lives only in the separate permissive program `av-rar-worker` (D-80..D-83,
 `docs/RAR_WORKER_PLAN.md`), whose Windows CI runs are green. The VIRUSKOV addendum is accepted (D-71).
-Next: Phase 6.5 (emulation, `docs/PHASE6_5_PLAN.md`, D-98/D-99), then Phase 7 (`docs/PHASE7_PLAN.md`)
+Phase 6.5 (emulation, `docs/PHASE6_5_PLAN.md`, D-98/D-99) is in progress: WP A (`av-emu-proto`,
+D-102) and WP B (scanner client `av-scan::emu`, D-103; the libmwemu worker `av-emu-worker`,
+D-105..D-109) are implemented; WP C–E follow.
+Next: finish Phase 6.5, then Phase 7 (`docs/PHASE7_PLAN.md`)
 and Phase 8; the next independent audit follows Phase 8 (D-95). Maintainer protection goals are in
 `docs/PLAN_ADDENDUM_PROTECTION.md` (D-100, D-101).
 
@@ -74,13 +77,16 @@ and Phase 8; the next independent audit follows Phase 8 (D-95). Maintainer prote
 |---|---|---|---|
 | **Rust** (edition 2024, MSRV 1.95, toolchain pinned 1.97.0) | `crates/*`, `fuzz/` | All first-party code: engine, service, CLI, drivers later | Cargo workspace |
 | **C++** (third-party only) | inside the `unrar_sys` crate (UnRAR 7.1, 83 `.cpp`/64 `.hpp`) | RAR decompression, only inside the separate MIT OR Apache-2.0 program `av-rar-worker` (D-63, D-80); `av-scan` reaches it over the `av-rar-proto` pipe protocol | `unrar_sys/build.rs` via the `cc` crate, warnings **disabled** upstream, static link |
+| **C / assembly** (third-party only) | inside the `ring` crate (BoringSSL-derived; via `rustls` ← `ureq` ← `libmwemu`) | Linked only into the AGPL program `av-emu-worker`; dead code there (libmwemu's symbol-server download path, never enabled, D-106, D-107) | `ring/build.rs` via the `cc` crate (needs MSVC tools for the Windows target) |
 | **Win32 C ABI** | `windows-sys` / `windows` crates | Raw FFI to OS APIs (Windows-only code paths) | Rust bindings, no C compiler |
 | **C ABI exports** | `av-amsi` (cdylib) | COM entry points for the AMSI provider (hand-written vtables, D-48) | Cargo `cdylib` |
 | YARA rule language | `rules/yara/` (Phase 1) | Detection rules compiled by yara-x | yara-x at run time |
 | TOML / YAML / Markdown | config, `.github/workflows/`, docs | Build config, CI, documentation | — |
 
 Cross-language links today: **Rust → C++** only through `unrar_sys` (hand-written `extern "C"`
-declarations, no bindgen), linked into `av-rar-worker` alone (`cargo tree -i unrar_sys`). Deliberately pure-Rust replacements: `libbz2-rs-sys` (bzip2),
+declarations, no bindgen), linked into `av-rar-worker` alone (`cargo tree -i unrar_sys`);
+**Rust → C/asm** through `ring` (its own bindings), linked into `av-emu-worker` alone
+(`cargo tree -i ring`). Deliberately pure-Rust replacements: `libbz2-rs-sys` (bzip2),
 `miniz_oxide` (deflate), `lzma-rust2` (xz/LZMA). `yara-x` (pure Rust + wasmtime JIT) runs the YARA rules in `av-scan`. Planned:
 kernel driver with `windows-drivers-rs` + bindgen over `fltKernel.h` (Phase 10, test-signing VM
 only). Known upstream issue: `unrar_sys/build.rs` uses host `cfg!(windows)` instead of
@@ -113,6 +119,7 @@ paths, never re-resolved paths.
 | `av-worker` / `av-sandbox` | bin / lib | Low-privilege parsing worker and its launcher |
 | `av-rar-proto` | lib (MIT OR Apache-2.0) | RAR worker pipe protocol: bounded frames, archive in, entries out (std only) |
 | `av-emu-proto` | lib (MIT OR Apache-2.0) | Emulator worker pipe protocol: bounded frames, sample in, facts out (events, API trace, dumps, final status; std only, D-102); checked by the licence-boundary test |
+| `av-emu-worker` | bin + lib | Separate emulator program: libmwemu (`=1.0.2`) behind `av-emu-proto`, one emulation per process, stdio isolated, no network/host files, raw code everywhere and PE images on Windows with the host's own DLLs, W→X/self-modification/exception/unsupported facts, bounded dumps and API trace (D-105..D-109); `EngineConfig::emu_worker` |
 | `av-rar-worker` | bin + lib (MIT OR Apache-2.0) | Separate RAR program: UnRAR (`unrar_sys`) + D-19/D-35 wrapper, own budget; no AGPL dependency (licence-boundary test); own fuzz workspace `crates/av-rar-worker/fuzz` |
 | `av-fs` | lib | Safe file primitives (`OBJ_DONT_REPARSE`, file IDs, POSIX delete) |
 | `av-ipc` | lib | ACL'd named-pipe IPC with client verification |
@@ -132,12 +139,13 @@ Other directories: `fuzz/` (cargo-fuzz targets, separate workspace), `rules/`, `
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo check --workspace --all-targets --target x86_64-pc-windows-msvc --exclude av-rar-worker  # Windows type-check (D-83: only the UnRAR program needs MSVC C++)
+cargo check --workspace --all-targets --target x86_64-pc-windows-msvc --exclude av-rar-worker --exclude av-emu-worker  # Windows type-check (D-83, D-105: UnRAR C++ and ring need MSVC tools)
 cargo +1.95 check --workspace --all-targets                             # MSRV (D-30)
 cargo deny check                                                        # licenses, bans, advisories, sources
-cargo audit --deny warnings                                             # RustSec advisories (also: -f fuzz/Cargo.lock)
+cargo audit --deny warnings                                             # RustSec advisories (also: -f fuzz/Cargo.lock); ignores in .cargo/audit.toml
 cargo tree -i unrar_sys                                                 # only av-rar-worker (D-80)
 cargo test -p av-rar-worker --test licence_boundary                     # RAR worker licence boundary (also a CI step)
+cargo test -p av-emu-worker --test libmwemu_guard                       # libmwemu pin + D-105 (b) tempdir guard (part of cargo test)
 cargo deny --manifest-path crates/av-rar-worker/fuzz/Cargo.toml --config fuzz/deny.toml check
 cargo +nightly fuzz build                                               # all fuzz targets compile
 cargo +nightly fuzz build --fuzz-dir crates/av-rar-worker/fuzz          # the worker's own (permissive) fuzz workspace
@@ -146,7 +154,8 @@ cargo +nightly fuzz run <target> -- -max_total_time=60                  # target
 
 `cargo test --workspace` builds the `av-rar-worker` program; the RAR tests of `av-scan` and
 `av-cli` run it from `target/<profile>/` (`av_testkit::rar_worker_program`) and fail if it is
-missing (D-83).
+missing (D-83). The same holds for `av-emu-worker` (`av_testkit::emu::emu_worker_program`; its own
+integration tests use the program Cargo builds for them, D-109).
 
 Notes: `.cargo/config.toml` links the MSVC CRT statically — never set `RUSTFLAGS` for Windows
 builds (it would override that; Linux-only sanitizer runs may set it). Release builds must stay on the x86-64-v1 baseline (no `target-cpu=native`; release

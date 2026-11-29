@@ -14,6 +14,7 @@ use std::time::Instant;
 
 use av_core::{Reputation, ScanLimits, ScanStatus, Verdict};
 use av_scan::archive::RarWorker;
+use av_scan::emu::EmuWorker;
 use av_scan::engine::{Engine, EngineConfig, ObjectReport};
 use av_scan::hashdb::{DbKind, HashDb};
 use av_scan::yara::{RuleSet, builtin_sources, load_dir};
@@ -151,6 +152,9 @@ pub fn build_engine(opts: &EngineOptions) -> Result<Engine, String> {
         // RAR containers go to `av-rar-worker` next to this executable, never one found on PATH
         // (D-80); without it they are reported as not scanned.
         rar_worker: RarWorker::beside_current_exe(),
+        // The emulator worker is likewise `av-emu-worker` next to this executable, never one on
+        // PATH (D-103, D-108); the emulation stage that uses it comes with Phase 6.5 WP C.
+        emu_worker: EmuWorker::beside_current_exe(),
         fuzzy_families: fuzzy::load_fuzzy_families(opts.fuzzy_families.as_deref())?,
         icon_references: fuzzy::load_icon_references(opts.icon_references.as_deref())?,
         ..EngineConfig::default()
@@ -742,6 +746,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// D-108: both worker programs come from next to this executable, never from PATH.
+    #[test]
+    fn workers_are_located_beside_the_executable() {
+        let engine = build_engine(&EngineOptions::default()).unwrap();
+        assert_eq!(engine.config().emu_worker, EmuWorker::beside_current_exe());
+        assert_eq!(engine.config().rar_worker, RarWorker::beside_current_exe());
+        assert!(matches!(
+            &engine.config().emu_worker,
+            EmuWorker::Program(path) if path.is_absolute()
+        ));
     }
 
     fn scan_dir(dir: &Path) -> (Summary, Vec<FileRecord>) {

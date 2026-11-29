@@ -25,8 +25,10 @@ av-memscan = { path = "../crates/av-memscan" }
 # Permissive protocol crate only; the RAR worker (UnRAR) is never linked into this AGPL workspace
 # (D-80). The worker has its own permissive fuzz workspace in crates/av-rar-worker/fuzz.
 av-rar-proto = { path = "../crates/av-rar-proto" }
-# Permissive emulation protocol (Phase 6.5, D-102); no emulator is linked into this workspace.
+# Permissive emulation protocol (Phase 6.5, D-102).
 av-emu-proto = { path = "../crates/av-emu-proto" }
+# The emulator worker library (AGPL, libmwemu inside) for emu_worker_run (D-107).
+av-emu-worker = { path = "../crates/av-emu-worker" }
 # Already in the lock file (through av-scan); icon_decode compresses PNG IDAT data.
 flate2 = "1.1.11"
 
@@ -201,6 +203,13 @@ bench = false
 [[bin]]
 name = "tlsh_digest"
 path = "fuzz_targets/tlsh_digest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "emu_worker_run"
+path = "fuzz_targets/emu_worker_run.rs"
 test = false
 doc = false
 bench = false

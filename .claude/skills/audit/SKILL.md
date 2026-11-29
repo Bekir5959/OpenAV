@@ -36,14 +36,14 @@ It writes logs and `summary.tsv` to `target/audit/` (git-ignored) and prints a t
 
 | Area | Checks |
 |---|---|
-| Rust | `cargo fmt --check`, `clippy -D warnings`, `cargo test`, Windows type-check (`x86_64-pc-windows-msvc`, all but `av-rar-worker`), `cargo deny check` (and for `fuzz/` and `crates/av-rar-worker/fuzz` with `fuzz/deny.toml`), `cargo audit`, `cargo doc -D warnings` |
+| Rust | `cargo fmt --check`, `clippy -D warnings`, `cargo test`, Windows type-check (`x86_64-pc-windows-msvc`, all but `av-rar-worker` and `av-emu-worker`), `cargo deny check` (and for `fuzz/` and `crates/av-rar-worker/fuzz` with `fuzz/deny.toml`), `cargo audit`, `cargo doc -D warnings` |
 | RAR licence boundary | `cargo tree -i unrar_sys` lists no `av-` crate but `av-rar-worker` (`unrar-linkage.txt`); `cargo test -p av-rar-worker --test licence_boundary` (D-80) |
 | Unsafe | inventory of every `unsafe` occurrence (`unsafe-inventory.txt`); the `clippy::undocumented_unsafe_blocks` lint enforces `// SAFETY:` comments |
 | FFI | first-party `extern "C"`/`no_mangle` items, `-sys` crates, crates with native builds via cc/cmake/bindgen (`ffi-surface.txt`) |
 | Fuzzing | parser crates without fuzz coverage, doc references to non-existent targets (`fuzz-coverage.txt`), `cargo +nightly fuzz build` (also `--fuzz-dir crates/av-rar-worker/fuzz`), short runs of each target |
 | Sanitizers | `cargo +nightly test` with `-Zsanitizer=address` and C/C++ compiled with `-fsanitize=address,undefined` |
 | C/C++ first-party | `cppcheck`, `clang-tidy` (bugprone, cert, clang-analyzer, performance) — skipped when there is none |
-| C/C++ vendored | informational `cppcheck` over UnRAR in `unrar_sys` (not a gate; we do not patch upstream) |
+| C/C++ vendored | informational `cppcheck` over UnRAR in `unrar_sys` (not a gate; we do not patch upstream); `ring`'s C/asm (via libmwemu, only in `av-emu-worker`, dead code, D-106) is listed in `ffi-surface.txt` and not audited further |
 | Licensing | `reuse lint` (every file has SPDX licence and copyright information, via header or `REUSE.toml`; D-63) |
 | Other files | `actionlint`, `taplo fmt --check`, `markdownlint` when installed |
 | Malware safety | no committed executables/archives, no literal EICAR string in tracked files |
@@ -66,7 +66,10 @@ Read the logs, then review these areas yourself:
    re-check: `unrar_sys/build.rs` uses host `cfg!(windows)` (breaks cross-compilation of
    `av-rar-worker`) and builds UnRAR with warnings disabled; `unrar::read()` has no size cap (we
    must use our own wrapper, D-19). The scanner ↔ RAR worker pipe (`av-rar-proto`, D-80..D-82) is
-   a trust boundary too: every frame from the worker is hostile, every byte re-charged.
+   a trust boundary too: every frame from the worker is hostile, every byte re-charged. The same
+   holds for the emulator worker pipe (`av-emu-proto`, D-102/D-103); in `av-emu-worker` re-check
+   the libmwemu constraints of D-107 (no `winver`/download/ISO API, no guest file system, stdio
+   isolation, `catch_unwind`) and that `tests/libmwemu_guard.rs` still covers the pinned version.
 3. **Untrusted input** — every parser: budgets (`av_core::Budget`) applied to real bytes, no
    unbounded allocation from declared sizes, no recursion without depth limit, fuzz target exists
    and its assertions are meaningful.

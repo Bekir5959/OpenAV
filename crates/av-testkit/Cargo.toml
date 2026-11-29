@@ -1,6 +1,6 @@
 [package]
 name = "av-testkit"
-description = "Test-only helpers: EICAR generator, archive builders and synthetic Authenticode images. Never shipped."
+description = "Test-only helpers: EICAR generator, archive builders, synthetic Authenticode images and emulator write-execute stubs. Never shipped."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

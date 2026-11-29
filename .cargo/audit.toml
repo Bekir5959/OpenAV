@@ -1,8 +1,17 @@
 # cargo-audit configuration. Every ignored advisory needs a justification (docs/DECISIONS.md).
 [advisories]
 ignore = [
-    # RUSTSEC-2026-0543 "chrono is unmaintained": only a *build* dependency of yara-x-proto
-    # (protobuf code generation in yara-x's build script); not linked into any shipped binary.
-    # Re-check on every yara-x update (D-36).
+    # RUSTSEC-2026-0543 "chrono is unmaintained" (informational, no vulnerability): a *build*
+    # dependency of yara-x-proto (protobuf code generation in yara-x's build script). Re-check on
+    # every yara-x update (D-36). Since D-106 (d) chrono is also a normal dependency of libmwemu
+    # and linked into av-emu-worker; this entry is unchanged and that scope change is flagged for
+    # the maintainer's review (D-106).
     "RUSTSEC-2026-0543",
+    # RUSTSEC-2023-0018 (remove_dir_all 0.5.3, TOCTOU in recursive deletion) and RUSTSEC-2018-0017
+    # (tempdir unmaintained): both only through libmwemu's `tempdir` dependency (av-emu-worker),
+    # which libmwemu uses only in its own tests; OpenAV never calls it, and
+    # crates/av-emu-worker/tests/libmwemu_guard.rs fails if that changes. Re-evaluated on every
+    # libmwemu version bump (pinned =1.0.2). Same exceptions as deny.toml (D-105 (b)).
+    "RUSTSEC-2023-0018",
+    "RUSTSEC-2018-0017",
 ]

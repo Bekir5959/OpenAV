@@ -1,0 +1,53 @@
+[package]
+name = "av-emu-worker"
+description = "Separate emulator worker program: libmwemu behind the av-emu-proto pipe protocol (sample in, facts out)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "av-emu-worker"
+path = "src/main.rs"
+
+[[test]]
+# Spawns itself as a child that isolates its standard handles, prints noise and serves a
+# session; no libtest harness, so nothing captures the child's output.
+name = "stdio_isolation"
+path = "tests/stdio_isolation.rs"
+harness = false
+
+[dependencies]
+av-emu-proto = { path = "../av-emu-proto" }
+# The emulator (Apache-2.0), pinned exactly: its dependency exceptions (CDLA-Permissive-2.0 via
+# webpki-roots; RUSTSEC-2023-0018/RUSTSEC-2018-0017 via its test-only tempdir) are re-evaluated
+# on every version bump (docs/DECISIONS.md D-99, D-105, D-107; tests/libmwemu_guard.rs).
+libmwemu = "=1.0.2"
+# libmwemu reports unimplemented APIs/instructions only through the `log` facade (logcap.rs).
+log = "0.4.35"
+
+[target.'cfg(unix)'.dependencies]
+# Safe dup2 onto the standard descriptors (stdio isolation).
+rustix = { version = "1.1.6", features = ["stdio"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_SystemInformation",
+] }
+# Random names for the private, delete-on-close sample file of PE emulation.
+tempfile = "3.27.0"
+
+[dev-dependencies]
+# The real scanner client drives the real program in tests/binary.rs (both AGPL).
+av-core.workspace = true
+av-scan.workspace = true
+av-testkit = { path = "../av-testkit" }
+# `tests/libmwemu_guard.rs` reads `cargo metadata` output.
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -194,6 +194,10 @@ pub struct EngineConfig {
     /// Where the separate RAR worker program comes from (D-80). The default is
     /// `av-rar-worker` next to the running executable; it is never searched on `PATH`.
     pub rar_worker: archive::RarWorker,
+    /// Where the separate emulator worker program comes from (D-103, D-108). The default is
+    /// `av-emu-worker` next to the running executable; it is never searched on `PATH`. Wired
+    /// ahead of the engine's emulation stage (Phase 6.5 WP C), which is its only user.
+    pub emu_worker: crate::emu::EmuWorker,
     /// TLSH family list (H-8, D-75). The default is **empty**; embedders load
     /// [`FamilyList::bundled`] (and optionally merge a list file), as `av-cli` does.
     pub fuzzy_families: FamilyList,
@@ -212,6 +216,7 @@ impl Default for EngineConfig {
             dedup: DedupLimits::default(),
             signers: SignerList::new(),
             rar_worker: archive::RarWorker::default(),
+            emu_worker: crate::emu::EmuWorker::default(),
             fuzzy_families: FamilyList::new(),
             icon_references: IconReferences::new(),
         }
@@ -2409,6 +2414,15 @@ mod tests {
     fn scan(e: &Engine, name: &str, data: &[u8]) -> ObjectReport {
         let mut sc = e.scanner();
         e.scan_bytes(&mut sc, name, data, Origin::default())
+    }
+
+    /// D-108: the emulator worker defaults to the program next to the executable.
+    #[test]
+    fn emu_worker_defaults_beside_the_executable() {
+        assert_eq!(
+            EngineConfig::default().emu_worker,
+            crate::emu::EmuWorker::beside_current_exe()
+        );
     }
 
     #[test]

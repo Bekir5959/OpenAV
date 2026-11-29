@@ -7,6 +7,8 @@
 //! - Archive builders work in memory; nothing is written to disk unless the caller does it.
 //! - [`authenticode`] builds minimal PEs with synthetic (cryptographically meaningless)
 //!   Authenticode signatures for chosen signer certificates (D-64).
+//! - [`emu`] builds synthetic write → execute stubs (raw code and minimal PEs) for the emulator
+//!   tests; they are only ever emulated (D-109).
 //! - [`icons`] draws synthetic icons (no third-party icon files, ever), encodes them as DIB and
 //!   PNG `RT_ICON` data and builds PEs with a `.rsrc` section (H-8, D-76..D-78).
 //!
@@ -21,6 +23,7 @@
 )]
 
 pub mod authenticode;
+pub mod emu;
 pub mod icons;
 
 use std::io::{Cursor, Write};

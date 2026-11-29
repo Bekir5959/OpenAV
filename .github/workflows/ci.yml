@@ -132,6 +132,9 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit
+      # Ignored advisories live in .cargo/audit.toml, each with its justification: the libmwemu
+      # test-only `tempdir` exceptions RUSTSEC-2023-0018/RUSTSEC-2018-0017 (D-105 (b), guarded by
+      # crates/av-emu-worker/tests/libmwemu_guard.rs) and the build-only chrono advisory.
       - run: cargo audit --deny warnings
 
   fuzz:

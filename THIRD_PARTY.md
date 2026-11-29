@@ -27,6 +27,7 @@ sources in the Cargo registry).
 | **UnRAR** (C++, Alexander Roshal) | 7.1 | the `unrar_sys` 0.5.8 crate, which vendors 83 `.cpp` / 64 `.hpp` files and compiles them with the `cc` crate | **UnRAR licence** (freeware, not OSI) — full text in [`LICENSES/LicenseRef-UnRAR.txt`](LICENSES/LicenseRef-UnRAR.txt) | Used only to *read* RAR archives (D-19, D-20). The licence forbids using the source to build a RAR-compatible archiver or re-create the RAR compression algorithm; the project contains no such code (the test kit only writes uncompressed RAR5 headers). `unrar_sys` declares `MIT OR Apache-2.0` for its Rust code, which cargo-deny sees; the UnRAR licence is tracked here manually. Not patched by this project. Since D-80 it is linked only into the separate, `MIT OR Apache-2.0` program `av-rar-worker` (`docs/RAR_WORKER_PLAN.md`), which contains no AGPL crate and talks to the scanner over the `av-rar-proto` pipe protocol; no AGPL binary of the project contains UnRAR (`cargo tree -i unrar_sys`), so permission (b) of [`LICENSE-EXCEPTION`](LICENSE-EXCEPTION) (D-63) is no longer needed by anything the project builds (it stays in the text). The licence text is byte-identical to `vendor/unrar/license.txt` in the crate. The `unrar_sys` package itself ships no `LICENSE-MIT`/`LICENSE-APACHE` file for its Rust code (texts are in the upstream repository). |
 | ↳ parts of UnRAR under other terms (`vendor/unrar/acknow.txt`) | 7.1 | inside `unrar_sys` | **BSD licence** (Intel Slicing-by-8 CRC32, `crc.cpp`: "Copyright (c) 2004-2006 Intel Corporation"); **public domain** (Szymon Stefanek AES `rijndael.cpp`, Steve Reid SHA-1 `sha1.cpp`, Samuel Neves BLAKE2s `blake2s*.cpp`, Dmitry Shkarin PPMII / Dmitry Subbotin range coder `model.cpp`, `suballoc.cpp`) | The Intel BSD licence requires that binary distributions reproduce its copyright notice, conditions and disclaimer in the documentation: ship `acknow.txt` (or its Intel section) with any binary that contains UnRAR (only `av-rar-worker` since D-80). All of these are GPL-compatible and covered by permission (b) as parts of "the UnRAR library". |
 | Other C / asm compiled by crate build scripts | — | `wasmtime` (`src/runtime/vm/helpers.c`), `iana-time-zone-haiku` (`implementation.cc`, Haiku targets only, never built here), `cc` (compiler-probe files) | same licence as the crate (`Apache-2.0 WITH LLVM-exception`, `MIT OR Apache-2.0`) | Written by the crates' own authors; no differently licensed vendored code. `libbz2-rs-sys`, `zlib-rs`, `miniz_oxide`, `lzma-rust2`, `ppmd-rust` are Rust ports and compile no C (`libbz2-rs-sys` only ships the `bzlib.h` header, bzip2 licence). |
+| **ring** (C and assembly, BoringSSL-derived) | 0.17.14 | the `ring` crate (via `rustls` ← `ureq` ← `libmwemu`), compiled by its `build.rs` with `cc` | `Apache-2.0 AND ISC` (declared; `LICENSE`, `LICENSE-BoringSSL`, `LICENSE-other-bits`; `third_party/fiat` is Apache-2.0, fiat-crypto authors) | Linked only into the AGPL program `av-emu-worker` (D-106 (d)). Dead code there: libmwemu reaches `ureq`/TLS only through its Windows-version download path, which the worker never enables (D-107 (b)). Its build script needs MSVC's tools for the Windows target, hence the `--exclude av-emu-worker` of the Linux-hosted Windows type-check (D-105 (c)). Binary distributions of `av-emu-worker` carry its licence files. |
 | **libFuzzer** (C++, LLVM project) — fuzzing only | LLVM, as vendored by `libfuzzer-sys` 0.4.13 | `libfuzzer-sys` compiles 51 vendored files with `cc` | file headers: `Apache-2.0 WITH LLVM-exception`; the crate declares `(MIT OR Apache-2.0) AND NCSA` (LLVM's pre-2019 licence) | Only in the separate `fuzz/` workspace; never shipped. `NCSA` is not in the root `deny.toml` allow list; `fuzz/deny.toml` (same policy) allows it for `libfuzzer-sys` only, and `cargo deny --manifest-path fuzz/Cargo.toml --config fuzz/deny.toml check` runs in CI and in the `audit` skill (D-70). |
 
 <!-- REUSE-IgnoreEnd -->
@@ -60,13 +61,41 @@ binaries. Licences are as declared by each crate; where a crate offers a choice,
 it under a permissive option (for `r-efi`, MIT OR Apache-2.0 — never the LGPL option). Notable
 licences beyond MIT/Apache-2.0: `Apache-2.0 WITH LLVM-exception` (wasmtime/cranelift, via
 `yara-x`), `BSD-3-Clause`, `Zlib`, `Unicode-3.0`, `bzip2-1.0.6` (`libbz2-rs-sys`, D-28), and
-`CC0`/`Unlicense`/`0BSD` options, and MPL-2.0 data inside `psl` (below). GPL/AGPL/LGPL-only crates
+`CC0`/`Unlicense`/`0BSD` options, MPL-2.0 data inside `psl` (below), and `CDLA-Permissive-2.0`
+data in `webpki-roots` (below). GPL/AGPL/LGPL-only crates
 are not allowed (D-04). Every licence in the tree is compatible with distributing the combined work
 under AGPL-3.0-or-later (Apache-2.0 and its LLVM exception are GPLv3-compatible; MPL-2.0 through
 its secondary-licence clause — the Public Suffix List carries no "Incompatible With Secondary
 Licenses" notice); no GPL-2.0-only, EPL, CDDL, SSPL, BUSL or non-commercial licence occurs.
 
-Licence notes that cargo-deny cannot see:
+Licence notes that cargo-deny cannot see, and exceptions it was told about:
+
+- **`libmwemu` 1.0.2** (Apache-2.0, the emulator inside the AGPL program `av-emu-worker`, Phase
+  6.5, D-98/D-99/D-105..D-107) brings: **`webpki-roots`** 0.26.11 and 1.0.12 (the Mozilla CA
+  list as data, **`CDLA-Permissive-2.0`**, allowed in `deny.toml` for this reason, text in
+  [`LICENSES/CDLA-Permissive-2.0.txt`](LICENSES/CDLA-Permissive-2.0.txt); §2.1 of the agreement:
+  a binary distribution of `av-emu-worker` must include that text), **`ureq`**/**`rustls`**/
+  **`ring`** (TLS for libmwemu's Microsoft symbol-server download, never enabled by the worker;
+  `ring` compiles C/asm, section 1), **`tempdir`** 0.3.7 → **`remove_dir_all`** 0.5.3 (used only
+  by libmwemu's own tests; RUSTSEC-2018-0017 and RUSTSEC-2023-0018 are ignored with a reason in
+  `deny.toml` and `.cargo/audit.toml`, guarded by `crates/av-emu-worker/tests/libmwemu_guard.rs`),
+  and **`chrono`** as a normal dependency (RUSTSEC-2026-0543, informational; the existing audit
+  ignore now also covers a linked crate, flagged in D-106 (d)). Further notable crates through it:
+  `iced-x86` (MIT, the x86 decoder), `goblin` 0.9 (MIT), `gdbstub` (MIT OR Apache-2.0, unused
+  debugger stub), `minidump` (MIT), `yaxpeax-arm` (0BSD). The Windows DLLs libmwemu needs are
+  never bundled (section 5). All exceptions are re-evaluated on every libmwemu version bump (exact
+  pin `=1.0.2`). The `webpki-roots` licence statement, quoted from its `README.md` (links
+  written out), records the use of the CDLA text for `reuse lint`:
+
+<!-- SPDX-SnippetBegin -->
+<!-- SPDX-SnippetCopyrightText: the webpki-roots authors (rustls project) -->
+<!-- SPDX-License-Identifier: CDLA-Permissive-2.0 -->
+
+> The underlying data is used via the CCADB Data Usage Terms
+> (https://www.ccadb.org/rootstores/usage#ccadb-data-usage-terms) (see `LICENSE` [of the crate])
+
+<!-- SPDX-SnippetEnd -->
+
 
 - **`psl` 2.1.266** (via `yara-x`, linked into `av-cli`) declares `MIT/Apache-2.0`, but its
   generated `src/list.rs` is compiled from the **Public Suffix List**, which is **MPL-2.0**
@@ -118,7 +147,8 @@ Licence notes that cargo-deny cannot see:
 - **Binary distributions** must carry the licence texts and copyright notices of every linked crate
   (MIT, BSD-3-Clause — `yara-x`, `subtle` —, Zlib, bzip2-1.0.6, Apache-2.0, …), the UnRAR licence
   and `acknow.txt` (including the Intel BSD CRC32 notice; both only with the `av-rar-worker`
-  program, D-80), and the PSL source pointer above. D-20
+  program, D-80), the PSL source pointer above, and — with the `av-emu-worker` program — the
+  CDLA-Permissive-2.0 text (`webpki-roots`) and `ring`'s licence files (D-106). D-20
   calls this bundle `THIRD_PARTY_LICENSES`; it does not exist yet because nothing is distributed in
   binary form (CI uploads only the SBOM and fuzz crash artifacts). Before any binary release it is
   generated (e.g. with `cargo-about`) and shipped with the binaries; the implementation is deferred
@@ -131,12 +161,13 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 
 | Crate | Version | Licence (as declared) | Used for | Source |
 |---|---|---|---|---|
-| `addr2line` | 0.26.1 | Apache-2.0 OR MIT | tests only | https://github.com/gimli-rs/addr2line |
+| `addr2line` | 0.26.1 | Apache-2.0 OR MIT | product / build | https://github.com/gimli-rs/addr2line |
 | `adler2` | 2.0.1 | 0BSD OR MIT OR Apache-2.0 | product / build | https://github.com/oyvindln/adler2 |
 | `aead` | 0.5.2 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/traits |
 | `aes` | 0.8.4 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/block-ciphers |
 | `aes` | 0.9.4 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/block-ciphers |
 | `aes-gcm` | 0.10.3 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/AEADs |
+| `ahash` | 0.8.15 | MIT OR Apache-2.0 | product / build | https://github.com/tkaitchuck/ahash |
 | `aho-corasick` | 1.1.5 | Unlicense OR MIT | product / build | https://github.com/BurntSushi/aho-corasick |
 | `allocator-api2` | 0.2.22 | MIT OR Apache-2.0 | product / build | https://github.com/zakarumych/allocator-api2 |
 | `android_system_properties` | 0.1.6 | MIT OR Apache-2.0 | product / build | https://github.com/nical/android_system_properties |
@@ -148,6 +179,8 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `anstyle-wincon` | 3.0.11 | MIT OR Apache-2.0 | product / build | https://github.com/rust-cli/anstyle.git |
 | `anyhow` | 1.0.105 | MIT OR Apache-2.0 | product / build | https://github.com/dtolnay/anyhow |
 | `arbitrary` | 1.5.0 | MIT OR Apache-2.0 | product / build | https://github.com/rust-fuzz/arbitrary/ |
+| `arc-swap` | 1.9.5 | MIT OR Apache-2.0 | product / build | https://github.com/vorner/arc-swap |
+| `arrayvec` | 0.7.9 | MIT OR Apache-2.0 | product / build | https://github.com/bluss/arrayvec |
 | `ascii_tree` | 0.1.1 | MIT | product / build | https://github.com/bpressure/ascii_tree |
 | `asn1-rs` | 0.7.2 | MIT OR Apache-2.0 | product / build | https://github.com/rusticata/asn1-rs.git |
 | `asn1-rs-derive` | 0.6.0 | MIT OR Apache-2.0 | product / build | https://github.com/rusticata/asn1-rs.git |
@@ -156,15 +189,24 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `authenticode` | 0.6.0 | MIT OR Apache-2.0 | product / build | https://github.com/google/authenticode-rs |
 | `autocfg` | 1.5.1 | Apache-2.0 OR MIT | product / build | https://github.com/cuviper/autocfg |
 | `base16ct` | 1.0.0 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/formats |
+| `base64` | 0.22.1 | MIT OR Apache-2.0 | product / build | https://github.com/marshallpierce/rust-base64 |
 | `base64` | 0.23.1 | MIT OR Apache-2.0 | product / build | https://github.com/marshallpierce/rust-base64 |
 | `base64ct` | 1.8.3 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/formats |
+| `bitcode` | 0.6.9 | MIT OR Apache-2.0 | product / build | https://github.com/SoftbearStudios/bitcode |
+| `bitcode_derive` | 0.6.9 | MIT OR Apache-2.0 | product / build | https://github.com/SoftbearStudios/bitcode/ |
+| `bitfield` | 0.19.5 | MIT OR Apache-2.0 | product / build | https://github.com/dzamlo/rust-bitfield |
+| `bitfield-macros` | 0.19.5 | MIT OR Apache-2.0 | product / build | https://github.com/dzamlo/rust-bitfield |
 | `bitflags` | 2.13.2 | MIT OR Apache-2.0 | product / build | https://github.com/bitflags/bitflags |
 | `bitvec` | 1.1.1 | MIT | product / build | https://github.com/bitvecto-rs/bitvec |
 | `block-buffer` | 0.10.4 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/utils |
 | `block-buffer` | 0.12.1 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/utils |
 | `block-padding` | 0.4.2 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/utils |
+| `block2` | 0.6.2 | MIT | product / build | https://github.com/madsmtm/objc2 |
 | `bstr` | 1.14.0 | MIT OR Apache-2.0 | product / build | https://github.com/BurntSushi/bstr |
 | `bumpalo` | 3.20.4 | MIT OR Apache-2.0 | product / build | https://github.com/fitzgen/bumpalo |
+| `bytemuck` | 1.25.2 | Zlib OR Apache-2.0 OR MIT | product / build | https://github.com/Lokathor/bytemuck |
+| `byteorder` | 1.5.0 | Unlicense OR MIT | product / build | https://github.com/BurntSushi/byteorder |
+| `bytes` | 1.12.2 | MIT | product / build | https://github.com/tokio-rs/bytes |
 | `bzip2` | 0.6.1 | MIT OR Apache-2.0 | product / build | https://github.com/trifectatechfoundation/bzip2-rs |
 | `cbc` | 0.2.1 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/block-modes |
 | `cc` | 1.12.0 | MIT OR Apache-2.0 | product / build | https://github.com/rust-lang/cc-rs |
@@ -185,8 +227,9 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `const-oid` | 0.9.6 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/formats/tree/master/const-oid |
 | `constant_time_eq` | 0.6.2 | CC0-1.0 OR MIT-0 OR Apache-2.0 | product / build | https://codeberg.org/cesarb/constant_time_eq |
 | `core-foundation-sys` | 0.8.7 | MIT OR Apache-2.0 | product / build | https://github.com/servo/core-foundation-rs |
+| `core_detect` | 1.0.0 | MIT/Apache-2.0 | product / build | https://github.com/thomcc/core_detect |
 | `countme` | 3.0.1 | MIT OR Apache-2.0 | product / build | https://github.com/matklad/countme |
-| `cpp_demangle` | 0.5.1 | MIT OR Apache-2.0 | tests only | https://github.com/gimli-rs/cpp_demangle |
+| `cpp_demangle` | 0.5.1 | MIT OR Apache-2.0 | product / build | https://github.com/gimli-rs/cpp_demangle |
 | `cpubits` | 0.1.1 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/utils |
 | `cpufeatures` | 0.2.17 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/utils |
 | `cpufeatures` | 0.3.1 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/utils |
@@ -204,36 +247,50 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `cranelift-native` | 0.135.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
 | `cranelift-srcgen` | 0.135.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
 | `crc32fast` | 1.5.6 | MIT OR Apache-2.0 | product / build | https://github.com/srijs/rust-crc32fast |
+| `crossbeam` | 0.8.5 | MIT OR Apache-2.0 | product / build | https://github.com/crossbeam-rs/crossbeam |
+| `crossbeam-channel` | 0.5.17 | MIT OR Apache-2.0 | product / build | https://github.com/crossbeam-rs/crossbeam |
 | `crossbeam-deque` | 0.8.8 | MIT OR Apache-2.0 | product / build | https://github.com/crossbeam-rs/crossbeam |
 | `crossbeam-epoch` | 0.9.21 | MIT OR Apache-2.0 | product / build | https://github.com/crossbeam-rs/crossbeam |
+| `crossbeam-queue` | 0.3.14 | MIT OR Apache-2.0 | product / build | https://github.com/crossbeam-rs/crossbeam |
 | `crossbeam-utils` | 0.8.23 | MIT OR Apache-2.0 | product / build | https://github.com/crossbeam-rs/crossbeam |
+| `crunchy` | 0.2.4 | MIT | product / build | https://github.com/eira-fransham/crunchy |
 | `crypto-bigint` | 0.7.11 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/crypto-bigint |
 | `crypto-common` | 0.1.7 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/traits |
 | `crypto-common` | 0.2.2 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/traits |
 | `crypto-primes` | 0.7.2 | Apache-2.0 OR MIT | product / build | https://github.com/entropyxyz/crypto-primes |
+| `csv` | 1.4.0 | Unlicense/MIT | product / build | https://github.com/BurntSushi/rust-csv |
+| `csv-core` | 0.1.13 | Unlicense/MIT | product / build | https://github.com/BurntSushi/rust-csv |
 | `ctr` | 0.9.2 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/block-modes |
+| `ctrlc` | 3.5.3 | MIT/Apache-2.0 | product / build | https://github.com/Detegr/rust-ctrlc.git |
 | `ctutils` | 0.4.8 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/utils |
 | `daachorse` | 5.1.0 | MIT OR Apache-2.0 | product / build | https://github.com/daac-tools/daachorse |
 | `darling` | 0.24.1 | MIT | product / build | https://github.com/TedDriggs/darling |
 | `darling_core` | 0.24.1 | MIT | product / build | https://github.com/TedDriggs/darling |
 | `darling_macro` | 0.24.1 | MIT | product / build | https://github.com/TedDriggs/darling |
 | `data-encoding` | 2.11.1 | MIT | product / build | https://github.com/ia0/data-encoding |
+| `debugid` | 0.8.0 | Apache-2.0 | product / build | https://github.com/getsentry/rust-debugid |
 | `der` | 0.7.10 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/formats/tree/master/der |
 | `der` | 0.8.3 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/formats |
 | `der-parser` | 10.0.0 | MIT OR Apache-2.0 | product / build | https://github.com/rusticata/der-parser.git |
 | `der_derive` | 0.7.3 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/formats/tree/master/der/derive |
 | `deranged` | 0.5.9 | MIT OR Apache-2.0 | product / build | https://github.com/jhpratt/deranged |
+| `des` | 0.8.1 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/block-ciphers |
 | `digest` | 0.10.7 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/traits |
 | `digest` | 0.11.3 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/traits |
+| `dispatch2` | 0.3.1 | Zlib OR Apache-2.0 OR MIT | product / build | https://github.com/madsmtm/objc2 |
 | `displaydoc` | 0.2.7 | MIT OR Apache-2.0 | product / build | https://github.com/yaahc/displaydoc |
 | `dsa` | 0.7.0 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/signatures |
+| `dunce` | 1.0.5 | CC0-1.0 OR MIT-0 OR Apache-2.0 | product / build | https://gitlab.com/kornelski/dunce |
 | `ecdsa` | 0.17.0 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/signatures |
 | `either` | 1.19.0 | MIT OR Apache-2.0 | product / build | https://github.com/rayon-rs/either |
 | `elliptic-curve` | 0.14.3 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/traits |
-| `embedded-io` | 0.4.0 | MIT OR Apache-2.0 | tests only | https://github.com/embassy-rs/embedded-io |
-| `embedded-io` | 0.6.1 | MIT OR Apache-2.0 | tests only | https://github.com/rust-embedded/embedded-hal |
+| `embedded-io` | 0.4.0 | MIT OR Apache-2.0 | product / build | https://github.com/embassy-rs/embedded-io |
+| `embedded-io` | 0.6.1 | MIT OR Apache-2.0 | product / build | https://github.com/rust-embedded/embedded-hal |
+| `encoding_rs` | 0.8.44 | (Apache-2.0 OR MIT) AND BSD-3-Clause | product / build | https://github.com/hsivonen/encoding_rs |
 | `equivalent` | 1.0.3 | Apache-2.0 OR MIT | product / build | https://github.com/indexmap-rs/equivalent |
 | `errno` | 0.3.15 | MIT OR Apache-2.0 | product / build | https://github.com/lambda-fairy/rust-errno |
+| `fast_log` | 1.7.10 | MIT | product / build | https://github.com/rbatis/fast_log |
+| `fastdate` | 0.3.36 | Apache-2.0 | product / build | https://github.com/rbatis/fastdate |
 | `fastrand` | 2.5.0 | Apache-2.0 OR MIT | product / build | https://github.com/smol-rs/fastrand |
 | `ff` | 0.14.0 | MIT/Apache-2.0 | product / build | https://github.com/zkcrypto/ff |
 | `fiat-crypto` | 0.3.0 | MIT OR Apache-2.0 OR BSD-1-Clause | product / build | https://github.com/mit-plv/fiat-crypto |
@@ -243,21 +300,30 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `flate2` | 1.1.11 | MIT OR Apache-2.0 | product / build | https://github.com/rust-lang/flate2-rs |
 | `fnv` | 1.0.7 | Apache-2.0 / MIT | product / build | https://github.com/servo/rust-fnv |
 | `foldhash` | 0.2.0 | Zlib | product / build | https://github.com/orlp/foldhash |
+| `form_urlencoded` | 1.2.3 | MIT OR Apache-2.0 | product / build | https://github.com/servo/rust-url |
+| `fuchsia-cprng` | 0.1.1 | file: LICENSE | product / build | https://fuchsia.googlesource.com/fuchsia/+/master/garnet/public/rust/fuchsia-cprng |
 | `funty` | 2.0.0 | MIT | product / build | https://github.com/myrrlyn/funty |
-| `futures` | 0.3.34 | MIT OR Apache-2.0 | tests only | https://github.com/rust-lang/futures-rs |
-| `futures-channel` | 0.3.34 | MIT OR Apache-2.0 | tests only | https://github.com/rust-lang/futures-rs |
+| `futures` | 0.3.34 | MIT OR Apache-2.0 | product / build | https://github.com/rust-lang/futures-rs |
+| `futures-channel` | 0.3.34 | MIT OR Apache-2.0 | product / build | https://github.com/rust-lang/futures-rs |
 | `futures-core` | 0.3.34 | MIT OR Apache-2.0 | product / build | https://github.com/rust-lang/futures-rs |
-| `futures-io` | 0.3.34 | MIT OR Apache-2.0 | tests only | https://github.com/rust-lang/futures-rs |
-| `futures-sink` | 0.3.34 | MIT OR Apache-2.0 | tests only | https://github.com/rust-lang/futures-rs |
+| `futures-executor` | 0.3.34 | MIT OR Apache-2.0 | product / build | https://github.com/rust-lang/futures-rs |
+| `futures-io` | 0.3.34 | MIT OR Apache-2.0 | product / build | https://github.com/rust-lang/futures-rs |
+| `futures-sink` | 0.3.34 | MIT OR Apache-2.0 | product / build | https://github.com/rust-lang/futures-rs |
 | `futures-task` | 0.3.34 | MIT OR Apache-2.0 | product / build | https://github.com/rust-lang/futures-rs |
 | `futures-util` | 0.3.34 | MIT OR Apache-2.0 | product / build | https://github.com/rust-lang/futures-rs |
+| `gdbstub` | 0.7.10 | MIT OR Apache-2.0 | product / build | https://github.com/daniel5151/gdbstub |
+| `gdbstub_arch` | 0.3.3 | MIT OR Apache-2.0 | product / build | https://github.com/daniel5151/gdbstub |
 | `generic-array` | 0.14.7 | MIT | product / build | https://github.com/fizyk20/generic-array.git |
+| `getrandom` | 0.2.17 | MIT OR Apache-2.0 | product / build | https://github.com/rust-random/getrandom |
+| `getrandom` | 0.3.4 | MIT OR Apache-2.0 | product / build | https://github.com/rust-random/getrandom |
 | `getrandom` | 0.4.3 | MIT OR Apache-2.0 | product / build | https://github.com/rust-random/getrandom |
 | `ghash` | 0.5.1 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/universal-hashes |
 | `gimli` | 0.33.0 | MIT OR Apache-2.0 | product / build | https://github.com/gimli-rs/gimli |
 | `gimli` | 0.34.0 | MIT OR Apache-2.0 | product / build | https://github.com/gimli-rs/gimli |
+| `glam` | 0.34.3 | MIT OR Apache-2.0 | product / build | https://github.com/bitshifter/glam-rs |
 | `globset` | 0.4.22 | Unlicense OR MIT | product / build | https://github.com/BurntSushi/ripgrep/tree/master/crates/globset |
 | `globwalk` | 0.9.1 | MIT | product / build | https://github.com/gilnaa/globwalk |
+| `goblin` | 0.9.3 | MIT | product / build | https://github.com/m4b/goblin |
 | `goblin` | 0.10.7 | MIT | product / build | https://github.com/m4b/goblin |
 | `group` | 0.14.0 | MIT/Apache-2.0 | product / build | https://github.com/zkcrypto/group |
 | `hashbrown` | 0.14.5 | MIT OR Apache-2.0 | product / build | https://github.com/rust-lang/hashbrown |
@@ -272,8 +338,18 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `hybrid-array` | 0.4.15 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/hybrid-array |
 | `iana-time-zone` | 0.1.65 | MIT OR Apache-2.0 | product / build | https://github.com/strawlab/iana-time-zone |
 | `iana-time-zone-haiku` | 0.1.2 | MIT OR Apache-2.0 | product / build | https://github.com/strawlab/iana-time-zone |
+| `iced-x86` | 1.22.0 | MIT | product / build | https://github.com/icedland/iced |
+| `icu_collections` | 2.4.0 | Unicode-3.0 | product / build | https://github.com/unicode-org/icu4x |
+| `icu_locale_core` | 2.4.0 | Unicode-3.0 | product / build | https://github.com/unicode-org/icu4x |
+| `icu_normalizer` | 2.4.0 | Unicode-3.0 | product / build | https://github.com/unicode-org/icu4x |
+| `icu_normalizer_data` | 2.4.0 | Unicode-3.0 | product / build | https://github.com/unicode-org/icu4x |
+| `icu_properties` | 2.4.0 | Unicode-3.0 | product / build | https://github.com/unicode-org/icu4x |
+| `icu_properties_data` | 2.4.0 | Unicode-3.0 | product / build | https://github.com/unicode-org/icu4x |
+| `icu_provider` | 2.4.0 | Unicode-3.0 | product / build | https://github.com/unicode-org/icu4x |
 | `id-arena` | 2.3.0 | MIT/Apache-2.0 | product / build | https://github.com/fitzgen/id-arena |
 | `ident_case` | 1.0.1 | MIT/Apache-2.0 | product / build | https://github.com/TedDriggs/ident_case |
+| `idna` | 1.1.0 | MIT OR Apache-2.0 | product / build | https://github.com/servo/rust-url/ |
+| `idna_adapter` | 1.2.2 | Apache-2.0 OR MIT | product / build | https://github.com/hsivonen/idna_adapter |
 | `ignore` | 0.4.35 | Unlicense OR MIT | product / build | https://github.com/BurntSushi/ripgrep/tree/master/crates/ignore |
 | `indexmap` | 2.14.2 | Apache-2.0 OR MIT | product / build | https://github.com/indexmap-rs/indexmap |
 | `inout` | 0.1.4 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/utils |
@@ -291,8 +367,11 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `libbz2-rs-sys` | 0.2.7 | bzip2-1.0.6 | product / build | https://github.com/trifectatechfoundation/libbzip2-rs |
 | `libc` | 0.2.191 | MIT OR Apache-2.0 | product / build | https://github.com/rust-lang/libc |
 | `libm` | 0.2.16 | MIT | product / build | https://github.com/rust-lang/compiler-builtins |
+| `libmwemu` | 1.0.2 | Apache-2.0 | product / build | https://github.com/mwemuorg/mwemu/tree/main/crates/libmwemu — the emulator, linked only into `av-emu-worker`; exact pin, never `winver`/download/ISO APIs (D-105..D-107) |
 | `linux-raw-sys` | 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | product / build | https://github.com/sunfishcode/linux-raw-sys |
 | `linux-raw-sys` | 0.4.15 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | product / build | https://github.com/sunfishcode/linux-raw-sys |
+| `litemap` | 0.8.3 | Unicode-3.0 | product / build | https://github.com/unicode-org/icu4x |
+| `lock_api` | 0.4.14 | MIT OR Apache-2.0 | product / build | https://github.com/Amanieu/parking_lot |
 | `log` | 0.4.35 | MIT OR Apache-2.0 | product / build | https://github.com/rust-lang/log |
 | `logos` | 0.16.1 | MIT OR Apache-2.0 | product / build | https://github.com/maciejhirsz/logos |
 | `logos-codegen` | 0.16.1 | MIT OR Apache-2.0 | product / build | https://github.com/maciejhirsz/logos |
@@ -300,22 +379,31 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `lzma-rust2` | 0.25.0 | Apache-2.0 | product / build | https://github.com/hasenbanck/lzma-rust2/ |
 | `lzma-rust2` | 0.26.0 | Apache-2.0 | product / build | https://github.com/hasenbanck/lzma-rust2/ |
 | `mach2` | 0.6.0 | BSD-2-Clause OR MIT OR Apache-2.0 | product / build | https://github.com/JohnTitor/mach2 |
+| `managed` | 0.8.0 | 0BSD | product / build | https://github.com/m-labs/rust-managed.git |
 | `md-5` | 0.11.0 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/hashes |
 | `md2` | 0.11.0 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/hashes |
+| `md5` | 0.7.0 | Apache-2.0/MIT | product / build | https://github.com/stainless-steel/md5 |
 | `memchr` | 2.8.3 | Unlicense OR MIT | product / build | https://github.com/BurntSushi/memchr |
 | `memfd` | 0.6.6 | MIT OR Apache-2.0 | product / build | https://github.com/lucab/memfd-rs |
 | `memmap2` | 0.9.12 | MIT OR Apache-2.0 | product / build | https://github.com/RazrFalcon/memmap2-rs |
 | `memoffset` | 0.9.1 | MIT | product / build | https://github.com/Gilnaa/memoffset |
+| `minidump` | 0.26.1 | MIT | product / build | https://github.com/rust-minidump/rust-minidump |
+| `minidump-common` | 0.26.1 | MIT | product / build | https://github.com/rust-minidump/rust-minidump |
 | `minimal-lexical` | 0.2.1 | MIT/Apache-2.0 | product / build | https://github.com/Alexhuszagh/minimal-lexical |
 | `miniz_oxide` | 0.9.1 | MIT OR Zlib OR Apache-2.0 | product / build | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide |
+| `multiversion_no_op` | 1.0.0 | Apache-2.0 OR MIT | product / build | https://github.com/hsivonen/multiversion_no_op |
 | `nix` | 0.32.0 | MIT | product / build | https://github.com/nix-rust/nix |
+| `nohash-hasher` | 0.2.0 | Apache-2.0 OR MIT | product / build | https://github.com/paritytech/nohash-hasher |
 | `nom` | 7.1.3 | MIT | product / build | https://github.com/Geal/nom |
 | `nom` | 8.0.0 | MIT | product / build | https://github.com/rust-bakery/nom |
 | `num-bigint` | 0.4.8 | MIT OR Apache-2.0 | product / build | https://github.com/rust-num/num-bigint |
 | `num-conv` | 0.2.2 | MIT OR Apache-2.0 | product / build | https://github.com/jhpratt/num-conv |
+| `num-derive` | 0.4.2 | MIT OR Apache-2.0 | product / build | https://github.com/rust-num/num-derive |
 | `num-derive` | 0.5.1 | MIT OR Apache-2.0 | product / build | https://github.com/rust-num/num-derive |
 | `num-integer` | 0.1.47 | MIT OR Apache-2.0 | product / build | https://github.com/rust-num/num-integer |
 | `num-traits` | 0.2.19 | MIT OR Apache-2.0 | product / build | https://github.com/rust-num/num-traits |
+| `objc2` | 0.6.5 | MIT | product / build | https://github.com/madsmtm/objc2 |
+| `objc2-encode` | 4.1.0 | MIT | product / build | https://github.com/madsmtm/objc2 |
 | `object` | 0.39.1 | Apache-2.0 OR MIT | product / build | https://github.com/gimli-rs/object |
 | `oid-registry` | 0.8.1 | MIT OR Apache-2.0 | product / build | https://github.com/rusticata/oid-registry.git |
 | `once_cell` | 1.21.4 | MIT OR Apache-2.0 | product / build | https://github.com/matklad/once_cell |
@@ -323,20 +411,31 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `opaque-debug` | 0.3.1 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/utils |
 | `p256` | 0.14.0 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/elliptic-curves |
 | `p384` | 0.14.0 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/elliptic-curves |
+| `parking_lot` | 0.12.5 | MIT OR Apache-2.0 | product / build | https://github.com/Amanieu/parking_lot |
+| `parking_lot_core` | 0.9.12 | MIT OR Apache-2.0 | product / build | https://github.com/Amanieu/parking_lot |
+| `pastey` | 0.2.3 | MIT OR Apache-2.0 | product / build | https://github.com/as1100k/pastey |
+| `pbkdf2` | 0.12.2 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/password-hashes/tree/master/pbkdf2 |
 | `pbkdf2` | 0.13.0 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/password-hashes |
 | `pem-rfc7468` | 0.7.0 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/formats/tree/master/pem-rfc7468 |
 | `pem-rfc7468` | 1.0.0 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/formats |
+| `percent-encoding` | 2.3.2 | MIT OR Apache-2.0 | product / build | https://github.com/servo/rust-url/ |
 | `pin-project-lite` | 0.2.18 | Apache-2.0 OR MIT | product / build | https://github.com/taiki-e/pin-project-lite |
 | `pkcs1` | 0.8.0 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/formats |
 | `pkcs8` | 0.11.0 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/formats |
 | `plain` | 0.2.3 | MIT/Apache-2.0 | product / build | https://github.com/randomites/plain |
 | `polyval` | 0.6.2 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/universal-hashes |
 | `postcard` | 1.2.0 | MIT OR Apache-2.0 | product / build | https://github.com/jamesmunns/postcard |
+| `potential_utf` | 0.1.6 | Unicode-3.0 | product / build | https://github.com/unicode-org/icu4x |
 | `powerfmt` | 0.2.1 | MIT OR Apache-2.0 | product / build | https://github.com/jhpratt/powerfmt |
 | `ppmd-rust` | 1.5.2 | CC0-1.0 OR MIT-0 | product / build | https://github.com/hasenbanck/ppmd-rust |
+| `ppv-lite86` | 0.2.21 | MIT OR Apache-2.0 | product / build | https://github.com/cryptocorrosion/cryptocorrosion |
 | `primefield` | 0.14.0 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/elliptic-curves |
 | `primeorder` | 0.14.0 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/elliptic-curves |
+| `proc-canonicalize` | 0.1.3 | MIT OR Apache-2.0 | product / build | https://github.com/DK26/proc-canonicalize-rs |
 | `proc-macro2` | 1.0.107 | MIT OR Apache-2.0 | product / build | https://github.com/dtolnay/proc-macro2 |
+| `procfs-core` | 0.17.0 | MIT OR Apache-2.0 | product / build | https://github.com/eminence/procfs |
+| `prost` | 0.13.5 | Apache-2.0 | product / build | https://github.com/tokio-rs/prost |
+| `prost-derive` | 0.13.5 | Apache-2.0 | product / build | https://github.com/tokio-rs/prost |
 | `protobuf` | 3.7.2 | MIT | product / build | https://github.com/stepancheg/rust-protobuf/ |
 | `protobuf-codegen` | 3.7.2 | MIT | product / build | https://github.com/stepancheg/rust-protobuf/ |
 | `protobuf-parse` | 3.7.2 | MIT | product / build | https://github.com/stepancheg/rust-protobuf/tree/master/protobuf-parse/ |
@@ -346,16 +445,29 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `pulley-interpreter` | 48.0.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime/tree/main/pulley |
 | `pulley-macros` | 48.0.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime/tree/main/pulley/macros |
 | `quote` | 1.0.47 | MIT OR Apache-2.0 | product / build | https://github.com/dtolnay/quote |
+| `r-efi` | 5.3.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | product / build | https://github.com/r-efi/r-efi |
 | `r-efi` | 6.0.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | product / build | https://github.com/r-efi/r-efi |
 | `radium` | 0.7.0 | MIT | product / build | https://github.com/bitvecto-rs/radium |
+| `rand` | 0.4.6 | MIT/Apache-2.0 | product / build | https://github.com/rust-lang-nursery/rand |
+| `rand` | 0.9.5 | MIT OR Apache-2.0 | product / build | https://github.com/rust-random/rand |
+| `rand_chacha` | 0.9.0 | MIT OR Apache-2.0 | product / build | https://github.com/rust-random/rand |
+| `rand_core` | 0.3.2 | MIT/Apache-2.0 | product / build | https://github.com/rust-random/rand |
+| `rand_core` | 0.4.3 | MIT/Apache-2.0 | product / build | https://github.com/rust-random/rand |
+| `rand_core` | 0.9.5 | MIT OR Apache-2.0 | product / build | https://github.com/rust-random/rand |
 | `rand_core` | 0.10.1 | MIT OR Apache-2.0 | product / build | https://github.com/rust-random/rand_core |
+| `range-map` | 0.2.0 | MIT/Apache-2.0 | product / build | http://github.com/jneem/range-map |
+| `rdrand` | 0.4.0 | ISC | product / build | https://github.com/nagisa/rust_rdrand/ |
+| `redox_syscall` | 0.5.18 | MIT | product / build | https://gitlab.redox-os.org/redox-os/syscall |
 | `regalloc2` | 0.15.3 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/regalloc2 |
 | `regex` | 1.13.2 | MIT OR Apache-2.0 | product / build | https://github.com/rust-lang/regex |
 | `regex-automata` | 0.4.19 | MIT OR Apache-2.0 | product / build | https://github.com/rust-lang/regex |
 | `regex-syntax` | 0.8.12 | MIT OR Apache-2.0 | product / build | https://github.com/rust-lang/regex |
+| `remove_dir_all` | 0.5.3 | MIT/Apache-2.0 | product / build | https://github.com/XAMPPRocky/remove_dir_all.git — via `tempdir` only; RUSTSEC-2023-0018 ignored with a reason (D-105, D-106) |
 | `rfc6979` | 0.6.0 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/signatures |
+| `ring` | 0.17.14 | Apache-2.0 AND ISC | product / build | https://github.com/briansmith/ring |
 | `rowan` | 0.17.0 | MIT OR Apache-2.0 | product / build | https://github.com/rust-analyzer/rowan |
 | `roxmltree` | 0.21.2 | MIT OR Apache-2.0 | product / build | https://github.com/RazrFalcon/roxmltree |
+| `rs-header` | 0.1.4 | Apache-2.0 | product / build | https://github.com/mwemuorg/rs-header |
 | `rsa` | 0.10.0 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/RSA |
 | `rustc-demangle` | 0.1.28 | MIT/Apache-2.0 | product / build | https://github.com/rust-lang/rustc-demangle |
 | `rustc-hash` | 1.1.0 | Apache-2.0/MIT | product / build | https://github.com/rust-lang-nursery/rustc-hash |
@@ -364,18 +476,29 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `rusticata-macros` | 4.1.0 | MIT/Apache-2.0 | product / build | https://github.com/rusticata/rusticata-macros.git |
 | `rustix` | 0.38.44 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | product / build | https://github.com/bytecodealliance/rustix |
 | `rustix` | 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | product / build | https://github.com/bytecodealliance/rustix |
+| `rustls` | 0.23.46 | Apache-2.0 OR ISC OR MIT | product / build | https://github.com/rustls/rustls |
+| `rustls-pki-types` | 1.16.0 | MIT OR Apache-2.0 | product / build | https://github.com/rustls/pki-types |
+| `rustls-webpki` | 0.103.17 | ISC | product / build | https://github.com/rustls/webpki |
 | `rustversion` | 1.0.23 | MIT OR Apache-2.0 | product / build | https://github.com/dtolnay/rustversion |
+| `ryu` | 1.0.23 | Apache-2.0 OR BSL-1.0 | product / build | https://github.com/dtolnay/ryu |
 | `same-file` | 1.0.6 | Unlicense/MIT | product / build | https://github.com/BurntSushi/same-file |
+| `scan_fmt` | 0.2.6 | MIT | product / build | https://github.com/wlentz/scan_fmt |
+| `scopeguard` | 1.2.0 | MIT OR Apache-2.0 | product / build | https://github.com/bluss/scopeguard |
+| `scroll` | 0.12.0 | MIT | product / build | https://github.com/m4b/scroll |
 | `scroll` | 0.13.0 | MIT | product / build | https://github.com/m4b/scroll |
+| `scroll_derive` | 0.12.1 | MIT | product / build | https://github.com/m4b/scroll |
 | `scroll_derive` | 0.13.2 | MIT | product / build | https://github.com/m4b/scroll |
 | `sec1` | 0.8.1 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/formats |
 | `semver` | 1.0.28 | MIT OR Apache-2.0 | product / build | https://github.com/dtolnay/semver |
 | `serde` | 1.0.229 | MIT OR Apache-2.0 | product / build | https://github.com/serde-rs/serde |
+| `serde_arrays` | 0.2.0 | MIT OR Apache-2.0 | product / build | https://github.com/Kromey/serde_arrays |
 | `serde_core` | 1.0.229 | MIT OR Apache-2.0 | product / build | https://github.com/serde-rs/serde |
 | `serde_derive` | 1.0.229 | MIT OR Apache-2.0 | product / build | https://github.com/serde-rs/serde |
 | `serde_json` | 1.0.154 | MIT OR Apache-2.0 | product / build | https://github.com/serde-rs/json |
 | `serde_spanned` | 1.1.3 | MIT OR Apache-2.0 | product / build | https://github.com/toml-rs/toml |
-| `serdect` | 0.4.3 | Apache-2.0 OR MIT | tests only | https://github.com/RustCrypto/formats |
+| `serdect` | 0.4.3 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/formats |
+| `serial_test` | 3.5.0 | MIT | product / build | https://github.com/palfrey/serial_test/ |
+| `serial_test_derive` | 3.5.0 | MIT | product / build | https://github.com/palfrey/serial_test/ |
 | `sevenz-rust2` | 0.27.0 | Apache-2.0 | product / build | https://github.com/hasenbanck/sevenz-rust |
 | `sha1` | 0.10.7 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/hashes |
 | `sha1` | 0.11.0 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/hashes |
@@ -388,18 +511,23 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `simdutf8` | 0.1.5 | MIT OR Apache-2.0 | product / build | https://github.com/rusticstuff/simdutf8 |
 | `slab` | 0.4.12 | MIT | product / build | https://github.com/tokio-rs/slab |
 | `smallvec` | 1.16.6 | MIT OR Apache-2.0 | product / build | https://github.com/smallvec/smallvec |
+| `smart-default` | 0.7.1 | MIT | product / build | https://github.com/idanarye/rust-smart-default |
+| `soft-canonicalize` | 0.5.6 | MIT OR Apache-2.0 | product / build | https://github.com/DK26/soft-canonicalize-rs |
 | `spki` | 0.7.3 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/formats/tree/master/spki |
 | `spki` | 0.8.1 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/formats |
 | `stable_deref_trait` | 1.2.1 | MIT OR Apache-2.0 | product / build | https://github.com/storyyeller/stable_deref_trait |
+| `static_assertions` | 1.1.0 | MIT OR Apache-2.0 | product / build | https://github.com/nvzqz/static-assertions-rs |
 | `strsim` | 0.11.1 | MIT | product / build | https://github.com/rapidfuzz/strsim-rs |
 | `strum_macros` | 0.28.0 | MIT | product / build | https://github.com/Peternator7/strum |
 | `subtle` | 2.6.1 | BSD-3-Clause | product / build | https://github.com/dalek-cryptography/subtle |
 | `syn` | 2.0.119 | MIT OR Apache-2.0 | product / build | https://github.com/dtolnay/syn |
 | `syn` | 3.0.10 | MIT OR Apache-2.0 | product / build | https://github.com/dtolnay/syn |
 | `synstructure` | 0.13.2 | MIT | product / build | https://github.com/mystor/synstructure |
+| `synstructure` | 0.14.0 | MIT | product / build | https://github.com/mystor/synstructure |
 | `tap` | 1.0.1 | MIT | product / build | https://github.com/myrrlyn/tap |
 | `tar` | 0.4.46 | MIT OR Apache-2.0 | product / build | https://github.com/composefs/tar-rs |
 | `target-lexicon` | 0.13.6 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/target-lexicon |
+| `tempdir` | 0.3.7 | MIT/Apache-2.0 | product / build | https://github.com/rust-lang/tempdir — used only by libmwemu's own tests; RUSTSEC-2018-0017 ignored with a reason (D-105, D-106) |
 | `tempfile` | 3.27.0 | MIT OR Apache-2.0 | product / build | https://github.com/Stebalien/tempfile |
 | `termcolor` | 1.4.1 | Unlicense OR MIT | product / build | https://github.com/BurntSushi/termcolor |
 | `text-size` | 1.1.1 | MIT OR Apache-2.0 | product / build | https://github.com/rust-analyzer/text-size |
@@ -410,24 +538,40 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `time` | 0.3.55 | MIT OR Apache-2.0 | product / build | https://github.com/time-rs/time |
 | `time-core` | 0.1.9 | MIT OR Apache-2.0 | product / build | https://github.com/time-rs/time |
 | `time-macros` | 0.2.32 | MIT OR Apache-2.0 | product / build | https://github.com/time-rs/time |
+| `tinystr` | 0.8.5 | Unicode-3.0 | product / build | https://github.com/unicode-org/icu4x |
 | `tinyzip` | 0.4.0 | MIT | product / build | https://github.com/lovasoa/tinyzip |
 | `tlsh2` | 1.1.0 | Apache-2.0 OR BSD-3-Clause | product / build | https://github.com/vthib/tlsh — TLSH fuzzy hashing of PE objects (`av-scan::fuzzy`, feature `diff`, D-75); no dependencies, `#![deny(unsafe_code)]`; ships the Trend Micro `NOTICE.txt` reproduced above |
 | `toml` | 1.2.3 | MIT OR Apache-2.0 | product / build | https://github.com/toml-rs/toml |
+| `toml` | 1.2.3+spec-1.1.0 | MIT OR Apache-2.0 | product / build | https://github.com/toml-rs/toml |
 | `toml_datetime` | 1.1.3 | MIT OR Apache-2.0 | product / build | https://github.com/toml-rs/toml |
+| `toml_datetime` | 1.1.3+spec-1.1.0 | MIT OR Apache-2.0 | product / build | https://github.com/toml-rs/toml |
 | `toml_parser` | 1.1.7 | MIT OR Apache-2.0 | product / build | https://github.com/toml-rs/toml |
+| `toml_parser` | 1.1.7+spec-1.1.0 | MIT OR Apache-2.0 | product / build | https://github.com/toml-rs/toml |
 | `toml_writer` | 1.2.0 | MIT OR Apache-2.0 | product / build | https://github.com/toml-rs/toml |
+| `toml_writer` | 1.2.0+spec-1.1.0 | MIT OR Apache-2.0 | product / build | https://github.com/toml-rs/toml |
+| `tracing` | 0.1.44 | MIT | product / build | https://github.com/tokio-rs/tracing |
+| `tracing-attributes` | 0.1.31 | MIT | product / build | https://github.com/tokio-rs/tracing |
+| `tracing-core` | 0.1.36 | MIT | product / build | https://github.com/tokio-rs/tracing |
 | `typed-path` | 0.13.0 | MIT OR Apache-2.0 | product / build | https://github.com/chipsenkbeil/typed-path |
 | `typenum` | 1.20.1 | MIT OR Apache-2.0 | product / build | https://github.com/paholg/typenum |
+| `uint` | 0.10.2 | MIT OR Apache-2.0 | product / build | https://github.com/paritytech/parity-common |
 | `unicode-ident` | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 | product / build | https://github.com/dtolnay/unicode-ident |
 | `unicode-width` | 0.2.3 | MIT OR Apache-2.0 | product / build | https://github.com/unicode-rs/unicode-width |
 | `universal-hash` | 0.5.1 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/traits |
 | `unrar_sys` | 0.5.8 | MIT OR Apache-2.0 | product / build | https://github.com/muja/unrar.rs |
+| `untrusted` | 0.9.0 | ISC | product / build | https://github.com/briansmith/untrusted |
+| `ureq` | 2.12.1 | MIT OR Apache-2.0 | product / build | https://github.com/algesten/ureq |
+| `url` | 2.5.9 | MIT OR Apache-2.0 | product / build | https://github.com/servo/rust-url |
+| `utf8_iter` | 1.1.0 | Apache-2.0 OR MIT | product / build | https://github.com/hsivonen/utf8_iter |
 | `utf8parse` | 0.2.2 | Apache-2.0 OR MIT | product / build | https://github.com/alacritty/vte |
+| `utf_types` | 1.0.0 | Apache-2.0 OR MIT | product / build | https://github.com/hsivonen/utf_types |
 | `uuid` | 1.29.3 | Apache-2.0 OR MIT | product / build | https://github.com/uuid-rs/uuid |
 | `version_check` | 0.9.5 | MIT/Apache-2.0 | product / build | https://github.com/SergioBenitez/version_check |
 | `walkdir` | 2.5.1 | Unlicense/MIT | product / build | https://github.com/BurntSushi/walkdir |
 | `walrus` | 0.29.0 | MIT/Apache-2.0 | product / build | https://github.com/rustwasm/walrus |
 | `walrus-macro` | 0.26.1 | MIT/Apache-2.0 | product / build | https://github.com/rustwasm/walrus/tree/crates/macro |
+| `wasi` | 0.11.1+wasi-snapshot-preview1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | product / build | https://github.com/bytecodealliance/wasi |
+| `wasip2` | 1.0.4+wasi-0.2.12 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | product / build | https://github.com/bytecodealliance/wasi-rs |
 | `wasm-bindgen` | 0.2.130 | MIT OR Apache-2.0 | product / build | https://github.com/wasm-bindgen/wasm-bindgen |
 | `wasm-bindgen-macro` | 0.2.130 | MIT OR Apache-2.0 | product / build | https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/macro |
 | `wasm-bindgen-macro-support` | 0.2.130 | MIT OR Apache-2.0 | product / build | https://github.com/wasm-bindgen/wasm-bindgen/tree/main/crates/macro-support |
@@ -442,11 +586,13 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `wasmtime-internal-component-util` | 48.0.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
 | `wasmtime-internal-core` | 48.0.10 | Apache-2.0 WITH LLVM-exception | product / build |  |
 | `wasmtime-internal-cranelift` | 48.0.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
-| `wasmtime-internal-fiber` | 48.0.10 | Apache-2.0 WITH LLVM-exception | tests only | https://github.com/bytecodealliance/wasmtime |
-| `wasmtime-internal-jit-debug` | 48.0.10 | Apache-2.0 WITH LLVM-exception | tests only | https://github.com/bytecodealliance/wasmtime |
+| `wasmtime-internal-fiber` | 48.0.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
+| `wasmtime-internal-jit-debug` | 48.0.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
 | `wasmtime-internal-jit-icache-coherence` | 48.0.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
 | `wasmtime-internal-unwinder` | 48.0.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
 | `wasmtime-internal-versioned-export-macros` | 48.0.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
+| `webpki-roots` | 0.26.11 | CDLA-Permissive-2.0 | product / build | https://github.com/rustls/webpki-roots — data; only through libmwemu's unused download path (D-106) |
+| `webpki-roots` | 1.0.12 | CDLA-Permissive-2.0 | product / build | https://github.com/rustls/webpki-roots — data; only through libmwemu's unused download path (D-106) |
 | `which` | 4.4.2 | MIT | product / build | https://github.com/harryfei/which-rs.git |
 | `winapi` | 0.3.9 | MIT/Apache-2.0 | product / build | https://github.com/retep998/winapi-rs |
 | `winapi-i686-pc-windows-gnu` | 0.4.0 | MIT/Apache-2.0 | product / build | https://github.com/retep998/winapi-rs |
@@ -458,6 +604,7 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `windows-link` | 0.2.1 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
 | `windows-result` | 0.4.1 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
 | `windows-strings` | 0.5.1 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
+| `windows-sys` | 0.52.0 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
 | `windows-sys` | 0.59.0 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
 | `windows-sys` | 0.61.2 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
 | `windows-targets` | 0.52.6 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
@@ -470,7 +617,9 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `windows_x86_64_gnullvm` | 0.52.6 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
 | `windows_x86_64_msvc` | 0.52.6 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
 | `winnow` | 1.0.5 | MIT | product / build | https://github.com/winnow-rs/winnow |
+| `wit-bindgen` | 0.57.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | product / build | https://github.com/bytecodealliance/wit-bindgen |
 | `wnaf` | 0.14.1 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/elliptic-curves |
+| `writeable` | 0.6.4 | Unicode-3.0 | product / build | https://github.com/unicode-org/icu4x |
 | `wyz` | 0.5.1 | MIT | product / build | https://github.com/myrrlyn/wyz |
 | `x509-cert` | 0.2.5 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/formats/tree/master/x509-cert |
 | `x509-parser` | 0.18.1 | MIT OR Apache-2.0 | product / build | https://github.com/rusticata/x509-parser.git |
@@ -481,8 +630,19 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `yara-x-macros` | 1.25.0 | BSD-3-Clause | product / build | https://github.com/VirusTotal/yara-x |
 | `yara-x-parser` | 1.25.0 | BSD-3-Clause | product / build | https://github.com/VirusTotal/yara-x |
 | `yara-x-proto` | 1.25.0 | BSD-3-Clause | product / build | https://github.com/VirusTotal/yara-x |
+| `yaxpeax-arch` | 0.3.3 | 0BSD | product / build | https://git.iximeow.net/yaxpeax-arch/ |
+| `yaxpeax-arm` | 0.4.0 | 0BSD | product / build | http://git.iximeow.net/yaxpeax-arm/ |
+| `yoke` | 0.8.4 | Unicode-3.0 | product / build | https://github.com/unicode-org/icu4x |
+| `yoke-derive` | 0.8.4 | Unicode-3.0 | product / build | https://github.com/unicode-org/icu4x |
+| `zerocopy` | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT | product / build | https://github.com/google/zerocopy |
+| `zerocopy-derive` | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT | product / build | https://github.com/google/zerocopy |
+| `zerofrom` | 0.1.8 | Unicode-3.0 | product / build | https://github.com/unicode-org/icu4x |
+| `zerofrom-derive` | 0.1.8 | Unicode-3.0 | product / build | https://github.com/unicode-org/icu4x |
 | `zeroize` | 1.9.2 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/utils |
 | `zeroize_derive` | 1.5.0 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/utils |
+| `zerotrie` | 0.2.5 | Unicode-3.0 | product / build | https://github.com/unicode-org/icu4x |
+| `zerovec` | 0.11.9 | Unicode-3.0 | product / build | https://github.com/unicode-org/icu4x |
+| `zerovec-derive` | 0.11.7 | Unicode-3.0 | product / build | https://github.com/unicode-org/icu4x |
 | `zip` | 9.9.0 | MIT | product / build | https://github.com/zip-rs/zip2 |
 | `zlib-rs` | 0.6.9 | Zlib | product / build | https://github.com/trifectatechfoundation/zlib-rs |
 | `zmij` | 1.0.23 | MIT | product / build | https://github.com/dtolnay/zmij |
@@ -561,8 +721,8 @@ committed):
 | JA4+ fingerprints (beyond JA4 client) | FoxIO licence (restricts monetisation) | Not used; JA3 / JA4 client only (P-HD-10) |
 | Microsoft vulnerable driver blocklist | Microsoft-provided OS policy | Read on the system only; not redistributed |
 | Public stolen/abused code-signing certificate lists (Phase 1.5 signer lists) | Not yet verified | Verify the terms of each list before bundling any entry |
-| `libmwemu` (Phase 6.5 emulation) | Apache-2.0, crates.io 1.0.2 | Planned for the AGPL `av-emu-worker`; its Windows-DLL download path is never used (D-98, D-99). **Not yet a dependency:** 1.0.2 pulls `webpki-roots` (CDLA-Permissive-2.0, not on the allow list) through `ureq`, and `tempdir` → `remove_dir_all` 0.5.3 (RUSTSEC-2023-0018; `tempdir` unmaintained, RUSTSEC-2018-0017); on hold for a maintainer decision (D-104) |
-| Windows system DLLs needed by libmwemu | Microsoft software | Never bundled or downloaded by OpenAV; the host's own DLLs are read in place (D-99) |
+| `libmwemu` (Phase 6.5 emulation) | Apache-2.0, crates.io 1.0.2 | A dependency of the AGPL `av-emu-worker` since D-106 (admitted by D-105: `webpki-roots` CDLA-Permissive-2.0 allowed, the `tempdir`/`remove_dir_all` advisories ignored with a reason; section 2); its Windows-DLL download path is never used (D-98, D-99, D-107) |
+| Windows system DLLs needed by libmwemu | Microsoft software | Never bundled or downloaded by OpenAV; on Windows the worker reads the host's own `System32`/`SysWOW64` in place, elsewhere PE images are not emulated (D-99, D-107) |
 | Mandiant capa-rules | Apache-2.0 | Imported with attribution for an own capa-rule matcher (Phase 6.5 WP D); NOTICE/attribution kept |
 | Neo23x0 signature-base (YARA rules) | To be verified before import | Import only after recording the exact licence; keep author/reference metadata; calibration required |
 | CAPE Sandbox | GPL-3.0 | Separate service over REST only (Phase 11); never embedded or linked |

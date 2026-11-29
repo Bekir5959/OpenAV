@@ -11,7 +11,14 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
-ignore = []
+# D-105 (b): both enter only through libmwemu's `tempdir` dependency (av-emu-worker), which
+# libmwemu uses only in its own tests; OpenAV never calls it, and
+# crates/av-emu-worker/tests/libmwemu_guard.rs fails if libmwemu code outside its tests ever
+# uses `tempdir`/`remove_dir_all`. Re-evaluated on every libmwemu version bump (pinned =1.0.2).
+ignore = [
+    { id = "RUSTSEC-2023-0018", reason = "remove_dir_all 0.5.3 only via libmwemu's test-only tempdir; unreachable from OpenAV (D-105)" },
+    { id = "RUSTSEC-2018-0017", reason = "tempdir unmaintained; only libmwemu's own tests use it, unreachable from OpenAV (D-105)" },
+]
 
 [licenses]
 version = 2
@@ -34,6 +41,11 @@ allow = [
     "MPL-2.0",
     # bzip2 license (permissive, BSD-style): libbz2-rs-sys, the pure-Rust bzip2 used by zip/sevenz-rust2 (D-28).
     "bzip2-1.0.6",
+    # Community Data License Agreement - Permissive 2.0 (a permissive data licence, compatible
+    # with AGPL-3.0-or-later; text in LICENSES/): webpki-roots (the Mozilla CA list), pulled in by
+    # libmwemu through ureq for its symbol-server code, which av-emu-worker never reaches
+    # (D-105 (a)).
+    "CDLA-Permissive-2.0",
 ]
 # The hand-tracked notes in the root deny.toml (UnRAR, Unicorn, psl) apply here too.
 # libfuzzer-sys declares "(MIT OR Apache-2.0) AND NCSA" (NCSA is LLVM's pre-2019 licence, permissive).

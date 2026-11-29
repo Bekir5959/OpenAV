@@ -52,9 +52,10 @@ if [ -f Cargo.toml ]; then
   run rust-clippy cargo clippy --workspace --all-targets -- -D warnings
   run rust-test cargo test --workspace
   if rustup target list --installed 2>/dev/null | grep -q x86_64-pc-windows-msvc; then
-    # Only the RAR worker is excluded: unrar_sys must compile UnRAR C++ for MSVC (D-83; formerly
-    # av-scan, av-cli and av-sim's tests, D-29, D-36, D-51).
-    run rust-check-windows cargo check --workspace --all-targets --target x86_64-pc-windows-msvc --exclude av-rar-worker
+    # Only the two worker programs are excluded: unrar_sys must compile UnRAR C++ for MSVC (D-83;
+    # formerly av-scan, av-cli and av-sim's tests, D-29, D-36, D-51) and ring's build script
+    # (via libmwemu) needs MSVC's tools (D-105 (c)). The native Windows CI job builds both.
+    run rust-check-windows cargo check --workspace --all-targets --target x86_64-pc-windows-msvc --exclude av-rar-worker --exclude av-emu-worker
   else skip rust-check-windows "rust-std for x86_64-pc-windows-msvc not installed"; fi
   if cargo_has deny; then
     run rust-deny cargo deny check

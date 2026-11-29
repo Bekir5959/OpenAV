@@ -1,0 +1,455 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
+//! In-process tests of the worker: bookkeeping, diagnostics parsing, configuration pins and
+//! emulations of the testkit stubs through [`crate::emulate`].
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
+
+use av_emu_proto::{
+    Arch, Budget, Event, Limits, MAX_EVENTS, MAX_NAME, SampleKind, Status, Unsupported,
+};
+use av_testkit::emu::{STUB_LEN, STUB_TARGET, StubArch, endless_loop, returns, write_execute_stub};
+
+use crate::logcap::{Captured, parse};
+use crate::tracker::{Collector, MAX_INTERVALS, Written};
+use crate::{configure, emulate};
+
+fn limits() -> Limits {
+    Limits {
+        max_instructions: 1_000_000,
+        max_wall_ms: 30_000,
+        max_memory: 64 << 20,
+        max_dumps: 8,
+        max_dump_bytes: 1 << 20,
+        max_trace: 64,
+    }
+}
+
+// --- bookkeeping -----------------------------------------------------------------------------
+
+#[test]
+fn written_ranges_merge_and_bound() {
+    let mut w = Written::default();
+    w.insert(0x1000, 4);
+    w.insert(0x1004, 4);
+    w.insert(0x0ffc, 4);
+    assert_eq!(w.containing(0x1006), Some((0x0ffc, 0x1008)));
+    assert_eq!(w.len(), 1);
+    assert_eq!(w.containing(0x1008), None);
+    w.insert(0x2000, 1);
+    assert_eq!(w.len(), 2);
+    w.insert(0x1008, 0x0ff8); // bridges both
+    assert_eq!(w.len(), 1);
+    assert_eq!(w.containing(0x2000), Some((0x0ffc, 0x2001)));
+    w.insert(u64::MAX - 1, 8); // saturates, never overflows
+    assert!(w.containing(u64::MAX - 1).is_some());
+
+    let mut many = Written::default();
+    for i in 0..(MAX_INTERVALS as u64 + 100) {
+        many.insert(i * 16, 1);
+    }
+    assert!(many.len() <= MAX_INTERVALS, "{}", many.len());
+    // Nothing written is ever lost: every write is still inside some range.
+    for i in 0..(MAX_INTERVALS as u64 + 100) {
+        assert!(many.containing(i * 16).is_some(), "{i}");
+    }
+}
+
+#[test]
+fn write_execute_is_reported_once_per_range_and_self_modification_once_per_page() {
+    let mut c = Collector::new(4, 4, 1 << 20, 1 << 20);
+    assert_eq!(c.on_execute(0x1000), None); // original code
+    c.on_write(0x5000, 16);
+    assert_eq!(c.on_execute(0x5004), Some((0x5000, 0x5010)));
+    assert_eq!(c.on_execute(0x5008), None);
+    c.on_write(0x1010, 4); // into the executed page
+    c.on_write(0x1020, 4); // same page again: not repeated
+    let (events, _, _) = c.finish();
+    assert_eq!(
+        events,
+        vec![
+            Event::WriteExecute {
+                address: 0x5004,
+                size: 16
+            },
+            Event::SelfModification {
+                address: 0x1010,
+                size: 4
+            },
+        ]
+    );
+}
+
+#[test]
+fn collector_caps_events_trace_and_dumps() {
+    let mut c = Collector::new(2, 1, 10, 8);
+    for i in 0..(u64::from(MAX_EVENTS) + 10) {
+        c.fact(Event::Exception {
+            address: i,
+            code: 1,
+        });
+    }
+    c.api_call(1, "a!b");
+    c.api_call(2, "a!c");
+    c.api_call(3, "a!d");
+    c.api_call(4, &"x".repeat(MAX_NAME + 10));
+    assert_eq!(c.dump_allowance(20), 8); // per-dump cap
+    c.dump(0x10, vec![1; 8]);
+    assert_eq!(c.dump_allowance(1), 0); // dump count
+    c.dump(0x20, vec![1; 1]);
+    let (events, trace, dumps) = c.finish();
+    assert!(events.len() <= MAX_EVENTS as usize);
+    assert_eq!(events.last(), Some(&Event::BudgetExhausted(Budget::Events)));
+    for b in [Budget::Trace, Budget::Dumps, Budget::DumpBytes] {
+        assert!(events.contains(&Event::BudgetExhausted(b)), "{b:?}");
+    }
+    assert_eq!(trace.len(), 2);
+    assert_eq!(dumps.len(), 1);
+    assert_eq!(dumps[0].data.len(), 8);
+}
+
+// --- diagnostics -----------------------------------------------------------------------------
+
+#[test]
+fn libmwemu_diagnostics_become_facts() {
+    let cases = [
+        (
+            "stopping at unimplemented API 0x7ff1234 GetFooBar at 0x401020: skipping is disabled or the stack cleanup is unknown",
+            Captured::Fact(Event::Unsupported {
+                what: Unsupported::Api,
+                address: 0x401020,
+                name: "GetFooBar".to_owned(),
+            }),
+        ),
+        (
+            "winmm: unimplemented API waveOutOpen",
+            Captured::Fact(Event::Unsupported {
+                what: Unsupported::Api,
+                address: 0,
+                name: "winmm!waveOutOpen".to_owned(),
+            }),
+        ),
+        (
+            "unhandled import foo.dll!Bar",
+            Captured::Fact(Event::Unsupported {
+                what: Unsupported::Api,
+                address: 0,
+                name: "foo.dll!Bar".to_owned(),
+            }),
+        ),
+        (
+            "jump into library code at 0x7ffa0010 that no winapi stub can serve — stopping",
+            Captured::Fact(Event::Unsupported {
+                what: Unsupported::Api,
+                address: 0x7ffa_0010,
+                name: String::new(),
+            }),
+        ),
+        (
+            "winver: dbghelp.dll missing from the bundled maps; pass --winver to fetch it",
+            Captured::Fact(Event::Unsupported {
+                what: Unsupported::MissingFile,
+                address: 0,
+                name: "dbghelp.dll".to_owned(),
+            }),
+        ),
+        (
+            "1234 Unimplemented instruction: Vpdpbusd — raising #UD",
+            Captured::Instruction("Vpdpbusd".to_owned()),
+        ),
+    ];
+    for (text, want) in cases {
+        assert_eq!(parse(text), Some(want), "{text}");
+    }
+    assert_eq!(parse("loading memory maps"), None);
+    // Names are clipped to the protocol cap.
+    let long = format!("unhandled import {}", "a".repeat(1000));
+    let Some(Captured::Fact(Event::Unsupported { name, .. })) = parse(&long) else {
+        panic!("not parsed");
+    };
+    assert!(name.len() <= MAX_NAME);
+}
+
+// --- configuration pins (D-98 (a), D-105, D-107) -------------------------------------------
+
+#[test]
+fn configuration_never_sets_a_windows_version_and_stays_passive() {
+    let mut emu = libmwemu::emu64();
+    configure(&mut emu.cfg, &limits());
+    let cfg = &emu.cfg;
+    assert_eq!(
+        cfg.winver, None,
+        "a Windows version enables the download path"
+    );
+    assert!(!cfg.endpoint, "no network endpoint emulation");
+    assert!(!cfg.emulate_winapi, "no real-DLL (SSDT) execution");
+    assert!(!cfg.console_enabled && !cfg.console && !cfg.console2);
+    assert!(!cfg.dump_on_exit && cfg.dump_filename.is_none());
+    assert!(cfg.trace_filename.is_none() && cfg.verbose == 0);
+    assert_eq!(cfg.max_instructions, Some(1_000_000));
+    assert_eq!(cfg.timeout_secs, Some(30.0));
+    assert_eq!(cfg.max_faults, Some(crate::MAX_FAULTS));
+    assert_eq!(cfg.loop_limit, crate::LOOP_WINDOW);
+    assert!(cfg.max_alloc_size <= crate::MAX_ALLOC);
+    assert!(cfg.maps_folder.is_empty());
+    // The guest file system is never initialised: emulated file APIs cannot reach host files.
+    assert!(
+        libmwemu::emu::object_handle::file_handle::FILE_SYSTEM
+            .get()
+            .is_none()
+    );
+}
+
+#[test]
+fn an_emulation_leaves_no_windows_version_behind() {
+    let out = emulate(
+        &write_execute_stub(StubArch::X64),
+        SampleKind::Code,
+        Arch::X64,
+        &limits(),
+    );
+    assert!(out.done.instructions > 0);
+    assert!(
+        libmwemu::emu::object_handle::file_handle::FILE_SYSTEM
+            .get()
+            .is_none()
+    );
+}
+
+// --- emulations ------------------------------------------------------------------------------
+
+fn assert_stub(arch: StubArch, hint: Arch) {
+    let stub = write_execute_stub(arch);
+    let out = emulate(&stub, SampleKind::Code, hint, &limits());
+    let wx: Vec<_> = out
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Event::WriteExecute { address, size } => Some((*address, *size)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(wx.len(), 1, "{arch:?}: {:?}", out.events);
+    assert_eq!(wx[0].1, 68, "{arch:?}");
+    assert_eq!(out.dumps.len(), 1, "{arch:?}: {out:?}");
+    assert_eq!(out.dumps[0].data, av_testkit::eicar(), "{arch:?}");
+    assert_eq!(out.dumps[0].address, wx[0].0, "{arch:?}");
+    assert!(out.done.instructions > 68 * 7, "{arch:?}: {:?}", out.done);
+    let _ = (STUB_LEN, STUB_TARGET);
+}
+
+#[test]
+fn x64_stub_is_written_then_executed_and_dumped() {
+    assert_stub(StubArch::X64, Arch::X64);
+}
+
+#[test]
+fn x86_stub_is_written_then_executed_and_dumped() {
+    assert_stub(StubArch::X86, Arch::X86);
+    // Raw code without a hint is 32-bit.
+    assert_stub(StubArch::X86, Arch::Auto);
+}
+
+#[test]
+fn code_that_returns_has_exited() {
+    for arch in [Arch::X86, Arch::X64] {
+        let out = emulate(&returns(), SampleKind::Code, arch, &limits());
+        assert_eq!(out.done.status, Status::Exited, "{arch:?}: {out:?}");
+        assert_eq!(out.done.instructions, 1);
+        assert!(out.events.is_empty(), "{out:?}");
+    }
+}
+
+#[test]
+fn instruction_budget_stops_an_endless_loop() {
+    let mut l = limits();
+    l.max_instructions = 10_000;
+    let out = emulate(&endless_loop(), SampleKind::Code, Arch::X64, &l);
+    assert_eq!(out.done.status, Status::BudgetExhausted, "{out:?}");
+    assert_eq!(out.done.instructions, 10_000);
+    assert_eq!(
+        out.events,
+        vec![Event::BudgetExhausted(Budget::Instructions)]
+    );
+}
+
+#[test]
+fn wall_clock_budget_stops_an_endless_loop() {
+    let mut l = limits();
+    l.max_instructions = av_emu_proto::MAX_INSTRUCTIONS;
+    l.max_wall_ms = 300;
+    let started = std::time::Instant::now();
+    let out = emulate(&endless_loop(), SampleKind::Code, Arch::X86, &l);
+    let took = started.elapsed();
+    assert_eq!(out.done.status, Status::BudgetExhausted, "{out:?}");
+    assert_eq!(out.events, vec![Event::BudgetExhausted(Budget::Time)]);
+    assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+    assert!(out.done.instructions < av_emu_proto::MAX_INSTRUCTIONS);
+}
+
+#[test]
+fn memory_budget_is_enforced() {
+    let mut l = limits();
+    l.max_memory = 64 << 10; // smaller than the emulated stack
+    let out = emulate(&returns(), SampleKind::Code, Arch::X64, &l);
+    assert_eq!(out.done.status, Status::BudgetExhausted, "{out:?}");
+    assert_eq!(out.events, vec![Event::BudgetExhausted(Budget::Memory)]);
+    assert_eq!(out.done.instructions, 0);
+}
+
+#[test]
+fn dump_budgets_are_enforced() {
+    let stub = write_execute_stub(StubArch::X64);
+    let mut l = limits();
+    l.max_dump_bytes = 16;
+    let out = emulate(&stub, SampleKind::Code, Arch::X64, &l);
+    assert_eq!(out.dumps.len(), 1);
+    assert_eq!(out.dumps[0].data, av_testkit::eicar()[..16]);
+    assert!(
+        out.events
+            .contains(&Event::BudgetExhausted(Budget::DumpBytes))
+    );
+
+    l.max_dump_bytes = 1 << 20;
+    l.max_dumps = 0;
+    let out = emulate(&stub, SampleKind::Code, Arch::X64, &l);
+    assert!(out.dumps.is_empty());
+    assert!(out.events.contains(&Event::BudgetExhausted(Budget::Dumps)));
+    assert!(
+        out.events
+            .iter()
+            .any(|e| matches!(e, Event::WriteExecute { .. }))
+    );
+}
+
+#[test]
+fn images_and_other_formats() {
+    // Not a PE.
+    let out = emulate(b"hello", SampleKind::Image, Arch::Auto, &limits());
+    assert_eq!(out.done.status, Status::Unsupported);
+    assert!(matches!(
+        out.events.as_slice(),
+        [Event::Unsupported {
+            what: Unsupported::Format,
+            ..
+        }]
+    ));
+    // An architecture that does not match the hint.
+    let pe = av_testkit::emu::write_execute_pe(av_testkit::authenticode::Bits::Pe64);
+    let out = emulate(&pe, SampleKind::Image, Arch::X86, &limits());
+    assert_eq!(out.done.status, Status::Unsupported);
+    assert!(matches!(
+        out.events.as_slice(),
+        [Event::Unsupported {
+            what: Unsupported::Arch,
+            ..
+        }]
+    ));
+    // An ARM64 image.
+    let mut arm = pe.clone();
+    let lfanew = u32::from_le_bytes(arm[0x3c..0x40].try_into().unwrap()) as usize;
+    arm[lfanew + 4..lfanew + 6].copy_from_slice(&0xaa64_u16.to_le_bytes());
+    let out = emulate(&arm, SampleKind::Image, Arch::Auto, &limits());
+    assert!(matches!(
+        out.events.as_slice(),
+        [Event::Unsupported {
+            what: Unsupported::Arch,
+            ..
+        }]
+    ));
+    assert_eq!(crate::pe_machine(&pe), Some(0x8664));
+    assert_eq!(crate::pe_machine(b"MZ"), None);
+}
+
+/// Off Windows there are no host system DLLs: a PE image is reported, never emulated with
+/// anything fetched.
+#[cfg(not(windows))]
+#[test]
+fn pe_images_are_unsupported_off_windows() {
+    let pe = av_testkit::emu::write_execute_pe(av_testkit::authenticode::Bits::Pe64);
+    let out = emulate(&pe, SampleKind::Image, Arch::Auto, &limits());
+    assert_eq!(out.done.status, Status::Unsupported);
+    assert!(matches!(
+        out.events.as_slice(),
+        [Event::Unsupported {
+            what: Unsupported::Format,
+            ..
+        }]
+    ));
+    assert!(out.dumps.is_empty());
+}
+
+/// Windows: the image runs with the host's own DLLs and its write → execute is caught.
+#[cfg(windows)]
+#[test]
+fn pe_images_run_with_the_host_dlls() {
+    use av_testkit::authenticode::Bits;
+    for bits in [Bits::Pe64, Bits::Pe32] {
+        let pe = av_testkit::emu::write_execute_pe(bits);
+        let mut l = limits();
+        l.max_memory = crate::WORKER_MAX_MEMORY;
+        let out = emulate(&pe, SampleKind::Image, Arch::Auto, &l);
+        assert!(
+            out.events
+                .iter()
+                .any(|e| matches!(e, Event::WriteExecute { .. })),
+            "{bits:?}: {out:?}"
+        );
+        assert!(
+            out.dumps.iter().any(|d| d.data == av_testkit::eicar()),
+            "{bits:?}: {out:?}"
+        );
+    }
+}
+
+#[test]
+fn faults_loops_and_unsupported_instructions_are_never_exited() {
+    let samples: [(&[u8], Status); 7] = [
+        (&[0x0f, 0x0b], Status::Faulted),                         // ud2
+        (&[0xcc], Status::Faulted),                               // int3
+        (&[0xf4], Status::Faulted),                               // hlt (privileged)
+        (&[0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0], Status::Faulted), // mov rax, [0]
+        (&[0xff, 0xff, 0xff, 0xff], Status::Unsupported),         // invalid opcode
+        (&[0xeb, 0xfe], Status::BudgetExhausted),                 // jmp $
+        (&[0xe9, 0, 0, 0, 0x40], Status::Faulted),                // jmp into nothing
+    ];
+    let mut l = limits();
+    l.max_instructions = 5_000;
+    l.max_wall_ms = 5_000;
+    for (sample, want) in samples {
+        for arch in [Arch::X86, Arch::X64] {
+            let out = emulate(sample, SampleKind::Code, arch, &l);
+            assert_eq!(out.done.status, want, "{sample:02x?} {arch:?}: {out:?}");
+            assert!(out.done.instructions <= l.max_instructions, "{sample:?}");
+            match want {
+                Status::Faulted => assert!(
+                    out.events
+                        .iter()
+                        .any(|e| matches!(e, Event::Exception { .. })),
+                    "{sample:02x?} {arch:?}: {out:?}"
+                ),
+                Status::Unsupported => assert!(
+                    out.events.iter().any(|e| matches!(
+                        e,
+                        Event::Unsupported {
+                            what: Unsupported::Instruction,
+                            ..
+                        }
+                    )),
+                    "{out:?}"
+                ),
+                _ => assert_eq!(
+                    out.events,
+                    vec![Event::BudgetExhausted(Budget::Instructions)]
+                ),
+            }
+        }
+    }
+}

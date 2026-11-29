@@ -181,6 +181,34 @@ The target CPU baseline is x86-64-v1 (SSE2). Release binaries must also run on o
   and a torn worker, a hung worker killed at the deadline, 14 protocol violations, text cleaning.
 - Fuzz target `emu_proto_decode` (frame decoding in both directions, and the client against a
   replayed hostile worker).
-- On hold with the worker (D-104): the testkit write→execute EICAR stub through the real worker,
-  the `winver` pin, the noisy-emulation frame-integrity test, Windows-only PE emulation tests and
-  the `emu_worker_run` fuzz target.
+- The items that were on hold with the worker (D-104) are in section 12.
+
+## 12. Emulator worker (Phase 6.5 WP B part 2, D-105–D-109)
+
+- `crates/av-emu-worker/src/tests.rs` (in-process, `av_emu_worker::emulate`): written-range
+  bookkeeping (merging, the 65,536-range bound never loses a write), write → execute once per
+  range and self-modification once per page, event/trace/dump caps (event-cap marker last),
+  every libmwemu diagnostic format mapped to its `Unsupported` fact, the configuration pin
+  (`winver` never set, no endpoint, no SSDT, no console, no dump/trace file, limits mapped, the
+  guest file system never initialised — also after an emulation), the x86-64 and x86-32 testkit
+  stubs (one 68-byte write → execute range, its dump exactly the EICAR string), code that returns
+  → `Exited`, instruction/wall-clock/memory/dump budgets, images that are not PE, a contradicting
+  hint, ARM64, `ud2`/`int3`/`hlt`/a null read/an invalid opcode/`jmp $`/a jump into nothing →
+  never `Exited`; off Windows a PE image is `Unsupported(format)`, on Windows (`#[cfg(windows)]`)
+  the PE stub (x64 and x86) runs with the host DLLs and yields the EICAR dump.
+- `crates/av-emu-worker/tests/binary.rs`: the **real program driven by the real client**
+  (`av_scan::emu::emulate`): the WP B acceptance for both stubs (one write → execute event, one
+  dump equal to EICAR, `Faulted` → `Partial` with its reason, worker version), `Complete` for code
+  that returns, the instruction cap (exactly 10,000), the wall clock (500 ms, finished before the
+  watchdog), the memory cap, dump size and count caps, an unsupported format, PE images off
+  Windows (and on Windows with the host DLLs), argument refusal (exit 64) and a broken session
+  (exit 2, nothing after the handshake, empty stderr).
+- `crates/av-emu-worker/tests/stdio_isolation.rs` (`harness = false`): a child that isolates its
+  handles, makes noise on every channel (including libmwemu's own `println!`) and serves a session;
+  its stdout must be exactly whole frames ending in `Done`, its stderr empty.
+- `crates/av-emu-worker/tests/libmwemu_guard.rs`: libmwemu resolves to exactly 1.0.2; no libmwemu
+  source outside `src/tests/` uses the `tempdir` or `remove_dir_all` crate (D-105 (b); the detector
+  has its own positive/negative test); the worker's production sources name no download, ISO,
+  maps-folder-creating, guest-file-system or endpoint API.
+- Fuzz target `emu_worker_run` (raw bytes into `emulate` with tiny budgets; no panic escapes,
+  budgets and caps hold, the outcome round-trips through the worker's frame writer).

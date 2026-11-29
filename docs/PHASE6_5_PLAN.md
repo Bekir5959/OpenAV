@@ -8,13 +8,15 @@
 > signals and dumps for scanning; it never executes anything on the host.
 >
 > **Status (2026-11-29):** WP A is implemented (`av-emu-proto`, D-102; fuzz target
-> `emu_proto_decode`). WP B part 1 — the scanner-side client `av-scan::emu` (launch, watchdog,
-> double enforcement, never-silent `Partial`; D-103) — is implemented and tested against scripted
-> workers. WP B part 2 — the `av-emu-worker` program with libmwemu, the testkit write→execute stub,
-> the `winver` pin, stdout isolation and the `emu_worker_run` fuzz target — is **on hold**:
-> `libmwemu` 1.0.2 fails `cargo deny` (`webpki-roots`, CDLA-Permissive-2.0) and `cargo audit`
-> (RUSTSEC-2023-0018 via `tempdir` → `remove_dir_all`; RUSTSEC-2018-0017), see D-104 for the
-> options. WP C–E have not started. The JSON frame encoding of WP A is dropped (D-102 (e)).
+> `emu_proto_decode`). WP B is implemented: part 1, the scanner-side client `av-scan::emu`
+> (launch, watchdog, double enforcement, never-silent `Partial`; D-103); part 2, the
+> `av-emu-worker` program with libmwemu `=1.0.2` (admitted by D-105 with two documented
+> exceptions; D-106), stdio isolation, the `winver`/no-download pin, raw code on every host and PE
+> images on Windows with the host DLLs, W→X tracking with dumps, budgets, the D-105 (b) guard test,
+> the testkit write→execute stubs, `EngineConfig::emu_worker` (D-107..D-109) and the
+> `emu_worker_run` fuzz target. Its acceptance (testkit stub → W→X event + EICAR dump through the
+> real worker and client) passes on Linux; the Windows PE tests run in the Windows CI test step.
+> WP C–E have not started. The JSON frame encoding of WP A is dropped (D-102 (e)).
 
 ## 1. Engines (D-98, supersedes the engine part of D-97)
 
@@ -28,10 +30,13 @@ project rules (from the 1.0.2 source, 2026-11-29):
   never sets `winver`, never calls those APIs, pre-checks that every DLL it needs exists and stops
   with `Partial` otherwise; a test pins `winver == None`; under the service the worker has no
   network capability (Phase 9 AppContainer). `ureq`/`rustls`/`ring` stay in the dependency tree as
-  dead code (cargo-deny checked; `ring` needs the MSVC toolchain the Windows CI already has).
-- **No shipped Windows DLLs:** `maps_folder` points at a private, read-only view of the host's own
-  `System32` (x64) / `SysWOW64` (x86) DLLs plus libmwemu's small bundled data (`apiset_w11.zlib`,
-  NLS/loader files from the crate). Nothing Microsoft-owned is redistributed. On Linux development
+  dead code (`ring` needs the MSVC toolchain the Windows CI already has). *Refreshed:* the
+  assumption that cargo-deny would pass this path did not hold (D-104); libmwemu is admitted with
+  the exceptions of D-105 (D-106).
+- **No shipped Windows DLLs:** `maps_folder` points at the host's own `System32` (x64) /
+  `SysWOW64` (x86), which libmwemu only reads (*refreshed*, D-107 (d): the crate's only bundled
+  data, `apiset_w11.zlib`, is compiled in; NLS files come from the host folder; `loader.exe` is
+  needed only for Windows-mode shellcode, which the worker does not use). Nothing Microsoft-owned is redistributed. On Linux development
   machines only raw-code emulation (`load_code`) runs; PE emulation tests run on the Windows CI.
 - **Silent:** libmwemu still has a few unconditional `println!`/`eprintln!`; the worker keeps the
   protocol on a duplicated handle and redirects its own stdout/stderr to the null device before

@@ -1,6 +1,6 @@
 ---
 name: c-cpp-safety
-description: Use when touching, reviewing, building, or wrapping C/C++ code in this repo - vendored C/C++ built through the `cc` crate (for example UnRAR via `unrar_sys`), `build.rs` files, `extern "C"` declarations, bindgen output, or any Rust<->C/C++ FFI boundary. Covers compiler warnings, clang-tidy, cppcheck, ASan/UBSan runs, libFuzzer targets, and the FFI rules for ownership, null pointers, buffer lengths, error returns, and panics.
+description: Use when touching, reviewing, building, or wrapping C/C++ code in this repo - vendored C/C++ built through the `cc` crate (for example UnRAR via `unrar_sys`, or `ring`'s C/asm via libmwemu in `av-emu-worker`), `build.rs` files, `extern "C"` declarations, bindgen output, or any Rust<->C/C++ FFI boundary. Covers compiler warnings, clang-tidy, cppcheck, ASan/UBSan runs, libFuzzer targets, and the FFI rules for ownership, null pointers, buffer lengths, error returns, and panics.
 ---
 
 # C/C++ Safety
