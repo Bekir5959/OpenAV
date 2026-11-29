@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
+#
+# Bundled TLSH family list (H-8, D-75), compiled into av-scan with `include_str!` (signed
+# updates arrive in Phase 9). Schema: docs/RULES.md §6.
+#
+# Every whole PE/MZ object of 256 bytes to 32 MiB gets a TLSH digest (tlsh2, 128 buckets,
+# 1-byte checksum: "T1" + 70 hex digits). The best entry within its own max_distance gives
+#
+#   distance <= min(30, max_distance)       FUZZY-TLSH-NEAR  Suspicious 70/40 (Suspicious alone)
+#   31 .. min(70, max_distance)             FUZZY-TLSH-FAR   Suspicious 40/20 (corroboration)
+#
+# Source `fuzzy`, capped at 40, never decisive: a fuzzy match is never Malicious on its own.
+#
+# Phase 1.5 ships this list with NO entries (project decision §6.5 of
+# docs/PHASE1_5_DESIGN_CDE.md): no family digest may be derived from samples, and no sample is
+# ever kept in the repository. Tests use their own lists. A later, separately reviewed change
+# may add entries; each must pass the System32 calibration first (a near match reaches
+# Suspicious alone by design).
+#
+# Example entry (do not uncomment; the digest is a placeholder):
+#
+# [[family]]
+# id = "F-0001"
+# family = "Example.Family"
+# tlsh = "T1<70 hexadecimal characters>"
+# max_distance = 30                       # optional, 0..=70, default 30
+# reference = "report or feed the digest comes from"   # optional
+# false_positives = "known look-alikes (shared runtime, installer stub)"   # optional
+# added = "2026-11-29"                    # optional
+
+schema = 1

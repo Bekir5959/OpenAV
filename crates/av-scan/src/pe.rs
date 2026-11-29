@@ -29,6 +29,7 @@
 //! | [`BLOAT_ID`] | Suspicious | 10 | T1027.001 | content ends in > 8 MiB of one repeated byte value outside the mapped image; rescanned as `<trimmed>` ([`bloat_signal`], D-57, D-58) |
 //! | [`INSTALLER_ID`] | Info | 0 | — | overlay recognised as a 7-Zip SFX, WinRAR SFX, Inno Setup or NSIS payload; [`OVERLAY_HIGH_ENTROPY_ID`] is then dropped, the payload is still carved and scanned ([`recognise_installer`], D-56) |
 //! | [`SLACK_ID`] | Info | 0 | — | section raw data beyond the mapped size; carved as `<slack:0x…>` ([`slack_signal`], D-58) |
+//! | [`crate::icon::ICON_MASQUERADE_ID`] | Suspicious | 25 | T1036.008 | the main icon of a non-DLL image is within Hamming distance 6 of an icon reference ([`crate::icon`], D-76–D-78) |
 //!
 //! [`analyze_pe_layout`] additionally returns what the engine carves as child objects
 //! ([`PeLayout::carve_regions`]): the overlay regions (certificate table cut out, both sides
@@ -38,6 +39,12 @@
 //!
 //! Parser of untrusted input: covered by the `pe_analyze`, `overlay_carve` and `engine_carve` fuzz
 //! targets.
+//!
+//! [`resources`] is the bounded resource walker that finds the main icon for the icon pHash
+//! check (H-8, D-76; [`crate::icon`] emits `PE-ICON-MASQUERADE` with this module's `PE-`
+//! prefix); goblin's own resource parsing stays disabled.
+
+pub mod resources;
 
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};

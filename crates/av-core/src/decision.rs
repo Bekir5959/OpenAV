@@ -74,6 +74,9 @@ impl Default for Policy {
                 // even RWX memory, so these indicators alone stay below `Suspicious`; only a YARA
                 // hit (decisive source) or another corroborating source raises the verdict.
                 (SignalSource::Memory, 35),
+                // Fuzzy hashing (D-75): a TLSH near match (40) reaches `Suspicious` alone by
+                // design, never `Malicious`; the source is not decisive.
+                (SignalSource::Fuzzy, 40),
             ],
         }
     }
@@ -576,6 +579,35 @@ mod tests {
         ));
         let d = decide(&with_benign, &p);
         assert_eq!((d.verdict, d.score), (Verdict::Malicious, 100));
+    }
+
+    /// D-75: a TLSH near match alone is Suspicious, never Malicious (cap 40, not decisive).
+    #[test]
+    fn fuzzy_matches_are_capped_and_never_decisive() {
+        let p = Policy::default();
+        let near = decide(&[sig_src(SignalSource::Fuzzy, 40, "FUZZY-TLSH-NEAR")], &p);
+        assert_eq!((near.verdict, near.score), (Verdict::Suspicious, 40));
+        let both = decide(
+            &[
+                sig_src(SignalSource::Fuzzy, 40, "FUZZY-TLSH-NEAR"),
+                sig_src(SignalSource::Fuzzy, 20, "FUZZY-TLSH-FAR"),
+            ],
+            &p,
+        );
+        assert_eq!((both.verdict, both.score), (Verdict::Suspicious, 40));
+        let far = decide(&[sig_src(SignalSource::Fuzzy, 20, "FUZZY-TLSH-FAR")], &p);
+        assert_eq!(far.verdict, Verdict::Clean);
+        let m = decide(
+            &[sig_full(
+                SignalSource::Fuzzy,
+                Direction::Malicious,
+                100,
+                100,
+                "FUZZY-TLSH-NEAR",
+            )],
+            &p,
+        );
+        assert_eq!((m.verdict, m.score), (Verdict::Suspicious, 40));
     }
 
     #[test]

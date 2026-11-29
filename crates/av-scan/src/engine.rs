@@ -5,9 +5,10 @@
 //! For every object (the top-level file, every archive entry and every carved object,
 //! recursively): hash DB → file type + extension check → name tricks → trailing-padding check
 //! (PE/MZ) → YARA-X → PE analysis (PE/MZ) → overlay carving (PE) → container walk (recursion
-//! with a shared [`Budget`]). Each object gets its own [`av_core::decide`] result; a container's
-//! verdict is the worst of its own verdict and its children's verdicts (never the sum), and scan
-//! completeness is reported separately as [`ScanStatus`] (D-21).
+//! with a shared [`Budget`]) → TLSH fuzzy hash (PE/MZ) → icon pHash (PE/MZ). Each object gets its
+//! own [`av_core::decide`] result; a container's verdict is the worst of its own verdict and its
+//! children's verdicts (never the sum), and scan completeness is reported separately as
+//! [`ScanStatus`] (D-21).
 //!
 //! **Overlay carving** (D-55, refined by D-58). The bytes of a PE that the loader does not map
 //! are scanned as child objects ([`pe::PeLayout::carve_regions`]): the data after the image
@@ -91,6 +92,18 @@
 //! failed"), gets no hash signal and no `clean_hash` reputation, and its result is not
 //! remembered for later identical objects (D-59).
 //!
+//! **Fuzzy hash and icon** (H-8, D-75..D-78). Two content stages run last, after the container
+//! walk, for every whole PE/MZ object (not for a prefix of a larger file), each in its own
+//! stage function so that a later allow-only early exit (H-1) can skip them:
+//! `Engine::stage_fuzzy` computes the TLSH digest of objects of
+//! [`fuzzy::TLSH_MIN_SIZE`] … [`fuzzy::TLSH_MAX_SIZE`] bytes ([`ObjectReport::tlsh`]) and
+//! matches it against [`EngineConfig::fuzzy_families`] (`FUZZY-TLSH-*`, source `Fuzzy`);
+//! `Engine::stage_icon` hashes the main icon ([`ObjectReport::icon_phash`]) and matches it
+//! against [`EngineConfig::icon_references`] (`PE-ICON-MASQUERADE`, non-DLL images only). An
+//! object without a usable icon gets no hash and no signal and stays `Complete` (icons are
+//! optional content, [`crate::icon`]); only a deadline that stops a stage before it runs makes
+//! the object `Partial`. Both results are content results: a duplicate (D-59) takes them over.
+//!
 //! The engine is `Send + Sync`; YARA scanners are per thread ([`Engine::scanner`]).
 
 use std::collections::HashMap;
@@ -113,7 +126,9 @@ use sha2::{Digest, Sha256};
 use crate::archive::{self, Flow};
 use crate::carve::{self, CarveKind, CarveLimits, Carved, PaddingTrim, RegionCarver, TrailingRun};
 use crate::filetype::{self, FileType};
+use crate::fuzzy::{self, FamilyList, TlshDigest};
 use crate::hashdb::{HashDb, Lookup, Sha256Digest, sha256, to_hex};
+use crate::icon::{self, IconReferences};
 use crate::yara::{RuleSet, YaraScanner};
 use crate::{names, pe};
 
@@ -163,6 +178,12 @@ pub struct EngineConfig {
     /// Where the separate RAR worker program comes from (D-80). The default is
     /// `av-rar-worker` next to the running executable; it is never searched on `PATH`.
     pub rar_worker: archive::RarWorker,
+    /// TLSH family list (H-8, D-75). The default is **empty**; embedders load
+    /// [`FamilyList::bundled`] (and optionally merge a list file), as `av-cli` does.
+    pub fuzzy_families: FamilyList,
+    /// Icon reference set (H-8, D-78). The default is **empty**; embedders load
+    /// [`IconReferences::bundled`] (and optionally merge a set file), as `av-cli` does.
+    pub icon_references: IconReferences,
 }
 
 impl Default for EngineConfig {
@@ -175,6 +196,8 @@ impl Default for EngineConfig {
             dedup: DedupLimits::default(),
             signers: SignerList::new(),
             rar_worker: archive::RarWorker::default(),
+            fuzzy_families: FamilyList::new(),
+            icon_references: IconReferences::new(),
         }
     }
 }
@@ -339,6 +362,15 @@ pub struct ObjectReport {
     /// reports what a fresh scan would; not serialized (the `SIG-SIGNER-*` signals say it).
     #[serde(skip)]
     signer_flagged: bool,
+    /// TLSH digest (`T1` + 70 hex digits) of a whole PE/MZ object of
+    /// [`fuzzy::TLSH_MIN_SIZE`] … [`fuzzy::TLSH_MAX_SIZE`] bytes with enough variation; absent
+    /// otherwise. Report schema 2 (D-75).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tlsh: Option<String>,
+    /// pHash of the main icon (16 hex digits) of a whole PE object with a decodable,
+    /// non-flat icon; absent otherwise. Report schema 2 (D-77).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon_phash: Option<String>,
     /// Archive entries and carved objects, recursively.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<ObjectReport>,
@@ -529,6 +561,9 @@ struct CachedResult {
     trim: Option<PaddingTrim>,
     /// The first object's signer-list flag ([`ObjectReport::signer_flagged`], D-66).
     signer_flagged: bool,
+    /// The first object's TLSH digest and icon pHash (content results, D-75, D-77).
+    tlsh: Option<String>,
+    icon_phash: Option<String>,
     /// Estimated memory held by this entry.
     cost: usize,
 }
@@ -780,6 +815,10 @@ struct Node<'n> {
     /// A `pua` / `revoked-malicious` entry applies to a certificate of the object's signatures
     /// ([`av_sig::SignerOutcome::flagged`]).
     signer_flagged: bool,
+    /// TLSH digest ([`Engine::stage_fuzzy`]).
+    tlsh: Option<String>,
+    /// Main icon pHash ([`Engine::stage_icon`]).
+    icon_phash: Option<String>,
 }
 
 /// Reputation from a clean-hash hit or the signature's basis (D-64). A flagged signer
@@ -1095,6 +1134,8 @@ impl Engine {
             clean_hash: identity.clean_hash,
             signature_basis: None,
             signer_flagged: false,
+            tlsh: None,
+            icon_phash: None,
         };
         let mut state = ScanState::new(self.config.dedup);
         state.path.push(name.to_owned());
@@ -1399,6 +1440,8 @@ impl Engine {
             reputation,
             reputation_basis,
             signer_flagged: first.signer_flagged,
+            tlsh: first.tlsh.clone(),
+            icon_phash: first.icon_phash.clone(),
             children: Vec::new(),
         }
     }
@@ -1419,7 +1462,13 @@ impl Engine {
             .unwrap_or_default()
             .to_vec();
         let path = bounded_path(&state.path);
-        let cost = CachedResult::estimate(&key, &path, &content_signals, &report.status);
+        let text_cost = |s: &Option<String>| {
+            s.as_ref()
+                .map_or(0, |s| s.capacity().saturating_add(ALLOC_OVERHEAD))
+        };
+        let cost = CachedResult::estimate(&key, &path, &content_signals, &report.status)
+            .saturating_add(text_cost(&report.tlsh))
+            .saturating_add(text_cost(&report.icon_phash));
         let entry = CachedResult {
             index: measured.index,
             path,
@@ -1436,6 +1485,8 @@ impl Engine {
                 .fold(Verdict::Clean, Verdict::max),
             trim: report.trim,
             signer_flagged: report.signer_flagged,
+            tlsh: report.tlsh.clone(),
+            icon_phash: report.icon_phash.clone(),
             cost,
         };
         if state.dedup.insert(key, entry) == Inserted::DidNotFit {
@@ -1444,7 +1495,7 @@ impl Engine {
     }
 
     /// The content stages of one object: padding removal, YARA, PE analysis, signature,
-    /// carving and the container walk.
+    /// carving, the container walk, the TLSH and the icon stage.
     #[allow(clippy::too_many_arguments)]
     fn scan_content(
         &self,
@@ -1474,6 +1525,8 @@ impl Engine {
             clean_hash: identity.clean_hash,
             signature_basis: None,
             signer_flagged: false,
+            tlsh: None,
+            icon_phash: None,
         };
 
         if scope.whole
@@ -1545,7 +1598,53 @@ impl Engine {
             self.walk_container(walk, data, depth, origin, &mut node);
         }
 
+        // H-8 (D-75..D-78): the last, skippable content stages; whole objects only (a prefix
+        // of a larger file has neither its real digest nor necessarily its resources).
+        if scope.whole && is_executable(file_type) {
+            self.stage_fuzzy(walk, data, &mut node);
+            self.stage_icon(walk, data, &mut node);
+        }
+
         self.finish(node)
+    }
+
+    /// TLSH stage (D-75): the digest of a PE/MZ object of [`fuzzy::TLSH_MIN_SIZE`] …
+    /// [`fuzzy::TLSH_MAX_SIZE`] bytes and its best family match (`FUZZY-TLSH-NEAR` /
+    /// `FUZZY-TLSH-FAR`). An object outside the size range or without enough variation simply
+    /// has no digest (documented bounds, not a failed scan); a deadline that stops the stage
+    /// before it runs makes the object `Partial`.
+    fn stage_fuzzy(&self, walk: &Walk<'_, '_>, data: &[u8], node: &mut Node<'_>) {
+        if !(fuzzy::TLSH_MIN_SIZE..=fuzzy::TLSH_MAX_SIZE).contains(&data.len()) {
+            return;
+        }
+        if let Err(hit) = walk.budget.check_deadline() {
+            node.partial(format!("{hit} exceeded before the TLSH check"));
+            return;
+        }
+        let Some(digest) = TlshDigest::compute(data) else {
+            return;
+        };
+        if let Some(found) = self.config.fuzzy_families.best_match(&digest) {
+            node.signals.push(found.signal());
+        }
+        node.tlsh = Some(digest.as_str().to_owned());
+    }
+
+    /// Icon stage (D-76..D-78): the main icon's pHash and `PE-ICON-MASQUERADE` for a non-DLL
+    /// image whose icon matches a reference. No usable icon → no hash, no signal, still
+    /// `Complete` (icons are optional content); a deadline that stops the stage before it runs
+    /// makes the object `Partial`.
+    fn stage_icon(&self, walk: &Walk<'_, '_>, data: &[u8], node: &mut Node<'_>) {
+        if let Err(hit) = walk.budget.check_deadline() {
+            node.partial(format!("{hit} exceeded before the icon check"));
+            return;
+        }
+        let scan = icon::scan_icon(data);
+        if let Ok(hash) = scan.phash {
+            node.icon_phash = Some(icon::phash_hex(hash));
+        }
+        node.signals
+            .extend(icon::icon_signal(&scan, &self.config.icon_references));
     }
 
     /// Embedded Authenticode (pure Rust) everywhere; the OS trust decision (the engine's
@@ -1861,6 +1960,8 @@ impl Engine {
             reputation,
             reputation_basis,
             signer_flagged: node.signer_flagged,
+            tlsh: node.tlsh,
+            icon_phash: node.icon_phash,
             children: node.children,
         }
     }

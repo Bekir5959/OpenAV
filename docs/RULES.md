@@ -281,3 +281,86 @@ av-cli hashdb synth --count 10000000 --seed 1 --out synth.txt   # synthetic test
   databases are signed (Phase 9).
 - Never put test digests (`hashdb synth`) into a shipped database, and run the System32
   calibration with a new clean list before relying on it.
+
+## 6. TLSH family list (`rules/fuzzy/families.toml`)
+
+Phase 1.5 WP E (H-8), decision D-75. Every whole PE/MZ object of 256 bytes to 32 MiB gets a TLSH
+digest (`tlsh2`, 128 buckets, 1-byte checksum: `T1` + 70 hex digits; reported as `tlsh`) that is
+compared with this list. The bundled file is compiled into `av-scan` (`FamilyList::bundled`;
+signed updates arrive in Phase 9); `av-cli scan|watch --fuzzy-families FILE` merges one more
+file. Both are validated by `av_scan::fuzzy::FamilyList::parse` (fuzz target
+`fuzzy_lists_parse`); the whole list is rejected on the first problem.
+
+```toml
+schema = 1                            # mandatory, must be 1
+
+[[family]]
+id = "F-0001"                         # mandatory, unique across all loaded lists; 1-64 of A-Z a-z 0-9 - _ .
+family = "Example.Family"             # mandatory, shown in the signal reason
+tlsh = "T1<70 hex characters>"        # mandatory; parsed by tlsh2 (any case, stored upper-case); unique
+max_distance = 30                     # optional, 0..=70, default 30: the largest distance that still matches
+reference = "report or feed the digest comes from"   # optional
+false_positives = "known look-alikes"                # optional
+added = "2026-11-29"                  # optional, YYYY-MM-DD (a quoted string)
+```
+
+- **Distance** is the TLSH difference *with* the length component. The best entry within its own
+  `min(70, max_distance)` (smallest distance, the first in list order on a tie) gives one signal
+  per object (source `fuzzy`, cap 40, never decisive):
+  - `FUZZY-TLSH-NEAR` (Suspicious, confidence 70, score 40) for distance ≤ `min(30, max_distance)`:
+    reaches Suspicious on its own by design, never Malicious;
+  - `FUZZY-TLSH-FAR` (Suspicious, confidence 40, score 20) for 31 … `min(70, max_distance)`:
+    corroboration only.
+- **Choosing `max_distance`**: TLSH has no universal threshold (below 30 "very similar", 30–100
+  "some similarity"); shared runtimes, installer stubs and packers make unrelated files look
+  close. Keep the default 30 unless the family is distinctive, and record look-alikes in
+  `false_positives`.
+- **Digests come from reports and feeds, never from samples kept in this repository.** Phase 1.5
+  ships the bundled list **empty** (decision §6.5 of `docs/PHASE1_5_DESIGN_CDE.md`); tests build
+  their own lists. Before adding an entry, run the System32 calibration (`fp_corpus_calibration`),
+  which prints every `FUZZY-*` hit and must stay at 0 Malicious / 0 Suspicious.
+- Limits: 1 MiB per file, 10,000 entries per list and across all loaded lists, 256 characters per
+  text field (no control or bidirectional-format characters), unique ids and digests; unknown keys
+  are errors.
+
+## 7. Icon reference set (`rules/icons/reference.toml`)
+
+Phase 1.5 WP E (H-8), decisions D-76–D-78. The main icon of a PE image (the first
+`RT_GROUP_ICON` in directory order, its first language, its largest image) is decoded and reduced
+to a 64-bit perceptual hash (reported as `icon_phash`, 16 hex digits). A non-DLL image whose hash
+is within Hamming distance 6 of a reference gets `PE-ICON-MASQUERADE` (source `pe`, Suspicious,
+confidence 60, score 25, T1036.008; evidence: the `RT_ICON` data range). 25 points stay under the
+PE cap of 35, so the signal never makes a file Suspicious alone: it needs another source, such as
+a `NAME-DOUBLE-EXT` (`invoice.pdf.exe`). The bundled file is compiled into `av-scan`
+(`IconReferences::bundled`); `av-cli scan|watch --icon-references FILE` merges one more file
+(validated by `av_scan::icon::IconReferences::parse`, fuzz target `fuzzy_lists_parse`).
+
+```toml
+schema = 1                            # mandatory, must be 1
+
+[[icon]]
+id = "I-0001"                         # mandatory, unique across all loaded sets; 1-64 of A-Z a-z 0-9 - _ .
+label = "pdf-document"                # mandatory, shown in the signal reason
+class = "document"                    # document | folder | archive
+phash = "<16 hex characters>"         # mandatory; the DC bit (the highest bit) must be clear
+source = "product and version, resource group"   # mandatory: where the hash was taken from
+added = "2026-11-29"                  # optional, YYYY-MM-DD
+```
+
+- **Hashes only.** The repository never contains Microsoft, Adobe or other third-party icon
+  files. Produce hashes offline on a licensed installation with `av-cli icon-hash FILE...`
+  (prints the main icon's hash; `--format jsonl` adds the icon id, size and data range) and
+  review them before committing.
+- A pHash matches near-copies of specific artwork, not "document-likeness": coverage depends on
+  hashing the genuine icons (Windows `imageres.dll` / `shell32.dll` folder and document icons,
+  Office, Acrobat, archive tools).
+- Icons that cannot be decoded (interlaced PNG, compressed or `BI_BITFIELDS` DIBs, images larger
+  than 512 × 512, malformed data) and near-flat icons give no hash and no signal; the scan stays
+  complete (icons are optional content, D-76).
+- Phase 1.5 ships the bundled set **empty** (decision §6.5); tests build their own sets from
+  synthetic icons. System executables with folder- or document-like icons will match real
+  references: run the System32 calibration (it prints every `PE-ICON-*` hit) before adding any;
+  fallbacks if 0/0 breaks are a lower score or a smaller distance, never suppression by
+  signature.
+- Limits: 1 MiB per file, 4,096 entries per set and across all loaded sets, 256 characters per
+  text field, unique ids; unknown keys are errors.

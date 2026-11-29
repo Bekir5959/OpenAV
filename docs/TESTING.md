@@ -48,3 +48,25 @@ The target CPU baseline is x86-64-v1 (SSE2). Release binaries must also run on o
   Peak RSS is `VmHWM` on Linux and the peak working set on Windows. Run it locally the same way
   (≈ 1 GB of temporary disk, ≈ 670 MB of RAM for the build).
 - Fuzz target `hashdb_v2_open` (raw images, images with a recomputed body hash, mutated builds).
+
+## 6. TLSH and icon pHash (Phase 1.5 WP E, D-75–D-79)
+
+- `crates/av-scan/tests/fuzzy_icon.rs` (normal tests): the WP E acceptance — a 64 KiB seeded
+  pseudo-random PE and its 1-byte variant are within the TLSH near band of a test list
+  (`FUZZY-TLSH-NEAR`, Suspicious alone, never Malicious), an unrelated PE gets no signal, small,
+  constant and non-PE objects get no digest; an EXE with the synthetic PDF-like icon as a DIB and
+  as a PNG gets `PE-ICON-MASQUERADE` (Clean alone, Suspicious as `invoice.pdf.exe`), rescaled and
+  recoloured variants match, gear/folder icons, DLLs and a document-like second group do not;
+  hostile resource trees (loops, aliasing, lying counts, oversize, out-of-range offsets) and
+  hostile icons (truncation, corruption, 513 px, `BI_BITFIELDS`, inflate bomb, unknown critical
+  chunk, > 1 MiB `IDAT`) are rejected without a panic; interlaced PNG and flat icons give no hash
+  and a complete scan; the same pixels decode identically in every DIB/PNG encoding; results are
+  identical with the dedup cache on and off; the report fields are additive.
+- Unit tests: `fuzzy::tests` (bands, tie-breaking, list rejections, merge), `icon::tests` and
+  `icon::phash::tests` (cosine table against `f64::cos`, coverage sums, flat images, size
+  stability), `pe::resources::tests`, `lists::tests`, `av-cli` `fuzzy::tests` (list loading,
+  `icon-hash`), `av-core` `fuzzy_matches_are_capped_and_never_decisive`.
+- Every icon is drawn at run time by `av_testkit::icons` (no third-party icon files); the family
+  lists and reference sets are the tests' own (the bundled ones ship empty).
+- Fuzz targets `pe_icon_extract`, `icon_decode`, `fuzzy_lists_parse`, `tlsh_digest`.
+- The System32 calibration prints every `FUZZY-*` / `PE-ICON-*` hit (0/0 with the empty lists).

@@ -4,12 +4,13 @@
 //!
 //! ```text
 //! av-cli scan [--format human|jsonl] [--rules DIR]... [--no-builtin-rules] [--hashdb FILE]
-//!             [--clean-hashdb FILE] [--signers FILE]
-//!             [--threads N] [--max-depth N] [--max-file-size-mb N] <PATH>...
+//!             [--clean-hashdb FILE] [--signers FILE] [--fuzzy-families FILE]
+//!             [--icon-references FILE] [--threads N] [--max-depth N] [--max-file-size-mb N] <PATH>...
 //! av-cli quarantine [--store DIR] add <FILE> [--allow-clean] [--force-system]
 //! av-cli quarantine [--store DIR] list | restore <ID> [--to PATH] | purge <ID> | audit
 //! av-cli watch [--format human|jsonl] [--initial-scan] [--for-secs N] [--workers N]
-//!             [--clean-hashdb FILE] [--signers FILE] [--devices] <DIR>...
+//!             [--clean-hashdb FILE] [--signers FILE] [--fuzzy-families FILE]
+//!             [--icon-references FILE] [--devices] <DIR>...
 //! av-cli behave [--format human|jsonl] [--rules DIR] [--events] [--for-secs N]   (Windows, admin)
 //! av-cli memscan (--pid N | --all) [--format human|jsonl] [--rules DIR]... [--no-builtin-rules]
 //! av-cli amsi register [--dll FILE] [--block] [--allow-unsafe-dll-path] | unregister | status  (Windows, admin)
@@ -18,6 +19,7 @@
 //! av-cli hashdb verify|info <FILE> [--format human|jsonl]
 //! av-cli hashdb bench <FILE> [--lookups N] [--seed S] [--format human|jsonl]
 //! av-cli hashdb synth --count N [--seed S] --out FILE.txt   (synthetic test digests)
+//! av-cli icon-hash [--format human|jsonl] <FILE>...   (main icon pHash, for reference sets)
 //! av-cli version
 //! ```
 //!
@@ -80,6 +82,12 @@ enum Command {
         /// Extra signer list (TOML, docs/RULES.md §4) merged into the bundled list.
         #[arg(long)]
         signers: Option<PathBuf>,
+        /// Extra TLSH family list (TOML, docs/RULES.md §6) merged into the bundled list.
+        #[arg(long)]
+        fuzzy_families: Option<PathBuf>,
+        /// Extra icon reference set (TOML, docs/RULES.md §7) merged into the bundled set.
+        #[arg(long)]
+        icon_references: Option<PathBuf>,
         /// Worker threads (default: up to 4).
         #[arg(long)]
         threads: Option<usize>,
@@ -117,6 +125,12 @@ enum Command {
         /// Extra signer list (TOML, docs/RULES.md §4) merged into the bundled list.
         #[arg(long)]
         signers: Option<PathBuf>,
+        /// Extra TLSH family list (TOML, docs/RULES.md §6) merged into the bundled list.
+        #[arg(long)]
+        fuzzy_families: Option<PathBuf>,
+        /// Extra icon reference set (TOML, docs/RULES.md §7) merged into the bundled set.
+        #[arg(long)]
+        icon_references: Option<PathBuf>,
         /// Also scan the files that already exist, once, at start-up.
         #[arg(long)]
         initial_scan: bool,
@@ -191,6 +205,16 @@ enum Command {
     Hashdb {
         #[command(subcommand)]
         command: HashdbCommand,
+    },
+    /// Print the pHash of each file's main icon (developer tool for building icon reference
+    /// sets offline: hashes only, never icon files).
+    IconHash {
+        /// PE files.
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = Format::Human)]
+        format: Format,
     },
     /// Print version, rule and limit information.
     Version,
@@ -376,6 +400,8 @@ fn main() -> ExitCode {
             hashdb,
             clean_hashdb,
             signers,
+            fuzzy_families,
+            icon_references,
             initial_scan,
             for_secs,
             workers,
@@ -388,6 +414,8 @@ fn main() -> ExitCode {
                 hashdb,
                 clean_hashdb,
                 signers,
+                fuzzy_families,
+                icon_references,
                 limits: ScanLimits::default(),
             };
             let engine = match build_engine(&opts) {
@@ -479,6 +507,7 @@ fn main() -> ExitCode {
             run_memscan_command(&mut out, &target, format, rule_dirs, no_builtin_rules)
         }
         Command::Hashdb { command } => run_hashdb_command(&mut out, command),
+        Command::IconHash { files, format } => run_icon_hash(&mut out, &files, format),
         Command::Rules {
             command: RulesCommand::Check { dir },
         } => match av_cli::check_rules(&dir) {
@@ -498,6 +527,8 @@ fn main() -> ExitCode {
             hashdb,
             clean_hashdb,
             signers,
+            fuzzy_families,
+            icon_references,
             threads,
             max_depth,
             max_file_size_mb,
@@ -516,6 +547,8 @@ fn main() -> ExitCode {
                 hashdb,
                 clean_hashdb,
                 signers,
+                fuzzy_families,
+                icon_references,
                 limits,
             };
             let engine = match build_engine(&opts) {
@@ -1093,6 +1126,52 @@ fn run_amsi_command(out: &mut impl Write, command: AmsiCommand) -> ExitCode {
 #[cfg(not(windows))]
 fn run_amsi_command(_out: &mut impl Write, _command: AmsiCommand) -> ExitCode {
     fail("the AMSI provider is Windows-only")
+}
+
+/// `av-cli icon-hash`: one line (or JSON object) per file; exit code 3 when any file has no
+/// hash.
+fn run_icon_hash(out: &mut impl Write, files: &[PathBuf], format: Format) -> ExitCode {
+    let max = ScanLimits::default().max_file_size;
+    let mut missing = false;
+    for path in files {
+        let record = match av_cli::fuzzy::icon_hash(path, max) {
+            Ok(record) => record,
+            Err(e) => {
+                missing = true;
+                eprintln!("error: {}", display_safe(&e));
+                continue;
+            }
+        };
+        missing |= record.phash.is_none();
+        let line = match format {
+            Format::Jsonl => serde_json::to_string(&record).map_err(|e| e.to_string()),
+            Format::Human => Ok(match (&record.phash, &record.error) {
+                (Some(hash), _) => format!(
+                    "{hash}  {}{}",
+                    display_safe(&record.path),
+                    if record.is_dll { "  (DLL)" } else { "" }
+                ),
+                (None, error) => format!(
+                    "no hash           {}: {}",
+                    display_safe(&record.path),
+                    error.as_deref().unwrap_or("unknown")
+                ),
+            }),
+        };
+        match line {
+            Ok(line) => {
+                if writeln!(out, "{line}").is_err() {
+                    return ExitCode::from(3);
+                }
+            }
+            Err(e) => return fail(&e),
+        }
+    }
+    if out.flush().is_err() || missing {
+        ExitCode::from(3)
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 fn fail(message: &str) -> ExitCode {

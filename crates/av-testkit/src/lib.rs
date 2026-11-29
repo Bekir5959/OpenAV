@@ -7,6 +7,8 @@
 //! - Archive builders work in memory; nothing is written to disk unless the caller does it.
 //! - [`authenticode`] builds minimal PEs with synthetic (cryptographically meaningless)
 //!   Authenticode signatures for chosen signer certificates (D-64).
+//! - [`icons`] draws synthetic icons (no third-party icon files, ever), encodes them as DIB and
+//!   PNG `RT_ICON` data and builds PEs with a `.rsrc` section (H-8, D-76..D-78).
 //!
 //! Panics are allowed (test code): failures surface immediately via `expect`.
 
@@ -19,6 +21,7 @@
 )]
 
 pub mod authenticode;
+pub mod icons;
 
 use std::io::{Cursor, Write};
 

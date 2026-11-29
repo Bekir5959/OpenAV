@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
+#
+# Bundled icon reference set (H-8, D-78), compiled into av-scan with `include_str!` (signed
+# updates arrive in Phase 9). Schema: docs/RULES.md §7.
+#
+# HASHES ONLY. This repository never contains icon files of Microsoft, Adobe or any other third
+# party (copyright). A 64-bit perceptual hash cannot reproduce the artwork; it is only compared.
+#
+# The main icon of every non-DLL PE image (first RT_GROUP_ICON, first language, largest
+# image) is reduced to a 64-bit pHash. A reference within Hamming distance 6 gives
+# PE-ICON-MASQUERADE (source `pe`, Suspicious 60/25, T1036.008): below the PE cap, so never
+# Suspicious alone; it needs another source such as a NAME-* double extension.
+#
+# Phase 1.5 ships this set with NO entries (project decision §6.5 of
+# docs/PHASE1_5_DESIGN_CDE.md). Tests use their own sets. A later, separately reviewed change
+# may add hashes produced offline with `av-cli icon-hash FILE` on a licensed installation,
+# each run through the System32 calibration first.
+#
+# Example entry (do not uncomment; the hash is a placeholder):
+#
+# [[icon]]
+# id = "I-0001"
+# label = "pdf-document"
+# class = "document"                      # document | folder | archive
+# phash = "<16 hexadecimal characters>"
+# source = "product and version, resource group the hash was taken from"
+# added = "2026-11-29"                    # optional
+
+schema = 1

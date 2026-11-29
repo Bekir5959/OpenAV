@@ -21,6 +21,7 @@ use av_sig::SignerList;
 use serde::Serialize;
 
 pub mod behave;
+pub mod fuzzy;
 pub mod hashdb;
 pub mod memscan;
 pub mod quarantine;
@@ -48,6 +49,10 @@ pub struct EngineOptions {
     pub clean_hashdb: Option<PathBuf>,
     /// Optional signer list file merged into the bundled list (`docs/RULES.md` §4, D-64).
     pub signers: Option<PathBuf>,
+    /// Optional TLSH family list merged into the bundled one (`docs/RULES.md` §6, D-75).
+    pub fuzzy_families: Option<PathBuf>,
+    /// Optional icon reference set merged into the bundled one (`docs/RULES.md` §7, D-78).
+    pub icon_references: Option<PathBuf>,
     /// Scan limits.
     pub limits: ScanLimits,
 }
@@ -60,6 +65,8 @@ impl Default for EngineOptions {
             hashdb: None,
             clean_hashdb: None,
             signers: None,
+            fuzzy_families: None,
+            icon_references: None,
             limits: ScanLimits::default(),
         }
     }
@@ -100,8 +107,8 @@ fn load_signers(extra: Option<&Path>) -> Result<SignerList, String> {
 ///
 /// # Errors
 /// Rule compile/validation errors, a rule directory without rule files, an empty rule set,
-/// an unreadable or malformed hash database, clean-hash list or signer list, an invalid
-/// policy.
+/// an unreadable or malformed hash database, clean-hash list, signer list, TLSH family list
+/// or icon reference set, an invalid policy.
 pub fn build_engine(opts: &EngineOptions) -> Result<Engine, String> {
     let mut sources = if opts.builtin_rules {
         builtin_sources()
@@ -134,6 +141,8 @@ pub fn build_engine(opts: &EngineOptions) -> Result<Engine, String> {
         // RAR containers go to `av-rar-worker` next to this executable, never one found on PATH
         // (D-80); without it they are reported as not scanned.
         rar_worker: RarWorker::beside_current_exe(),
+        fuzzy_families: fuzzy::load_fuzzy_families(opts.fuzzy_families.as_deref())?,
+        icon_references: fuzzy::load_icon_references(opts.icon_references.as_deref())?,
         ..EngineConfig::default()
     };
     // The OS trust provider is never replaced here (D-64, decision §6.7).
@@ -258,6 +267,10 @@ pub struct Summary {
     pub clean_hashdb_entries: usize,
     /// Number of signer list entries (bundled + `--signers`, D-64).
     pub signer_entries: usize,
+    /// Number of TLSH family list entries (bundled + `--fuzzy-families`, D-75).
+    pub fuzzy_family_entries: usize,
+    /// Number of icon reference entries (bundled + `--icon-references`, D-78).
+    pub icon_reference_entries: usize,
     /// Limits used.
     pub limits: ScanLimits,
     /// Records (files + streams).
@@ -291,6 +304,8 @@ impl Summary {
             hashdb_entries: engine.hashdb().len(),
             clean_hashdb_entries: engine.clean_hashdb().len(),
             signer_entries: engine.config().signers.len(),
+            fuzzy_family_entries: engine.config().fuzzy_families.len(),
+            icon_reference_entries: engine.config().icon_references.len(),
             limits: engine.config().limits.clone(),
             scanned: 0,
             clean: 0,
@@ -1345,6 +1360,9 @@ mod tests {
         // D-64: every signer-list hit and the Known/Unknown histogram (by basis) of the
         // top-level objects, for the review of each run. Reputation never changes a verdict.
         let mut signer_hits = Vec::new();
+        // D-75, D-78: every fuzzy-hash and icon hit (the bundled lists ship empty, so 0/0 must
+        // hold; a later list change is reviewed with this output).
+        let mut fuzzy_icon_hits = Vec::new();
         let mut reputation = std::collections::BTreeMap::<String, u64>::new();
         let summary = run_scan(&engine, &collected, 4, &mut |r| {
             if let Some(text) = reputation_text(r) {
@@ -1360,6 +1378,14 @@ mod tests {
                         if s.id.starts_with("SIG-SIGNER-") {
                             signer_hits.push(format!(
                                 "{:<28} {} ({})",
+                                s.id,
+                                path.join(" / "),
+                                s.reason
+                            ));
+                        }
+                        if s.id.starts_with("FUZZY-") || s.id.starts_with("PE-ICON-") {
+                            fuzzy_icon_hits.push(format!(
+                                "{:<20} {} ({})",
                                 s.id,
                                 path.join(" / "),
                                 s.reason
@@ -1407,6 +1433,15 @@ mod tests {
             signer_hits.len()
         );
         for line in &signer_hits {
+            println!("  {line}");
+        }
+        println!(
+            "fuzzy-hash ({} families) and icon ({} references) hits ({}):",
+            engine.config().fuzzy_families.len(),
+            engine.config().icon_references.len(),
+            fuzzy_icon_hits.len()
+        );
+        for line in &fuzzy_icon_hits {
             println!("  {line}");
         }
         println!(

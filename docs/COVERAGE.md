@@ -14,7 +14,7 @@
 | TA0002 Execution | 0 | 2 | 7 | 0 |
 | TA0003 Persistence | 0 | 2 | 9 | 0 |
 | TA0004 Privilege Escalation | 0 | 0 | 4 | 0 |
-| TA0005 Defense Evasion | 3 | 11 | 12 | 0 |
+| TA0005 Defense Evasion | 3 | 14 | 11 | 0 |
 | TA0006 Credential Access | 0 | 0 | 4 | 0 |
 | TA0007 Discovery | 0 | 0 | 1 | 0 |
 | TA0008 Lateral Movement | 0 | 0 | 2 | 0 |
@@ -92,6 +92,8 @@
 | T1036.002 | RTLO | ✅ | scan (names), cli | NAME-BIDI-CONTROL | `names.rs` tests, `display_safe` test | P1 | CLI output escapes bidi/control characters |
 | T1036.007 | Double extension | ✅ | scan (names) | NAME-DOUBLE-EXT, NAME-PADDED-EXT | `names.rs` tests | P1 | |
 | T1036.008 | Masquerade file type | ✅ | scan (filetype) | FT-EXT-MISMATCH | `filetype.rs` tests | P1 | executable/script content behind a document/image extension |
+| T1036.008 | Masquerade file type (document/folder icon) | 🟡 | scan (pe resources, icon) | PE-ICON-MASQUERADE | `crates/av-scan/tests/fuzzy_icon.rs` (synthetic PDF-like icon as DIB and PNG; gear, DLL and second-group negatives) | P1.5 WP E | main-icon pHash within Hamming 6 of a reference (D-76–D-78); score 25 under the PE cap, Suspicious only with a second source (e.g. NAME-DOUBLE-EXT); the bundled reference set ships **empty**, so real coverage starts with a reviewed set of genuine icon hashes; unsupported icons (interlaced PNG, compressed DIB, > 512 px) are a blind spot (T-124) |
+| — | Variants of known families (fuzzy hash) | 🟡 | scan (fuzzy) | FUZZY-TLSH-NEAR, FUZZY-TLSH-FAR | `crates/av-scan/tests/fuzzy_icon.rs`, `fuzzy.rs` tests | P1.5 WP E | TLSH of whole PE/MZ objects (256 B – 32 MiB) against a family list (D-75); not a technique of its own (variant detection); the bundled list ships **empty** |
 | T1564.004 | NTFS ADS | 🟡 | fs (streams), cli | — | `av-fs` `finds_named_stream` (Windows-only; passes on the Windows CI runner) | P1 | every named `$DATA` stream is scanned as its own record |
 | T1564.006 | Run virtual instance | ❌ | behavior | — | — | P4 | T-29, T-30 |
 | T1027.002 | Software packing | 🟡 | scan (pe), memscan | PE-PACKER-SECTION, PE-HIGH-ENTROPY-CODE, PE-FEW-IMPORTS; memory: YARA on the unpacked image/regions, MEM-CODE-MODIFIED | `pe.rs` tests; `av-memscan` tests; `memscan_acceptance` | P1/P6/P7 | static indicators capped at 35; the memory scan sees code after it is unpacked in memory (on-demand only); UPX unpacker and ML pending |
@@ -170,7 +172,7 @@
 |---|---|---|---|---|---|
 | T1027.002 | Software packing | 🟡 (PE packer heuristics) | H-12/H-14 emulation unpacking + rescan | 6.5 | UPX-packed own harmless program; packed clean fixture stays clean |
 | T1027.001 | Binary padding | 🟡 (implemented in Phase 1.5 WP A, D-57; see the Defense Evasion table) | H-9a trailing-padding trim + rescan | 1.5 | 300 MiB zero-padded PE fixture |
-| T1036.008 | Masquerade file type (icon) | ❌ | H-8 icon pHash | 1.5 | EXE with document icon fixture |
+| T1036.008 | Masquerade file type (icon) | 🟡 (implemented in Phase 1.5 WP E, D-76–D-78; reference set ships empty; see the Defense Evasion table) | H-8 icon pHash | 1.5 | EXE with document icon fixture (`pdf_like_icon_as_dib_and_png_is_a_masquerade_but_clean_alone`) |
 | T1553.002 | Code signing (stolen certs) | 🟡 (Authenticode validity; signer block/PUA lists implemented in Phase 1.5 WP C, D-64; see the Defense Evasion table) | H-5 signer block/PUA lists | 1.5 | test-cert block-list fixture (`block_listed_signer_is_malicious_on_the_pure_path`) |
 | T1055.012 | Process hollowing | ❌ | H-21 staged rule (suspend → write → set context → resume) | 4 | harmless hollowing simulator on own child |
 | T1490 | Inhibit system recovery | ❌ | H-22 process-tree rule (`vssadmin delete shadows`) | 4 | simulator invoking a harmless `vssadmin list` variant |

@@ -52,7 +52,21 @@ validation rule), `av-scan` `hashdb::tests`, `av-cli` `hashdb::tests`; fuzz targ
 §6.2) and a 192-byte header (D-72). Open for WP D part 1: the Windows CI run (the deny-write open
 and the working-set measurement are type-checked on Linux only) and the first CI run of the 10 M
 step. **WP D part 2** (H-1 cost-ordered stages and allow-only early exit) follows WP E (K-4).
-WP E not started.
+**WP E** (H-8 TLSH fuzzy hashing and icon pHash; design `docs/PHASE1_5_DESIGN_CDE.md` §3, K-8,
+§6.5) is implemented — decisions D-75 (`tlsh2` 1.1.0, TLSH of whole PE/MZ objects of 256 B – 32 MiB,
+`SignalSource::Fuzzy` cap 40 not decisive, `FUZZY-TLSH-NEAR` / `-FAR` for the best match, family
+list `rules/fuzzy/families.toml` shipped empty plus `--fuzzy-families`), D-76 (bounded resource
+walker, main icon = first `RT_GROUP_ICON`, unusable icons are not `Partial`), D-77 (own DIB/PNG
+decoders, deterministic integer pHash), D-78 (hash-only reference set `rules/icons/reference.toml`
+shipped empty plus `--icon-references`, `PE-ICON-MASQUERADE` Pe 60/25 T1036.008 for non-DLL
+images, `av-cli icon-hash`) and D-79 (two separate last stages `stage_fuzzy` / `stage_icon` ready
+to be skipped by H-1, dedup carries `tlsh` / `icon_phash`, report schema stays 2, calibration
+prints every hit); tests `crates/av-scan/tests/fuzzy_icon.rs` and unit tests pass on Linux; fuzz
+targets `pe_icon_extract`, `icon_decode`, `fuzzy_lists_parse`, `tlsh_digest`; threat model
+T-122–T-128. Deviations from the brief: box-coverage reduction in both directions instead of
+bilinear upscaling and an unnormalized DCT (D-77), an optional `added` field in the family list
+(D-75). Open for WP E: the Windows CI run (System32 calibration must stay 0/0); covered by the
+phase-end audit (K-9).
 
 ## 1. Scope (work packages, in order)
 

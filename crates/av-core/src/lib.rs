@@ -14,7 +14,8 @@
 //! | YARA rule name (`Y_...` / `EICAR_...`) | YARA-X |
 //! | `FT-` | file type |
 //! | `ARCHIVE-` | archive / container |
-//! | `PE-` | PE analysis |
+//! | `PE-` | PE analysis (incl. `PE-ICON-MASQUERADE`, the icon pHash match, D-77) |
+//! | `FUZZY-` | fuzzy hashing (TLSH family list, source `Fuzzy`, D-75) |
 //! | `SIG-` | Authenticode (`SIG-SIGNER-*`: signer lists; only `SIG-SIGNER-BLOCKLIST` has the decisive `SignerList` source) |
 //! | `NAME-` | file name tricks |
 //! | `LIMIT-` | scan limits |

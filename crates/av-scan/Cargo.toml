@@ -34,6 +34,12 @@ xorf = { version = "=0.13.0", default-features = false, features = ["binary-fuse
 # Hash DB v2 builder: the new database is written to a temp file in the target directory and
 # renamed into place only after full validation (D-73).
 tempfile = "3.27.0"
+# Fuzzy hashing (H-8, D-75): TLSH digests of PE objects compared against a family list.
+# Apache-2.0 OR BSD-3-Clause, no dependencies, `#![deny(unsafe_code)]`; its NOTICE.txt is
+# reproduced in THIRD_PARTY.md.
+tlsh2 = { version = "1.1.0", features = ["diff"] }
+# Family list (`rules/fuzzy/families.toml`) and icon reference set (`rules/icons/reference.toml`).
+toml.workspace = true
 # PE
 goblin = { version = "0.10.7", default-features = false, features = ["std", "pe32", "pe64", "elf32", "elf64", "endian_fd"] }
 

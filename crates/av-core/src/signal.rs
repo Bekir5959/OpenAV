@@ -36,6 +36,9 @@ pub enum SignalSource {
     /// signature binds the file. Decisive by default, like an exact hash match. Every other
     /// signer-list signal keeps the non-decisive `Signature` source.
     SignerList,
+    /// Fuzzy hashing (D-75): the object's TLSH digest is close to a family list entry. Capped
+    /// at 40 and never decisive: a near match alone is `Suspicious` at most, never `Malicious`.
+    Fuzzy,
 }
 
 /// Direction of a signal.

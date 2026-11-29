@@ -75,10 +75,46 @@ Licence notes that cargo-deny cannot see:
   `psl` crate source) and must not restrict their rights to it.
 - **`unicode-ident`** (`Unicode-3.0` data tables) is used only by proc-macros and build-time code
   (`proc-macro2`/`syn`); it is not linked into the shipped binaries.
-- **No crate in either lock file ships an Apache-2.0 `NOTICE` file** (checked in the Cargo
-  registry sources; `cfg_aliases` has a `NOTICES.md` with an MIT notice for code taken from
-  `tectonic_cfg_support`, and it is a build-time dependency only). Apache-2.0 §4(d) therefore adds
-  no notice text today; re-check when dependencies change.
+- **Apache-2.0 `NOTICE` files**: the only crate in either lock file that ships one is **`tlsh2`**
+  1.1.0 (`Apache-2.0 OR BSD-3-Clause`, D-75; checked in the Cargo registry sources;
+  `cfg_aliases` has a `NOTICES.md` with an MIT notice for code taken from `tectonic_cfg_support`,
+  and it is a build-time dependency only). The project may use `tlsh2` under BSD-3-Clause, but
+  reproduces its notice so that Apache-2.0 §4(d) is met either way; the binary licence bundle
+  (below) must carry it. Its `NOTICE.txt`, verbatim:
+
+  ```text
+     =========================================================================
+     ==  NOTICE file for use with the Apache License, Version 2.0,          ==
+     ==  in this case for the Trend Locality Sensitive Hash distribution.   ==
+     =========================================================================
+
+     Trend Locality Sensitive Hash (TLSH)
+     Copyright 2010-2014 Trend Micro
+
+     This product includes software developed at
+     Trend Micro (http://www.trendmicro.com/)
+
+     Refer to the following publications for more information:
+
+       Jonathan Oliver, Chun Cheng and Yanggui Chen,
+       "TLSH - A Locality Sensitive Hash"
+       4th Cybercrime and Trustworthy Computing Workshop, Sydney, November 2013
+       https://github.com/trendmicro/tlsh/blob/master/TLSH_CTC_final.pdf
+
+       Jonathan Oliver, Scott Forman and Chun Cheng,
+       "Using Randomization to Attack Similarity Digests"
+       Applications and Techniques in Information Security. Springer Berlin Heidelberg, 2014. 199-210.
+       https://github.com/trendmicro/tlsh/blob/master/Attacking_LSH_and_Sim_Dig.pdf
+
+       Jonathan Oliver and Jayson Pryde
+       http://blog.trendmicro.com/trendlabs-security-intelligence/smart-whitelisting-using-locality-sensitive-hashing/
+
+     SHA1 of first 242 lines of LICENSE - so that we can append NOTICE.txt to LICENSE
+     $ head -n 242 LICENSE | openssl dgst -sha1
+     (stdin)= 11e8757af16132dd60979eacd73a525a40ff31f0
+  ```
+
+  Re-check when dependencies change.
 - **Binary distributions** must carry the licence texts and copyright notices of every linked crate
   (MIT, BSD-3-Clause — `yara-x`, `subtle` —, Zlib, bzip2-1.0.6, Apache-2.0, …), the UnRAR licence
   and `acknow.txt` (including the Intel BSD CRC32 notice; both only with the `av-rar-worker`
@@ -375,6 +411,7 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `time-core` | 0.1.9 | MIT OR Apache-2.0 | product / build | https://github.com/time-rs/time |
 | `time-macros` | 0.2.32 | MIT OR Apache-2.0 | product / build | https://github.com/time-rs/time |
 | `tinyzip` | 0.4.0 | MIT | product / build | https://github.com/lovasoa/tinyzip |
+| `tlsh2` | 1.1.0 | Apache-2.0 OR BSD-3-Clause | product / build | https://github.com/vthib/tlsh — TLSH fuzzy hashing of PE objects (`av-scan::fuzzy`, feature `diff`, D-75); no dependencies, `#![deny(unsafe_code)]`; ships the Trend Micro `NOTICE.txt` reproduced above |
 | `toml` | 1.2.3 | MIT OR Apache-2.0 | product / build | https://github.com/toml-rs/toml |
 | `toml_datetime` | 1.1.3 | MIT OR Apache-2.0 | product / build | https://github.com/toml-rs/toml |
 | `toml_parser` | 1.1.7 | MIT OR Apache-2.0 | product / build | https://github.com/toml-rs/toml |
