@@ -4,6 +4,12 @@
 >
 > Numbering note: D-67, D-68 and D-69 were never assigned (no entry, no reference); the numbers are not reused.
 
+## 2026-11-29 (z) — libmwemu dependency exceptions
+
+| # | Decision | Rationale |
+|---|---|---|
+| D-105 | **Resolves D-104: libmwemu is admitted with two narrow, documented exceptions** (project lead, under the maintainer's choice of libmwemu in D-98/D-99). (a) `CDLA-Permissive-2.0` is added to the `deny.toml` allow list (and `fuzz/deny.toml`) — a permissive data licence, used by `webpki-roots` (the Mozilla CA list) pulled in through `ureq`; compatible with AGPL-3.0-or-later; its text goes into `LICENSES/`. (b) RUSTSEC-2023-0018 (`remove_dir_all` 0.5.3) and RUSTSEC-2018-0017 (`tempdir` unmaintained) are ignored in `deny.toml` and the CI `cargo audit` step **with a reason**: they enter only through libmwemu's `tempdir` dependency, which libmwemu uses only in its own tests; OpenAV never calls it. The worker crate carries a test that fails if any libmwemu code path reachable from our API references `tempdir`/`remove_dir_all` (grep-based check of the published sources at the pinned version) and the exceptions are re-evaluated on every libmwemu version bump. (c) `av-emu-worker` joins `av-rar-worker` in the `--exclude` list of the Linux-hosted Windows type-check (`ring`'s build script needs MSVC); the native Windows CI job builds and tests it. (d) The upstream request to make `ureq`/`tempdir` optional is recorded as a follow-up for the maintainer (an issue on the upstream repository is an outward action and is not opened by an agent). | Lets the maintainer's chosen emulator in without weakening the policy for anything else: one licence that is permissive, two advisories that are unreachable from our code, each scoped and documented |
+
 ## 2026-11-29 (z) — Phase 6.5 WP A and WP B part 1 (emulation protocol, scanner-side client)
 
 | # | Decision | Rationale |
