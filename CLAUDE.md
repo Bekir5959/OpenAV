@@ -253,6 +253,9 @@ Phase 9).
 
 **Project process** (from the brief)
 - Plan first, then code; respect phase order and acceptance criteria (`docs/PROJECT_BRIEF.md` §8).
+  A phase plan written ahead of time is only a draft: immediately before the phase starts it is
+  re-read and refreshed against the current code, decisions and research, and updated where it no
+  longer fits.
 - **Ask the maintainer before**: anything kernel-driver related, changing system settings, installing
   services, or deleting files outside the repo/scratch space.
 - For every module answer the four threat-model questions (bypass / weaponize / failure / blind spot)
