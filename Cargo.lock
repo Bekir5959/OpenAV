@@ -349,6 +349,7 @@ dependencies = [
  "av-emu-proto",
  "av-scan",
  "av-testkit",
+ "goblin 0.10.7",
  "libmwemu",
  "log",
  "rustix 1.1.6",

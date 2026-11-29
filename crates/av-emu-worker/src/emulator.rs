@@ -535,8 +535,10 @@ fn return_sentinel(emu: &mut Emu) -> Option<u64> {
     pushed.then_some(at)
 }
 
+/// What must stay alive while a PE image is emulated: the private sample file and the private
+/// folder with the DLL closure (D-113).
 #[cfg(windows)]
-type SampleFile = crate::host::SampleFile;
+type SampleFile = (crate::host::SampleFile, crate::dlls::MapsFolder);
 #[cfg(not(windows))]
 type SampleFile = ();
 
@@ -590,25 +592,68 @@ fn load_image_from(
             "the private sample file has a non-Unicode path".to_owned(),
         ));
     };
-    let Some(folder) = folder.to_str() else {
+    // Only the normal-import closure, not the whole system folder (D-113, `crate::dlls`).
+    let maps = crate::dlls::MapsFolder::build(sample, folder).map_err(|e| {
+        (
+            Status::Failed,
+            0,
+            format!("cannot prepare the private system DLL folder: {e}"),
+        )
+    })?;
+    let Some(maps_path) = maps.path().to_str() else {
         return Err(unsupported(
             &watch.collector,
             Unsupported::MissingFile,
-            "the system DLL folder has a non-Unicode path",
+            "the private system DLL folder has a non-Unicode path",
         ));
     };
     let mut emu = new_emu(arch, eff);
     // The maps folder is set directly (not `set_maps_folder`, which may create a directory).
-    emu.cfg.maps_folder = folder.to_owned();
+    emu.cfg.maps_folder = maps_path.to_owned();
     install_hooks(&mut emu, eff, started, watch);
-    if let Err(e) = emu.load_code(path) {
+    let loaded = emu.load_code(path);
+    // A DLL left out by a limit is reported by libmwemu itself when something binds it (the
+    // filter below keeps every "missing" note once anything was left out).
+    drain_load_diagnostics(&mut watch.collector.borrow_mut(), folder, &maps);
+    if let Err(e) = loaded {
         return Err(unsupported(
             &watch.collector,
             Unsupported::Format,
             &e.message,
         ));
     }
-    Ok((emu, file))
+    Ok((emu, (file, maps)))
+}
+
+/// Moves the diagnostics of the image load into the collector, except "missing DLL" notes for
+/// DLLs the host has but the closure did not reach: those are delay-load-only dependencies that
+/// libmwemu tried to bind eagerly (D-113), not something the sample needed. A DLL the host does
+/// not have, one left out by a limit, and every later (run-time) note stay facts.
+#[cfg(windows)]
+fn drain_load_diagnostics(
+    collector: &mut Collector,
+    system: &std::path::Path,
+    maps: &crate::dlls::MapsFolder,
+) {
+    let limited = !maps.left_out.is_empty();
+    for captured in logcap::take() {
+        match captured {
+            Captured::Fact(Event::Unsupported {
+                what: Unsupported::MissingFile,
+                name,
+                ..
+            }) if !limited
+                && crate::dlls::normalize(&name).is_some_and(|dll| {
+                    !maps.dlls.contains(&dll) && system.join(&dll).is_file()
+                }) => {}
+            Captured::Fact(event) => collector.fact(event),
+            Captured::Instruction(name) => collector.fact(Event::Unsupported {
+                what: Unsupported::Instruction,
+                address: 0,
+                name,
+            }),
+        }
+    }
 }
 
 #[cfg(not(windows))]

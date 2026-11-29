@@ -271,6 +271,7 @@ name = "av-emu-worker"
 version = "0.0.1"
 dependencies = [
  "av-emu-proto",
+ "goblin 0.10.7",
  "libmwemu",
  "log",
  "rustix 1.1.6",

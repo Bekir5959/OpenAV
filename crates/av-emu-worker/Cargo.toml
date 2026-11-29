@@ -26,6 +26,8 @@ av-emu-proto = { path = "../av-emu-proto" }
 libmwemu = "=1.0.2"
 # libmwemu reports unimplemented APIs/instructions only through the `log` facade (logcap.rs).
 log = "0.4.35"
+# Import tables of the sample and the host DLLs for the private DLL closure (dlls.rs, D-113).
+goblin = { version = "0.10.7", default-features = false, features = ["std", "pe32", "pe64"] }
 
 [target.'cfg(unix)'.dependencies]
 # Safe dup2 onto the standard descriptors (stdio isolation).

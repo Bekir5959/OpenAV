@@ -6,9 +6,11 @@
 //!
 //! libmwemu only *reads* its maps folder: it loads each DLL with `std::fs::read` (no mapping,
 //! no write), and the only code that writes into a maps folder is its symbol-server download
-//! path, which needs `Config::winver` — never set by this worker. Nothing Microsoft-owned is
-//! copied or redistributed. On other platforms there is no such folder and PE images are
-//! reported as unsupported.
+//! path, which needs `Config::winver` — never set by this worker. Since D-113 the maps folder
+//! is a private per-emulation folder with copies of the image's normal-import closure taken from
+//! this folder ([`crate::dlls::MapsFolder`]); nothing Microsoft-owned leaves the machine or is
+//! redistributed. On other platforms there is no such folder and PE images are reported as
+//! unsupported.
 
 use std::io;
 use std::path::PathBuf;

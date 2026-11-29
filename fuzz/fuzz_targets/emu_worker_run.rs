@@ -3,6 +3,8 @@
 //! Fuzz target: the emulator worker library (libmwemu) on arbitrary bytes with tiny budgets
 //! (Phase 6.5 WP B, D-107).
 //!
+//! Also runs the import-name extraction of the private DLL closure (D-113) on the sample.
+//!
 //! Byte 0 selects the sample kind (raw code or "image"), the architecture hint and the
 //! instruction budget; the rest is the sample. Checks: no panic escapes `emulate` (libmwemu's
 //! own panics are contained and reported as `Failed`), the run ends within its budgets
@@ -50,6 +52,15 @@ fuzz_target!(
             max_dump_bytes: 4096,
             max_trace: 8,
         };
+        // The import-name extraction of the private DLL closure (D-113) on the same bytes:
+        // bounded, and every name is a plain file name that normalizes to itself.
+        let names = av_emu_worker::dlls::import_names(sample);
+        assert!(names.len() <= av_emu_worker::dlls::MAX_IMPORTS_PER_IMAGE);
+        for name in &names {
+            assert_eq!(av_emu_worker::dlls::normalize(name).as_deref(), Some(name.as_str()));
+            assert!(!name.contains(['/', '\\', ':']) && !name.contains(".."));
+        }
+
         let out = av_emu_worker::emulate(sample, kind, arch, &limits);
 
         assert!(out.done.instructions <= limits.max_instructions, "{:?}", out.done);

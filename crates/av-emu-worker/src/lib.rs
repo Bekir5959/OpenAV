@@ -24,6 +24,7 @@
 // Handles untrusted input: use `get` instead of slice indexing.
 #![deny(clippy::indexing_slicing)]
 
+pub mod dlls;
 mod emulator;
 mod host;
 pub mod logcap;
