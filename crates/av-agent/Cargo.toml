@@ -1,11 +1,17 @@
 [package]
 name = "av-agent"
-description = "Per-session user agent: HID keystroke timing (BadUSB), clipboard monitoring and session context"
+description = "Per-session user agent: relays the service's alarms to the session (HID keystroke timing and clipboard monitoring later)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[dependencies]
+av-ipc = { path = "../av-ipc" }
+av-tlog = { path = "../av-tlog" }
+serde_json.workspace = true
+clap = { version = "4.5", features = ["derive"] }
 
 [lints]
 workspace = true

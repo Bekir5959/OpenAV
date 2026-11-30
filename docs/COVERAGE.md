@@ -55,7 +55,7 @@
 |---|---|---|---|---|---|---|---|
 | T1547.001 | Run keys / Startup folder | 🟡 | behavior | B-0003 | `rule_pack.rs` (synthetic positive/negative streams) | P4 | engine + synthetic tests; Windows sensor + simulator test (`av-sim`, CI acceptance step); Startup folder not yet covered |
 | T1547.004 | Winlogon helper DLL | ❌ | behavior | — | — | P4 | |
-| T1543.003 | Windows service | ❌ | behavior | — | — | P4 | T-10 new driver service |
+| T1543.003 | Windows service | ❌ | behavior | — | — | P4 | T-10 new driver service; P9: changes to *our own* service registration (image path, start type, account, failure actions, DACL) raise `tamper.service_config` (D-176, T-213) |
 | T1546.003 | WMI event subscription | ❌ | behavior | — | — | P4 | |
 | T1546.010 | AppInit DLLs | ❌ | behavior | — | — | P4 | |
 | T1546.012 | IFEO injection | ❌ | behavior | — | — | P4 | |
@@ -79,16 +79,17 @@
 
 | Technique | Name | Status | Module | Rule | Test | Plan | Note / T-xx |
 |---|---|---|---|---|---|---|---|
-| T1562.001 | Disable security tools | 🟡 | amsi (service, watchdog P9) | S-0002, S-0003, S-0006 | `av-amsi` fixture tests | P5/P9 | AMSI bypass strings (`AmsiUtils`/`amsiInitFailed`, `AmsiScanBuffer` patching) and Defender preference tampering seen when they reach AMSI before the bypass succeeds (T-86); self-protection still P9 (T-01..T-06, T-09) |
+| T1562.001 | Disable security tools | 🟡 | amsi (service, watchdog P9) | S-0002, S-0003, S-0006 | `av-amsi` fixture tests | P5/P9 | AMSI bypass strings (`AmsiUtils`/`amsiInitFailed`, `AmsiScanBuffer` patching) and Defender preference tampering seen when they reach AMSI before the bypass succeeds (T-86); self-protection P9 (user mode, detect and report): integrity monitor over our binaries, configuration, key, data directory, definitions, update state, log and SCM registration, unauthorised stops refused with `tamper.stop_attempt` (D-176, D-177, T-221..T-225; tamper tests `crates/av-service/tests/tamper.rs`); a killed, suspended (EDR-Freeze) or deadlocked service is restarted by the progress watchdog with `service.restarted`, a stopped watchdog by the service with `tamper.watchdog` (D-172, T-214; `tests/watchdog.rs`, Windows CI step `tests/windows_scm.rs`); prevention needs Phase 10 (T-01..T-06, T-09) |
 | T1562.004 | Modify firewall (WFP) | ❌ | service | — | — | P9 | T-02 EDRSilencer |
 | T1562.006 | Indicator blocking (ETW) | ❌ | behavior | — | — | P4 | EventsLost monitoring |
-| T1562.010 | Downgrade attack | 🟡 | amsi (update P9) | S-0007 | `av-amsi` fixture tests | P5/P9 | PowerShell `-Version 2` requested from a script (T-87); our own update downgrade: P9 (T-07, T-34) |
+| T1562.010 | Downgrade attack | 🟡 | amsi (update P9) | S-0007 | `av-amsi` fixture tests | P5/P9 | PowerShell `-Version 2` requested from a script (T-87); our own update downgrade: refused since P9 (strictly increasing release counter in a MAC'd state, replay and expiry refused, `update.rejected`; D-165, T-208) |
+| T1070 | Indicator removal (OpenAV's own event log) | 🟡 | service (tamper-evident log) | — | `crates/av-service/tests/tamper.rs` | P9 | Editing, deleting, reordering or truncating records of the OpenAV log, or replacing its anchor, is detected (keyed hash chain + MAC'd anchor, the damaged log sealed, `tamper.log` / `log.tampered`; D-161, T-206); an administrator with the key can still rewrite it while the service is stopped; Windows event logs are not monitored |
 | T1218.005 | Mshta | ❌ | behavior | — | — | P4 | LOLBin |
 | T1218.010 | Regsvr32 | ❌ | behavior | — | — | P4 | LOLBin |
 | T1218.011 | Rundll32 | ❌ | behavior | — | — | P4 | LOLBin |
 | T1218.014 | MMC | ❌ | behavior, scan | — | — | P4 | T-19 GrimResource |
 | T1140 | Deobfuscate/decode information (certutil) | ❌ | behavior | — (EMU-WX-EXEC and VIRUS-SELF-DECRYPT carry T1140 for code a sample decodes and runs in emulation, D-110, D-118; not the certutil pattern) | — | P4 | |
-| T1574.001 | DLL search order / sideloading | ❌ | scan, behavior | — | — | P1/P4 | T-14 (our own binaries) |
+| T1574.001 | DLL search order / sideloading | ❌ | scan, behavior | — | — | P1/P4 | T-14 (our own binaries); P9: a module planted in our own install directory raises `tamper.binary` (`appeared`, D-176, T-222) — general sideloading detection is still absent |
 | T1036.005 | Masquerading: right name, wrong place | 🟡 | scan (names) | NAME-SYSTEM-MASQUERADE, NAME-LOOKALIKE | `names.rs` tests | P1/P4 | static name/path check only; process-level check in P4 |
 | T1036.002 | RTLO | ✅ | scan (names), cli | NAME-BIDI-CONTROL | `names.rs` tests, `display_safe` test | P1 | CLI output escapes bidi/control characters |
 | T1036.007 | Double extension | ✅ | scan (names) | NAME-DOUBLE-EXT, NAME-PADDED-EXT | `names.rs` tests | P1 | |

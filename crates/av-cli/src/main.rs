@@ -20,11 +20,17 @@
 //! av-cli hashdb bench <FILE> [--lookups N] [--seed S] [--format human|jsonl]
 //! av-cli hashdb synth --count N [--seed S] --out FILE.txt   (synthetic test digests)
 //! av-cli icon-hash [--format human|jsonl] <FILE>...   (main icon pHash, for reference sets)
+//! av-cli service [--data-dir DIR] [--endpoint E] [--server FILE] [--format human|jsonl]
+//!             status | alarms [--since N] [--max N] | check | authorise-stop --reason TEXT
+//!             | update-apply <DIR>          (talks to the running service, Phase 9)
+//! av-cli tlog verify [--key FILE] [--format human|jsonl] <LOG_DIR>   (offline log check)
 //! av-cli version
 //! ```
 //!
 //! Exit codes: 0 clean, 1 suspicious found, 2 malicious found, 3 errors, incomplete scans or
-//! usage errors (nothing found but not everything could be scanned).
+//! usage errors (nothing found but not everything could be scanned). `service` and `tlog`: 0
+//! fine, 1 the service or the log reports a problem (findings, tampering), 3 the request failed
+//! or was refused.
 //! Platform-independent.
 
 use std::io::Write;
@@ -37,6 +43,7 @@ use av_cli::behave::{
 };
 use av_cli::memscan::{Target as MemTarget, human_lines, human_summary, run_memscan};
 use av_cli::quarantine;
+use av_cli::service;
 use av_cli::watch::{WatchOptions, WatchRecord, run_watch};
 use av_cli::{
     EngineOptions, build_engine, collect_targets, display_safe, explain, label, reputation_text,
@@ -216,8 +223,76 @@ enum Command {
         #[arg(long, value_enum, default_value_t = Format::Human)]
         format: Format,
     },
+    /// Talk to the running OpenAV service over its ACL'd IPC. The client verifies that the
+    /// endpoint is served by the service program before it sends anything; administrative
+    /// verbs need an elevated administrator.
+    Service {
+        /// The service's data directory (locates the IPC socket outside Windows).
+        #[arg(long, global = true)]
+        data_dir: Option<PathBuf>,
+        /// The IPC endpoint (pipe name or socket path) instead of the default.
+        #[arg(long, global = true)]
+        endpoint: Option<String>,
+        /// The program that must be serving the endpoint (default: av-service next to av-cli).
+        #[arg(long, global = true)]
+        server: Option<PathBuf>,
+        /// Output format.
+        #[arg(long, global = true, value_enum, default_value_t = Format::Human)]
+        format: Format,
+        #[command(subcommand)]
+        command: ServiceCommand,
+    },
+    /// Tamper-evident event log tools.
+    Tlog {
+        #[command(subcommand)]
+        command: TlogCommand,
+    },
     /// Print version, rule and limit information.
     Version,
+}
+
+#[derive(Subcommand)]
+enum ServiceCommand {
+    /// Service status: definitions, event log, alarms, integrity, real-time.
+    Status,
+    /// Warning and alarm records of the current log segment.
+    Alarms {
+        /// Only records with a larger sequence number.
+        #[arg(long, default_value_t = 0)]
+        since: u64,
+        /// At most this many records (1..=256).
+        #[arg(long, default_value_t = av_cli::service::MAX_ALARMS)]
+        max: u32,
+    },
+    /// Run the self-protection checks now (administrator).
+    Check,
+    /// Allow exactly one service stop within the next minute (administrator).
+    AuthoriseStop {
+        /// Why (written into the service's log).
+        #[arg(long)]
+        reason: String,
+    },
+    /// Verify and install a signed update directory (administrator).
+    UpdateApply {
+        /// The update directory (`manifest.bin` + artefacts).
+        dir: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum TlogCommand {
+    /// Verify an event log directory with the installation key (offline; segments sealed by
+    /// the service after tampering are listed).
+    Verify {
+        /// The log directory (`<data-dir>/log`).
+        dir: PathBuf,
+        /// The installation key (default: `keys/install.key` next to the log directory).
+        #[arg(long)]
+        key: Option<PathBuf>,
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = Format::Human)]
+        format: Format,
+    },
 }
 
 #[derive(Subcommand)]
@@ -392,6 +467,52 @@ fn main() -> ExitCode {
         },
         Command::Quarantine { store, command } => {
             run_quarantine(&mut out, store.as_deref(), command)
+        }
+        Command::Service {
+            data_dir,
+            endpoint,
+            server,
+            format,
+            command,
+        } => {
+            let action = match command {
+                ServiceCommand::Status => service::Action::Status,
+                ServiceCommand::Alarms { since, max } => service::Action::Alarms { since, max },
+                ServiceCommand::Check => service::Action::Check,
+                ServiceCommand::AuthoriseStop { reason } => {
+                    service::Action::AuthoriseStop { reason }
+                }
+                ServiceCommand::UpdateApply { dir } => service::Action::UpdateApply { dir },
+            };
+            let target = match service::ServiceTarget::resolve(
+                data_dir.as_deref(),
+                endpoint.as_deref(),
+                server.as_deref(),
+            ) {
+                Ok(t) => t,
+                Err(e) => return fail(&e),
+            };
+            emit(
+                &mut out,
+                &service::run(&target, &action, matches!(format, Format::Jsonl)),
+            )
+        }
+        Command::Tlog {
+            command: TlogCommand::Verify { dir, key, format },
+        } => {
+            let key = key.unwrap_or_else(|| {
+                dir.parent()
+                    .unwrap_or_else(|| std::path::Path::new("."))
+                    .join("keys")
+                    .join("install.key")
+            });
+            match service::verify_log(&dir, &key) {
+                Ok(segments) => emit(
+                    &mut out,
+                    &service::render_verification(&segments, matches!(format, Format::Jsonl)),
+                ),
+                Err(e) => fail(&e),
+            }
         }
         Command::Watch {
             dirs,
@@ -1177,6 +1298,24 @@ fn run_icon_hash(out: &mut impl Write, files: &[PathBuf], format: Format) -> Exi
         ExitCode::from(3)
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+/// Writes a client command's output (already escaped) and returns its exit code.
+fn emit(out: &mut impl Write, r: &service::Rendered) -> ExitCode {
+    let mut ok = true;
+    for line in &r.out {
+        ok &= writeln!(out, "{line}").is_ok();
+    }
+    ok &= out.flush().is_ok();
+    for line in &r.err {
+        eprintln!("{line}");
+    }
+    if ok {
+        ExitCode::from(r.exit)
+    } else {
+        eprintln!("error: cannot write the output");
+        ExitCode::from(service::EXIT_ERROR)
     }
 }
 

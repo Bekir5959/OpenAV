@@ -28,6 +28,7 @@ pub mod fuzzy;
 pub mod hashdb;
 pub mod memscan;
 pub mod quarantine;
+pub mod service;
 pub mod volume;
 pub mod watch;
 
@@ -123,6 +124,15 @@ fn load_signers(extra: Option<&Path>) -> Result<SignerList, String> {
 /// an unreadable or malformed hash database, clean-hash list, signer list, TLSH family list
 /// or icon reference set, an invalid policy.
 pub fn build_engine(opts: &EngineOptions) -> Result<Engine, String> {
+    build_engine_with_ml(opts, None)
+}
+
+/// As [`build_engine`], with the static ML models (and their thresholds) delivered by a signed
+/// definition set instead of the bundled ones (Phase 9, D-170); `None` uses the bundled models.
+///
+/// # Errors
+/// As [`build_engine`].
+pub fn build_engine_with_ml(opts: &EngineOptions, ml: Option<MlModels>) -> Result<Engine, String> {
     let mut sources = if opts.builtin_rules {
         builtin_sources()
     } else {
@@ -167,7 +177,10 @@ pub fn build_engine(opts: &EngineOptions) -> Result<Engine, String> {
         capabilities: CapaRules::bundled(),
         // The committed static ML models with their calibrated thresholds (D-130..D-132): a
         // model that does not load fails the engine construction, never a silently missing vote.
-        ml: Some(MlModels::bundled().map_err(|e| format!("bundled {e}"))?),
+        ml: Some(match ml {
+            Some(models) => models,
+            None => MlModels::bundled().map_err(|e| format!("bundled {e}"))?,
+        }),
         ..EngineConfig::default()
     };
     // The OS trust provider is never replaced here (D-64, decision §6.7).

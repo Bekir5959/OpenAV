@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
+//! The service-side client against the real worker program (plain child off Windows,
+//! AppContainer on Windows).
+
+// Test helpers outside `#[test]` functions may panic on setup failures.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use av_core::Verdict;
+use av_sandbox::{SandboxCommand, SandboxPolicy};
+use av_update::manifest::{Artefact, ArtefactKind, Manifest};
+use av_update::release::{generate_signing_key, sign_manifest};
+use av_worker::client::{WorkerError, WorkerPool, WorkerSpec};
+
+/// The worker program. On Windows a copy in a private directory under `tmp`: the sandbox
+/// grants the AppContainer read access to the program's directory, which must not be the
+/// whole Cargo target directory (an inheritable grant there is propagated to every file).
+fn worker(tmp: &Path) -> PathBuf {
+    let built = PathBuf::from(env!("CARGO_BIN_EXE_av-worker"));
+    if cfg!(windows) {
+        let bin = tmp.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let copy = bin.join(built.file_name().unwrap());
+        std::fs::copy(&built, &copy).unwrap();
+        copy
+    } else {
+        built
+    }
+}
+
+fn spec(program: PathBuf, args: Vec<std::ffi::OsString>, tmp: &Path) -> WorkerSpec {
+    let mut env = vec![
+        ("TEMP".into(), tmp.as_os_str().to_owned()),
+        ("TMP".into(), tmp.as_os_str().to_owned()),
+        ("TMPDIR".into(), tmp.as_os_str().to_owned()),
+    ];
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        env.push(("SystemRoot".into(), root));
+    }
+    let program_dir = program.parent().map(Path::to_path_buf).unwrap_or_default();
+    WorkerSpec {
+        command: SandboxCommand {
+            program,
+            args,
+            env,
+            current_dir: tmp.to_path_buf(),
+        },
+        policy: SandboxPolicy {
+            profile: "OpenAV.WorkerTest".into(),
+            memory_limit: 2 * 1024 * 1024 * 1024,
+            max_processes: 8,
+            read_dirs: vec![program_dir],
+            write_dirs: vec![tmp.to_path_buf()],
+        },
+        ready_timeout: Duration::from_secs(60),
+        scan_timeout: Duration::from_secs(60),
+    }
+}
+
+#[test]
+fn pool_scans_with_compiled_in_definitions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pool = WorkerPool::new(spec(worker(tmp.path()), vec!["serve".into()], tmp.path())).unwrap();
+    let r = pool.scan("eicar.com", &av_testkit::eicar()).unwrap();
+    assert_eq!(r.verdict, Verdict::Malicious);
+    assert!(r.decisive);
+    let r = pool.scan("hello.txt", b"hello world").unwrap();
+    assert_eq!(r.verdict, Verdict::Clean);
+    assert!(r.complete);
+    assert_ne!(pool.fingerprint(), [0; 32]);
+}
+
+#[test]
+fn worker_loads_a_definition_set() {
+    let tmp = tempfile::tempdir().unwrap();
+    let set = tmp.path().join("set");
+    std::fs::create_dir(&set).unwrap();
+    let rule = br#"rule openav_test_set_rule {
+  meta:
+    id = "OPENAV_TEST_SET_RULE"
+    verdict = "suspicious"
+    confidence = 90
+    score = 50
+    attack = ""
+    description = "test rule delivered by a definition set"
+  strings:
+    $a = "openav-definition-set-marker"
+  condition:
+    $a
+}
+"#;
+    std::fs::write(set.join("extra.yar"), rule).unwrap();
+    let m = Manifest {
+        channel: "stable".into(),
+        counter: 1,
+        issued_at: 0,
+        expires_at: 1,
+        next_keyset: None,
+        artefacts: vec![Artefact {
+            kind: ArtefactKind::Yara,
+            name: "extra.yar".into(),
+            length: rule.len() as u64,
+            sha256: [0; 32],
+        }],
+    };
+    let key = generate_signing_key().unwrap();
+    std::fs::write(
+        set.join("manifest.bin"),
+        sign_manifest(&m, &[&key]).unwrap(),
+    )
+    .unwrap();
+    let program = worker(tmp.path());
+    let base = WorkerPool::new(spec(program.clone(), vec!["serve".into()], tmp.path())).unwrap();
+    let with_set = WorkerPool::new(spec(
+        program,
+        vec!["serve".into(), "--definitions".into(), set.into_os_string()],
+        tmp.path(),
+    ))
+    .unwrap();
+    assert_ne!(base.fingerprint(), with_set.fingerprint());
+    let r = with_set
+        .scan("m.txt", b"xx openav-definition-set-marker xx")
+        .unwrap();
+    assert!(
+        r.signals.iter().any(|s| s.id == "OPENAV_TEST_SET_RULE"),
+        "{r:?}"
+    );
+}
+
+#[test]
+fn a_worker_that_cannot_build_its_engine_fails_to_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let missing = tmp.path().join("no-such-set");
+    let e = WorkerPool::new(spec(
+        worker(tmp.path()),
+        vec![
+            "serve".into(),
+            "--definitions".into(),
+            missing.into_os_string(),
+        ],
+        tmp.path(),
+    ))
+    .unwrap_err();
+    assert!(matches!(e, WorkerError::Start(_)), "{e}");
+}
+
+/// A fake worker that reports ready and then never answers: the scan deadline kills it.
+#[cfg(unix)]
+#[test]
+fn a_hanging_worker_is_killed_at_the_deadline_and_replaced() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = "printf '\\041\\000\\000\\000\\001'; head -c 32 /dev/zero; sleep 30";
+    let mut s = spec(
+        PathBuf::from("/bin/sh"),
+        vec!["-c".into(), script.into()],
+        tmp.path(),
+    );
+    s.command.env.push(("PATH".into(), "/usr/bin:/bin".into()));
+    s.scan_timeout = Duration::from_millis(300);
+    let pool = WorkerPool::new(s).unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(pool.scan("x", b"data").unwrap_err(), WorkerError::Timeout);
+    assert!(started.elapsed() < Duration::from_secs(10));
+    // The next scan starts a fresh worker (which hangs too).
+    assert_eq!(pool.scan("x", b"data").unwrap_err(), WorkerError::Timeout);
+    assert_eq!(pool.started.load(std::sync::atomic::Ordering::Relaxed), 2);
+    assert_eq!(pool.discarded.load(std::sync::atomic::Ordering::Relaxed), 2);
+}
+
+/// A fake worker that answers with garbage: protocol error, never a result.
+#[cfg(unix)]
+#[test]
+fn a_lying_worker_is_a_protocol_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Ready, then a Result frame whose JSON is not a report.
+    let script = "printf '\\041\\000\\000\\000\\001'; head -c 32 /dev/zero; head -c 1 >/dev/null; \
+                  printf '\\013\\000\\000\\000\\002\\001\\000\\000\\000\\000\\000\\000\\000{}'; sleep 5";
+    let mut s = spec(
+        PathBuf::from("/bin/sh"),
+        vec!["-c".into(), script.into()],
+        tmp.path(),
+    );
+    s.command.env.push(("PATH".into(), "/usr/bin:/bin".into()));
+    let pool = WorkerPool::new(s).unwrap();
+    let e = pool.scan("x", b"data").unwrap_err();
+    assert!(matches!(e, WorkerError::Protocol(_)), "{e}");
+}

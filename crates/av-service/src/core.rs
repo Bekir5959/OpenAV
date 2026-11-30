@@ -1,0 +1,1375 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
+//! The platform-neutral service core (Phase 9 WP E, D-171).
+//!
+//! One [`ServiceCore`] owns the private data directory ([`Layout`]), the configuration, the
+//! tamper-evident event log (`av-tlog`, the single place every alarm, detection, response and
+//! update lands), the definition store (`av-update`), the pool of sandboxed parsing workers
+//! (`av-worker`) and the IPC verbs (`av-ipc`). The loops that drive it (IPC accept, heartbeat,
+//! monitor, real-time) are started by [`crate::host`].
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use av_ipc::message::{DefinitionsStatus, LogStatus, RealtimeStatus};
+use av_ipc::policy::{ClientRole, authorize, file_sha256};
+use av_ipc::{
+    AllowedImage, BindError, ClientIdentity, Endpoint, Request, Response, Server, ServiceStatus,
+    Verifier,
+};
+use av_sandbox::{SandboxCommand, SandboxPolicy};
+use av_tlog::{Entry, Fallback, Log, LogKey, LogOptions, Severity};
+use av_update::{DefinitionStore, DirSource, Keyset, Manifest, Validator};
+use av_worker::client::{WorkerClient, WorkerPool, WorkerSpec};
+use av_worker::report::WorkerReport;
+
+use crate::config::{Config, Layout, ResponseMode};
+use crate::integrity::{Finding, IntegrityMonitor, ProtectedItem};
+use crate::platform;
+use crate::response::{Action, Facts, is_interpreter, plan_file};
+
+/// How long an `authorise_stop` stays valid.
+pub const STOP_AUTHORISATION: Duration = Duration::from_secs(60);
+/// Most records per kind per minute (the excess is counted and reported in the next admitted
+/// record of that kind, never dropped silently).
+const RATE_LIMIT_PER_MINUTE: u32 = 30;
+/// Most concurrent IPC connections.
+const MAX_CONNECTIONS: u64 = 16;
+/// File in `run/` the service writes when it stops on request (authorised or system shutdown):
+/// the watchdog then leaves it stopped. Removed at every start.
+pub const STOP_MARKER: &str = "stopped-on-request";
+/// How long one monitor check may run (plus four monitor intervals) before the heartbeat
+/// stops making progress.
+pub const MONITOR_STALL: Duration = Duration::from_secs(300);
+/// Time between heartbeats (the progress the watchdog requires).
+pub const HEARTBEAT: Duration = Duration::from_secs(1);
+/// The programs of an installation (without the executable suffix).
+pub const PROGRAMS: &[&str] = &[
+    "av-service",
+    "av-worker",
+    "av-cli",
+    "av-agent",
+    "av-rar-worker",
+    "av-emu-worker",
+];
+
+/// Seconds since the Unix epoch.
+#[must_use]
+pub fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// Everything the core needs to start.
+#[derive(Debug, Clone)]
+pub struct CoreOptions {
+    /// The private data directory.
+    pub data_dir: PathBuf,
+    /// The directory of the installed programs.
+    pub install_dir: PathBuf,
+    /// The IPC endpoint.
+    pub endpoint: Endpoint,
+    /// Allowed client images; `None`: `av-cli` (CLI), `av-agent` (agent) and `av-service`
+    /// (watchdog) of the install directory.
+    pub clients: Option<Vec<AllowedImage>>,
+    /// Trusted update keys; `None`: the compiled-in root keyset. Only embedders and tests pass
+    /// another one; the service program never does.
+    pub root_keyset: Option<Keyset>,
+    /// The worker program; `None`: `av-worker` in the install directory.
+    pub worker_program: Option<PathBuf>,
+    /// The SCM names of the service and the watchdog (Windows; their configuration is
+    /// monitored and the watchdog restarted). `None` in console mode.
+    pub scm_names: Option<(String, String)>,
+}
+
+impl CoreOptions {
+    /// Options for a data directory with the programs next to the running executable.
+    ///
+    /// # Errors
+    /// The running executable's directory is unknown.
+    pub fn for_data_dir(data_dir: &Path) -> Result<Self, String> {
+        let exe = std::env::current_exe().map_err(|e| format!("own path: {e}"))?;
+        let install_dir = exe.parent().ok_or("own directory unknown")?.to_path_buf();
+        Ok(Self {
+            data_dir: data_dir.to_path_buf(),
+            install_dir,
+            endpoint: Endpoint::default_for(data_dir),
+            clients: None,
+            root_keyset: None,
+            worker_program: None,
+            scm_names: None,
+        })
+    }
+}
+
+/// `dir/name` with the platform's executable suffix.
+#[must_use]
+pub fn program(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+}
+
+/// Per-kind rate limit: (window start, admitted in the window, suppressed since the last
+/// admitted record).
+#[derive(Debug, Default)]
+struct Limiter {
+    windows: HashMap<String, (Instant, u32, u64)>,
+}
+
+impl Limiter {
+    /// `Some(suppressed before)` when the record may be written.
+    fn admit(&mut self, kind: &str) -> Option<u64> {
+        let now = Instant::now();
+        let slot = self.windows.entry(kind.to_string()).or_insert((now, 0, 0));
+        if now.duration_since(slot.0) >= Duration::from_secs(60) {
+            *slot = (now, 0, slot.2);
+        }
+        if slot.1 >= RATE_LIMIT_PER_MINUTE {
+            slot.2 = slot.2.saturating_add(1);
+            return None;
+        }
+        slot.1 = slot.1.saturating_add(1);
+        Some(std::mem::take(&mut slot.2))
+    }
+}
+
+/// Real-time counters (status).
+#[derive(Debug, Default)]
+pub(crate) struct RtStats {
+    /// Real-time protection is running.
+    pub(crate) active: AtomicBool,
+    pub(crate) scanned: AtomicU64,
+    pub(crate) detections: AtomicU64,
+    /// Work lost or abandoned (pipeline notices, unscanned files).
+    pub(crate) lost: AtomicU64,
+}
+
+pub(crate) struct Inner {
+    pub(crate) opts: CoreOptions,
+    pub(crate) layout: Layout,
+    pub(crate) config: Config,
+    key: LogKey,
+    pub(crate) log: Mutex<Log>,
+    pub(crate) store: Mutex<DefinitionStore>,
+    pool: Mutex<Option<Arc<WorkerPool>>>,
+    verifier: Verifier,
+    findings: Mutex<BTreeSet<String>>,
+    alarms: AtomicU64,
+    pub(crate) progress: AtomicU64,
+    /// Unix seconds when the running monitor check started (0: the monitor is idle).
+    monitor_busy_since: AtomicU64,
+    started: Instant,
+    stop_until: Mutex<Option<Instant>>,
+    shutdown: AtomicBool,
+    wake: (Mutex<bool>, Condvar),
+    limiter: Mutex<Limiter>,
+    quarantine: Mutex<Option<av_quarantine::Store>>,
+    pub(crate) rt: RtStats,
+    integrity_ok: AtomicBool,
+    log_intact: AtomicBool,
+    connections: AtomicU64,
+    integrity: IntegrityMonitor,
+}
+
+impl std::fmt::Debug for Inner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServiceCore")
+            .field("data", &self.layout.data)
+            .finish_non_exhaustive()
+    }
+}
+
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    // A panicked holder must not take the whole service down: keep using the data.
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The running service core (cheap to clone; every clone is the same service).
+#[derive(Debug, Clone)]
+pub struct ServiceCore {
+    pub(crate) inner: Arc<Inner>,
+}
+
+impl ServiceCore {
+    /// Opens the data directory, the event log (sealing a damaged one), the definition store
+    /// and starts the worker pool on the active definition set.
+    ///
+    /// # Errors
+    /// The data directory, configuration, key or log cannot be used.
+    pub fn start(opts: CoreOptions) -> Result<Self, String> {
+        let layout = Layout::new(&opts.data_dir);
+        layout
+            .create()
+            .map_err(|e| format!("data directory: {e}"))?;
+        let config_path = layout.config_file();
+        if !config_path.exists() {
+            std::fs::write(&config_path, crate::config::DEFAULT_CONFIG)
+                .map_err(|e| format!("configuration: {e}"))?;
+        }
+        let config = Config::load(&config_path)?;
+        let (key, created) =
+            LogKey::load_or_create(&layout.key_file()).map_err(|e| format!("key: {e}"))?;
+        let fallback: Arc<dyn Fallback> = platform::fallback();
+        let (log, report) = Log::open(
+            &layout.log_dir(),
+            key.clone(),
+            LogOptions {
+                expect_existing: !created,
+                source: "service".to_string(),
+                ..LogOptions::default()
+            },
+            fallback,
+        )
+        .map_err(|e| format!("event log: {e}"))?;
+        let root_keyset = match &opts.root_keyset {
+            Some(k) => k.clone(),
+            None => av_update::root_keyset().map_err(|e| format!("root keyset: {e}"))?,
+        };
+        let (store, store_findings) = DefinitionStore::open(
+            &layout.definitions_dir(),
+            key.clone(),
+            root_keyset,
+            &config.channel,
+        )
+        .map_err(|e| format!("definition store: {e}"))?;
+        let clients = opts
+            .clients
+            .clone()
+            .unwrap_or_else(|| default_clients(&opts.install_dir));
+        let core = Self {
+            inner: Arc::new(Inner {
+                opts,
+                layout,
+                config,
+                key,
+                log: Mutex::new(log),
+                store: Mutex::new(store),
+                pool: Mutex::new(None),
+                verifier: Verifier::new(clients),
+                findings: Mutex::new(BTreeSet::new()),
+                alarms: AtomicU64::new(0),
+                progress: AtomicU64::new(0),
+                monitor_busy_since: AtomicU64::new(0),
+                started: Instant::now(),
+                stop_until: Mutex::new(None),
+                shutdown: AtomicBool::new(false),
+                wake: (Mutex::new(false), Condvar::new()),
+                limiter: Mutex::new(Limiter::default()),
+                quarantine: Mutex::new(None),
+                rt: RtStats::default(),
+                integrity_ok: AtomicBool::new(true),
+                log_intact: AtomicBool::new(report.damaged.is_none()),
+                connections: AtomicU64::new(0),
+                integrity: IntegrityMonitor::new(),
+            }),
+        };
+        if let Some((tamper, sealed)) = &report.damaged {
+            // The log wrote its own `log.tampered` record into the new segment; the service
+            // adds the `tamper.log` alarm every protected item has (D-176).
+            core.record(
+                Entry::new(
+                    Severity::Alarm,
+                    "tamper.log",
+                    "monitor",
+                    &format!("the event log did not verify at start: {tamper}"),
+                )
+                .field("item", "event log")
+                .field("sealed_as", sealed),
+            );
+        }
+        core.record(
+            Entry::new(
+                Severity::Info,
+                "service.starting",
+                "service",
+                "service starting",
+            )
+            .field("pid", std::process::id())
+            .field("version", env!("CARGO_PKG_VERSION")),
+        );
+        for f in store_findings {
+            let kind = match f {
+                av_update::SetFinding::State(_) => "tamper.update_state",
+                _ => "tamper.definitions",
+            };
+            core.alarm(kind, &f.to_string());
+        }
+        core.cross_check_counter();
+        crate::integrity::protect_defaults(&core);
+        core.load_definitions();
+        let defs = core.definitions_status();
+        core.record(
+            Entry::new(
+                Severity::Info,
+                "service.started",
+                "service",
+                "service running",
+            )
+            .field("pid", std::process::id())
+            .field("response", core.inner.config.response.name())
+            .field(
+                "definitions",
+                defs.active
+                    .map_or_else(|| "compiled-in".to_string(), |c| format!("set {c}")),
+            ),
+        );
+        match std::fs::remove_file(core.inner.layout.run_dir().join(STOP_MARKER)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => core.record(Entry::new(
+                Severity::Warning,
+                "service.stop_marker",
+                "service",
+                &format!("cannot remove the stop marker: {e}"),
+            )),
+        }
+        let pid_file = core.inner.layout.run_dir().join("service.pid");
+        if let Err(e) = std::fs::write(&pid_file, std::process::id().to_string()) {
+            core.record(Entry::new(
+                Severity::Warning,
+                "service.pid_file",
+                "service",
+                &format!("cannot write {}: {e}", pid_file.display()),
+            ));
+        }
+        Ok(core)
+    }
+
+    /// The data layout.
+    #[must_use]
+    pub fn layout(&self) -> &Layout {
+        &self.inner.layout
+    }
+
+    /// The configuration.
+    #[must_use]
+    pub fn config(&self) -> &Config {
+        &self.inner.config
+    }
+
+    /// The options the core was started with.
+    #[must_use]
+    pub fn options(&self) -> &CoreOptions {
+        &self.inner.opts
+    }
+
+    /// Appends a record (rate-limited per kind; a record that cannot be written is counted by
+    /// the log and reported through its fallback). Alarms are counted.
+    pub fn record(&self, entry: Entry) {
+        let Some(suppressed) = lock(&self.inner.limiter).admit(&entry.kind) else {
+            return;
+        };
+        let entry = if suppressed > 0 {
+            entry.field("suppressed_before", suppressed)
+        } else {
+            entry
+        };
+        if entry.severity == Severity::Alarm {
+            self.inner.alarms.fetch_add(1, Ordering::Relaxed);
+        }
+        // An error is counted, carried into the next record and handed to the fallback by the
+        // log itself (D-161): nothing to add here.
+        let _ = lock(&self.inner.log).append(entry);
+    }
+
+    /// Records an alarm.
+    pub fn alarm(&self, kind: &str, detail: &str) {
+        self.record(Entry::new(Severity::Alarm, kind, "service", detail));
+    }
+
+    /// The update state's counter must not be below the highest counter the log saw applied
+    /// (a restored older state file next to an intact log).
+    fn cross_check_counter(&self) {
+        let logged = lock(&self.inner.log)
+            .read_current()
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.kind == "update.applied")
+            .filter_map(|r| r.fields.get("counter").and_then(|c| c.parse::<u64>().ok()))
+            .max();
+        let state = lock(&self.inner.store).state().counter;
+        if let Some(max) = logged
+            && state < max
+        {
+            self.alarm(
+                "tamper.update_state",
+                &format!(
+                    "update state counter {state} is below the logged counter {max} (rollback)"
+                ),
+            );
+        }
+    }
+
+    /// How a worker for the definition set in `set` (`None`: compiled-in) is started.
+    pub(crate) fn worker_spec(&self, set: Option<&Path>) -> WorkerSpec {
+        let o = &self.inner.opts;
+        let program = o
+            .worker_program
+            .clone()
+            .unwrap_or_else(|| program(&o.install_dir, av_worker::WORKER_NAME));
+        let tmp = self.inner.layout.worker_dir();
+        let mut args: Vec<std::ffi::OsString> = vec!["serve".into()];
+        if let Some(dir) = set {
+            args.push("--definitions".into());
+            args.push(dir.as_os_str().to_owned());
+        }
+        let mut env: Vec<(std::ffi::OsString, std::ffi::OsString)> = vec![
+            ("TEMP".into(), tmp.as_os_str().to_owned()),
+            ("TMP".into(), tmp.as_os_str().to_owned()),
+            ("TMPDIR".into(), tmp.as_os_str().to_owned()),
+        ];
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            env.push(("SystemRoot".into(), root));
+        }
+        let program_dir = program
+            .parent()
+            .map_or_else(|| o.install_dir.clone(), Path::to_path_buf);
+        WorkerSpec {
+            command: SandboxCommand {
+                program,
+                args,
+                env,
+                current_dir: tmp.clone(),
+            },
+            policy: SandboxPolicy {
+                profile: "OpenAV.Worker".to_string(),
+                memory_limit: 3 * 1024 * 1024 * 1024,
+                max_processes: 8,
+                read_dirs: vec![program_dir, self.inner.layout.definitions_dir()],
+                write_dirs: vec![tmp],
+            },
+            ready_timeout: Duration::from_secs(120),
+            scan_timeout: Duration::from_secs(150),
+        }
+    }
+
+    /// Starts the worker pool for the active set; falls back to the previous set and then to
+    /// the compiled-in definitions when a set does not load (every step an alarm).
+    fn load_definitions(&self) {
+        for _ in 0..3 {
+            let active = lock(&self.inner.store).active();
+            let dir = match active {
+                Ok(a) => a.map(|a| a.dir),
+                Err(f) => {
+                    self.alarm("tamper.definitions", &f.to_string());
+                    None
+                }
+            };
+            match WorkerPool::new(self.worker_spec(dir.as_deref())) {
+                Ok(pool) => {
+                    *lock(&self.inner.pool) = Some(Arc::new(pool));
+                    return;
+                }
+                Err(e) if dir.is_some() => {
+                    self.alarm(
+                        "definitions.load_failed",
+                        &format!("the active definition set does not load ({e}); falling back"),
+                    );
+                    let fell = lock(&self.inner.store).fall_back();
+                    match fell {
+                        Ok(Some(counter)) => self.record(
+                            Entry::new(
+                                Severity::Warning,
+                                "definitions.fallback",
+                                "update",
+                                &format!("definition set {counter} (last known good) re-activated"),
+                            )
+                            .field("counter", counter),
+                        ),
+                        Ok(None) => self.record(Entry::new(
+                            Severity::Warning,
+                            "definitions.fallback",
+                            "update",
+                            "no earlier set: the compiled-in definitions are used",
+                        )),
+                        Err(e) => {
+                            self.alarm("definitions.load_failed", &format!("fallback failed: {e}"));
+                            break;
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.alarm(
+                        "worker.unavailable",
+                        &format!("the parsing worker does not start: {e}"),
+                    );
+                    *lock(&self.inner.pool) = None;
+                    return;
+                }
+            }
+        }
+        match WorkerPool::new(self.worker_spec(None)) {
+            Ok(pool) => *lock(&self.inner.pool) = Some(Arc::new(pool)),
+            Err(e) => {
+                self.alarm(
+                    "worker.unavailable",
+                    &format!("the parsing worker does not start: {e}"),
+                );
+                *lock(&self.inner.pool) = None;
+            }
+        }
+    }
+
+    pub(crate) fn pool(&self) -> Option<Arc<WorkerPool>> {
+        lock(&self.inner.pool).clone()
+    }
+
+    /// The definitions fingerprint of the running workers (zeros when none run).
+    #[must_use]
+    pub fn fingerprint(&self) -> [u8; 32] {
+        self.pool().map_or([0; 32], |p| p.fingerprint())
+    }
+
+    fn definitions_status(&self) -> DefinitionsStatus {
+        let store = lock(&self.inner.store);
+        let state = store.state();
+        DefinitionsStatus {
+            active: state.active.as_ref().map(|a| a.counter),
+            counter: state.counter,
+            expires_at: state.active.as_ref().map(|a| a.expires_at),
+            stale: store.stale(now_unix()),
+            fingerprint: av_update::hex(&self.fingerprint()),
+        }
+    }
+
+    /// The answer to `status`.
+    #[must_use]
+    pub fn status(&self) -> ServiceStatus {
+        let (head, lost) = {
+            let log = lock(&self.inner.log);
+            (log.head().0, log.lost_total())
+        };
+        ServiceStatus {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            pid: std::process::id(),
+            uptime_secs: self.inner.started.elapsed().as_secs(),
+            response_mode: self.inner.config.response.name().to_string(),
+            definitions: self.definitions_status(),
+            log: LogStatus {
+                head_seq: head,
+                lost_records: lost,
+                intact: self.inner.log_intact.load(Ordering::Relaxed),
+            },
+            alarms: self.inner.alarms.load(Ordering::Relaxed),
+            integrity_ok: self.inner.integrity_ok.load(Ordering::Relaxed),
+            realtime: self.inner.rt.active.load(Ordering::Relaxed).then(|| {
+                let rt = &self.inner.rt;
+                RealtimeStatus {
+                    roots: self
+                        .inner
+                        .config
+                        .realtime
+                        .roots
+                        .iter()
+                        .map(|r| r.display().to_string())
+                        .collect(),
+                    scanned: rt.scanned.load(Ordering::Relaxed),
+                    detections: rt.detections.load(Ordering::Relaxed),
+                    lost: rt.lost.load(Ordering::Relaxed),
+                }
+            }),
+        }
+    }
+
+    /// Runs every integrity check now; findings that are new since the last check are recorded
+    /// as alarms. Returns all current findings (`kind: detail`).
+    pub fn check_integrity(&self) -> Vec<String> {
+        let mut current: Vec<Finding> = Vec::new();
+        // The event log: a finding seals it and starts a new segment, which opens with the
+        // log's own `log.tampered` record; the `tamper.log` alarm follows it there.
+        let log_check = lock(&self.inner.log).check();
+        if let Err(t) = log_check {
+            self.inner.log_intact.store(false, Ordering::Relaxed);
+            let sealed = lock(&self.inner.log).reseal(&t);
+            let mut f = Finding::plain(
+                "tamper.log",
+                &match &sealed {
+                    Ok(name) => format!("{t} (sealed as {name})"),
+                    Err(e) => format!("{t} (sealing failed: {e})"),
+                },
+            );
+            f.fields.push(("item", "event log".to_string()));
+            if let Ok(name) = sealed {
+                f.fields.push(("sealed_as", name));
+            }
+            current.push(f);
+        }
+        {
+            let store = lock(&self.inner.store);
+            for f in store.verify_active() {
+                current.push(Finding::plain("tamper.definitions", &f.to_string()));
+            }
+            if let Err(f) = store.check_state() {
+                current.push(Finding::plain("tamper.update_state", &f.to_string()));
+            }
+            if store.stale(now_unix()) {
+                current.push(Finding::plain(
+                    "update.stale",
+                    "the active definition set has expired (no update, or updates are being withheld)",
+                ));
+            }
+        }
+        // Binaries, configuration, key, data directory, SCM registration (D-176).
+        current.extend(self.inner.integrity.check());
+        self.report_findings(current)
+    }
+
+    /// Protects one more item from the next check on (registration API for the other parts of
+    /// the service, D-176): its baseline is taken now.
+    ///
+    /// # Errors
+    /// See [`IntegrityMonitor::register`].
+    pub fn protect(&self, item: ProtectedItem) -> Result<(), String> {
+        self.inner.integrity.register(item)
+    }
+
+    /// Names of the items the integrity monitor protects.
+    #[must_use]
+    pub fn protected_items(&self) -> Vec<String> {
+        self.inner.integrity.items()
+    }
+
+    /// Runs [`ServiceCore::check_integrity`] every `monitor_interval_secs` until shutdown.
+    pub fn run_monitor(&self) {
+        let interval = Duration::from_secs(self.inner.config.monitor_interval_secs);
+        while !self.sleep(interval) {
+            let now = u64::try_from(now_unix()).unwrap_or(0).max(1);
+            self.inner.monitor_busy_since.store(now, Ordering::Relaxed);
+            let _ = self.check_integrity();
+            self.inner.monitor_busy_since.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Records the findings that are new since the last check and remembers the current set.
+    pub(crate) fn report_findings(&self, current: Vec<Finding>) -> Vec<String> {
+        let keys: BTreeSet<String> = current.iter().map(Finding::line).collect();
+        let fresh: Vec<Finding> = {
+            let mut known = lock(&self.inner.findings);
+            let fresh = current
+                .iter()
+                .filter(|f| !known.contains(&f.line()))
+                .cloned()
+                .collect();
+            // A log finding is resolved by the reseal; everything else stays known until it
+            // clears (and is reported again if it comes back).
+            *known = keys
+                .iter()
+                .filter(|k| !k.starts_with("tamper.log"))
+                .cloned()
+                .collect();
+            fresh
+        };
+        for f in fresh {
+            let severity = if f.kind == "update.stale" {
+                Severity::Warning
+            } else {
+                Severity::Alarm
+            };
+            let mut e = Entry::new(severity, &f.kind, "monitor", &f.detail);
+            for (k, v) in &f.fields {
+                e = e.field(k, v);
+            }
+            self.record(e);
+        }
+        self.inner.integrity_ok.store(
+            keys.iter().all(|k| k.starts_with("update.stale")),
+            Ordering::Relaxed,
+        );
+        keys.into_iter().collect()
+    }
+
+    /// Called for a stop request from the service control manager. Returns whether the
+    /// service stops.
+    /// A stop is accepted only within [`STOP_AUTHORISATION`] after an administrator's
+    /// `authorise_stop` over IPC, and each authorisation allows one stop. Anything else is
+    /// refused with a `tamper.stop_attempt` alarm and the service keeps running (D-176). A
+    /// system shutdown is not a stop request and is never refused.
+    pub fn request_stop(&self) -> bool {
+        let authorised = lock(&self.inner.stop_until)
+            .take()
+            .is_some_and(|until| Instant::now() <= until);
+        if !authorised {
+            self.alarm(
+                "tamper.stop_attempt",
+                "a stop request without a prior authorise_stop was refused; the service keeps running",
+            );
+            return false;
+        }
+        self.record(Entry::new(
+            Severity::Info,
+            "service.stopping",
+            "service",
+            "authorised stop requested",
+        ));
+        self.mark_stopped_on_request();
+        true
+    }
+
+    /// Writes [`STOP_MARKER`] so the watchdog leaves the stopped service alone.
+    pub fn mark_stopped_on_request(&self) {
+        let path = self.inner.layout.run_dir().join(STOP_MARKER);
+        if let Err(e) = std::fs::write(&path, std::process::id().to_string()) {
+            self.record(Entry::new(
+                Severity::Warning,
+                "service.stop_marker",
+                "service",
+                &format!(
+                    "cannot write the stop marker (the watchdog will restart the service): {e}"
+                ),
+            ));
+        }
+    }
+
+    /// Asks every loop to end (after a stop or a system shutdown).
+    pub fn shutdown(&self) {
+        self.inner.shutdown.store(true, Ordering::Release);
+        let (m, cv) = &self.inner.wake;
+        *lock(m) = true;
+        cv.notify_all();
+    }
+
+    /// Whether [`ServiceCore::shutdown`] was called.
+    #[must_use]
+    pub fn is_shutting_down(&self) -> bool {
+        self.inner.shutdown.load(Ordering::Acquire)
+    }
+
+    /// Sleeps up to `d` or until shutdown; `true` when shutting down.
+    pub fn sleep(&self, d: Duration) -> bool {
+        let (m, cv) = &self.inner.wake;
+        let guard = lock(m);
+        let (guard, _) = cv
+            .wait_timeout_while(guard, d, |stop| !*stop)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard
+    }
+
+    /// One heartbeat: the event log can be locked (no loop holds it forever) and the progress
+    /// counter grows. The watchdog requires this progress, not just an answer (T-01).
+    pub fn heartbeat(&self) {
+        drop(lock(&self.inner.log));
+        if self.monitor_stalled() {
+            // A monitor check that hangs stops the progress: the watchdog restarts the service
+            // (D-172) instead of a service whose self-protection silently stopped checking.
+            return;
+        }
+        self.inner.progress.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Whether the monitor's current check has been running for longer than
+    /// [`MONITOR_STALL`] plus four monitor intervals.
+    fn monitor_stalled(&self) -> bool {
+        let since = self.inner.monitor_busy_since.load(Ordering::Relaxed);
+        if since == 0 {
+            return false;
+        }
+        let limit = MONITOR_STALL
+            .as_secs()
+            .saturating_add(self.inner.config.monitor_interval_secs.saturating_mul(4));
+        u64::try_from(now_unix()).unwrap_or(0).saturating_sub(since) > limit
+    }
+
+    /// Runs [`ServiceCore::heartbeat`] every [`HEARTBEAT`] until shutdown.
+    pub fn run_heartbeat(&self) {
+        loop {
+            self.heartbeat();
+            if self.sleep(HEARTBEAT) {
+                return;
+            }
+        }
+    }
+
+    /// The progress counter (grows with every heartbeat).
+    #[must_use]
+    pub fn progress(&self) -> u64 {
+        self.inner.progress.load(Ordering::Relaxed)
+    }
+
+    /// Verifies and installs an update directory; on success the workers are restarted on the
+    /// new set.
+    ///
+    /// # Errors
+    /// The refusal (also logged: `update.rejected`, an alarm when it indicates tampering).
+    pub fn apply_update(&self, dir: &Path) -> Result<String, String> {
+        let validator = SetValidator { core: self };
+        let result = lock(&self.inner.store).apply(&DirSource::new(dir), &validator, now_unix());
+        match result {
+            Ok(av_update::ApplyOutcome::Applied {
+                counter,
+                rotated_to,
+                previous,
+            }) => {
+                let mut e = Entry::new(
+                    Severity::Info,
+                    "update.applied",
+                    "update",
+                    &format!("definition set {counter} active"),
+                )
+                .field("counter", counter)
+                .field("source", dir.display());
+                if let Some(v) = rotated_to {
+                    e = e.field("keyset_version", v);
+                }
+                if let Some(p) = previous {
+                    e = e.field("previous", p);
+                }
+                self.record(e);
+                self.load_definitions();
+                Ok(format!("definition set {counter} is active"))
+            }
+            Err(e) => {
+                let severity = if e.is_alarm() {
+                    Severity::Alarm
+                } else {
+                    Severity::Warning
+                };
+                self.record(
+                    Entry::new(severity, "update.rejected", "update", &e.to_string())
+                        .field("source", dir.display()),
+                );
+                Err(e.to_string())
+            }
+        }
+    }
+
+    /// Serves one IPC connection: identify the peer, read one request, authorise, answer.
+    pub(crate) fn serve_connection(&self, mut conn: av_ipc::Conn) {
+        let reply = |conn: &mut av_ipc::Conn, r: &Response| {
+            // A client that went away cannot be answered; nothing else to do.
+            let _ = av_ipc::frame::write_frame(conn, &av_ipc::message::encode_response(r));
+        };
+        let peer = match conn.peer() {
+            Ok(p) => p,
+            Err(e) => {
+                self.alarm(
+                    "tamper.ipc_client",
+                    &format!("unidentifiable IPC client: {e}"),
+                );
+                return;
+            }
+        };
+        let client = match self.inner.verifier.verify(peer.clone()) {
+            Ok(c) => c,
+            Err(denied) => {
+                self.record(
+                    Entry::new(
+                        Severity::Alarm,
+                        "tamper.ipc_client",
+                        "ipc",
+                        &denied.to_string(),
+                    )
+                    .field("pid", peer.pid)
+                    .field("image", peer.image.display())
+                    .field("user", &peer.user),
+                );
+                reply(
+                    &mut conn,
+                    &Response::Error {
+                        code: "denied".into(),
+                        message: "client not allowed".into(),
+                    },
+                );
+                return;
+            }
+        };
+        let body = match av_ipc::frame::read_frame(&mut conn, av_ipc::IO_TIMEOUT) {
+            Ok(b) => b,
+            Err(e) => {
+                self.record(Entry::new(
+                    Severity::Warning,
+                    "ipc.bad_request",
+                    "ipc",
+                    &format!("no complete request from {}: {e}", client.role.name()),
+                ));
+                return;
+            }
+        };
+        let request = match av_ipc::message::decode_request(&body) {
+            Ok(r) => r,
+            Err(e) => {
+                self.record(Entry::new(
+                    Severity::Warning,
+                    "ipc.bad_request",
+                    "ipc",
+                    &format!("malformed request from {}: {e}", client.role.name()),
+                ));
+                reply(
+                    &mut conn,
+                    &Response::Error {
+                        code: "bad_request".into(),
+                        message: e,
+                    },
+                );
+                return;
+            }
+        };
+        if let Err(denied) = authorize(&request, &client) {
+            self.record(
+                Entry::new(
+                    Severity::Alarm,
+                    "tamper.ipc_client",
+                    "ipc",
+                    &denied.to_string(),
+                )
+                .field("pid", client.peer.pid)
+                .field("image", client.peer.image.display())
+                .field("user", &client.peer.user),
+            );
+            reply(
+                &mut conn,
+                &Response::Error {
+                    code: "denied".into(),
+                    message: denied.to_string(),
+                },
+            );
+            return;
+        }
+        let response = self.handle(request, &client);
+        reply(&mut conn, &response);
+    }
+
+    /// Answers an authorised request.
+    pub fn handle(&self, request: Request, client: &ClientIdentity) -> Response {
+        match request {
+            Request::Status => Response::Status(self.status()),
+            Request::Ping => Response::Pong {
+                progress: self.progress(),
+                pid: std::process::id(),
+            },
+            Request::Alarms { since, max } => {
+                let max = usize::try_from(max.min(av_ipc::message::MAX_ALARMS)).unwrap_or(256);
+                let log = lock(&self.inner.log);
+                let head = log.head().0;
+                match log.read_current() {
+                    Ok(all) => Response::Alarms {
+                        records: all
+                            .into_iter()
+                            .filter(|r| r.seq > since && r.severity >= Severity::Warning)
+                            .take(max)
+                            .collect(),
+                        head,
+                    },
+                    Err(t) => Response::Error {
+                        code: "failed".into(),
+                        message: format!("the event log does not verify: {t}"),
+                    },
+                }
+            }
+            Request::CheckIntegrity => Response::Integrity {
+                findings: self.check_integrity(),
+            },
+            Request::AuthoriseStop { reason } => {
+                *lock(&self.inner.stop_until) = Instant::now().checked_add(STOP_AUTHORISATION);
+                self.record(
+                    Entry::new(
+                        Severity::Info,
+                        "service.stop_authorised",
+                        "ipc",
+                        "an administrator authorised a stop for the next minute",
+                    )
+                    .field("user", &client.peer.user)
+                    .field("reason", reason),
+                );
+                Response::Done {
+                    message: format!(
+                        "stop authorised for {} seconds",
+                        STOP_AUTHORISATION.as_secs()
+                    ),
+                }
+            }
+            Request::ApplyUpdate { dir } => match self.apply_update(Path::new(&dir)) {
+                Ok(message) => Response::Done { message },
+                Err(message) => Response::Error {
+                    code: "failed".into(),
+                    message,
+                },
+            },
+            Request::ReportAlarm { kind, detail } => {
+                self.record(Entry::new(Severity::Alarm, &kind, "watchdog", &detail));
+                Response::Done {
+                    message: "recorded".into(),
+                }
+            }
+        }
+    }
+
+    /// Runs the IPC accept loop until shutdown (binds, retries while the endpoint is squatted
+    /// or unavailable).
+    pub fn serve_ipc(&self) {
+        let mut squat_reported = false;
+        let mut unavailable_reported = false;
+        let server = loop {
+            match Server::bind(&self.inner.opts.endpoint) {
+                Ok(s) => break s,
+                Err(BindError::Squatted(name)) => {
+                    if !squat_reported {
+                        self.alarm(
+                            "tamper.pipe_squat",
+                            &format!(
+                                "the IPC endpoint {name} is already served by another process; \
+                                 the service does not serve on it"
+                            ),
+                        );
+                        squat_reported = true;
+                    }
+                }
+                Err(BindError::Io(e)) => {
+                    if !unavailable_reported {
+                        self.record(Entry::new(
+                            Severity::Warning,
+                            "ipc.unavailable",
+                            "ipc",
+                            &format!("cannot listen: {e}"),
+                        ));
+                        unavailable_reported = true;
+                    }
+                }
+            }
+            if self.sleep(Duration::from_secs(5)) {
+                return;
+            }
+        };
+        if squat_reported || unavailable_reported {
+            self.record(Entry::new(
+                Severity::Info,
+                "ipc.listening",
+                "ipc",
+                "the IPC endpoint is served again",
+            ));
+        }
+        let waker = server.waker();
+        let stopper = {
+            let core = self.clone();
+            std::thread::Builder::new()
+                .name("av-service-ipc-stop".into())
+                .spawn(move || {
+                    while !core.sleep(Duration::from_secs(3600)) {}
+                    waker.wake();
+                })
+        };
+        while !self.is_shutting_down() {
+            let conn = match server.accept() {
+                Ok(c) => c,
+                Err(_) => {
+                    if self.sleep(Duration::from_millis(100)) {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            if self.is_shutting_down() {
+                break;
+            }
+            if self.inner.connections.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
+                self.record(Entry::new(
+                    Severity::Warning,
+                    "ipc.busy",
+                    "ipc",
+                    "too many concurrent IPC connections; one was dropped",
+                ));
+                continue;
+            }
+            self.inner.connections.fetch_add(1, Ordering::Relaxed);
+            let core = self.clone();
+            let spawned = std::thread::Builder::new()
+                .name("av-service-ipc".into())
+                .spawn(move || {
+                    core.serve_connection(conn);
+                    core.inner.connections.fetch_sub(1, Ordering::Relaxed);
+                });
+            if let Err(e) = spawned {
+                self.inner.connections.fetch_sub(1, Ordering::Relaxed);
+                self.record(Entry::new(
+                    Severity::Warning,
+                    "ipc.busy",
+                    "ipc",
+                    &format!("cannot start a connection thread: {e}"),
+                ));
+            }
+        }
+        match stopper {
+            Ok(t) => {
+                let _ = t.join();
+            }
+            Err(e) => self.record(Entry::new(
+                Severity::Warning,
+                "service.thread_failed",
+                "ipc",
+                &format!("IPC stop thread: {e}"),
+            )),
+        }
+    }
+
+    /// Scans one file for the real-time pipeline: read through a no-follow handle (at most
+    /// the worker limit; a larger file is scanned as a prefix and marked incomplete), scanned
+    /// as bytes in a sandboxed worker, and every non-clean result goes through
+    /// [`ServiceCore::respond`].
+    ///
+    /// # Errors
+    /// The file cannot be read, no worker runs, or the worker failed (the caller records it as
+    /// unscanned; never a silent clean result).
+    pub fn scan_file(&self, path: &Path) -> Result<WorkerReport, String> {
+        use std::io::Read;
+        let file = av_fs::open_file_no_follow(path, false).map_err(|e| e.to_string())?;
+        let limit = av_worker::proto::MAX_DATA;
+        let mut data = Vec::new();
+        let mut handle = file.file();
+        (&mut handle)
+            .take(u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1))
+            .read_to_end(&mut data)
+            .map_err(|e| e.to_string())?;
+        let truncated = data.len() > limit;
+        // A larger file: the worker sees a prefix, but the SHA-256 that a quarantine checks
+        // must be the whole file's, read through the same handle.
+        let full_sha256 = if truncated {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(&data);
+            std::io::copy(&mut handle, &mut h).map_err(|e| e.to_string())?;
+            Some(av_update::hex(&h.finalize()))
+        } else {
+            None
+        };
+        data.truncate(limit);
+        let pool = self.pool().ok_or("no parsing worker is running")?;
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut report = pool.scan(&name, &data).map_err(|e| e.to_string())?;
+        if let Some(sha) = full_sha256 {
+            report.sha256 = sha;
+            report.complete = false;
+            report.reasons.push(format!(
+                "file larger than the worker limit ({limit} bytes): only a prefix was scanned"
+            ));
+        }
+        self.inner.rt.scanned.fetch_add(1, Ordering::Relaxed);
+        if report.verdict != av_core::Verdict::Clean {
+            self.inner.rt.detections.fetch_add(1, Ordering::Relaxed);
+            self.respond(path, &report);
+        }
+        Ok(report)
+    }
+
+    fn quarantine_store(&self) -> Result<MutexGuard<'_, Option<av_quarantine::Store>>, String> {
+        let mut guard = lock(&self.inner.quarantine);
+        if guard.is_none() {
+            let store = av_quarantine::Store::open(&self.inner.layout.quarantine_dir())
+                .map_err(|e| format!("quarantine store: {e}"))?;
+            *guard = Some(store);
+        }
+        Ok(guard)
+    }
+
+    /// Quarantines `path` (reversible); the file must still have the scanned content.
+    fn quarantine(&self, path: &Path, report: &WorkerReport) -> String {
+        let request = av_quarantine::QuarantineRequest {
+            expected_sha256: av_update::unhex32(&report.sha256),
+            reason: signal_list(report, ", "),
+            verdict: Some(verdict_name(report.verdict).to_string()),
+            force: false,
+        };
+        let guard = match self.quarantine_store() {
+            Ok(g) => g,
+            Err(e) => return format!("quarantine failed: {e}"),
+        };
+        let Some(store) = guard.as_ref() else {
+            return "quarantine failed: store unavailable".to_string();
+        };
+        match store.quarantine(path, &request) {
+            Ok(out) => {
+                let mut taken = format!("quarantine {}", out.id);
+                if !out.original_deleted {
+                    taken.push_str(&format!(
+                        " (original not deleted: {})",
+                        out.delete_error.unwrap_or_default()
+                    ));
+                }
+                if let Some(e) = out.audit_error {
+                    taken.push_str(&format!(" (quarantine audit log: {e})"));
+                }
+                taken
+            }
+            Err(e) => format!("quarantine failed: {e}"),
+        }
+    }
+
+    /// Plans the response to a file detection (P-VK-1, [`crate::response`]), takes it and
+    /// records a `detection.file` record with `response_planned`, `response_taken` and, when
+    /// the action is weaker than the full response, `softened`. Clean results are not
+    /// recorded.
+    pub fn respond(&self, path: &Path, report: &WorkerReport) -> Responded {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let facts = Facts {
+            verdict: Some(report.verdict),
+            decisive: report.decisive,
+            trusted: report.reputation == av_core::Reputation::Known,
+            interpreter: is_interpreter(&name),
+            memory_finding: false,
+            listed_signer: report.listed_signer,
+            hash_mismatch: report.hash_mismatch,
+        };
+        let plan = plan_file(self.inner.config.response, &facts);
+        if !plan.alert {
+            return Responded {
+                planned: plan.action,
+                taken: plan.action.name().to_string(),
+            };
+        }
+        let taken = match plan.action {
+            Action::Quarantine => self.quarantine(path, report),
+            other => other.name().to_string(),
+        };
+        let severity = if report.verdict == av_core::Verdict::Malicious {
+            Severity::Alarm
+        } else {
+            Severity::Warning
+        };
+        let mut e = Entry::new(
+            severity,
+            "detection.file",
+            "realtime",
+            &format!("{} file detected", verdict_name(report.verdict)),
+        )
+        .field("path", path.display())
+        .field("sha256", &report.sha256)
+        .field("verdict", verdict_name(report.verdict))
+        .field("complete", report.complete)
+        .field("signals", signal_list(report, ","))
+        .field("response_planned", plan.action.name())
+        .field("response_taken", &taken);
+        if let Some(s) = plan.softened {
+            e = e.field("softened", s);
+        }
+        self.record(e);
+        Responded {
+            planned: plan.action,
+            taken,
+        }
+    }
+
+    /// The installation key (tests and tools that verify the log).
+    #[must_use]
+    pub fn key(&self) -> &LogKey {
+        &self.inner.key
+    }
+}
+
+/// The default client images: `av-cli` (CLI), `av-agent` (agent) and `av-service` (watchdog)
+/// of the install directory, hashed now.
+fn default_clients(install_dir: &Path) -> Vec<AllowedImage> {
+    [
+        ("av-cli", ClientRole::Cli),
+        ("av-agent", ClientRole::Agent),
+        ("av-service", ClientRole::Watchdog),
+    ]
+    .into_iter()
+    .filter_map(|(name, role)| {
+        let path = program(install_dir, name);
+        file_sha256(&path)
+            .ok()
+            .map(|sha256| AllowedImage { role, path, sha256 })
+    })
+    .collect()
+}
+
+impl ResponseMode {
+    /// Name in records and status.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Policy => "policy",
+            Self::Passive => "passive",
+        }
+    }
+}
+
+/// Validates a staged definition set by starting a worker on it (rules compile, databases,
+/// lists and models load, D-166).
+struct SetValidator<'a> {
+    core: &'a ServiceCore,
+}
+
+impl Validator for SetValidator<'_> {
+    fn validate(&self, dir: &Path, _manifest: &Manifest) -> Result<(), String> {
+        WorkerClient::start(&self.core.worker_spec(Some(dir)))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// What [`ServiceCore::respond`] planned and did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Responded {
+    /// The planned action.
+    pub planned: Action,
+    /// What was done (`quarantine <id>`, `alert`, `quarantine failed: …`, …).
+    pub taken: String,
+}
+
+/// The first eight harmful signal ids of a report.
+fn signal_list(report: &WorkerReport, sep: &str) -> String {
+    report
+        .signals
+        .iter()
+        .map(|s| s.id.as_str())
+        .take(8)
+        .collect::<Vec<_>>()
+        .join(sep)
+}
+
+/// The verdict as it appears in records.
+fn verdict_name(v: av_core::Verdict) -> &'static str {
+    match v {
+        av_core::Verdict::Clean => "clean",
+        av_core::Verdict::Suspicious => "suspicious",
+        av_core::Verdict::Malicious => "malicious",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hung_monitor_check_stops_the_heartbeat_progress() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let core = ServiceCore::start(CoreOptions {
+            data_dir: data.clone(),
+            install_dir: tmp.path().join("install"),
+            endpoint: Endpoint::default_for(&data),
+            clients: Some(Vec::new()),
+            root_keyset: None,
+            // No worker program: the core starts without one (a `worker.unavailable` alarm).
+            worker_program: Some(tmp.path().join("no-worker")),
+            scm_names: None,
+        })
+        .unwrap();
+        let p0 = core.progress();
+        core.heartbeat();
+        assert_eq!(core.progress(), p0 + 1);
+        // A check that started long ago and has not finished: no progress.
+        let long_ago = u64::try_from(now_unix()).unwrap() - MONITOR_STALL.as_secs() - 3600;
+        core.inner
+            .monitor_busy_since
+            .store(long_ago, Ordering::Relaxed);
+        core.heartbeat();
+        assert_eq!(core.progress(), p0 + 1);
+        // A check that just started does not stop it.
+        let now = u64::try_from(now_unix()).unwrap();
+        core.inner.monitor_busy_since.store(now, Ordering::Relaxed);
+        core.heartbeat();
+        assert_eq!(core.progress(), p0 + 2);
+        core.inner.monitor_busy_since.store(0, Ordering::Relaxed);
+        core.heartbeat();
+        assert_eq!(core.progress(), p0 + 3);
+    }
+}

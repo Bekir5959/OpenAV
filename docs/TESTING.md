@@ -465,3 +465,78 @@ The target CPU baseline is x86-64-v1 (SSE2). Release binaries must also run on o
   report 0 Malicious / 0 Suspicious with the model on.
 - Latency: `cargo run -p av-scan --release --example ml_latency -- <FILE|DIR>...` (extraction,
   vectorization and evaluation per file, median of 5 runs; median/p95/max over the files).
+
+## 20. Self-protection tamper tests (Phase 9 WP G, D-176, D-177)
+
+The Linux part of the Phase 9 acceptance ("tamper tests raise alarms", `docs/PHASE9_PLAN.md`
+§2) is `crates/av-service/tests/tamper.rs`: a private installation in a temporary directory
+(copy of the worker, test update key), one test per row of the tamper table, each asserting that
+the check finds the change and that an `alarm` record of the expected kind is in the verified
+log. No test changes anything outside its temporary directory.
+
+| Test | Tamper action | Alarm |
+|---|---|---|
+| `tamper_definitions_modify_delete_add` | modify, delete, add a file in the active set | `tamper.definitions` |
+| `tamper_ml_model_byte_flip` | flip a byte of a delivered model (committed models + thresholds) | `tamper.definitions` |
+| `tamper_update_manifest_rejections` | edited, unsigned, wrong key, expired, older counter replayed, rotation without the cross-signature | `update.rejected` (alarm except for expiry) |
+| `tamper_update_state_rollback_and_edit` | roll the state file back / edit it while running; roll back while stopped | `tamper.update_state` |
+| `tamper_event_log_edit_delete_reorder_truncate_anchor` | edit, delete, reorder, truncate a record, put an old anchor back, remove the log | `tamper.log` (new segment, `log.tampered` first) |
+| `tamper_configuration` | edit `service.toml` | `tamper.config` (once) |
+| `tamper_binary_modified_and_planted` | replace the worker program, plant a module | `tamper.binary` (`modified`, `appeared`) |
+| `tamper_key_file_replaced` | replace `install.key` (and restart) | `tamper.key`, then `tamper.log` |
+| `tamper_data_directory_exposed` (Unix) | `chmod 755` the data directory | `tamper.data_dir` |
+| `tamper_ipc_client_unexpected_image` | client from a non-allowed image | `tamper.ipc_client` |
+| `tamper_ipc_client_privileged_verb_from_agent` | `check_integrity`/`authorise_stop`/`apply_update` from the agent role | `tamper.ipc_client` |
+| `tamper_service_stop_unauthorised` | stop request without / after an authorisation, and a second stop | `tamper.stop_attempt` |
+| `the_monitor_loop_finds_tampering_without_a_request` | edit the configuration with a 1 s interval | `tamper.config` from the monitor loop |
+
+Unit tests in `av-service::integrity`: change, restore, removal, link replacement, expected-digest
+items, planted modules (bounded per check), exposed directories, registration validation, SCM
+snapshot diffs; on Windows `scm_win::tests` reads the registration of the `EventLog` service
+twice (stable, complete) and a missing service (`None`). The Windows-only rows (pipe squatting,
+SCM stop and configuration changes, watchdog) belong to the WP K Windows CI step.
+
+## 21. Service clients (Phase 9 WP J, D-178, D-179)
+
+`crates/av-service/tests/clients.rs` runs the real `av-cli` and `av-agent` programs (built by
+`cargo test --workspace`) against a service core in the test process; the service allows exactly
+the program under test (path + SHA-256) and the clients are told to expect the test binary as
+the server (`--server`).
+
+| Test | What it shows |
+|---|---|
+| `cli_service_status_alarms_check_stop_and_update` | `status` (human, JSON; exit 1 once integrity findings exist), `alarms` (escaped human text, exact JSON, `next_since` cursor), `check` (0 intact, 1 with `tamper.config`), `authorise-stop` (one stop accepted, reason logged), `update-apply` with a relative directory (made absolute) and a refused replay (exit 3, `service_error`) |
+| `cli_refuses_an_unexpected_server` | a client expecting another server image exits 3 and sends nothing |
+| `cli_privileged_verbs_need_the_cli_role` | `check` from an image allowed only as agent: exit 3, one `tamper.ipc_client` alarm |
+| `tlog_verify_reports_intact_tampered_and_sealed_segments` | intact log (0), an edited record (1, JSON names the current segment), after the service sealed it (0, sealed segment listed), a wrong key (1) |
+| `agent_relays_new_alarms_to_its_session` | the agent relays an alarm written after it connected and not one written before |
+| `agent_reports_an_untrusted_server_and_sends_nothing` | wrong server image: one `agent_untrusted_server` line, no connection, no service-side alarm |
+
+Unit tests: `av-cli::service` (exit codes, escaping, summaries, mismatched responses as errors,
+request bounds, target resolution, verification rendering), `av-agent` (escaped lines, JSON,
+targets), `av-tlog` `offline_verification_of_a_log_directory`. Fuzz target
+`ipc_client_render`: any decodable response rendered for every command never panics, never
+puts a control character into human output, always yields valid JSON lines, and an error
+response never exits 0.
+
+
+## 22. Worker, service, watchdog, response, real-time and the Windows acceptance (Phase 9 WP D–F, H, I, K; D-169..D-175)
+
+All of these run in `cargo test` on Linux and Windows; they need the `av-worker` program next to
+the test binaries (`cargo test --workspace` builds it; with `-p av-service` run
+`cargo build -p av-worker` first, the tests fail with that hint otherwise).
+
+| Test | What it shows |
+|---|---|
+| `av-worker` unit tests, `crates/av-worker/tests/client.rs` | protocol and report bounds (strict UTF-8, unknown JSON fields refused, a report that fails its bounds is a protocol error); the real worker through `WorkerPool` with the compiled-in definitions, with a delivered rule, and with a set that does not load; a hanging fake worker killed at the deadline and replaced; a lying fake worker is a protocol error (Unix) |
+| `av-sandbox` unit tests | development backend: exact environment, kill, helpers of an exited worker killed with it; Windows: an AppContainer child (`cmd.exe`) writes only into its granted directory, MSVC quoting |
+| fuzz targets `worker_proto`, `service_config` | the worker's frames, responses and reports; the service configuration (`Config::parse`, rendering round trip) and the `ml-thresholds` artefact (`parse_thresholds`) |
+| `crates/av-service/tests/core.rs` (WP E) | start and restart with an intact continuing log, IPC status/ping/alarms with heartbeat progress, a signed update applied through the worker, unsigned and non-compiling updates rejected, fallback to the last known good set |
+| `crates/av-service/tests/watchdog.rs` (WP F, Unix) | `av-service watchdog --supervise` with the real programs: SIGKILL and then SIGSTOP of the service each lead to a new service process and one more `service.restarted` alarm (source `watchdog`) in one intact log; `watchdog` unit tests cover progress, freeze, death, the start grace, a requested stop, an SCM-made restart (pid change) and the bounded queue |
+| `crates/av-service/tests/response.rs` (WP H) | every P-VK-1 row with a real quarantine store: decisive Malicious quarantined, trusted file softened to alert-and-ask, no softening for a script host, a listed signer or a hash mismatch, score-only and Suspicious alert only, clean not recorded, a file changed after the scan is not quarantined (TOCTOU), passive mode alerts only; `response` unit tests hold the addendum's rows |
+| `crates/av-service/tests/realtime.rs` (WP I) | EICAR in a watched root that contains the service's own data directory is quarantined and logged (no records about the data directory), a clean file is scanned without a record, a YARA rule from a signed update reaches the real-time path |
+| `crates/av-service/tests/windows_scm.rs` (WP K, Windows, `#[ignore]`) | the Windows CI step "Service self-protection acceptance (SCM tamper tests)": installs `OpenAV` and `OpenAVWatchdog` from a private install directory and plays the Windows rows of the tamper table — pipe squatted before the start (`tamper.pipe_squat`, then served), a test binary as IPC client (`tamper.ipc_client`), the genuine CLI answered, EICAR in a watched directory quarantined by the AppContainer worker, `sc stop` refused (`tamper.stop_attempt`, still running), the watchdog stopped (`tamper.watchdog`, running again), `service.toml` edited (`tamper.config`), a module planted (`tamper.binary`), `sc config start= demand` (`tamper.service_config`), the service process killed (`service.restarted` from the watchdog, a new process) — then authorises the stop with `av-cli service authorise-stop` and uninstalls both services. It refuses to run when an `OpenAV` service exists. Never run it on a development machine (CLAUDE.md §5). |
+
+The phase acceptance "tamper tests raise alarms" is the union of §20 (Linux, every
+platform-independent row), the watchdog test above (kill/freeze) and the Windows CI step (the
+SCM rows).

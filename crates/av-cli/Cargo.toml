@@ -22,6 +22,9 @@ av-device = { path = "../av-device" }
 av-behavior = { path = "../av-behavior" }
 av-amsi = { path = "../av-amsi" }
 av-memscan = { path = "../av-memscan" }
+# Phase 9 WP J clients: `service …` over the ACL'd IPC, `tlog verify` (D-178).
+av-ipc = { path = "../av-ipc" }
+av-tlog = { path = "../av-tlog" }
 serde.workspace = true
 serde_json.workspace = true
 clap = { version = "4.5", features = ["derive"] }

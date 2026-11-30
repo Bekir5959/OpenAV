@@ -1,11 +1,35 @@
 [package]
 name = "av-update"
-description = "Signed updates: Ed25519, monotonic version counter, expiry and freeze-attack protection"
+description = "Signed updates: Ed25519 manifests, key rotation, anti-rollback state, validity window and atomic definition-set switch"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[[bin]]
+# Release tooling (key generation, manifest building and signing). Never shipped to users.
+name = "openav-release"
+path = "src/bin/openav-release.rs"
+
+[dependencies]
+# Ed25519 (FIPS 186-5) with `verify_strict` (CRYPTO_POLICY, D-163); BSD-3-Clause. No default
+# features: no precomputed tables needed for a handful of verifications, no rand_core.
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"] }
+# Per-artefact SHA-256 (FIPS 180-4).
+sha2 = "0.10"
+# The installation key that MACs the update state (shared with the event log, D-162).
+av-tlog = { path = "../av-tlog" }
+av-fs = { path = "../av-fs" }
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+getrandom = "0.4.3"
+zeroize = "1.8"
+clap = { version = "4.5", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
 
 [lints]
 workspace = true

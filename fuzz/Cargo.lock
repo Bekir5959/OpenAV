@@ -283,6 +283,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
+name = "av-agent"
+version = "0.0.1"
+dependencies = [
+ "av-ipc",
+ "av-tlog",
+ "clap",
+ "serde_json",
+]
+
+[[package]]
 name = "av-amsi"
 version = "0.0.1"
 dependencies = [
@@ -301,6 +311,29 @@ dependencies = [
  "av-core",
  "serde",
  "toml",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "av-cli"
+version = "0.0.1"
+dependencies = [
+ "av-amsi",
+ "av-behavior",
+ "av-core",
+ "av-device",
+ "av-fs",
+ "av-ipc",
+ "av-memscan",
+ "av-quarantine",
+ "av-rt",
+ "av-scan",
+ "av-sig",
+ "av-tlog",
+ "clap",
+ "serde",
+ "serde_json",
+ "walkdir",
  "windows-sys 0.61.2",
 ]
 
@@ -350,22 +383,42 @@ dependencies = [
 name = "av-fuzz"
 version = "0.0.0"
 dependencies = [
+ "av-agent",
  "av-amsi",
  "av-behavior",
+ "av-cli",
  "av-core",
  "av-device",
  "av-emu-proto",
  "av-emu-worker",
+ "av-ipc",
  "av-memscan",
  "av-ml",
  "av-quarantine",
  "av-rar-proto",
  "av-scan",
+ "av-service",
  "av-sig",
+ "av-tlog",
  "av-train",
+ "av-update",
+ "av-worker",
+ "ed25519-dalek",
  "flate2",
  "libfuzzer-sys",
  "serde_json",
+]
+
+[[package]]
+name = "av-ipc"
+version = "0.0.1"
+dependencies = [
+ "av-tlog",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -410,6 +463,24 @@ name = "av-rar-proto"
 version = "0.0.1"
 
 [[package]]
+name = "av-rt"
+version = "0.0.1"
+dependencies = [
+ "av-core",
+ "av-fs",
+ "rustix 1.1.6",
+ "serde",
+]
+
+[[package]]
+name = "av-sandbox"
+version = "0.0.1"
+dependencies = [
+ "rustix 1.1.6",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "av-scan"
 version = "0.0.1"
 dependencies = [
@@ -437,6 +508,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "av-service"
+version = "0.0.1"
+dependencies = [
+ "av-cli",
+ "av-core",
+ "av-fs",
+ "av-ipc",
+ "av-quarantine",
+ "av-rt",
+ "av-sandbox",
+ "av-tlog",
+ "av-update",
+ "av-worker",
+ "clap",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "toml",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "av-sig"
 version = "0.0.1"
 dependencies = [
@@ -453,6 +546,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "av-tlog"
+version = "0.0.1"
+dependencies = [
+ "av-fs",
+ "getrandom 0.4.3",
+ "hmac 0.12.1",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "zeroize",
+]
+
+[[package]]
 name = "av-train"
 version = "0.0.1"
 dependencies = [
@@ -465,6 +571,36 @@ dependencies = [
  "serde_json",
  "sha2 0.11.2",
  "zip",
+]
+
+[[package]]
+name = "av-update"
+version = "0.0.1"
+dependencies = [
+ "av-fs",
+ "av-tlog",
+ "clap",
+ "ed25519-dalek",
+ "getrandom 0.4.3",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "toml",
+ "zeroize",
+]
+
+[[package]]
+name = "av-worker"
+version = "0.0.1"
+dependencies = [
+ "av-cli",
+ "av-core",
+ "av-sandbox",
+ "av-scan",
+ "av-update",
+ "serde",
+ "serde_json",
+ "toml",
 ]
 
 [[package]]
@@ -1181,6 +1317,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "curve25519-dalek"
+version = "5.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.1",
+ "curve25519-dalek-derive",
+ "digest 0.11.3",
+ "fiat-crypto",
+ "rustc_version",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "curve25519-dalek-derive"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f46882e17999c6cc590af592290432be3bce0428cb0d5f8b6715e4dc7b383eb3"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "daachorse"
 version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1385,6 +1548,28 @@ dependencies = [
  "rfc6979",
  "signature",
  "spki 0.8.1",
+ "zeroize",
+]
+
+[[package]]
+name = "ed25519"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29fcf32e6c73d1079f83ab4d782de2d81620346a5f38c6237a86a22f8368980a"
+dependencies = [
+ "signature",
+]
+
+[[package]]
+name = "ed25519-dalek"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
+dependencies = [
+ "curve25519-dalek",
+ "ed25519",
+ "sha2 0.11.2",
+ "subtle",
  "zeroize",
 ]
 

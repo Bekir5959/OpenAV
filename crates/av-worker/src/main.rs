@@ -1,7 +1,44 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
-//! Low-privilege parsing worker (AppContainer + job object). Never opens paths; works on inherited handles and returns structured results.
+//! `av-worker serve [--definitions <set directory>]`: the low-privilege parsing worker
+//! (Phase 9 WP D). Speaks the `av_worker::proto` frames on stdin/stdout; started by the service
+//! through `av-sandbox`, never by users.
 //!
-//! Pure logic is platform-independent; Windows adapters live behind `cfg(windows)`.
+//! Exit codes: 0 session ended normally, 2 the engine could not be built, 64 bad arguments,
+//! 65 protocol or pipe error.
 
-fn main() {}
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let set = match args.as_slice() {
+        [cmd] if cmd == "serve" => None,
+        [cmd, flag, dir] if cmd == "serve" && flag == "--definitions" => Some(PathBuf::from(dir)),
+        _ => {
+            eprintln!("usage: av-worker serve [--definitions <set directory>]");
+            return ExitCode::from(64);
+        }
+    };
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut input = stdin.lock();
+    let mut output = stdout.lock();
+    let engine = match av_worker::engine::build_engine(set.as_deref()) {
+        Ok(e) => e,
+        Err(e) => {
+            let failed = av_worker::proto::Response::Failed { id: 0, message: e };
+            if let Ok(body) = av_worker::proto::encode_response(&failed) {
+                let _ = av_worker::proto::write_frame(&mut output, &body);
+            }
+            return ExitCode::from(2);
+        }
+    };
+    match av_worker::serve(&engine, &mut input, &mut output) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("av-worker: {e}");
+            ExitCode::from(65)
+        }
+    }
+}

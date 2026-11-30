@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
+#
+# OpenAV update root keyset, compiled into av-update (Phase 9 WP B, D-164).
+#
+# Every update manifest must carry valid Ed25519 signatures from at least `threshold` of these
+# keys (or of a newer keyset that an accepted manifest rotated to). The list is empty on
+# purpose: the release key is generated offline by the maintainer
+# (`openav-release keygen --out <file outside the repository>`) and only its public key (64 hex
+# characters) is added here. Until then every update is refused ("no trusted update key") and
+# the service runs on the definitions compiled into the program. Private keys are never
+# committed; tests generate their own keys at run time.
+version = 0
+threshold = 1
+keys = []

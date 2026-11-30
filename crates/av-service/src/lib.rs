@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
+//! The OpenAV service (Phase 9, `docs/PHASE9_PLAN.md`, D-160..D-179).
+//!
+//! * [`core`]: the platform-neutral core — data layout, configuration, the tamper-evident
+//!   event log (`av-tlog`), the definition store (`av-update`), the sandboxed worker pool
+//!   (`av-worker`/`av-sandbox`) and the IPC verbs (`av-ipc`).
+//! * [`host`]: starts and stops the service's loops (console mode and the Windows service)
+//!   and runs the watchdog loop.
+//! * [`integrity`]: user-mode self-protection — the integrity monitor over the protected items
+//!   (binaries, configuration, key, data directory, SCM registration), D-176.
+//! * [`realtime`]: the `av-rt` pipeline with the platform sensors, scanning through workers.
+//! * [`response`]: the default response policy (P-VK-1): what a detection leads to.
+//! * [`watchdog`]: progress-based supervision decisions (dead or frozen → restart, alarms
+//!   queued until the service answers again).
+//! * [`platform`]: the event-log fallback; on Windows the SCM integration (service main,
+//!   control handler, install/uninstall).
+//!
+//! What user mode cannot do before the Phase 10 driver is written down in THREAT_MODEL
+//! (T-206..T-230): an administrator can stop, kill, patch or unregister all of this; the
+//! service makes such tampering evident and recovers what it can.
+
+pub mod config;
+pub mod core;
+pub mod host;
+pub mod integrity;
+pub mod platform;
+pub mod realtime;
+pub mod response;
+pub mod watchdog;
+
+pub use crate::config::{Config, Layout, ResponseMode};
+pub use crate::core::{CoreOptions, ServiceCore};
+pub use crate::integrity::{Check, Finding, ProtectedItem};

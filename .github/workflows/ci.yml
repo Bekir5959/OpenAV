@@ -119,6 +119,16 @@ jobs:
       # regions and MEM-PRIVATE-EXEC on the RX page (and no YARA hit before decryption). Blocking.
       - name: Memory scanner acceptance (payload decrypted in memory)
         run: cargo test -p av-sim --locked --test memscan_acceptance -- --ignored --nocapture
+      # Phase 9 acceptance (D-175): the real OpenAV and OpenAVWatchdog services are installed
+      # from a private directory, every Windows-only tamper row (pipe squatting, unknown IPC
+      # client, unauthorised SCM stop, stopped watchdog, SCM configuration change, configuration
+      # edit, planted module, killed service) must raise its alarm in the service's
+      # tamper-evident log, EICAR in a watched directory is quarantined by the AppContainer worker,
+      # then the stop is authorised and both services are removed. Blocking.
+      - name: Service self-protection acceptance (SCM tamper tests)
+        run: |
+          cargo build -p av-service -p av-worker -p av-cli --locked
+          cargo test -p av-service --locked --test windows_scm -- --ignored --nocapture --test-threads=1
 
   msrv:
     name: MSRV 1.95 (check)

@@ -282,6 +282,8 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `ctr` | 0.9.2 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/block-modes |
 | `ctrlc` | 3.5.3 | MIT/Apache-2.0 | product / build | https://github.com/Detegr/rust-ctrlc.git |
 | `ctutils` | 0.4.8 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/utils |
+| `curve25519-dalek` | 5.1.0 | BSD-3-Clause | product / build | https://github.com/dalek-cryptography/curve25519-dalek — through `ed25519-dalek` (Phase 9 WP B, D-163) |
+| `curve25519-dalek-derive` | 0.1.1 | MIT/Apache-2.0 | product / build | https://github.com/dalek-cryptography/curve25519-dalek |
 | `daachorse` | 5.1.0 | MIT OR Apache-2.0 | product / build | https://github.com/daac-tools/daachorse |
 | `darling` | 0.24.1 | MIT | product / build | https://github.com/TedDriggs/darling |
 | `darling_core` | 0.24.1 | MIT | product / build | https://github.com/TedDriggs/darling |
@@ -301,6 +303,8 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `dsa` | 0.7.0 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/signatures |
 | `dunce` | 1.0.5 | CC0-1.0 OR MIT-0 OR Apache-2.0 | product / build | https://gitlab.com/kornelski/dunce |
 | `ecdsa` | 0.17.0 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/signatures |
+| `ed25519` | 3.0.0 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/signatures |
+| `ed25519-dalek` | 3.0.0 | BSD-3-Clause | product / build | https://github.com/dalek-cryptography/curve25519-dalek — update manifest signatures, `verify_strict` (`av-update`, Phase 9 WP B, D-163) |
 | `either` | 1.19.0 | MIT OR Apache-2.0 | product / build | https://github.com/rayon-rs/either |
 | `elliptic-curve` | 0.14.3 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/traits |
 | `embedded-io` | 0.4.0 | MIT OR Apache-2.0 | product / build | https://github.com/embassy-rs/embedded-io |

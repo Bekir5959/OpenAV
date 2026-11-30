@@ -1,0 +1,778 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
+//! `av-cli service …` and `av-cli tlog verify`: the command-line clients of the service
+//! (Phase 9 WP J, D-178).
+//!
+//! * `service status | alarms | check | authorise-stop | update-apply` send one request over the
+//!   ACL'd IPC (`av-ipc`, D-168). Before anything is sent the client verifies that the process
+//!   serving the endpoint runs the expected service program (`av-service` next to `av-cli`, or
+//!   `--server`): a squatted pipe never receives a request. The service decides who may do what
+//!   (administrative verbs need an administrator *and* this program's image).
+//! * `tlog verify` checks an event log directory offline with the installation key: the current
+//!   segment against its anchor, every rotated segment on its own, and lists the segments the
+//!   service sealed after tampering.
+//!
+//! Everything the service or a log file says is untrusted text: human output escapes control and
+//! bidi characters ([`crate::display_safe`]); JSON Lines output is serde's (escaped) encoding.
+//! The rendering is pure ([`render`]) and covered by the `ipc_client_render` fuzz target.
+
+use std::path::{Path, PathBuf};
+
+use av_ipc::message::ServiceStatus;
+use av_ipc::{Endpoint, Request, Response};
+use av_tlog::{LogKey, Record, Severity};
+use serde_json::json;
+
+use crate::display_safe;
+
+/// Exit code: success, nothing to report.
+pub const EXIT_OK: u8 = 0;
+/// Exit code: the service or the log reports a problem (findings, tampering, not intact).
+pub const EXIT_FINDINGS: u8 = 1;
+/// Exit code: the request failed or was refused, or the log could not be checked.
+pub const EXIT_ERROR: u8 = 3;
+
+/// Most records one `service alarms` call asks for.
+pub const MAX_ALARMS: u32 = av_ipc::message::MAX_ALARMS;
+/// Most files examined in a log directory.
+const MAX_LOG_FILES: usize = 4096;
+
+/// What a `service` subcommand asks the service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// `service status`.
+    Status,
+    /// `service alarms [--since N] [--max N]`.
+    Alarms {
+        /// Records with a larger sequence number.
+        since: u64,
+        /// At most this many (1..=256).
+        max: u32,
+    },
+    /// `service check`.
+    Check,
+    /// `service authorise-stop --reason TEXT`.
+    AuthoriseStop {
+        /// Why (logged by the service).
+        reason: String,
+    },
+    /// `service update-apply DIR`.
+    UpdateApply {
+        /// The update directory.
+        dir: PathBuf,
+    },
+}
+
+impl Action {
+    /// Stable name used in JSON output.
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Status => "status",
+            Self::Alarms { .. } => "alarms",
+            Self::Check => "check",
+            Self::AuthoriseStop { .. } => "authorise_stop",
+            Self::UpdateApply { .. } => "update_apply",
+        }
+    }
+
+    /// The request to send. The update directory is made absolute (the service has another
+    /// working directory) and must exist; the service re-opens it without following links.
+    ///
+    /// # Errors
+    /// A missing or non-UTF-8 update directory, or a field out of bounds.
+    pub fn request(&self) -> Result<Request, String> {
+        let r = match self {
+            Self::Status => Request::Status,
+            Self::Alarms { since, max } => Request::Alarms {
+                since: *since,
+                max: (*max).clamp(1, MAX_ALARMS),
+            },
+            Self::Check => Request::CheckIntegrity,
+            Self::AuthoriseStop { reason } => Request::AuthoriseStop {
+                reason: reason.clone(),
+            },
+            Self::UpdateApply { dir } => {
+                let abs = std::fs::canonicalize(dir)
+                    .map_err(|e| format!("update directory {}: {e}", dir.display()))?;
+                if !abs.is_dir() {
+                    return Err(format!("{} is not a directory", abs.display()));
+                }
+                let text = abs
+                    .to_str()
+                    .ok_or_else(|| format!("{} is not valid Unicode", abs.display()))?;
+                Request::ApplyUpdate {
+                    dir: strip_verbatim(text).to_string(),
+                }
+            }
+        };
+        r.validate()?;
+        Ok(r)
+    }
+}
+
+/// `\\?\C:\x` → `C:\x` (canonicalize on Windows returns verbatim paths; the service accepts
+/// both, the plain form reads better in its log).
+fn strip_verbatim(p: &str) -> &str {
+    match p.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with("UNC\\") => rest,
+        _ => p,
+    }
+}
+
+/// Where the service listens and which program must be serving there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceTarget {
+    /// The endpoint.
+    pub endpoint: Endpoint,
+    /// The expected server image.
+    pub server: PathBuf,
+}
+
+impl ServiceTarget {
+    /// The endpoint: `endpoint` if given, else the production endpoint (Windows: the fixed pipe
+    /// name; elsewhere the socket in `data_dir/run`, so `--data-dir` is needed there). The
+    /// server: `server` if given, else `av-service` next to this program.
+    ///
+    /// # Errors
+    /// No endpoint can be derived, or this program's directory is unknown.
+    pub fn resolve(
+        data_dir: Option<&Path>,
+        endpoint: Option<&str>,
+        server: Option<&Path>,
+    ) -> Result<Self, String> {
+        let endpoint = match (endpoint, data_dir) {
+            (Some(e), _) if !e.is_empty() => Endpoint(e.to_string()),
+            (_, Some(d)) => Endpoint::default_for(d),
+            (_, None) if cfg!(windows) => Endpoint::default_for(Path::new("")),
+            (_, None) => {
+                return Err(
+                    "no endpoint: pass --data-dir (the service's data directory) or --endpoint"
+                        .into(),
+                );
+            }
+        };
+        let server = match server {
+            Some(s) => s.to_path_buf(),
+            None => {
+                let exe = std::env::current_exe().map_err(|e| format!("own path: {e}"))?;
+                let dir = exe.parent().ok_or("own directory unknown")?;
+                dir.join(format!("av-service{}", std::env::consts::EXE_SUFFIX))
+            }
+        };
+        Ok(Self { endpoint, server })
+    }
+
+    /// Sends one request after verifying the server.
+    ///
+    /// # Errors
+    /// Connection, server verification, transport or protocol errors (as text).
+    pub fn call(&self, request: &Request) -> Result<Response, String> {
+        av_ipc::call(&self.endpoint, Some(&self.server), request).map_err(|e| e.to_string())
+    }
+}
+
+/// Output of a command: lines for stdout, lines for stderr, the exit code.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Rendered {
+    /// Lines for standard output.
+    pub out: Vec<String>,
+    /// Lines for standard error.
+    pub err: Vec<String>,
+    /// Exit code.
+    pub exit: u8,
+}
+
+impl Rendered {
+    fn error(json: bool, action: &str, code: &str, message: &str) -> Self {
+        let mut r = Self {
+            exit: EXIT_ERROR,
+            ..Self::default()
+        };
+        if json {
+            r.out.push(
+                json!({"type": "service_error", "action": action, "code": code, "message": message})
+                    .to_string(),
+            );
+        }
+        r.err.push(format!(
+            "error: {action}: {} ({})",
+            display_safe(message),
+            display_safe(code)
+        ));
+        r
+    }
+}
+
+fn yes_no(b: bool) -> &'static str {
+    if b { "yes" } else { "no" }
+}
+
+/// Human lines of a status.
+#[must_use]
+pub fn status_lines(s: &ServiceStatus) -> Vec<String> {
+    let d = &s.definitions;
+    let defs = match (d.active, d.expires_at) {
+        (Some(c), Some(e)) => format!("set {c} (expires {})", av_tlog::rfc3339_utc(e)),
+        (Some(c), None) => format!("set {c}"),
+        (None, _) => "compiled-in".to_string(),
+    };
+    let mut lines = vec![
+        format!(
+            "service: running, pid {}, version {}, up {} s",
+            s.pid,
+            display_safe(&s.version),
+            s.uptime_secs
+        ),
+        format!("response mode: {}", display_safe(&s.response_mode)),
+        format!(
+            "definitions: {defs}, highest counter {}, stale {}, fingerprint {}",
+            d.counter,
+            yes_no(d.stale),
+            display_safe(&d.fingerprint)
+        ),
+        format!(
+            "event log: head {}, lost records {}, intact {}",
+            s.log.head_seq,
+            s.log.lost_records,
+            yes_no(s.log.intact)
+        ),
+        format!(
+            "alarms since start: {}, last integrity check: {}",
+            s.alarms,
+            if s.integrity_ok { "ok" } else { "FINDINGS" }
+        ),
+    ];
+    lines.push(match &s.realtime {
+        None => "real-time: off".to_string(),
+        Some(r) => format!(
+            "real-time: {} root(s), scanned {}, detections {}, lost {}",
+            r.roots.len(),
+            r.scanned,
+            r.detections,
+            r.lost
+        ),
+    });
+    lines
+}
+
+/// One human line of a log record (every text escaped).
+#[must_use]
+pub fn record_line(r: &Record) -> String {
+    let severity = match r.severity {
+        Severity::Info => "info",
+        Severity::Warning => "WARNING",
+        Severity::Alarm => "ALARM",
+    };
+    let mut line = format!(
+        "#{} {} {severity} {} [{}] {}",
+        r.seq,
+        display_safe(&r.ts),
+        display_safe(&r.kind),
+        display_safe(&r.source),
+        display_safe(&r.detail)
+    );
+    for (k, v) in &r.fields {
+        line.push_str(&format!(" {}={}", display_safe(k), display_safe(v)));
+    }
+    if r.lost > 0 {
+        line.push_str(&format!(" (lost before: {})", r.lost));
+    }
+    line
+}
+
+/// Renders the service's response to `action` (`json`: JSON Lines, else human text).
+#[must_use]
+pub fn render(action: &Action, response: &Response, json: bool) -> Rendered {
+    let name = action.name();
+    let mut r = Rendered::default();
+    match (action, response) {
+        (_, Response::Error { code, message }) => {
+            return Rendered::error(json, name, code, message);
+        }
+        (Action::Status, Response::Status(s)) => {
+            if !s.integrity_ok || !s.log.intact {
+                r.exit = EXIT_FINDINGS;
+            }
+            if json {
+                r.out
+                    .push(json!({"type": "service_status", "status": s}).to_string());
+            } else {
+                r.out = status_lines(s);
+            }
+        }
+        (Action::Alarms { since, .. }, Response::Alarms { records, head }) => {
+            let next = records.iter().map(|x| x.seq).max().unwrap_or(*since);
+            for rec in records {
+                r.out.push(if json {
+                    json!({"type": "service_alarm", "record": rec}).to_string()
+                } else {
+                    record_line(rec)
+                });
+            }
+            r.out.push(if json {
+                json!({"type": "service_alarms_summary", "count": records.len(), "head": head, "next_since": next})
+                    .to_string()
+            } else {
+                format!(
+                    "{} record(s); log head {head}; next: --since {next}",
+                    records.len()
+                )
+            });
+        }
+        (Action::Check, Response::Integrity { findings }) => {
+            if !findings.is_empty() {
+                r.exit = EXIT_FINDINGS;
+            }
+            if json {
+                r.out.push(
+                    json!({"type": "service_integrity", "intact": findings.is_empty(), "findings": findings})
+                        .to_string(),
+                );
+            } else if findings.is_empty() {
+                r.out.push("integrity: intact".to_string());
+            } else {
+                r.out
+                    .push(format!("integrity: {} finding(s)", findings.len()));
+                r.out
+                    .extend(findings.iter().map(|f| format!("  {}", display_safe(f))));
+            }
+        }
+        (Action::AuthoriseStop { .. } | Action::UpdateApply { .. }, Response::Done { message }) => {
+            r.out.push(if json {
+                json!({"type": "service_done", "action": name, "message": message}).to_string()
+            } else {
+                display_safe(message)
+            });
+        }
+        (_, other) => {
+            let got = match other {
+                Response::Status(_) => "status",
+                Response::Pong { .. } => "pong",
+                Response::Alarms { .. } => "alarms",
+                Response::Integrity { .. } => "integrity",
+                Response::Done { .. } => "done",
+                Response::Error { .. } => "error",
+            };
+            return Rendered::error(
+                json,
+                name,
+                "protocol",
+                &format!("unexpected {got} response"),
+            );
+        }
+    }
+    r
+}
+
+/// Runs one `service` subcommand: request, call, render.
+#[must_use]
+pub fn run(target: &ServiceTarget, action: &Action, json: bool) -> Rendered {
+    let request = match action.request() {
+        Ok(r) => r,
+        Err(e) => return Rendered::error(json, action.name(), "usage", &e),
+    };
+    match target.call(&request) {
+        Ok(response) => render(action, &response, json),
+        Err(e) => Rendered::error(json, action.name(), "unavailable", &e),
+    }
+}
+
+/// What `tlog verify` found for one segment file.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SegmentReport {
+    /// File name.
+    pub file: String,
+    /// `current`, `rotated` or `sealed` (sealed by the service after tampering was found).
+    pub role: &'static str,
+    /// Whether it verified (for the current segment: also against the anchor).
+    pub intact: bool,
+    /// Records.
+    pub records: u64,
+    /// First and last sequence number.
+    pub first_seq: u64,
+    /// Last sequence number.
+    pub last_seq: u64,
+    /// What failed (line number and reason).
+    pub problem: Option<String>,
+}
+
+/// `tlog verify`: verifies the log in `dir` with the key in `key_file` (attempted up to three
+/// times for the current segment, so a record the running service appends between reading the
+/// log and its anchor does not look like tampering; real tampering persists).
+///
+/// # Errors
+/// The key or the directory cannot be read.
+pub fn verify_log(dir: &Path, key_file: &Path) -> Result<Vec<SegmentReport>, String> {
+    let key = LogKey::load(key_file).map_err(|e| format!("key {}: {e}", key_file.display()))?;
+    let log_dir = av_fs::open_dir_no_follow(dir)
+        .map_err(|e| format!("log directory {}: {e}", dir.display()))?;
+    let mut names: Vec<String> = log_dir
+        .child_names()
+        .map_err(|e| format!("log directory {}: {e}", dir.display()))?
+        .into_iter()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".jsonl") && n != av_tlog::LOG_FILE)
+        .collect();
+    if names.len() > MAX_LOG_FILES {
+        return Err(format!("more than {MAX_LOG_FILES} log files"));
+    }
+    names.sort();
+    let mut out = Vec::new();
+    let mut current = None;
+    for attempt in 0..3 {
+        current = Some(av_tlog::verify_log_dir(dir, &key));
+        if matches!(current, Some(Ok(_))) {
+            break;
+        }
+        if attempt < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+    let file = av_tlog::LOG_FILE.to_string();
+    out.push(match current {
+        Some(Ok(Some((v, _)))) => SegmentReport {
+            file,
+            role: "current",
+            intact: true,
+            records: v.count,
+            first_seq: v.first_seq,
+            last_seq: v.last_seq,
+            problem: None,
+        },
+        Some(Ok(None)) => {
+            return Err(format!("no event log in {}", dir.display()));
+        }
+        Some(Err(t)) => failed(file, "current", &t),
+        None => return Err("not verified".into()),
+    });
+    for name in names {
+        let role = if name.ends_with(".damaged.jsonl") {
+            "sealed"
+        } else {
+            "rotated"
+        };
+        let bytes = read_bounded(&dir.join(&name))?;
+        out.push(match av_tlog::verify_from(&bytes, &key, false) {
+            Ok(v) => SegmentReport {
+                file: name,
+                role,
+                intact: true,
+                records: v.count,
+                first_seq: v.first_seq,
+                last_seq: v.last_seq,
+                problem: None,
+            },
+            Err(t) => failed(name, role, &t),
+        });
+    }
+    Ok(out)
+}
+
+fn failed(file: String, role: &'static str, t: &av_tlog::Tamper) -> SegmentReport {
+    SegmentReport {
+        file,
+        role,
+        intact: false,
+        records: 0,
+        first_seq: 0,
+        last_seq: 0,
+        problem: Some(t.to_string()),
+    }
+}
+
+fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let limit = av_tlog::MAX_LOG_LEN.saturating_add(av_tlog::MAX_LINE_LEN as u64);
+    let f =
+        av_fs::open_file_no_follow(path, false).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut buf = Vec::new();
+    f.file()
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(buf)
+}
+
+/// Renders a `tlog verify` result: exit 0 when the current and every rotated segment verify,
+/// 1 otherwise. Segments the service sealed after tampering are listed (that tampering was
+/// already alarmed) without changing the exit code.
+#[must_use]
+pub fn render_verification(segments: &[SegmentReport], json: bool) -> Rendered {
+    let tampered = segments.iter().any(|s| s.role != "sealed" && !s.intact);
+    let sealed = segments.iter().filter(|s| s.role == "sealed").count();
+    let mut r = Rendered {
+        exit: if tampered { EXIT_FINDINGS } else { EXIT_OK },
+        ..Rendered::default()
+    };
+    for s in segments {
+        r.out.push(if json {
+            json!({"type": "tlog_segment", "segment": s}).to_string()
+        } else {
+            let state = match (&s.problem, s.intact) {
+                (_, true) => format!(
+                    "intact ({} records, seq {}..{})",
+                    s.records, s.first_seq, s.last_seq
+                ),
+                (Some(p), false) => format!("NOT INTACT: {}", display_safe(p)),
+                (None, false) => "NOT INTACT".to_string(),
+            };
+            let note = if s.role == "sealed" {
+                " (sealed by the service after tampering)"
+            } else {
+                ""
+            };
+            format!(
+                "{} segment {}: {state}{note}",
+                s.role,
+                display_safe(&s.file)
+            )
+        });
+    }
+    r.out.push(if json {
+        json!({"type": "tlog_summary", "intact": !tampered, "segments": segments.len(), "sealed_segments": sealed})
+            .to_string()
+    } else {
+        format!(
+            "result: {} ({} segment(s), {sealed} sealed after earlier tampering)",
+            if tampered { "TAMPERED" } else { "intact" },
+            segments.len()
+        )
+    });
+    r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(seq: u64, severity: &str, detail: &str) -> Record {
+        serde_json::from_value(json!({
+            "seq": seq, "ts": "2026-11-30T00:00:00Z", "severity": severity, "kind": "tamper.config",
+            "source": "monitor", "detail": detail, "fields": {"item": "configuration"},
+            "lost": 0, "prev": "0".repeat(64), "mac": "0".repeat(64)
+        }))
+        .unwrap()
+    }
+
+    fn no_control(lines: &[String]) {
+        for l in lines {
+            assert!(!l.chars().any(char::is_control), "{l:?}");
+        }
+    }
+
+    #[test]
+    fn status_exit_code_follows_integrity_and_log() {
+        let mut s = ServiceStatus {
+            version: "0.0.1\u{1b}".into(),
+            integrity_ok: true,
+            ..ServiceStatus::default()
+        };
+        s.log.intact = true;
+        let r = render(&Action::Status, &Response::Status(s.clone()), false);
+        assert_eq!(r.exit, EXIT_OK);
+        no_control(&r.out);
+        assert!(r.out.iter().any(|l| l.contains("real-time: off")));
+        s.integrity_ok = false;
+        let r = render(&Action::Status, &Response::Status(s.clone()), true);
+        assert_eq!(r.exit, EXIT_FINDINGS);
+        let v: serde_json::Value = serde_json::from_str(&r.out[0]).unwrap();
+        assert_eq!(v["type"], "service_status");
+        assert_eq!(v["status"]["version"], "0.0.1\u{1b}");
+        s.integrity_ok = true;
+        s.log.intact = false;
+        assert_eq!(
+            render(&Action::Status, &Response::Status(s), false).exit,
+            EXIT_FINDINGS
+        );
+    }
+
+    #[test]
+    fn alarms_are_escaped_and_summarised() {
+        let action = Action::Alarms { since: 4, max: 9 };
+        let resp = Response::Alarms {
+            records: vec![
+                record(5, "warning", "a\u{202E}b"),
+                record(9, "alarm", "line\nbreak"),
+            ],
+            head: 12,
+        };
+        let r = render(&action, &resp, false);
+        assert_eq!(r.exit, EXIT_OK);
+        no_control(&r.out);
+        assert!(
+            r.out[0]
+                .starts_with("#5 2026-11-30T00:00:00Z WARNING tamper.config [monitor] a\\u{202E}b")
+        );
+        assert!(r.out[1].contains("ALARM") && r.out[1].contains("item=configuration"));
+        assert_eq!(r.out[2], "2 record(s); log head 12; next: --since 9");
+        let r = render(&action, &resp, true);
+        let last: serde_json::Value = serde_json::from_str(r.out.last().unwrap()).unwrap();
+        assert_eq!(last["next_since"], 9);
+        let empty = Response::Alarms {
+            records: Vec::new(),
+            head: 12,
+        };
+        let r = render(&action, &empty, true);
+        let last: serde_json::Value = serde_json::from_str(&r.out[0]).unwrap();
+        assert_eq!(last["next_since"], 4, "the cursor stays without records");
+    }
+
+    #[test]
+    fn check_done_errors_and_mismatches() {
+        let r = render(
+            &Action::Check,
+            &Response::Integrity {
+                findings: vec!["tamper.binary: x\u{7}".into()],
+            },
+            false,
+        );
+        assert_eq!(r.exit, EXIT_FINDINGS);
+        no_control(&r.out);
+        let r = render(
+            &Action::Check,
+            &Response::Integrity { findings: vec![] },
+            false,
+        );
+        assert_eq!((r.exit, r.out[0].as_str()), (EXIT_OK, "integrity: intact"));
+        let stop = Action::AuthoriseStop { reason: "r".into() };
+        let r = render(
+            &stop,
+            &Response::Done {
+                message: "ok".into(),
+            },
+            true,
+        );
+        assert_eq!(r.exit, EXIT_OK);
+        assert!(r.out[0].contains("\"action\":\"authorise_stop\""));
+        let r = render(
+            &stop,
+            &Response::Error {
+                code: "denied".into(),
+                message: "no\u{1b}".into(),
+            },
+            false,
+        );
+        assert_eq!(r.exit, EXIT_ERROR);
+        assert!(r.out.is_empty());
+        no_control(&r.err);
+        // A response that does not answer the request is a protocol error, not success.
+        let r = render(
+            &Action::Status,
+            &Response::Done {
+                message: "ok".into(),
+            },
+            true,
+        );
+        assert_eq!(r.exit, EXIT_ERROR);
+        assert!(r.out[0].contains("\"code\":\"protocol\""));
+        let r = render(
+            &Action::Check,
+            &Response::Pong {
+                progress: 1,
+                pid: 1,
+            },
+            false,
+        );
+        assert_eq!(r.exit, EXIT_ERROR);
+    }
+
+    #[test]
+    fn requests_are_built_and_bounded() {
+        assert_eq!(
+            Action::Alarms { since: 1, max: 0 }.request().unwrap(),
+            Request::Alarms { since: 1, max: 1 }
+        );
+        assert_eq!(
+            Action::Alarms {
+                since: 1,
+                max: 100_000
+            }
+            .request()
+            .unwrap(),
+            Request::Alarms {
+                since: 1,
+                max: MAX_ALARMS
+            }
+        );
+        assert!(
+            Action::AuthoriseStop {
+                reason: "x".repeat(5000)
+            }
+            .request()
+            .is_err()
+        );
+        let d = tempfile::tempdir().unwrap();
+        match (Action::UpdateApply {
+            dir: d.path().to_path_buf(),
+        })
+        .request()
+        .unwrap()
+        {
+            Request::ApplyUpdate { dir } => assert!(Path::new(&dir).is_absolute(), "{dir}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            Action::UpdateApply {
+                dir: d.path().join("missing")
+            }
+            .request()
+            .is_err()
+        );
+        let f = d.path().join("file");
+        std::fs::write(&f, b"x").unwrap();
+        assert!(Action::UpdateApply { dir: f }.request().is_err());
+        assert_eq!(strip_verbatim(r"\\?\C:\u"), r"C:\u");
+        assert_eq!(strip_verbatim(r"\\?\UNC\s\x"), r"\\?\UNC\s\x");
+        assert_eq!(strip_verbatim("/u"), "/u");
+    }
+
+    #[test]
+    fn targets_resolve() {
+        let t =
+            ServiceTarget::resolve(None, Some("/x/s"), Some(Path::new("/x/av-service"))).unwrap();
+        assert_eq!(t.endpoint, Endpoint("/x/s".into()));
+        assert_eq!(t.server, PathBuf::from("/x/av-service"));
+        let t = ServiceTarget::resolve(Some(Path::new("/data")), None, None).unwrap();
+        assert!(
+            t.server
+                .ends_with(format!("av-service{}", std::env::consts::EXE_SUFFIX))
+        );
+        if !cfg!(windows) {
+            assert_eq!(t.endpoint, Endpoint("/data/run/ipc.sock".into()));
+            assert!(ServiceTarget::resolve(None, None, None).is_err());
+        }
+    }
+
+    #[test]
+    fn verification_rendering() {
+        let ok = SegmentReport {
+            file: "events.jsonl".into(),
+            role: "current",
+            intact: true,
+            records: 3,
+            first_seq: 1,
+            last_seq: 3,
+            problem: None,
+        };
+        let sealed = SegmentReport {
+            file: "events.9.0.damaged.jsonl".into(),
+            role: "sealed",
+            intact: false,
+            problem: Some("line 2: bad MAC\u{1b}".into()),
+            ..ok.clone()
+        };
+        let r = render_verification(&[ok.clone(), sealed.clone()], false);
+        assert_eq!(r.exit, EXIT_OK, "sealed segments were alarmed already");
+        no_control(&r.out);
+        assert!(r.out[1].contains("sealed by the service"));
+        let bad = SegmentReport {
+            role: "rotated",
+            ..sealed
+        };
+        let r = render_verification(&[ok, bad], true);
+        assert_eq!(r.exit, EXIT_FINDINGS);
+        let v: serde_json::Value = serde_json::from_str(r.out.last().unwrap()).unwrap();
+        assert_eq!(v["intact"], false);
+    }
+}
