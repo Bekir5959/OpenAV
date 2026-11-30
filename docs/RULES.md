@@ -81,7 +81,7 @@ Matching is case-insensitive; values and patterns are normalized the same way:
 | `image_load`, `file_create`, `file_write`, `file_delete` | `path`, `file_name`, `extension` |
 | `file_rename` | `from`, `to`, `to_name`, `from_extension`, `to_extension`, `extension_changed` |
 | `registry_create_key` | `key` |
-| `registry_set_value` | `key`, `value`, `data` (bounded preview) |
+| `registry_set_value` | `key`, `value`, `data` (bounded preview: `REG_SZ`/`REG_EXPAND_SZ` text, `REG_DWORD` decimal; the Windows sensor reads service-key values back when the Kernel-Registry record carries no data, which is the usual case — elsewhere `data` is usually absent, so data conditions belong on service keys) |
 | `registry_delete` | `key`, `value` |
 | `network_connect` | `transport`, `remote_ip`, `remote_port` |
 | `dns_query` | `name` |

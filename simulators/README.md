@@ -54,11 +54,11 @@ removed at the end of the run; `--undo` repeats the clean-up after an interrupte
 | Subcommand | Harmless action | Expected rule |
 |---|---|---|
 | `raw-disk` | creates `<dir>\avsim-scratch.vhd` (16 MiB), attaches it without a drive letter, writes one sector of **that** disk through the physical path the virtual-disk API returns for its own handle, detaches (closing the handle) and deletes it | B-0007 |
-| `driver-service` | `Type` = 1 and `ImagePath` = `\??\<dir>\avsim-not-a-driver.sys` (no such file; `Start` never set) under `HKLM\SYSTEM\CurrentControlSet\Services\AvSimDriverTest` with a marker value, then deletes the key (only with the marker) | B-0008 |
-| `usb-autorun` | `diskpart` selects the scratch disk **by its file** only: creates and attaches `<dir>\avsim-usb.vhd`, formats it FAT, mounts it at `<dir>\avsim-mnt` (no drive letter), writes `autorun.inf` at its root, detaches and deletes it | B-0009 |
+| `driver-service` | `Type` = 1 and `ImagePath` = `\??\<dir>\avsim-not-a-driver.sys` (no such file; `Start` never set) under `HKLM\SYSTEM\CurrentControlSet\Services\AvSimDriverTest` with a marker value; the key stays until `--undo` (the sensor reads service values back because Kernel-Registry records carry no data), which deletes it only with the marker | B-0008 |
+| `usb-autorun` | `diskpart` selects the scratch disk **by its file** only: creates and attaches `<dir>\avsim-usb.vhd`, formats it FAT, mounts it at `<dir>\avsim-mnt` (no drive letter), writes `autorun.inf` at its root; the clean-up dismounts the volume through its mount folder, removes the mount point, detaches the disk and deletes it once every other handle is released (bounded wait) | B-0009 |
 | `smb-fanout` | TCP connects to `127.0.0.1` … `127.0.0.12` port 135 (local RPC endpoint mapper) and closes each at once | B-0010 |
 | `remote-service-dryrun` | `sc.exe \\avsim.invalid create …` (the `.invalid` name never resolves, so nothing is created) | B-0011 |
-| `hidden-share-write` | shares `<dir>\avsim-share` as `AVSIMTEST$`, writes a marked text file named `avsim-tool.exe` through `\\127.0.0.1\AVSIMTEST$`, deletes it and removes the share | B-0012 |
+| `hidden-share-write` | shares `<dir>\avsim-share` as `AVSIMTEST$`, writes a marked text file named `avsim-tool.exe` through `\\127.0.0.1\AVSIMTEST$`, deletes it, closes the loopback connection and session, removes the share and (once the server released it, bounded wait) its folder | B-0012 |
 
 The acceptance test `simulators/av-sim/tests/pack2_acceptance.rs` (`#[ignore]`d, blocking Windows
 CI step) runs the live ETW sensor and requires each rule for the expected image, then runs every

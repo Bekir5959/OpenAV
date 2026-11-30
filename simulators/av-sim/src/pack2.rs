@@ -11,14 +11,22 @@
 //! | Subcommand | Trace | Rule |
 //! |---|---|---|
 //! | `raw-disk` | creates `<dir>\avsim-scratch.vhd` (16 MiB, fixed), attaches it without a drive letter, writes one sector of **that** disk through its `\\.\PhysicalDriveN` path (the path the virtual-disk API returns for our own handle), detaches it (closing the handle detaches) and deletes the file | B-0007 |
-//! | `driver-service` | writes `Type` = 1 and `ImagePath` = `\??\<dir>\avsim-not-a-driver.sys` (no such file exists; `Start` is never set) under `HKLM\SYSTEM\CurrentControlSet\Services\AvSimDriverTest`, then deletes the key (only if it carries the av-sim marker value) | B-0008 |
-//! | `usb-autorun` | `diskpart` (all commands select the scratch disk by its file, never by number): creates and attaches `<dir>\avsim-usb.vhd`, formats it FAT, mounts it at `<dir>\avsim-mnt` (no drive letter), writes `autorun.inf` at its root, detaches and deletes it | B-0009 |
+//! | `driver-service` | writes `Type` = 1 and `ImagePath` = `\??\<dir>\avsim-not-a-driver.sys` (no such file exists; `Start` is never set) under `HKLM\SYSTEM\CurrentControlSet\Services\AvSimDriverTest`; the key stays until `--undo` (only a key carrying the av-sim marker value is deleted), so the sensor can read the values back (D-134) | B-0008 |
+//! | `usb-autorun` | `diskpart` (all commands select the scratch disk by its file, never by number): creates and attaches `<dir>\avsim-usb.vhd`, formats it FAT, mounts it at `<dir>\avsim-mnt` (no drive letter), writes `autorun.inf` at its root; the clean-up dismounts the volume through its mount folder, removes the mount point, detaches the disk and deletes it once every handle is released | B-0009 |
 //! | `smb-fanout` | TCP connects to `127.0.0.1` … `127.0.0.12` on port 135 (the local RPC endpoint mapper) and closes each connection at once | B-0010 |
 //! | `remote-service-dryrun` | `sc.exe \\avsim.invalid create …` — the `.invalid` name never resolves (RFC 2606), so nothing is created anywhere | B-0011 |
-//! | `hidden-share-write` | shares `<dir>\avsim-share` as `AVSIMTEST$`, writes a marked text file named `avsim-tool.exe` through `\\127.0.0.1\AVSIMTEST$\`, deletes it and removes the share | B-0012 |
+//! | `hidden-share-write` | shares `<dir>\avsim-share` as `AVSIMTEST$`, writes a marked text file named `avsim-tool.exe` through `\\127.0.0.1\AVSIMTEST$\`, deletes it, closes the loopback connection and session and removes the share and its folder | B-0012 |
+//!
+//! Handles that another process is still closing (the SMB server after a loopback session, the
+//! virtual-disk service after a detach, a scanner) make a delete fail with a sharing violation;
+//! the clean-up waits for their release — retrying only that error, up to [`RELEASE_WAIT`] — and
+//! reports what is left otherwise.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+/// Longest wait for another process to release a handle on a file the clean-up deletes.
+pub const RELEASE_WAIT: Duration = Duration::from_secs(30);
 
 /// Scratch virtual disk of `raw-disk`.
 pub const RAW_VHD: &str = "avsim-scratch.vhd";
@@ -190,35 +198,44 @@ mod win {
     use std::io::Write;
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
+    use std::time::Instant;
 
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_FILE_NOT_FOUND, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL,
-        INVALID_HANDLE_VALUE, LocalFree,
+        INVALID_HANDLE_VALUE, LUID, LocalFree,
     };
+    use windows_sys::Win32::NetworkManagement::WNet::WNetCancelConnection2W;
     use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
-    use windows_sys::Win32::Security::PSECURITY_DESCRIPTOR;
+    use windows_sys::Win32::Security::{
+        AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, PSECURITY_DESCRIPTOR,
+        SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    };
     use windows_sys::Win32::Storage::FileSystem::{
-        ACCESS_ALL, CreateFileW, FILE_FLAG_WRITE_THROUGH, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        NetShareAdd, NetShareDel, OPEN_EXISTING, SHARE_INFO_502, STYPE_DISKTREE, WriteFile,
+        ACCESS_ALL, CreateFileW, DeleteVolumeMountPointW, FILE_FLAG_WRITE_THROUGH, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, GetVolumeNameForVolumeMountPointW, NetSessionDel, NetShareAdd,
+        NetShareDel, OPEN_EXISTING, SHARE_INFO_502, STYPE_DISKTREE, WriteFile,
     };
     use windows_sys::Win32::Storage::Vhd::{
         ATTACH_VIRTUAL_DISK_FLAG_NO_DRIVE_LETTER, ATTACH_VIRTUAL_DISK_PARAMETERS,
         ATTACH_VIRTUAL_DISK_VERSION_1, AttachVirtualDisk,
         CREATE_VIRTUAL_DISK_FLAG_FULL_PHYSICAL_ALLOCATION, CREATE_VIRTUAL_DISK_PARAMETERS,
         CREATE_VIRTUAL_DISK_VERSION_1, CreateVirtualDisk, GetVirtualDiskPhysicalPath,
-        VIRTUAL_DISK_ACCESS_NONE, VIRTUAL_STORAGE_TYPE, VIRTUAL_STORAGE_TYPE_DEVICE_VHD,
+        VIRTUAL_DISK_ACCESS_ALL, VIRTUAL_STORAGE_TYPE, VIRTUAL_STORAGE_TYPE_DEVICE_VHD,
         VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT,
     };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME};
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_EXPAND_SZ,
         REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW,
         RegDeleteTreeW, RegGetValueW, RegSetValueExW,
     };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     use super::{
-        DRIVER_MARKER_DATA, DRIVER_MARKER_VALUE, DRIVER_SERVICE, RAW_VHD, SHARE_DIR, SHARE_FILE,
-        SHARE_NAME, USB_MOUNT, USB_VHD, VHD_SIZE_MB, driver_image_path, remote_service_args,
-        usb_create_script, usb_detach_script,
+        DRIVER_MARKER_DATA, DRIVER_MARKER_VALUE, DRIVER_SERVICE, RAW_VHD, RELEASE_WAIT, SHARE_DIR,
+        SHARE_FILE, SHARE_NAME, USB_MOUNT, USB_VHD, VHD_SIZE_MB, driver_image_path,
+        remote_service_args, usb_create_script, usb_detach_script,
     };
     use crate::{MARKER, is_marked, write_marked};
 
@@ -249,6 +266,92 @@ mod win {
         }
     }
 
+    /// Runs `op` until it succeeds, retrying only while it fails because another process still
+    /// holds a handle (sharing violation, 32; a directory whose entries are still being deleted,
+    /// 145), for at most [`RELEASE_WAIT`].
+    fn when_released(
+        what: &Path,
+        mut op: impl FnMut() -> std::io::Result<()>,
+    ) -> Result<(), String> {
+        let start = Instant::now();
+        loop {
+            match op() {
+                Ok(()) => return Ok(()),
+                Err(e)
+                    if matches!(e.raw_os_error(), Some(32 | 145))
+                        && start.elapsed() < RELEASE_WAIT =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "{}: {e} (after waiting {:.1} s for other processes to release it)",
+                        what.display(),
+                        start.elapsed().as_secs_f64()
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Enables `name` (e.g. `SeManageVolumePrivilege`) in this process's token when the token
+    /// holds it; the virtual-disk attach needs it and an elevated token has it disabled.
+    fn enable_privilege(name: &str) -> Result<(), String> {
+        let mut token: HANDLE = std::ptr::null_mut();
+        // SAFETY: pseudo handle of this process; out pointer to a local.
+        let ok = unsafe {
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                &raw mut token,
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "OpenProcessToken: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let token = Owned(token);
+        let wname = wide(name);
+        let mut luid = LUID {
+            LowPart: 0,
+            HighPart: 0,
+        };
+        // SAFETY: NUL-terminated privilege name; out pointer to a local.
+        if unsafe { LookupPrivilegeValueW(std::ptr::null(), wname.as_ptr(), &raw mut luid) } == 0 {
+            return Err(format!(
+                "LookupPrivilegeValue({name}): {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let tp = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        // SAFETY: open token with adjust rights; one initialised entry; no previous state.
+        let ok = unsafe {
+            AdjustTokenPrivileges(
+                token.0,
+                0,
+                &raw const tp,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        // AdjustTokenPrivileges succeeds with ERROR_NOT_ALL_ASSIGNED (1300) when the token
+        // lacks the privilege.
+        let last = std::io::Error::last_os_error();
+        if ok == 0 || last.raw_os_error() == Some(1300) {
+            return Err(format!("cannot enable {name}: {last}"));
+        }
+        Ok(())
+    }
+
     // ---- raw-disk ------------------------------------------------------------------------
 
     /// Creates a fixed VHD at `path`, attaches it without a drive letter and returns the handle
@@ -267,13 +370,16 @@ mod win {
         params.Anonymous.Version1.SectorSizeInBytes = 512;
         let wpath = wide_path(path);
         let mut handle: HANDLE = std::ptr::null_mut();
+        // Version 1 parameters need the access rights the handle is used with (create, attach,
+        // physical path): VIRTUAL_DISK_ACCESS_NONE is only valid with version 2 and gives
+        // ERROR_ACCESS_DENIED here.
         // SAFETY: all pointers refer to live, initialised locals; `wpath` is NUL-terminated;
         // the call writes the new handle into `handle`.
         let rc = unsafe {
             CreateVirtualDisk(
                 &raw const storage,
                 wpath.as_ptr(),
-                VIRTUAL_DISK_ACCESS_NONE,
+                VIRTUAL_DISK_ACCESS_ALL,
                 std::ptr::null_mut(),
                 CREATE_VIRTUAL_DISK_FLAG_FULL_PHYSICAL_ALLOCATION,
                 0,
@@ -286,6 +392,7 @@ mod win {
             return Err(format!("CreateVirtualDisk failed (error {rc})"));
         }
         let disk = Owned(handle);
+        enable_privilege("SeManageVolumePrivilege")?;
         let attach = ATTACH_VIRTUAL_DISK_PARAMETERS {
             Version: ATTACH_VIRTUAL_DISK_VERSION_1,
             ..ATTACH_VIRTUAL_DISK_PARAMETERS::default()
@@ -394,10 +501,11 @@ mod win {
             drop(disk);
             Ok::<_, String>(physical)
         })();
-        // The handle is closed (disk detached) in every case; remove our file.
-        let removed = fs::remove_file(&vhd);
+        // The handle is closed (disk detached) in every case; remove our file once the
+        // virtual-disk service has released it.
+        let removed = when_released(&vhd, || fs::remove_file(&vhd));
         let physical = result.map_err(|e| format!("raw-disk: {e}"))?;
-        removed.map_err(|e| format!("raw-disk: cannot delete {}: {e}", vhd.display()))?;
+        removed.map_err(|e| format!("raw-disk: cannot delete {e}"))?;
         Ok(format!(
             "raw-disk: wrote one sector of the scratch disk {physical} and removed it"
         ))
@@ -405,13 +513,12 @@ mod win {
 
     pub(crate) fn raw_disk_undo(dir: &Path) -> Result<String, String> {
         let vhd = dir.join(RAW_VHD);
-        match fs::remove_file(&vhd) {
-            Ok(()) => Ok(format!("raw-disk --undo: removed {}", vhd.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                Ok("raw-disk --undo: nothing to undo".to_owned())
-            }
-            Err(e) => Err(format!("raw-disk --undo: {e}")),
+        if fs::symlink_metadata(&vhd).is_err() {
+            return Ok("raw-disk --undo: nothing to undo".to_owned());
         }
+        when_released(&vhd, || fs::remove_file(&vhd))
+            .map_err(|e| format!("raw-disk --undo: {e}"))?;
+        Ok(format!("raw-disk --undo: removed {}", vhd.display()))
     }
 
     // ---- driver-service ------------------------------------------------------------------
@@ -484,11 +591,11 @@ mod win {
         )
         .map_err(|e| format!("driver-service: {e}"))?;
         drop(key);
-        std::thread::sleep(std::time::Duration::from_secs(1));
-        let undo = driver_service_undo(dir)?;
+        // The key stays until `--undo`: the sensor reads the values back when it releases the
+        // events (Kernel-Registry records carry no data; D-134), seconds later.
         Ok(format!(
             "driver-service: wrote Type=1 and ImagePath under HKLM\\{SERVICES}\\{DRIVER_SERVICE} \
-             (nothing loaded, no driver file); {undo}"
+             (nothing loaded, no driver file; the key stays until --undo)"
         ))
     }
 
@@ -637,19 +744,107 @@ mod win {
         ))
     }
 
+    /// Dismounts the volume mounted at `mnt` (if it is a mount point) and removes the mount
+    /// point. `Ok(false)` when `mnt` is not a mount point.
+    fn dismount(mnt: &Path) -> Result<bool, String> {
+        let mut point = mnt.as_os_str().to_owned();
+        point.push("\\");
+        let wpoint: Vec<u16> = point.encode_wide().chain(std::iter::once(0)).collect();
+        let mut volume = vec![0u16; 64];
+        let len = u32::try_from(volume.len()).unwrap_or(0);
+        // SAFETY: NUL-terminated mount point with a trailing backslash; `volume` has `len` units.
+        if unsafe { GetVolumeNameForVolumeMountPointW(wpoint.as_ptr(), volume.as_mut_ptr(), len) }
+            == 0
+        {
+            return Ok(false);
+        }
+        let end = volume.iter().position(|c| *c == 0).unwrap_or(volume.len());
+        let name = String::from_utf16_lossy(volume.get(..end).unwrap_or_default());
+        // `\\?\Volume{GUID}` without the trailing backslash opens the volume itself.
+        let wdev = wide(name.trim_end_matches('\\'));
+        // SAFETY: NUL-terminated device path; plain CreateFileW.
+        let h = unsafe {
+            CreateFileW(
+                wdev.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if h == INVALID_HANDLE_VALUE {
+            return Err(format!(
+                "cannot open the scratch volume {name}: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let vol = Owned(h);
+        let mut got = 0u32;
+        // A lock fails while others have files open; the dismount below closes them anyway.
+        // SAFETY: valid volume handle; no buffers; synchronous call.
+        let _ = unsafe {
+            DeviceIoControl(
+                vol.0,
+                FSCTL_LOCK_VOLUME,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                &raw mut got,
+                std::ptr::null_mut(),
+            )
+        };
+        // SAFETY: as above.
+        let ok = unsafe {
+            DeviceIoControl(
+                vol.0,
+                FSCTL_DISMOUNT_VOLUME,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                &raw mut got,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "cannot dismount the scratch volume {name}: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        drop(vol);
+        // SAFETY: the NUL-terminated mount point from above.
+        if unsafe { DeleteVolumeMountPointW(wpoint.as_ptr()) } == 0 {
+            return Err(format!(
+                "cannot remove the mount point {}: {}",
+                mnt.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(true)
+    }
+
     pub(crate) fn usb_autorun_undo(dir: &Path) -> Result<String, String> {
         let vhd = dir.join(USB_VHD);
         let mnt = dir.join(USB_MOUNT);
         let mut done = Vec::new();
+        if mnt.exists() && dismount(&mnt).map_err(|e| format!("usb-autorun --undo: {e}"))? {
+            done.push("dismounted the scratch volume");
+        }
         if vhd.exists() {
             diskpart(&usb_detach_script(dir), dir, "avsim-diskpart-detach.txt")
                 .map_err(|e| format!("usb-autorun --undo: {e}"))?;
-            fs::remove_file(&vhd).map_err(|e| format!("usb-autorun --undo: {e}"))?;
+            when_released(&vhd, || fs::remove_file(&vhd))
+                .map_err(|e| format!("usb-autorun --undo: {e}"))?;
             done.push("detached and removed the scratch disk");
         }
         if mnt.exists() {
             // Empty once the volume is gone; remove_dir refuses anything else.
-            fs::remove_dir(&mnt).map_err(|e| format!("usb-autorun --undo: {e}"))?;
+            when_released(&mnt, || fs::remove_dir(&mnt))
+                .map_err(|e| format!("usb-autorun --undo: {e}"))?;
             done.push("removed the mount folder");
         }
         Ok(if done.is_empty() {
@@ -756,9 +951,20 @@ mod win {
     }
 
     pub(crate) fn hidden_share_undo(dir: &Path) -> Result<String, String> {
+        // Close the loopback connection first (the redirector caches handles and leases on the
+        // shared folder), then the share, then the server-side session, so that no handle on
+        // the folder stays open.
+        let unc = wide(&format!(r"\\127.0.0.1\{SHARE_NAME}"));
+        // SAFETY: NUL-terminated remote name; no flags; force = TRUE closes open files. "Not
+        // connected" (2250) is the normal case after a clean run and is ignored.
+        let _ = unsafe { WNetCancelConnection2W(unc.as_ptr(), 0, 1) };
         let name = wide(SHARE_NAME);
         // SAFETY: local server; NUL-terminated share name.
         let rc = unsafe { NetShareDel(std::ptr::null(), name.as_ptr(), 0) };
+        let client = wide(r"\\127.0.0.1");
+        // SAFETY: local server; NUL-terminated client name; any user. "No such session" (2312)
+        // is ignored.
+        let _ = unsafe { NetSessionDel(std::ptr::null(), client.as_ptr(), std::ptr::null()) };
         // 2310 = NERR_NetNameNotFound: no share.
         let mut done = Vec::new();
         match rc {
@@ -774,9 +980,11 @@ mod win {
         if folder.exists() {
             let file = folder.join(SHARE_FILE);
             if is_marked(&file) {
-                fs::remove_file(&file).map_err(|e| format!("hidden-share-write --undo: {e}"))?;
+                when_released(&file, || fs::remove_file(&file))
+                    .map_err(|e| format!("hidden-share-write --undo: {e}"))?;
             }
-            fs::remove_dir(&folder).map_err(|e| format!("hidden-share-write --undo: {e}"))?;
+            when_released(&folder, || fs::remove_dir(&folder))
+                .map_err(|e| format!("hidden-share-write --undo: {e}"))?;
             done.push("removed the share folder");
         }
         Ok(if done.is_empty() {
