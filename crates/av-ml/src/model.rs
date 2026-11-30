@@ -66,18 +66,20 @@ pub const NODE_LEN: usize = 24;
 pub const SIGNATURE_SLOT_LEN: usize = 104;
 /// `feature` value marking a leaf.
 pub const LEAF: u32 = u32::MAX;
-/// Largest accepted model file (16 MiB).
-pub const MAX_FILE_LEN: usize = 16 << 20;
-/// Most trees in one model.
-pub const MAX_TREES: usize = 10_000;
-/// Most nodes in one tree.
-pub const MAX_TREE_NODES: usize = 1 << 16;
-/// Deepest accepted tree (root = depth 0); bounds the steps of one tree walk.
-pub const MAX_DEPTH: usize = 256;
+/// Largest accepted model file (256 MiB; D-129: a safety bound against allocation bombs, far
+/// above any planned model, not a size target).
+pub const MAX_FILE_LEN: usize = 256 << 20;
+/// Most trees in one model (D-129).
+pub const MAX_TREES: usize = 100_000;
+/// Most nodes in one tree (D-129).
+pub const MAX_TREE_NODES: usize = 1 << 20;
+/// Deepest accepted tree (root = depth 0); bounds the steps of one tree walk (D-129; below
+/// `u16::MAX`, the loader's depth counter type, so the check cannot saturate).
+pub const MAX_DEPTH: usize = 1 << 15;
 /// Largest metadata block.
 pub const MAX_METADATA_LEN: usize = 64 << 10;
 /// Largest absolute leaf value and base score. With at most [`MAX_TREES`] trees the margin is
-/// bounded by about 10^10 and always finite.
+/// bounded by about 10^11 and always finite.
 pub const MAX_ABS_VALUE: f64 = 1.0e6;
 /// Metadata keys every model must carry (non-empty strings).
 pub const REQUIRED_METADATA: [&str; 2] = ["training_data", "training_run"];

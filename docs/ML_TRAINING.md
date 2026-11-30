@@ -102,8 +102,9 @@ thresholds, the challenge-set detection rate, training times, model sizes and th
 cross-check (our evaluator must reproduce perpetual's margins bit for bit on every test row; a
 single differing bit fails the run). The full report is written to the work directory.
 
-The model loader rejects files above 16 MiB, more than 10,000 trees, 65,536 nodes per tree or
-depth 256 (D-124). A run whose export is rejected (for example a diverged leaf value) is a failed
+The model loader rejects files above 256 MiB, more than 100,000 trees, 1,048,576 nodes per tree
+or depth 32,768 (D-124, raised by D-129 so larger local models fit; they are safety bounds, not
+size targets — a model of hundreds of MB would also slow every scan and the update channel). A run whose export is rejected (for example a diverged leaf value) is a failed
 candidate, not something to work around by loosening the loader.
 
 ## 6. Test a candidate

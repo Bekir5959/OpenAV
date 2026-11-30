@@ -392,8 +392,8 @@ The target CPU baseline is x86-64-v1 (SSE2). Release binaries must also run on o
   length, reserved bytes, base score), node corruption (backward/self/out-of-range children,
   feature index out of range, leaf with a child, non-finite or out-of-range values, unreachable
   nodes), metadata (missing/empty required key, not an object, non-canonical key order),
-  signature slot (non-zero scheme or bytes), limits (depth 256 accepted / 257 rejected, 10,000
-  trees accepted / 10,001 rejected, oversized tree, oversized metadata, oversized file).
+  signature slot (non-zero scheme or bytes), limits at their D-129 values (depth 32,768 accepted / 32,769 rejected,
+  100,000 trees accepted / 100,001 rejected, oversized tree, oversized metadata, oversized file).
 - `av-ml::eval` unit tests with hand-built models: strict `<` at the threshold, NaN to the missing
   branch (dedicated or shared), infinities, exact `f32` → `f64` widening between adjacent `f32`
   values, summation in tree order, the logistic link, a depth-256 chain walked iteratively, wrong

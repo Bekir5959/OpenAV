@@ -4,6 +4,12 @@
 >
 > Numbering note: D-67, D-68 and D-69 were never assigned (no entry, no reference); the numbers are not reused.
 
+## 2026-11-30 — Model loader limits raised
+
+| # | Decision | Rationale |
+|---|---|---|
+| D-129 | **Model loader limits raised** (amends D-124 (b)): `MAX_FILE_LEN` 16 MiB → 256 MiB, `MAX_TREES` 10,000 → 100,000, `MAX_TREE_NODES` 65,536 → 1,048,576, `MAX_DEPTH` 256 → 32,768 (below `u16::MAX`, the loader's depth counter, so the check cannot saturate); `MAX_METADATA_LEN` (64 KiB) and `MAX_ABS_VALUE` (10^6, which caught a diverged trainer leaf, `docs/ML_REPORT.md` run B) unchanged. The limits are not removed: the file comes through the update channel and is hostile input (CLAUDE.md "untrusted input", T-166) — the size cap bounds memory before any parsing, the exact length checks keep every allocation proportional to the real file, forward-only children bound each walk by the tree size. The tests are unchanged in text and test the new values at the same boundaries (accepted at the limit, rejected one above). | Retraining on more data and more rounds on a local workstation (`docs/ML_TRAINING.md`): a 3,000-tree model of today's tree size is ≈ 14 MB, already near the old 16 MiB cap; the new caps leave an order of magnitude of room while still bounding a crafted file to a few hundred MB. |
+
 ## 2026-11-30 — Phase 7 WP B (training pipeline, trained models)
 
 | # | Decision | Rationale |
