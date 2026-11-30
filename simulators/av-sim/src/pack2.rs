@@ -79,12 +79,13 @@ pub fn usb_create_script(dir: &Path) -> String {
     )
 }
 
-/// The `diskpart` script that detaches the `usb-autorun` disk (again by its file).
+/// The `diskpart` script that detaches the `usb-autorun` disk (again by its file): the fallback
+/// when the virtual-disk API refuses the detach. No `noerr`: a failed detach fails the script.
 #[must_use]
 pub fn usb_detach_script(dir: &Path) -> String {
     let vhd = dir.join(USB_VHD);
     format!(
-        "select vdisk file=\"{vhd}\"\ndetach vdisk noerr\n",
+        "select vdisk file=\"{vhd}\"\ndetach vdisk\n",
         vhd = vhd.display()
     )
 }
@@ -219,9 +220,13 @@ mod win {
         ATTACH_VIRTUAL_DISK_FLAG_NO_DRIVE_LETTER, ATTACH_VIRTUAL_DISK_PARAMETERS,
         ATTACH_VIRTUAL_DISK_VERSION_1, AttachVirtualDisk,
         CREATE_VIRTUAL_DISK_FLAG_FULL_PHYSICAL_ALLOCATION, CREATE_VIRTUAL_DISK_PARAMETERS,
-        CREATE_VIRTUAL_DISK_VERSION_1, CreateVirtualDisk, GetVirtualDiskPhysicalPath,
-        VIRTUAL_DISK_ACCESS_ALL, VIRTUAL_STORAGE_TYPE, VIRTUAL_STORAGE_TYPE_DEVICE_VHD,
-        VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT,
+        CREATE_VIRTUAL_DISK_VERSION_1, CreateVirtualDisk, DETACH_VIRTUAL_DISK_FLAG_NONE,
+        DetachVirtualDisk, GetVirtualDiskPhysicalPath, OPEN_VIRTUAL_DISK_FLAG_NONE,
+        OPEN_VIRTUAL_DISK_PARAMETERS, OPEN_VIRTUAL_DISK_RW_DEPTH_DEFAULT,
+        OPEN_VIRTUAL_DISK_VERSION_1, OpenVirtualDisk, VIRTUAL_DISK_ACCESS_ALL,
+        VIRTUAL_DISK_ACCESS_DETACH, VIRTUAL_DISK_ACCESS_GET_INFO, VIRTUAL_STORAGE_TYPE,
+        VIRTUAL_STORAGE_TYPE_DEVICE_UNKNOWN, VIRTUAL_STORAGE_TYPE_DEVICE_VHD,
+        VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT, VIRTUAL_STORAGE_TYPE_VENDOR_UNKNOWN,
     };
     use windows_sys::Win32::System::IO::DeviceIoControl;
     use windows_sys::Win32::System::Ioctl::{FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME};
@@ -827,6 +832,73 @@ mod win {
         Ok(true)
     }
 
+    /// Opens the virtual disk file `path` for detaching and querying (its own handle, by file).
+    fn open_vhd(path: &Path) -> Result<Owned, u32> {
+        let storage = VIRTUAL_STORAGE_TYPE {
+            DeviceId: VIRTUAL_STORAGE_TYPE_DEVICE_UNKNOWN,
+            VendorId: VIRTUAL_STORAGE_TYPE_VENDOR_UNKNOWN,
+        };
+        let mut params = OPEN_VIRTUAL_DISK_PARAMETERS {
+            Version: OPEN_VIRTUAL_DISK_VERSION_1,
+            ..OPEN_VIRTUAL_DISK_PARAMETERS::default()
+        };
+        params.Anonymous.Version1.RWDepth = OPEN_VIRTUAL_DISK_RW_DEPTH_DEFAULT;
+        let wpath = wide_path(path);
+        let mut handle: HANDLE = std::ptr::null_mut();
+        // SAFETY: initialised storage type and parameters; NUL-terminated path; out pointer to a
+        // local.
+        let rc = unsafe {
+            OpenVirtualDisk(
+                &raw const storage,
+                wpath.as_ptr(),
+                VIRTUAL_DISK_ACCESS_DETACH | VIRTUAL_DISK_ACCESS_GET_INFO,
+                OPEN_VIRTUAL_DISK_FLAG_NONE,
+                &raw const params,
+                &raw mut handle,
+            )
+        };
+        if rc != 0 {
+            return Err(rc);
+        }
+        Ok(Owned(handle))
+    }
+
+    /// Whether the disk behind `disk` is attached (only an attached disk has a physical path).
+    fn attached(disk: &Owned) -> bool {
+        let mut buf = vec![0u16; 260];
+        let mut bytes = u32::try_from(buf.len().saturating_mul(2)).unwrap_or(0);
+        // SAFETY: valid virtual-disk handle with GET_INFO access; `buf` has `bytes` bytes.
+        let rc = unsafe { GetVirtualDiskPhysicalPath(disk.0, &raw mut bytes, buf.as_mut_ptr()) };
+        rc == 0
+    }
+
+    /// Detaches the virtual disk file `vhd` if it is attached, checking every return code;
+    /// `Ok(false)` when it was not attached. The virtual-disk API is tried first, `diskpart`
+    /// (selecting the disk by the same file) second; the disk must be detached afterwards.
+    fn detach_vhd(dir: &Path, vhd: &Path) -> Result<bool, String> {
+        let disk = open_vhd(vhd).map_err(|rc| format!("OpenVirtualDisk failed (error {rc})"))?;
+        if !attached(&disk) {
+            return Ok(false);
+        }
+        // SAFETY: valid virtual-disk handle opened with DETACH access.
+        let rc = unsafe { DetachVirtualDisk(disk.0, DETACH_VIRTUAL_DISK_FLAG_NONE, 0) };
+        drop(disk);
+        if rc == 0 {
+            return Ok(true);
+        }
+        diskpart(&usb_detach_script(dir), dir, "avsim-diskpart-detach.txt").map_err(|e| {
+            format!("DetachVirtualDisk failed (error {rc}) and the diskpart detach failed: {e}")
+        })?;
+        let disk = open_vhd(vhd).map_err(|e| format!("OpenVirtualDisk failed (error {e})"))?;
+        if attached(&disk) {
+            return Err(format!(
+                "the scratch disk is still attached (DetachVirtualDisk error {rc}, diskpart \
+                 detach reported success)"
+            ));
+        }
+        Ok(true)
+    }
+
     pub(crate) fn usb_autorun_undo(dir: &Path) -> Result<String, String> {
         let vhd = dir.join(USB_VHD);
         let mnt = dir.join(USB_MOUNT);
@@ -835,11 +907,12 @@ mod win {
             done.push("dismounted the scratch volume");
         }
         if vhd.exists() {
-            diskpart(&usb_detach_script(dir), dir, "avsim-diskpart-detach.txt")
-                .map_err(|e| format!("usb-autorun --undo: {e}"))?;
+            if detach_vhd(dir, &vhd).map_err(|e| format!("usb-autorun --undo: {e}"))? {
+                done.push("detached the scratch disk");
+            }
             when_released(&vhd, || fs::remove_file(&vhd))
                 .map_err(|e| format!("usb-autorun --undo: {e}"))?;
-            done.push("detached and removed the scratch disk");
+            done.push("removed the scratch disk");
         }
         if mnt.exists() {
             // Empty once the volume is gone; remove_dir refuses anything else.
