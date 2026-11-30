@@ -73,7 +73,7 @@ capa-rules with Info signals `CAPA-*` (D-114..D-116) and file-infector candidate
 Phase 7 (static ML, `docs/PHASE7_PLAN.md`) is in progress: WP A (`av-ml::features`, the single
 EMBER2024 feature v3 extractor with pefile semantics and a bit-exact vectorizer, golden parity
 tests against thrember, deviations in `docs/PHASE7_FEATURES.md`, D-120..D-123) is implemented;
-its Windows CI run is still to come. Next: Phase 7 WP B–D, then Phase 8; the next independent audit follows Phase 8 (D-95). Maintainer protection goals are in
+its tests pass on the Windows CI runner (run 35). Next: Phase 7 WP B–D, then Phase 8; the next independent audit follows Phase 8 (D-95). Maintainer protection goals are in
 `docs/PLAN_ADDENDUM_PROTECTION.md` (D-100, D-101).
 
 ## 2. Language map

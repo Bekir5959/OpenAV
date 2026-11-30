@@ -37,10 +37,11 @@ impl Watch {
             .args(extra)
             .arg(dir)
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .expect("spawn av-cli");
         let stdout = child.stdout.take().expect("stdout");
+        let stderr = child.stderr.take().expect("stderr");
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
@@ -52,7 +53,24 @@ impl Watch {
                 }
             }
         });
-        // Give the sensor time to install its watches (built-in rules compile first).
+        // Wait for the start-up marker (built-in rules compile first, which takes a variable
+        // time when several test processes start at once), then give the sensor threads time to
+        // arm their watches (the Windows directory readers arm asynchronously).
+        let (ready_tx, ready_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut ready = Some(ready_tx);
+            for line in BufReader::new(stderr).lines() {
+                let Ok(line) = line else { break };
+                if line.starts_with("ready: ")
+                    && let Some(tx) = ready.take()
+                {
+                    let _ = tx.send(());
+                }
+            }
+        });
+        ready_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("av-cli watch did not report ready");
         std::thread::sleep(Duration::from_millis(1500));
         Self { child, lines: rx }
     }

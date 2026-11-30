@@ -404,6 +404,9 @@ pub fn run_watch(
     let pipeline = builder
         .start()
         .map_err(|e| format!("cannot start the real-time pipeline: {e}"))?;
+    // Start-up marker for scripts and tests: the engine is built and the sensors exist (on Linux
+    // every inotify watch is installed; the Windows directory readers arm on their own threads).
+    eprintln!("ready: watching {} root(s)", roots.len());
     if opts.initial_scan {
         for root in &roots {
             pipeline.request_walk(root, true, av_core::VolumeKind::default());

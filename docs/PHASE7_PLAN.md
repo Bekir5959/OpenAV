@@ -99,8 +99,8 @@ vectorizer is bit-exact against thrember on 395 committed (and all 6,315, locall
 challenge lines, 71 corpus records and 6 edge cases; the extractor equals thrember on the 71
 generated corpus files except two listed deviations (warnings of the unparsed resource and TLS
 directories), 4 of 182,328 dimensions. Fuzz target `ml_features`. The model loader fuzz target
-`ml_model_load` belongs to WP C. Phase 7 stays in progress (WP B–D; Windows CI run of the WP A
-tests pending).
+`ml_model_load` belongs to WP C. The WP A tests pass on the Windows CI runner (run 35). Phase 7 stays
+in progress (WP B–D).
 
 ## 4. Threat-model questions (WP A's are written into THREAT_MODEL.md §3.24, T-161..T-164)
 
