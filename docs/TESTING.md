@@ -465,3 +465,74 @@ The target CPU baseline is x86-64-v1 (SSE2). Release binaries must also run on o
   report 0 Malicious / 0 Suspicious with the model on.
 - Latency: `cargo run -p av-scan --release --example ml_latency -- <FILE|DIR>...` (extraction,
   vectorization and evaluation per file, median of 5 runs; median/p95/max over the files).
+
+## 20. Recovery assistant (Phase 8 WP E, D-150..D-153)
+
+- `av-ransom::recovery::ntfs` unit tests: data runs with negative deltas and sparse runs; negative
+  cluster numbers, zero-length, truncated and over-wide runs and the run cap are rejected; a torn
+  record (sector tail ≠ update sequence number) is rejected; the FILETIME epoch.
+- `crates/av-ransom/tests/recovery_undelete.rs` over synthetic NTFS images built by
+  `av_testkit::ntfs` (boot sector, `$MFT` contiguous and split through an `$ATTRIBUTE_LIST`
+  extension record, `$Bitmap`, live and deleted records): deleted files are listed with their
+  rebuilt path, size, time and the right state (clusters free, resident, partly reused 1/3,
+  unsupported for compression); live files and directories are not; extraction is
+  byte-identical with the right SHA-256; a trimmed file is flagged all-zero; reused,
+  unsupported, live and re-sequenced records and files over the size limit are refused with
+  nothing written; name/extension filters, the listing cap and the record budget; a torn record
+  is counted as damaged; non-NTFS input, a broken `$MFT` record and a truncated image are errors.
+- `recovery::family` unit tests: the shipped database parses and links only to the No More
+  Ransom portal; glob semantics including a pathological pattern; identification from names, a
+  note name and the WannaCry header marker; markers outside the file length or from the end;
+  bad databases (schema, unknown field, id, empty or path patterns, short markers, `http://`
+  links, duplicate ids, oversize) are rejected.
+- `recovery::vss` unit tests: strict device-path and relative-path validation, the bounded copy;
+  off Windows listing and copying are `Unsupported` and create no file. `recovery::volume`:
+  aligned reads equal plain reads.
+- `crates/av-cli/tests/recover.rs`: `recover undelete list/extract` on an image file (JSON
+  states, the limits text, byte-identical output, no overwrite on a second run, the image itself
+  refused as output and unchanged); `recover identify` (WannaCry by name + marker, a synthetic
+  note in our own words, the disclaimer; "No known family matched." for an innocent file);
+  shadows and drive letters are Windows-only.
+- **Windows CI (blocking step "Recovery and boot-record acceptance",
+  `crates/av-cli/tests/recover_windows.rs`, `#[ignore]` locally):** creates a client-accessible
+  shadow copy of `C:`, overwrites a test file, lists the snapshot through WMI, copies the file
+  out through the GLOBALROOT path and gets the pre-change bytes, refuses a second copy over the
+  output, and deletes the snapshot; writes and deletes a 96 KiB file, flushes the volume and runs
+  the undelete scan on `\\.\C:` raw: the file is found with its size and either extracts
+  byte-identically, is flagged all-zero (trimmed), or is reported reused with extraction
+  refused — never other bytes presented as the original.
+- Fuzz targets `ntfs_mft` (single records and whole images, small limits) and
+  `ransom_families` (database text + name + marker matching).
+
+## 21. Boot-record protection (Phase 8 WP F, D-154..D-159)
+
+- `av-boot` unit tests: GUID text/disk order; MBR forms (protective, hybrid, legacy, invalid
+  boot indicator, short input); baseline round trip, tamper detection at several offsets and
+  with another key, malformed bodies (region outside the disk, partial sector), key files
+  (create-new, mode 0600 enforced); EFI signature lists counted by type, truncated and lying
+  list sizes flagged; boolean variables; the Secure Boot report never fails and an unknown state
+  carries a reason; FAT long-name checksum and short names with NT case flags.
+- `crates/av-boot/tests/boot.rs` over `av_testkit::disk` images: protective MBR + GPT with a
+  FAT16 ESP (three files with their SHA-256) and an NTFS-like partition, no structural findings;
+  a 4,096-byte-sector GPT disk; a legacy MBR disk with FAT32 and NTFS partitions; a damaged
+  primary header or entry array is critical and the partitions come from the backup; a destroyed
+  backup is critical; the baseline diff reports exactly `MBR-BOOT-CODE-CHANGED`,
+  `MBR-TABLE-CHANGED`, `VBR-CHANGED` and `ESP-FILE-CHANGED` (warning) for the matching tampering;
+  FAT32 FSInfo changes are not findings but boot-code changes in the same area are; restore of a
+  bootkit-style overwrite (MBR, primary GPT, a boot area) on an image file is byte-identical, a
+  second restore writes nothing, a tampered baseline is refused; restore refuses a larger disk
+  and another sector size without writing; FAT12 long names, a looping FAT16 chain (error on
+  that file, no content), a broken long-name checksum (short-name fallback, counted), the file
+  limit, a non-FAT volume.
+- `crates/av-cli/tests/boot.rs`: baseline with a new key, check without findings, tamper →
+  exit 2 with exactly the two expected codes, dry-run restore writes nothing, `--region mbr`
+  then a full restore gives the original image, a forged baseline exits 3; restore refuses
+  another geometry; `--scan-esp` finds EICAR in `bootx64.efi` (exit 2); the Secure Boot report
+  is JSON; `--disk` is Windows-only and `restore` has no `--disk` option.
+- **Windows CI** (`crates/av-cli/tests/boot_windows.rs`, same blocking step as WP E): reads
+  `\\.\PhysicalDrive0` read-only — no critical structural findings, a baseline and an
+  immediate re-check without critical differences, the CLI baseline/check with a DPAPI key;
+  the Secure Boot report is consistent (registry and variable agree when both are known).
+- Fuzz targets `boot_mbr_gpt`, `boot_baseline`, `boot_fat`. Cross-checks on the development
+  machine (not in CI): `sgdisk`-made GPT, `mkfs.fat` + `mtools` FAT12/16/32 images with long
+  names, `mkntfs` + `ntfscp` NTFS image — results identical to the tools' own (D-154).

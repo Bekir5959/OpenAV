@@ -23,6 +23,7 @@
 //! | `EMU-` | emulation facts (`av-scan` emulation stage, source `Emulation`, D-110) |
 //! | `CAPA-` | capability rules (capa-rules matched by `av-scan::capa`, source `Capability`, `Info`, D-114) |
 //! | `MEM-` | process memory heuristics (`av-memscan`, source `Memory`; YARA hits in memory keep their rule name) |
+//! | `RANSOM-` | ransomware indicators (`av-ransom`, source `Ransom`, D-138) |
 //!
 //! Other IDs are not signal IDs: `S-` AMSI script rules (`av-amsi` findings log), `USB-`
 //! removable-volume findings (`av-cli watch --devices`), and the entry IDs of the signer list
@@ -32,12 +33,16 @@
 //! [`Reputation`] (known / unknown, D-64) is a separate axis next to [`Verdict`] and
 //! [`ScanStatus`]: it never changes a verdict and is never a signal.
 //!
+//! [`Entropy`] is the only type that carries an entropy value across crates (bits per byte,
+//! D-137).
+//!
 //! Signals may carry bounded [`Evidence`] (byte ranges relative to the scanned object, never the
 //! bytes; D-60); [`decide`] ignores it.
 //!
 //! Platform-independent.
 
 mod decision;
+mod entropy;
 mod event;
 mod limits;
 mod reputation;
@@ -45,6 +50,7 @@ mod signal;
 mod status;
 
 pub use decision::{Decision, Policy, PolicyError, Verdict, decide};
+pub use entropy::{Entropy, EntropyOutOfRange};
 pub use event::{ChangeEvent, ChangeReason, FileRef, Sensor, VolumeKind};
 pub use limits::{
     BoundedRead, Budget, BudgetReader, LIMIT_ID_PREFIX, LimitHit, ScanLimits, limit_signal,

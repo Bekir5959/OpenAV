@@ -1,0 +1,42 @@
+[package]
+name = "av-boot"
+description = "User-mode boot-record protection: MBR/GPT/VBR parsers, ESP inventory over a bounded FAT reader, integrity-protected baseline, check, opt-in image restore, Secure Boot state report"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+av-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# All already in the tree: CRC-32 for GPT (via flate2), SHA-256 and HMAC-SHA256 for the baseline
+# (sha2/hmac 0.10/0.12 line via av-quarantine), randomness for the baseline key.
+crc32fast = "1.5.6"
+sha2 = "0.10"
+hmac = "0.12.1"
+getrandom = "0.4.3"
+zeroize = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+] }
+
+[dev-dependencies]
+av-testkit = { path = "../av-testkit" }
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

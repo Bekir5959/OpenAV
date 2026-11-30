@@ -626,21 +626,21 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `winapi-i686-pc-windows-gnu` | 0.4.0 | MIT/Apache-2.0 | product / build | https://github.com/retep998/winapi-rs |
 | `winapi-util` | 0.1.11 | Unlicense OR MIT | product / build | https://github.com/BurntSushi/winapi-util |
 | `winapi-x86_64-pc-windows-gnu` | 0.4.0 | MIT/Apache-2.0 | product / build | https://github.com/retep998/winapi-rs |
-| `windows` | 0.62.2 | MIT OR Apache-2.0 | training tool only (`av-train`, never shipped) | https://github.com/microsoft/windows-rs |
-| `windows-collections` | 0.3.2 | MIT OR Apache-2.0 | training tool only (`av-train`, never shipped) | https://github.com/microsoft/windows-rs |
+| `windows` | 0.62.2 | MIT OR Apache-2.0 | product / build (Windows; `av-ransom` shadow-copy listing over WMI, D-153; also `av-train`) | https://github.com/microsoft/windows-rs |
+| `windows-collections` | 0.3.2 | MIT OR Apache-2.0 | product / build (Windows; `av-ransom` shadow-copy listing over WMI, D-153; also `av-train`) | https://github.com/microsoft/windows-rs |
 | `windows-core` | 0.62.2 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
-| `windows-future` | 0.3.2 | MIT OR Apache-2.0 | training tool only (`av-train`, never shipped) | https://github.com/microsoft/windows-rs |
+| `windows-future` | 0.3.2 | MIT OR Apache-2.0 | product / build (Windows; `av-ransom` shadow-copy listing over WMI, D-153; also `av-train`) | https://github.com/microsoft/windows-rs |
 | `windows-implement` | 0.60.2 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
 | `windows-interface` | 0.59.3 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
 | `windows-link` | 0.2.1 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
-| `windows-numerics` | 0.3.1 | MIT OR Apache-2.0 | training tool only (`av-train`, never shipped) | https://github.com/microsoft/windows-rs |
+| `windows-numerics` | 0.3.1 | MIT OR Apache-2.0 | product / build (Windows; `av-ransom` shadow-copy listing over WMI, D-153; also `av-train`) | https://github.com/microsoft/windows-rs |
 | `windows-result` | 0.4.1 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
 | `windows-strings` | 0.5.1 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
 | `windows-sys` | 0.52.0 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
 | `windows-sys` | 0.59.0 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
 | `windows-sys` | 0.61.2 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
 | `windows-targets` | 0.52.6 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
-| `windows-threading` | 0.2.1 | MIT OR Apache-2.0 | training tool only (`av-train`, never shipped) | https://github.com/microsoft/windows-rs |
+| `windows-threading` | 0.2.1 | MIT OR Apache-2.0 | product / build (Windows; `av-ransom` shadow-copy listing over WMI, D-153; also `av-train`) | https://github.com/microsoft/windows-rs |
 | `windows_aarch64_gnullvm` | 0.52.6 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
 | `windows_aarch64_msvc` | 0.52.6 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
 | `windows_i686_gnu` | 0.52.6 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
@@ -743,6 +743,9 @@ never linked, shipped or committed; D-111 (g)).
 | International standards (NIST SP 800-38D / 800-56C, ISO/IEC 29147 / 30111, CVSS, CWE, …) | Cited in `docs/STANDARDS.md`, `docs/CRYPTO_POLICY.md`, `SECURITY.md` | Referenced, not reproduced |
 | **Public Suffix List** | Compiled into the `psl` crate (via `yara-x`), see §2 | MPL-2.0 — binary distributions point to its source |
 | **EMBER2024** feature dataset (Hugging Face `joyce8/EMBER2024`) | Test data of the Phase 7 parity test: `challenge.zip` is downloaded into the git-ignored `/data`; only SHA-256 hashes of 395 of its lines and of thrember's vectors for them are committed (`crates/av-ml/tests/golden/ember_challenge.json`, D-122). Training, validation and test data of Phase 7 WP B (never committed; streamed from the archives, D-126); the models in `models/` are our own artefacts trained on it (`docs/ML_REPORT.md`) | Apache-2.0; cite Joyce et al., "EMBER2024 — A Benchmark Dataset for Holistic Evaluation of Malware Classifiers" (KDD 2025) |
+| **No More Ransom** (nomoreransom.org) | Links only in `rules/ransom/families.toml` (Crypto Sheriff, decryption-tools page; per-family notes of what the portal listed on 2026-11-30); nothing downloaded, bundled or uploaded (D-152) | Website disclaimer read 2026-11-30: linking is not restricted, tools are supplied and supported by their owners, use is at the user's own risk, decryption is not guaranteed; the participants' names and logos are not used |
+| Publicly documented ransomware indicators (encrypted-file name patterns, note file names, fixed file markers) | Our own summary in `rules/ransom/families.toml`; no note text | Facts, written in our own words |
+| NTFS on-disk format (Linux-NTFS project documentation, Microsoft `FILE_RECORD_SEGMENT_HEADER` / attribute documentation) | Layouts implemented by `av-ransom::recovery::ntfs` (D-150); no code taken | Specifications only |
 
 <!-- REUSE-IgnoreEnd -->
 

@@ -21,6 +21,8 @@
 //! av-cli hashdb synth --count N [--seed S] --out FILE.txt   (synthetic test digests)
 //! av-cli icon-hash [--format human|jsonl] <FILE>...   (main icon pHash, for reference sets)
 //! av-cli version
+//! av-cli recover shadows | shadow-copy | undelete list|extract | identify   (see recover.rs)
+//! av-cli boot baseline | check | restore | secureboot                          (see boot.rs)
 //! ```
 //!
 //! Exit codes: 0 clean, 1 suspicious found, 2 malicious found, 3 errors, incomplete scans or
@@ -218,6 +220,18 @@ enum Command {
     },
     /// Print version, rule and limit information.
     Version,
+    /// Recovery assistant after an infection: shadow copies, NTFS undelete, family
+    /// identification (reads; writes only new files you name; never promises decryption).
+    Recover {
+        #[command(subcommand)]
+        command: av_cli::recover::RecoverCommand,
+    },
+    /// Boot-record protection: baseline, check, image-only restore, Secure Boot state
+    /// (physical disks are only read).
+    Boot {
+        #[command(subcommand)]
+        command: av_cli::boot::BootCommand,
+    },
 }
 
 #[derive(Subcommand)]
@@ -390,6 +404,8 @@ fn main() -> ExitCode {
             }
             Err(e) => fail(&e),
         },
+        Command::Recover { command } => ExitCode::from(av_cli::recover::run(&mut out, command)),
+        Command::Boot { command } => ExitCode::from(av_cli::boot::run(&mut out, command)),
         Command::Quarantine { store, command } => {
             run_quarantine(&mut out, store.as_deref(), command)
         }

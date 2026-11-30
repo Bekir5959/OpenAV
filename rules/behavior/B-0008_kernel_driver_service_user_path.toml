@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
+# A kernel-driver service whose image lives in a user-writable folder: the usual first step of
+# "bring your own vulnerable driver" (T1543.003, T1068). No driver list is needed (P-VK-3 (a)).
+# The two values are not required to sit under the same key (the `all` logic has no key binding;
+# accepted looser match, D-135).
+[[rule]]
+id = "B-0008"
+name = "Kernel-driver service registered from a user-writable path"
+description = "A service key got Type = 1 (kernel driver) and an ImagePath under a user, temp or ProgramData folder within one minute."
+attack = ["T1543.003", "T1068"]
+false_positives = [
+    "Hardware-vendor tools, anti-cheat and monitoring software that install drivers from temp folders.",
+]
+severity = "high"
+score = 50
+logic = "all"
+window_secs = 60
+
+[[rule.condition]]
+name = "service_type_kernel_driver"
+event = "registry_set_value"
+match.key = { glob = ['\registry\machine\system\*controlset*\services\*', '\registry\user\*\services\*'] }
+match.value = "type"
+match.data = "1"
+
+[[rule.condition]]
+name = "service_image_in_user_writable_path"
+event = "registry_set_value"
+match.key = { glob = ['\registry\machine\system\*controlset*\services\*', '\registry\user\*\services\*'] }
+match.value = "imagepath"
+match.data = { contains = ['\users\', '\programdata\', '\temp\', '\appdata\'] }
+
+[rule.tests]
+positive = ["driver-service-user-path", "driver-service-user-hive"]
+negative = ["user-mode-service-user-path", "driver-service-system32-drivers"]

@@ -349,10 +349,57 @@ impl Store {
         }
     }
 
+    /// Stores an encrypted copy of a file and **leaves the original in place** (the ransomware
+    /// backup cache of `av-ransom`, D-142). Same checks as [`Store::quarantine`] — no links
+    /// followed, protected locations refused unless `force`, content read through one handle and
+    /// refused if it changed during the read, item written create-new, flushed and verified —
+    /// but the file is opened read-only and never deleted. The outcome's `original_deleted` is
+    /// always `false` and `delete_error` is `None`. Every call is recorded in the audit log as a
+    /// `copy` action.
+    ///
+    /// # Errors
+    /// As [`Store::quarantine`]; on error no item was left in the store.
+    pub fn copy_in(&self, path: &Path, request: &QuarantineRequest) -> Result<QuarantineOutcome> {
+        match self.store_inner(path, request, false) {
+            Ok(mut out) => {
+                out.audit_error = self
+                    .append_audit(AuditRecord::new(
+                        now_rfc3339(),
+                        AuditAction::Copy,
+                        AuditOutcome::Ok,
+                        Some(&out.id),
+                        Some(&out.metadata.original_path.display),
+                        Some(&out.metadata.sha256),
+                        None,
+                    ))
+                    .err();
+                Ok(out)
+            }
+            Err(e) => Err(self.audit_failure(
+                AuditAction::Copy,
+                None,
+                Some(&path.to_string_lossy()),
+                None,
+                e,
+            )),
+        }
+    }
+
     fn quarantine_inner(
         &self,
         path: &Path,
         request: &QuarantineRequest,
+    ) -> Result<QuarantineOutcome> {
+        self.store_inner(path, request, true)
+    }
+
+    /// Stores an encrypted item for `path`; removes the original through the same handle only
+    /// when `remove_original` is set.
+    fn store_inner(
+        &self,
+        path: &Path,
+        request: &QuarantineRequest,
+        remove_original: bool,
     ) -> Result<QuarantineOutcome> {
         if request.reason.len() > MAX_REASON_LEN {
             return Err(Error::InvalidRequest("reason too long"));
@@ -367,8 +414,12 @@ impl Store {
         self.check_root()?;
 
         // Windows: DELETE access, not write access, so the read-only attribute cannot be
-        // used to keep a file out of quarantine.
-        let original = open_file_for_delete(path).map_err(open_error(path))?;
+        // used to keep a file out of quarantine. A copy only reads.
+        let original = if remove_original {
+            open_file_for_delete(path).map_err(open_error(path))?
+        } else {
+            av_fs::open_file_no_follow(path, false).map_err(open_error(path))?
+        };
         if original.is_within(self.root.path())? {
             return Err(Error::InsideStore);
         }
@@ -433,9 +484,13 @@ impl Store {
         self.write_item(&id, sealed, &metadata)?;
 
         // The item is durable and verified; now remove the original through its handle.
-        let (original_deleted, delete_error) = match original.delete() {
-            Ok(()) => (true, None),
-            Err(e) => (false, Some(e.to_string())),
+        let (original_deleted, delete_error) = if remove_original {
+            match original.delete() {
+                Ok(()) => (true, None),
+                Err(e) => (false, Some(e.to_string())),
+            }
+        } else {
+            (false, None)
         };
         Ok(QuarantineOutcome {
             id,

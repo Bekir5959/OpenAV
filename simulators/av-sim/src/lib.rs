@@ -14,6 +14,7 @@
 //! | `encoded-ps` | `powershell -NoProfile -EncodedCommand <Write-Output av-sim>` | B-0004 |
 //! | `rename-burst` | creates 25 marked files in `<dir>` and renames them to `*.avsimlocked` | B-0005 |
 //! | `certutil-dryrun` | `certutil -urlcache -f http://127.0.0.1:9/av-sim <dir>\x` — refused if anything listens on that port | B-0006 |
+//! | `raw-disk`, `driver-service`, `usb-autorun`, `smb-fanout`, `remote-service-dryrun`, `hidden-share-write` | rule pack 2 traces (Phase 8 WP 0; scratch virtual disk, throw-away service key, hidden share — CI runner / VM only, see [`pack2`]) | B-0007 … B-0012 |
 //! | `mem-decrypt` | decrypts the XOR-encrypted EICAR string into a private RW page and a private RX page, waits on stdin, then wipes and frees both (Phase 6, [`mem`]) | `EICAR_EMBEDDED` (memory YARA) + `MEM-PRIVATE-EXEC` |
 //!
 //! Safety rules (`simulators/README.md`): every subcommand refuses to run without
@@ -29,6 +30,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub mod mem;
+pub mod pack2;
 
 /// First bytes of every file a simulator creates; only files starting with it are touched.
 pub const MARKER: &[u8] = b"AV-SIM HARMLESS TEST FILE v1\n";
@@ -72,6 +74,18 @@ pub enum Command {
     OfficeChildStage2,
     /// Phase 6: payload decrypted only in memory (memory scanner acceptance, [`mem`]).
     MemDecrypt,
+    /// Rule pack 2: one sector written to an own scratch virtual disk (B-0007).
+    RawDisk,
+    /// Rule pack 2: throw-away kernel-driver service key with a user-path image (B-0008).
+    DriverService,
+    /// Rule pack 2: autorun.inf at the root of an own scratch volume (B-0009).
+    UsbAutorun,
+    /// Rule pack 2: loopback connections to 12 hosts on port 135 (B-0010).
+    SmbFanout,
+    /// Rule pack 2: `sc.exe \\avsim.invalid create` that cannot reach any host (B-0011).
+    RemoteServiceDryrun,
+    /// Rule pack 2: an executable-named text file written through an own hidden share (B-0012).
+    HiddenShareWrite,
 }
 
 impl Command {
@@ -87,6 +101,16 @@ impl Command {
         Self::CertutilDryrun,
     ];
 
+    /// The rule pack 2 subcommands (Phase 8 WP 0), in acceptance-test order.
+    pub const PACK2: [Self; 6] = [
+        Self::RawDisk,
+        Self::DriverService,
+        Self::UsbAutorun,
+        Self::SmbFanout,
+        Self::RemoteServiceDryrun,
+        Self::HiddenShareWrite,
+    ];
+
     /// The command-line name.
     #[must_use]
     pub fn name(self) -> &'static str {
@@ -100,6 +124,12 @@ impl Command {
             Self::CertutilDryrun => "certutil-dryrun",
             Self::OfficeChildStage2 => "office-child-stage2",
             Self::MemDecrypt => "mem-decrypt",
+            Self::RawDisk => "raw-disk",
+            Self::DriverService => "driver-service",
+            Self::UsbAutorun => "usb-autorun",
+            Self::SmbFanout => "smb-fanout",
+            Self::RemoteServiceDryrun => "remote-service-dryrun",
+            Self::HiddenShareWrite => "hidden-share-write",
         }
     }
 
@@ -109,6 +139,7 @@ impl Command {
         Self::ALL
             .into_iter()
             .chain([Self::OfficeChildStage2, Self::MemDecrypt])
+            .chain(Self::PACK2)
             .find(|c| c.name() == s)
     }
 }
@@ -125,7 +156,7 @@ pub struct Invocation {
 }
 
 /// Usage text.
-pub const USAGE: &str = "usage: av-sim <office-child|shadow-list|shadow-delete-dryrun|run-key|encoded-ps|rename-burst|certutil-dryrun|mem-decrypt> --i-am-in-a-vm --dir <TEST-DIR> [--undo]\n\
+pub const USAGE: &str = "usage: av-sim <office-child|shadow-list|shadow-delete-dryrun|run-key|encoded-ps|rename-burst|certutil-dryrun|mem-decrypt|raw-disk|driver-service|usb-autorun|smb-fanout|remote-service-dryrun|hidden-share-write> --i-am-in-a-vm --dir <TEST-DIR> [--undo]\n\
 Harmless behaviour simulators for testing the behaviour engine. Run only in a disposable VM.";
 
 /// Parses the arguments (without the program name). Requires `--i-am-in-a-vm` and `--dir`.
@@ -407,6 +438,20 @@ pub fn run(inv: &Invocation) -> Result<String, String> {
     let dir = validate_dir(&inv.dir)?;
     let name = inv.command.name();
     match (inv.command, inv.undo) {
+        (Command::RawDisk, false) => pack2::raw_disk(&dir),
+        (Command::RawDisk, true) => pack2::raw_disk_undo(&dir),
+        (Command::DriverService, false) => pack2::driver_service(&dir),
+        (Command::DriverService, true) => pack2::driver_service_undo(&dir),
+        (Command::UsbAutorun, false) => pack2::usb_autorun(&dir),
+        (Command::UsbAutorun, true) => pack2::usb_autorun_undo(&dir),
+        (Command::SmbFanout, false) => pack2::smb_fanout()
+            .map(|n| format!("{name}: completed {n} loopback connections to port 135")),
+        (Command::RemoteServiceDryrun, false) => pack2::remote_service_dryrun(&dir),
+        (Command::HiddenShareWrite, false) => pack2::hidden_share_write(&dir),
+        (Command::HiddenShareWrite, true) => pack2::hidden_share_undo(&dir),
+        (Command::SmbFanout | Command::RemoteServiceDryrun, true) => Ok(format!(
+            "{name} --undo: nothing to undo (no persistent change)"
+        )),
         (Command::MemDecrypt, false) => mem::run_interactive(),
         (Command::RenameBurst, false) => rename_burst(&dir)
             .map(|n| format!("{name}: renamed {n} marked files to .{LOCKED_EXTENSION}"))
@@ -440,6 +485,9 @@ pub fn run(inv: &Invocation) -> Result<String, String> {
         (command, false) => platform::run_external(command, &dir),
     }
 }
+
+#[cfg(windows)]
+pub(crate) use platform::{spawn as platform_spawn, system_program as platform_system_program};
 
 #[cfg(windows)]
 mod platform {
@@ -484,7 +532,7 @@ mod platform {
     }
 
     /// Absolute path of a plan program inside System32 (never resolved through `PATH`).
-    fn system_program(program: &str) -> Result<PathBuf, String> {
+    pub(crate) fn system_program(program: &str) -> Result<PathBuf, String> {
         let dir = system_dir()?;
         Ok(if program.eq_ignore_ascii_case("powershell.exe") {
             dir.join(r"WindowsPowerShell\v1.0").join(program)
@@ -529,7 +577,7 @@ mod platform {
     }
 
     /// Runs one program with a timeout; returns its exit code (killed → error).
-    fn spawn(program: &Path, args: &[String]) -> Result<i32, String> {
+    pub(crate) fn spawn(program: &Path, args: &[String]) -> Result<i32, String> {
         let program = program.display();
         let mut child = Process::new(program.to_string())
             .args(args)
@@ -637,7 +685,7 @@ mod platform {
             Command::RunKey | Command::ShadowList | Command::EncodedPs => {
                 run_plan(command, dir, false)
             }
-            Command::RenameBurst | Command::MemDecrypt => Err(format!("{name}: handled elsewhere")),
+            _ => Err(format!("{name}: handled elsewhere")),
         }
     }
 

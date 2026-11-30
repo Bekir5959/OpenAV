@@ -55,7 +55,7 @@ use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use crate::carve::CarveKind;
-use av_core::{Evidence, ScanLimits, ScanStatus, Signal, SignalSource};
+use av_core::{Entropy, Evidence, ScanLimits, ScanStatus, Signal, SignalSource};
 use goblin::options::ParseMode;
 use goblin::pe::PE;
 use goblin::pe::options::ParseOptions;
@@ -98,8 +98,8 @@ const SUBSYSTEM_NATIVE: u16 = 1;
 const MAX_SECTIONS: usize = 96;
 /// Executable sections smaller than this are not judged by entropy.
 const MIN_ENTROPY_LEN: usize = 512;
-const CODE_ENTROPY_THRESHOLD: f64 = 7.2;
-const OVERLAY_ENTROPY_THRESHOLD: f64 = 7.6;
+const CODE_ENTROPY_THRESHOLD: Entropy = Entropy::threshold(7.2);
+const OVERLAY_ENTROPY_THRESHOLD: Entropy = Entropy::threshold(7.6);
 const OVERLAY_ENTROPY_MIN_LEN: usize = 64 * 1024;
 const FEW_IMPORTS_BELOW: usize = 3;
 
@@ -300,28 +300,9 @@ fn claims_pe(data: &[u8]) -> bool {
             .is_some_and(|sig| sig == b"PE\0\0")
 }
 
-/// Shannon entropy in bits per byte (0.0 – 8.0).
-fn entropy(bytes: &[u8]) -> f64 {
-    if bytes.is_empty() {
-        return 0.0;
-    }
-    let mut counts = [0u64; 256];
-    for &b in bytes {
-        if let Some(c) = counts.get_mut(usize::from(b)) {
-            *c = c.saturating_add(1);
-        }
-    }
-    #[allow(clippy::cast_precision_loss)] // inputs are far below 2^52 bytes
-    let total = bytes.len() as f64;
-    counts
-        .iter()
-        .filter(|&&c| c > 0)
-        .map(|&c| {
-            #[allow(clippy::cast_precision_loss)]
-            let p = c as f64 / total;
-            -p * p.log2()
-        })
-        .sum()
+/// Shannon entropy in bits per byte, through the one shared unit type ([`Entropy`], D-137).
+fn entropy(bytes: &[u8]) -> Entropy {
+    Entropy::of(bytes)
 }
 
 /// Bounds-checked sub-slice `[offset, offset + size)`, clamped to the end of `data`.
@@ -481,7 +462,7 @@ fn evaluate(data: &[u8], parsed: &Parsed, partial: &mut Vec<String>) -> (PeFacts
     // many sections overlap the same data.
     let mut entropy_budget = data.len();
     let mut budget_hit = false;
-    let mut high_entropy: Option<(&Section, f64)> = None;
+    let mut high_entropy: Option<(&Section, Entropy)> = None;
     for s in parsed
         .sections
         .iter()
@@ -513,8 +494,9 @@ fn evaluate(data: &[u8], parsed: &Parsed, partial: &mut Vec<String>) -> (PeFacts
                 15,
                 HIGH_ENTROPY_CODE_ID,
                 format!(
-                    "executable section {:?} has entropy {e:.2} (packed or encrypted code)",
-                    section.name
+                    "executable section {:?} has entropy {:.2} (packed or encrypted code)",
+                    section.name,
+                    e.bits()
                 ),
             )
             .with_attack(["T1027.002"])
@@ -560,7 +542,7 @@ fn evaluate(data: &[u8], parsed: &Parsed, partial: &mut Vec<String>) -> (PeFacts
                         40,
                         10,
                         OVERLAY_HIGH_ENTROPY_ID,
-                        format!("{} byte overlay with entropy {e:.2}", bytes.len()),
+                        format!("{} byte overlay with entropy {:.2}", bytes.len(), e.bits()),
                     )
                     .with_evidence([range_evidence(range, "overlay")]),
                 );
@@ -1458,12 +1440,15 @@ mod tests {
 
     #[test]
     fn entropy_values() {
-        assert!(entropy(&[]).abs() < f64::EPSILON);
-        assert!(entropy(&[7u8; 4096]).abs() < f64::EPSILON);
+        assert!(entropy(&[]).bits().abs() < f64::EPSILON);
+        assert!(entropy(&[7u8; 4096]).bits().abs() < f64::EPSILON);
         let all: Vec<u8> = (0..=255u8).cycle().take(4096).collect();
-        assert!((entropy(&all) - 8.0).abs() < 1e-9);
-        assert!(entropy(&noise(64 * 1024, 1)) > 7.9);
-        assert!(entropy(&code_bytes(4096)) < 3.5);
+        assert!((entropy(&all).bits() - 8.0).abs() < 1e-9);
+        assert!(entropy(&noise(64 * 1024, 1)).bits() > 7.9);
+        assert!(entropy(&code_bytes(4096)).bits() < 3.5);
+        // The thresholds are in the same unit (D-137).
+        assert_eq!(Entropy::new(7.2), Some(CODE_ENTROPY_THRESHOLD));
+        assert_eq!(Entropy::new(7.6), Some(OVERLAY_ENTROPY_THRESHOLD));
     }
 
     #[test]

@@ -45,4 +45,23 @@ executed**; every wait ends after 120 s or when stdin closes. Windows (`VirtualA
 `EICAR_EMBEDDED` in both regions and `MEM-PRIVATE-EXEC` on the RX page afterwards — a normal test on
 Linux (dev backend), a blocking step of the Windows CI job with `-- --ignored`.
 
-Planned: fake ransomware (reversible XOR), fake persistence (harmless Run key), fake USB spreading, fake infostealer (reading a fake browser DB).
+## Rule pack 2 simulators (Phase 8 WP 0, B-0007 … B-0012)
+
+These six subcommands change system state for a few seconds, so they run **only on the CI runner
+or in a disposable VM** (D-71, P-VK-12). Everything they create lives in the test directory and is
+removed at the end of the run; `--undo` repeats the clean-up after an interrupted run.
+
+| Subcommand | Harmless action | Expected rule |
+|---|---|---|
+| `raw-disk` | creates `<dir>\avsim-scratch.vhd` (16 MiB), attaches it without a drive letter, writes one sector of **that** disk through the physical path the virtual-disk API returns for its own handle, detaches (closing the handle) and deletes it | B-0007 |
+| `driver-service` | `Type` = 1 and `ImagePath` = `\??\<dir>\avsim-not-a-driver.sys` (no such file; `Start` never set) under `HKLM\SYSTEM\CurrentControlSet\Services\AvSimDriverTest` with a marker value, then deletes the key (only with the marker) | B-0008 |
+| `usb-autorun` | `diskpart` selects the scratch disk **by its file** only: creates and attaches `<dir>\avsim-usb.vhd`, formats it FAT, mounts it at `<dir>\avsim-mnt` (no drive letter), writes `autorun.inf` at its root, detaches and deletes it | B-0009 |
+| `smb-fanout` | TCP connects to `127.0.0.1` … `127.0.0.12` port 135 (local RPC endpoint mapper) and closes each at once | B-0010 |
+| `remote-service-dryrun` | `sc.exe \\avsim.invalid create …` (the `.invalid` name never resolves, so nothing is created) | B-0011 |
+| `hidden-share-write` | shares `<dir>\avsim-share` as `AVSIMTEST$`, writes a marked text file named `avsim-tool.exe` through `\\127.0.0.1\AVSIMTEST$`, deletes it and removes the share | B-0012 |
+
+The acceptance test `simulators/av-sim/tests/pack2_acceptance.rs` (`#[ignore]`d, blocking Windows
+CI step) runs the live ETW sensor and requires each rule for the expected image, then runs every
+`--undo` and checks that the test directory is empty.
+
+Planned: fake infostealer (reading a fake browser DB).

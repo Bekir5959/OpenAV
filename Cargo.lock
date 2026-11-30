@@ -311,16 +311,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "av-boot"
+version = "0.0.1"
+dependencies = [
+ "av-core",
+ "av-testkit",
+ "crc32fast",
+ "getrandom 0.4.3",
+ "hmac 0.12.1",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
 name = "av-cli"
 version = "0.0.1"
 dependencies = [
  "av-amsi",
  "av-behavior",
+ "av-boot",
  "av-core",
  "av-device",
  "av-fs",
  "av-memscan",
  "av-quarantine",
+ "av-ransom",
  "av-rt",
  "av-scan",
  "av-sig",
@@ -436,6 +455,21 @@ dependencies = [
 [[package]]
 name = "av-ransom"
 version = "0.0.1"
+dependencies = [
+ "av-behavior",
+ "av-core",
+ "av-fs",
+ "av-quarantine",
+ "av-testkit",
+ "getrandom 0.4.3",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "toml",
+ "windows",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "av-rar-proto"

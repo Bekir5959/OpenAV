@@ -50,6 +50,11 @@ pub enum SignalSource {
     /// (it explains what a sample does); the cap of 20 bounds any later, calibrated scoring to
     /// a corroborating vote, and the source is never decisive.
     Capability,
+    /// Ransomware indicators (Phase 8, `av-ransom`, D-138): distinct-file bursts, content
+    /// evidence (magic loss, entropy rise), extension changes, ransom notes and touched canary
+    /// files. Capped at 130 like `Behavior`, never decisive: every indicator scores at most 70,
+    /// so one alone stays below `Malicious`; two independent indicators can reach it.
+    Ransom,
 }
 
 /// Direction of a signal.

@@ -69,6 +69,32 @@ where it no longer fits. Findings so far:
 | E | **Recovery assistant** (P-2): Volume Shadow Copy listing/restore, NTFS undelete of originals deleted after encryption (only unallocated, not overwritten), offline family identification (notes, extensions, markers), pointers to free decryptors (terms checked first); never promises decryption | `av-ransom`, `av-cli` |
 | F | **Boot-record protection, user mode** (P-3): baseline and protected backup of MBR/GPT headers, VBRs and EFI System Partition boot files; restore on raw-disk write detection (opt-in); ESP scan; Secure Boot / dbx state report | `av-ransom` or a new `av-boot`, `av-cli` |
 
+### WP E status (2026-11-30)
+
+Implemented (D-150..D-153): `av_ransom::recovery` — `vss` (WMI `Win32_ShadowCopy` listing,
+GLOBALROOT read with `SeBackupPrivilege`, create-new copy), `ntfs` + `undelete` (own bounded MFT
+reader instead of the `ntfs` crate; states `resident` / `clusters_free` / `partly_reused` /
+`unsupported`; extraction refused onto the examined volume), `family` (own indicator database
+`rules/ransom/families.toml`, decryptor links to No More Ransom only, terms read 2026-11-30) and
+`av-cli recover shadows | shadow-copy | undelete list|extract | identify`. Fuzz targets
+`ntfs_mft`, `ransom_families`. Tests over synthetic NTFS images (`av_testkit::ntfs`); the Windows
+part (shadow round trip, raw undelete on `C:`) is the blocking CI step "Recovery and boot-record
+acceptance" and has not run yet. Deviation from §1: creating a snapshot is not offered by the CLI
+at all (a system change for the Phase 9 service with its policy), only used by the CI test.
+
+### WP F status (2026-11-30)
+
+Implemented (D-154..D-159) as the new crate `av-boot`: own MBR/GPT/VBR parsers, read-only
+device layer (images, `\\.\PhysicalDriveN` with `IOCTL_DISK_GET_DRIVE_GEOMETRY_EX`), bounded FAT
+reader for the ESP (never mounted), HMAC-SHA256 baseline (`OAVBOOT1`, DPAPI/0600 key file),
+structural checks and baseline diff with stable codes, image-only restore with geometry
+refusal, Secure Boot / setup mode / dbx report; `av-cli boot baseline | check [--scan-esp] |
+restore | secureboot`. Fuzz targets `boot_mbr_gpt`, `boot_baseline`, `boot_fat`. Deviations
+from §1: no restore of a live physical disk and no automatic restore on raw-disk write
+detection (D-157: Phase 9 service / recovery media, blocking in the Phase 10 proposal); ESP
+files are kept as hashes, not copies. The Windows part runs in the blocking CI step "Recovery
+and boot-record acceptance" (not run yet).
+
 Phase 8 runs in the foreground CLI (`av-cli guard`); the volume-wide always-on sensor belongs to the
 Phase 9 service (D-41). A real pre-write hook needs the Phase 10 driver; until then the backup is
 taken on the first observed write (USN/ETW) of an unknown process, which is documented as a gap.

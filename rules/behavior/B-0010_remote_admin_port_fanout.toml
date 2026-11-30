@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
+# One process connecting to many hosts on SMB / RPC / RDP / WinRM ports within a minute: a worm or
+# a lateral-movement sweep (T1210, T1021, T1046; P-5).
+[[rule]]
+id = "B-0010"
+name = "Connections to many hosts on remote-administration ports"
+description = "One process opened TCP connections to at least 10 distinct hosts on ports 135, 139, 445, 3389, 5985 or 5986 within 60 seconds."
+attack = ["T1210", "T1021", "T1046"]
+false_positives = [
+    "Network inventory and vulnerability scanners, software-deployment and backup servers.",
+]
+severity = "high"
+score = 60
+logic = "at_least"
+count = 10
+window_secs = 60
+distinct = "remote_ip"
+
+[[rule.condition]]
+name = "remote_admin_port_connect"
+event = "network_connect"
+match.remote_port = { any_of = ["135", "139", "445", "3389", "5985", "5986"] }
+
+[rule.tests]
+positive = ["smb-fanout-many-hosts"]
+negative = ["smb-many-connections-one-host", "https-fanout-many-hosts", "smb-fanout-too-slow"]

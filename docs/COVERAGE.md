@@ -31,7 +31,7 @@
 |---|---|---|---|---|---|---|---|
 | T1566.001 | Phishing: attachment | 🟡 | scan (archive, yara, filetype) | ARCHIVE-*, YARA | `eicar_matrix.rs`, `archive/tests.rs`, `av-cli/tests/rar_worker.rs` | P1/P3 | zip/7z/rar/tar/gz recursively scanned (rar through the separate `av-rar-worker` program; without it RAR is reported as not scanned, D-80); password-protected archives flagged (`ARCHIVE-ENCRYPTED`). Office/OneNote/LNK/CHM/HTA parsing still missing |
 | T1566.004 | Phishing: voice (vishing) | ❌ | behavior | — | — | P4 | T-23 Quick Assist |
-| T1091 | Replication through removable media | 🟡 | device | — | `usbtrick` and `av-cli` `volume` unit tests | P3 | `watch --devices` (Windows; unit-tested on the Windows CI runner, no real device arrival in CI) lists the root of every arrived volume: `USB-AUTORUN-INF` (autorun.inf) and `USB-HIDDEN-FOLDER-DECOY` (hidden folder + same-name runnable decoy) are Suspicious records counted in the watch summary (exit 1); new volumes are also walked and scanned. Passive: the volume is never changed |
+| T1091 | Replication through removable media | 🟡 | device, behavior | B-0009 | `usbtrick` and `av-cli` `volume` unit tests; `rule_pack.rs` (synthetic positive/negative streams); `pack2_acceptance` (Windows CI) | P3/P8 | B-0009 (Phase 8): a process writing `autorun.inf` at any volume root (removability is not visible in the event, D-135). `watch --devices` (Windows; unit-tested on the Windows CI runner, no real device arrival in CI) lists the root of every arrived volume: `USB-AUTORUN-INF` (autorun.inf) and `USB-HIDDEN-FOLDER-DECOY` (hidden folder + same-name runnable decoy) are Suspicious records counted in the watch summary (exit 1); new volumes are also walked and scanned. Passive: the volume is never changed |
 | T1195.002 | Software supply chain | ❌ | behavior | — | — | P4 | T-32 Shai-Hulud |
 | T1200 | Hardware additions (BadUSB) | ❌ | device, agent | — | — | P3 | HID keystroke timing |
 
@@ -43,8 +43,9 @@
 | T1059.003 | Windows command shell | ❌ | behavior | — | — | P4 | |
 | T1059.005 | Visual Basic | ❌ | amsi, scan | — | — | P5 | |
 | T1059.007 | JavaScript | ❌ | amsi, behavior | — | — | P5 | Bun/Deno/Node are outside AMSI (T-32) |
-| T1047 | WMI | ❌ | behavior | — | — | P4 | |
-| T1053.005 | Scheduled task | ❌ | behavior | — | — | P4 | |
+| T1047 | WMI | 🟡 | behavior | B-0011 | `rule_pack.rs` (synthetic positive/negative streams); `pack2_acceptance` (Windows CI) | P4/P8 | remote `wmic /node: process call create` only |
+| T1053.005 | Scheduled task | 🟡 | behavior | B-0011 | `rule_pack.rs` (synthetic positive/negative streams); `pack2_acceptance` (Windows CI) | P4/P8 | remote `schtasks /create /s` only; local task persistence is a P-6 persistence point (Phase 8 remediation baseline) |
+| T1569.002 | Service execution | 🟡 | behavior | B-0011 | `rule_pack.rs` (synthetic positive/negative streams); `pack2_acceptance` (Windows CI) | P8 | remote `sc create` only |
 | T1204.002 | User execution: file | 🟡 | behavior, scan | B-0001 | `rule_pack.rs` (synthetic positive/negative streams) | P1/P4 | engine + synthetic tests; Windows sensor + simulator test (`av-sim`, CI acceptance step); T-24 MSIX |
 | T1204.004 | User execution: malicious copy and paste | ❌ | behavior | — | — | P4 | T-18 ClickFix |
 | T1203 | Exploitation for client execution | ❌ | behavior | — | — | P4 | T-15 (against us) |
@@ -55,7 +56,7 @@
 |---|---|---|---|---|---|---|---|
 | T1547.001 | Run keys / Startup folder | 🟡 | behavior | B-0003 | `rule_pack.rs` (synthetic positive/negative streams) | P4 | engine + synthetic tests; Windows sensor + simulator test (`av-sim`, CI acceptance step); Startup folder not yet covered |
 | T1547.004 | Winlogon helper DLL | ❌ | behavior | — | — | P4 | |
-| T1543.003 | Windows service | ❌ | behavior | — | — | P4 | T-10 new driver service |
+| T1543.003 | Windows service | 🟡 | behavior | B-0008 | `rule_pack.rs` (synthetic positive/negative streams); `pack2_acceptance` (Windows CI) | P4/P8 | kernel-driver service with an image in a user-writable path (T-10; D-135: the two values are not bound to one key) |
 | T1546.003 | WMI event subscription | ❌ | behavior | — | — | P4 | |
 | T1546.010 | AppInit DLLs | ❌ | behavior | — | — | P4 | |
 | T1546.012 | IFEO injection | ❌ | behavior | — | — | P4 | |
@@ -70,7 +71,7 @@
 
 | Technique | Name | Status | Module | Rule | Test | Plan | Note / T-xx |
 |---|---|---|---|---|---|---|---|
-| T1068 | Exploitation (including BYOVD) | ❌ | behavior | — | — | P4 | T-08, T-10, T-11, T-13 |
+| T1068 | Exploitation (including BYOVD) | 🟡 | behavior | B-0008 | `rule_pack.rs` (synthetic positive/negative streams); `pack2_acceptance` (Windows CI) | P4/P8 | BYOVD precursor only (driver service from a user path); listed-driver and load-time matches: D-136; T-08, T-10, T-11, T-13 |
 | T1548.002 | UAC bypass | ❌ | behavior | — | — | P4 | |
 | T1055 | Process injection | 🟡 | memscan (behavior later) | YARA on every readable region (e.g. EICAR_EMBEDDED), MEM-PRIVATE-EXEC, MEM-RWX, MEM-CODE-MODIFIED, MEM-IMAGE-MISMATCH (T1055.012; main image located via PEB + mapped-file record, T-98) | `av-memscan` unit tests; `memscan_acceptance` (Linux dev backend; Windows CI step) | P4/P6 | on-demand scans see only resident, readable memory (T-92); main image code check only (T-93); heuristics capped at 35, only YARA convicts; no ETW-TI (T-25..T-28) |
 | T1134 | Access token manipulation | ❌ | behavior | — | — | P4 | T1134.004 (parent-PID spoofing) is not detected as such, but no longer hides an Office parent from B-0001: `parent.*` also matches the real creator (T-72) |
@@ -79,6 +80,9 @@
 
 | Technique | Name | Status | Module | Rule | Test | Plan | Note / T-xx |
 |---|---|---|---|---|---|---|---|
+| T1542.003 | Pre-OS boot: bootkit (MBR write) | 🟡 | behavior | B-0007 | `rule_pack.rs` (synthetic positive/negative streams); `pack2_acceptance` (Windows CI) | P8 | raw write to a physical disk device; kernel blocking is a Phase 10 proposal (P-3) |
+| T1542.003 | Pre-OS boot: bootkit — boot-record baseline | 🟡 | boot (user mode) | — | `av-boot` `tests/boot.rs`, `av-cli` `tests/boot.rs`; `boot_windows.rs` (Windows CI, PhysicalDrive0 read-only) | P8 | WP F: MBR/GPT/VBR baseline with HMAC, diff with stable codes, ESP inventory and scan, image-only restore; no live restore or blocking in user mode (D-154..D-159, T-200) |
+| T1542.001 | Pre-OS boot: system firmware | 🟡 | boot (report) | — | `secureboot` unit tests; `boot_windows.rs` | P8 | Secure Boot / setup mode / dbx summary reported; firmware implants themselves are out of reach (T-200) |
 | T1562.001 | Disable security tools | 🟡 | amsi (service, watchdog P9) | S-0002, S-0003, S-0006 | `av-amsi` fixture tests | P5/P9 | AMSI bypass strings (`AmsiUtils`/`amsiInitFailed`, `AmsiScanBuffer` patching) and Defender preference tampering seen when they reach AMSI before the bypass succeeds (T-86); self-protection still P9 (T-01..T-06, T-09) |
 | T1562.004 | Modify firewall (WFP) | ❌ | service | — | — | P9 | T-02 EDRSilencer |
 | T1562.006 | Indicator blocking (ETW) | ❌ | behavior | — | — | P4 | EventsLost monitoring |
@@ -122,12 +126,16 @@
 | Technique | Name | Status | Module | Rule | Test | Plan | Note / T-xx |
 |---|---|---|---|---|---|---|---|
 | T1518.001 | Security software discovery | ❌ | behavior | — | — | P4 | |
+| T1046 | Network service discovery | 🟡 | behavior | B-0010 | `rule_pack.rs` (synthetic positive/negative streams); `pack2_acceptance` (Windows CI) | P8 | remote-administration ports on ≥ 10 distinct hosts |
 
 ### TA0008 Lateral Movement
 
 | Technique | Name | Status | Module | Rule | Test | Plan | Note / T-xx |
 |---|---|---|---|---|---|---|---|
-| T1021.002 | SMB / Windows admin shares | ❌ | ransom | — | — | P8 | T-31 |
+| T1021.002 | SMB / Windows admin shares | 🟡 | behavior | B-0011, B-0012 | `rule_pack.rs` (synthetic positive/negative streams); `pack2_acceptance` (Windows CI) | P8 | remote service/task creation; executables written to `C$`/`ADMIN$`/hidden shares; T-31 |
+| T1021 | Remote services (sweep) | 🟡 | behavior | B-0010 | `rule_pack.rs` (synthetic positive/negative streams); `pack2_acceptance` (Windows CI) | P8 | ≥ 10 distinct hosts on 135/139/445/3389/5985/5986 within 60 s (`distinct`, D-134); established connections only |
+| T1210 | Exploitation of remote services (worm sweep) | 🟡 | behavior | B-0010 | `rule_pack.rs` (synthetic positive/negative streams); `pack2_acceptance` (Windows CI) | P8 | the sweep, not the exploit |
+| T1570 | Lateral tool transfer | 🟡 | behavior | B-0012 | `rule_pack.rs` (synthetic positive/negative streams); `pack2_acceptance` (Windows CI) | P8 | to administrative or hidden shares only |
 | T1219 | Remote access software (RMM) | ❌ | behavior | — | — | P4 | T-23 |
 
 ### TA0009 Collection
@@ -161,7 +169,10 @@
 |---|---|---|---|---|---|---|---|
 | T1486 | Data encrypted for impact | 🟡 | behavior (ransom P8) | B-0005 | `rule_pack.rs` (synthetic positive/negative streams) | P4/P8 | engine + synthetic tests; Windows sensor + simulator test (`av-sim`, CI acceptance step); rename-to-new-extension burst only |
 | T1490 | Inhibit system recovery (vssadmin) | 🟡 | behavior | B-0002 | `rule_pack.rs` (synthetic positive/negative streams) | P4 | engine + synthetic tests; Windows sensor + simulator test (`av-sim`, CI acceptance step); `vssadmin list shadows` is a negative test |
+| T1490 | Inhibit system recovery — recovery after the fact | 🟡 | ransom (recovery assistant) | — | `av-ransom` `recovery_undelete.rs`, `av-cli` `recover.rs`; `recover_windows.rs` (Windows CI: shadow round trip, raw undelete) | P8 | WP E: surviving shadow copies listed and copied out, deleted originals undeleted when their clusters are free, offline family hint; never promises recovery (T-196, D-150..D-153) |
 | T1485 | Data destruction | ❌ | ransom | — | — | P8 | T-12 (against us) |
+| T1561.002 | Disk structure wipe (raw disk write) | 🟡 | behavior | B-0007 | `rule_pack.rs` (synthetic positive/negative streams); `pack2_acceptance` (Windows CI) | P8 | `file_write` on a physical disk device; pass-through IOCTLs and kernel writers are not seen (T-177) |
+| T1561.002 | Disk structure wipe — detection and repair after the fact | 🟡 | boot | — | `av-boot` `tests/boot.rs` (bad CRCs, tampered MBR, restore round trip, geometry refusal) | P8 | WP F: `boot check` finds wiped/tampered MBR, GPT copies and boot areas; `boot restore` repairs disk images; live repair is Phase 9/10 (D-157) |
 | T1496 | Resource hijacking (miner) | ❌ | behavior | — | — | P4 | |
 | T1499 | Endpoint DoS | ❌ | service | — | — | P9 | T-37 |
 

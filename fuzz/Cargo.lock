@@ -305,6 +305,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "av-boot"
+version = "0.0.1"
+dependencies = [
+ "av-core",
+ "crc32fast",
+ "getrandom 0.4.3",
+ "hmac 0.12.1",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
 name = "av-core"
 version = "0.0.1"
 dependencies = [
@@ -352,6 +367,7 @@ version = "0.0.0"
 dependencies = [
  "av-amsi",
  "av-behavior",
+ "av-boot",
  "av-core",
  "av-device",
  "av-emu-proto",
@@ -359,6 +375,7 @@ dependencies = [
  "av-memscan",
  "av-ml",
  "av-quarantine",
+ "av-ransom",
  "av-rar-proto",
  "av-scan",
  "av-sig",
@@ -366,6 +383,7 @@ dependencies = [
  "flate2",
  "libfuzzer-sys",
  "serde_json",
+ "zeroize",
 ]
 
 [[package]]
@@ -403,6 +421,23 @@ dependencies = [
  "sha2 0.10.9",
  "windows-sys 0.61.2",
  "zeroize",
+]
+
+[[package]]
+name = "av-ransom"
+version = "0.0.1"
+dependencies = [
+ "av-behavior",
+ "av-core",
+ "av-fs",
+ "av-quarantine",
+ "getrandom 0.4.3",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "toml",
+ "windows",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

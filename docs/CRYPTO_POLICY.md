@@ -10,6 +10,7 @@ uses NIST-approved *algorithms* through RustCrypto/OS implementations, not a val
 | Quarantine encryption + integrity | **AES-256-GCM** | NIST SP 800-38D | RustCrypto `aes-gcm` | Software AES is constant-time (fixsliced) on CPUs without AES-NI (e.g. older pre-2011-class CPUs); quarantine volume is small, so speed is not a concern |
 | Per-item key derivation | **HKDF-SHA256** | NIST SP 800-56C / RFC 5869 | RustCrypto `hkdf` | fresh random 32-byte salt per item → every AES-GCM key encrypts exactly one message |
 | Hashing (verdicts, integrity, audit hash chain) | **SHA-256** | FIPS 180-4 | RustCrypto `sha2` | MD5/SHA-1 never used for decisions (T-35); SHA-1 only inside Authenticode/catalog verification where the format requires it |
+| Boot-record baseline integrity (Phase 8 WP F) | **HMAC-SHA256** | FIPS 198-1 / RFC 2104 | RustCrypto `hmac` + `sha2` | 32-byte random key per baseline key file (DPAPI machine scope on Windows, 0600 on Unix); tag verified in constant time before the file is parsed (D-155) |
 | Update/rule-pack signatures (Phase 9) | **Ed25519** | FIPS 186-5 | `ed25519-dalek` (`verify_strict`) | |
 | Random numbers | OS CSPRNG | NIAP FCS_RBG_EXT.1 (platform RNG) | `getrandom` / `rand::rngs::OsRng` | |
 | Authenticode verification | as required by the format | Microsoft Authenticode, RFC 3161 | OS `WinVerifyTrust`; pure-Rust `authenticode` | verification only |

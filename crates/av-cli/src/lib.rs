@@ -24,10 +24,12 @@ use av_sig::SignerList;
 use serde::Serialize;
 
 pub mod behave;
+pub mod boot;
 pub mod fuzzy;
 pub mod hashdb;
 pub mod memscan;
 pub mod quarantine;
+pub mod recover;
 pub mod volume;
 pub mod watch;
 
@@ -989,7 +991,7 @@ mod tests {
             "{lines:?}"
         );
         assert!(lines[0].starts_with("OK: ") && lines[0].ends_with(" rules"));
-        assert!(lines[1].starts_with("OK: 6 behavior rules"), "{lines:?}");
+        assert!(lines[1].starts_with("OK: 12 behavior rules"), "{lines:?}");
         assert!(
             lines[2].starts_with("OK: 663 capa rules in "),
             "{}",
