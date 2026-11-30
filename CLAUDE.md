@@ -21,7 +21,7 @@ Licence: **AGPL-3.0-or-later** with an AGPL v3 §7 additional permission (`LICEN
 | `docs/DECISIONS.md` | **Authoritative decision log** — wins over everything else below |
 | `docs/PROJECT_BRIEF.md` | Original project brief: goals, attack surface, roadmap (phases 0–12) |
 | `docs/ARCHITECTURE.md` | Process model, crates, data flows, language map |
-| `docs/THREAT_MODEL.md` | Threat model (T-01…T-160, proposals T-HD-*); update it for every new module |
+| `docs/THREAT_MODEL.md` | Threat model (T-01…T-164, proposals T-HD-*); update it for every new module |
 | `docs/COVERAGE.md` | MITRE ATT&CK coverage map; update when detections change |
 | `docs/RESEARCH.md` | Crate and platform research with sources |
 | `docs/TESTING.md`, `docs/RULES.md` | Test strategy, rule-writing guide |
@@ -70,8 +70,10 @@ worker `av-emu-worker` (D-105..D-109, private DLL closure D-113), the engine sta
 with `<emu-dump:0x…>` children (D-110..D-112), capability rules `av-scan::capa` over vendored
 capa-rules with Info signals `CAPA-*` (D-114..D-116) and file-infector candidates with
 `VIRUS-SELF-DECRYPT` (D-117..D-119); Windows CI acceptance runs 29, 31, 33 and 34.
-Next: Phase 7 (`docs/PHASE7_PLAN.md`)
-and Phase 8; the next independent audit follows Phase 8 (D-95). Maintainer protection goals are in
+Phase 7 (static ML, `docs/PHASE7_PLAN.md`) is in progress: WP A (`av-ml::features`, the single
+EMBER2024 feature v3 extractor with pefile semantics and a bit-exact vectorizer, golden parity
+tests against thrember, deviations in `docs/PHASE7_FEATURES.md`, D-120..D-123) is implemented;
+its Windows CI run is still to come. Next: Phase 7 WP B–D, then Phase 8; the next independent audit follows Phase 8 (D-95). Maintainer protection goals are in
 `docs/PLAN_ADDENDUM_PROTECTION.md` (D-100, D-101).
 
 ## 2. Language map
@@ -110,7 +112,7 @@ paths, never re-resolved paths.
 | `av-core` | lib | Signal, Verdict, `decide` (per-source caps, dedup by (source,id), decisive sources), `Budget`/`BudgetReader`, `ScanStatus`, `Reputation` |
 | `av-scan` | lib | Hash DB (text + `AVHASHDB` v2), YARA-X, file type, bounded archive walk (zip/7z/tar/gz; rar through the `av-rar-worker` process, `EngineConfig::rar_worker`), PE analysis, overlay/slack/certificate carving and padding removal, identical objects scanned once, TLSH family list, icon pHash, cost-ordered stages with allow-only early exit, name tricks; `emu` client of the separate emulator worker (`emu::emulate`) and the emulation stage (`EngineConfig::emulation`, dumps as `<emu-dump:0x…>` children, D-110); `capa` capability rules (vendored capa-rules, `EngineConfig::capabilities`, `CAPA-*` Info signals, D-114); `pe::infector` file-infector candidates emulated from their address (`VIRUS-SELF-DECRYPT`, D-117..D-119) |
 | `av-sig` | lib | Authenticode: WinVerifyTrust + catalog (Windows), pure-Rust digest check, signer thumbprints and signer lists (`rules/signers/`) |
-| `av-ml` / `av-train` | lib / bin | EMBER-style features, native tree evaluator / Rust training pipeline |
+| `av-ml` / `av-train` | lib / bin | `features`: the single EMBER2024 v3 (thrember) extractor, pefile-semantics PE reader, bit-exact vectorizer (2,568 dims), golden parity tests (D-120..D-123); planned: native tree evaluator / Rust training pipeline |
 | `av-behavior` | lib | ETW consumer, process tree, ATT&CK-tagged rules, scoring |
 | `av-memscan` | lib | Process memory scanning: bounded region reads + pluggable YARA matcher, memory heuristics, main-image code check; Windows backend, Linux `/proc` dev backend |
 | `av-amsi` | cdylib + rlib | AMSI provider (COM) |

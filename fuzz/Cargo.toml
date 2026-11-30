@@ -29,6 +29,8 @@ av-rar-proto = { path = "../crates/av-rar-proto" }
 av-emu-proto = { path = "../crates/av-emu-proto" }
 # The emulator worker library (AGPL, libmwemu inside) for emu_worker_run (D-107).
 av-emu-worker = { path = "../crates/av-emu-worker" }
+# The EMBER2024 v3 feature extractor (Phase 7 WP A, D-123).
+av-ml = { path = "../crates/av-ml" }
 # Already in the lock file (through av-scan); icon_decode compresses PNG IDAT data.
 flate2 = "1.1.11"
 
@@ -231,6 +233,13 @@ bench = false
 [[bin]]
 name = "infector_candidates"
 path = "fuzz_targets/infector_candidates.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ml_features"
+path = "fuzz_targets/ml_features.rs"
 test = false
 doc = false
 bench = false

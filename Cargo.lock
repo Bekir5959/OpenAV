@@ -396,6 +396,16 @@ dependencies = [
 [[package]]
 name = "av-ml"
 version = "0.0.1"
+dependencies = [
+ "av-core",
+ "av-testkit",
+ "libm",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.11.2",
+ "zip",
+]
 
 [[package]]
 name = "av-quarantine"

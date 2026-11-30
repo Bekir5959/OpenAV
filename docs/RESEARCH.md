@@ -50,6 +50,17 @@
 - License Apache-2.0; HF `joyce8/EMBER2024`. Can be read line by line from Rust with `serde_json`.
 - Parity pitfalls: sklearn FeatureHasher (MurmurHash3 x86_32, seed 0, signed/unsigned groups), float32 arithmetic in ByteEntropy, upstream bugs in the string regexes (must be copied exactly), pefile's tolerance vs goblin's strictness.
 - Published reference: ROC AUC ≈ 0.995, ≈ 94.5% TPR at 1% FPR [?].
+- Findings while reproducing thrember (Phase 7 WP A, 2026-11-30; details `docs/PHASE7_FEATURES.md`):
+  thrember (commit `0ef753e`) needs signify < 0.8 (0.8 removed `iter_signed_datas`, so every PE
+  fails) and oscrypto newer than 1.3.0 on OpenSSL ≥ 3.0.10; its package `__init__` imports
+  lightgbm/polars, `features.py` alone does not. EMBER2024 mixes NumPy versions: ~27 % of the
+  challenge lines have a float32 string entropy (NumPy 1.x value-based casting), the rest float64
+  (NumPy 2). NumPy's AVX-512 build uses SVML `log2`, which differs from glibc in the last bit for
+  ~14 % of random float32 inputs; the `libm` crate's `log`/`log2f` differ from glibc for ~7 % of
+  inputs, so glibc's algorithms (ARM optimized-routines) were ported with glibc's FMA contractions
+  (bit-exact on 10^7 inputs each). Upstream quirks kept for parity: the export count column is
+  always 128, the last data directory is skipped, `email_addr` uses the MAC-address regex, the
+  `base64string` regex has an unescaped `+`. All 6,315 challenge lines vectorize bit-exactly.
 
 ## 4. Adversarial robustness
 

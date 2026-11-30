@@ -87,7 +87,22 @@ on 2026-11-30:
 | C | Model format + own evaluator + loader | `av-ml::model`, `av-ml::eval` |
 | D | Engine stage `Ml`, signals, calibration, report (AUC/FPR/latency), System32 run | `av-scan`, `av-cli`, CI |
 
-## 4. Threat-model questions (to be written into THREAT_MODEL.md)
+### 3a. WP A status (2026-11-30): implemented
+
+`av-ml::features` (D-120..D-123, details and the deviation list in `docs/PHASE7_FEATURES.md`):
+`extract(data, &Budget) -> RawFeatures` (thrember's JSON shape) and `vectorize(&RawFeatures) ->
+Vec<f32>` (2,568 dimensions, confirmed). Changes against the plan: the PE side is a bounded reader
+with **pefile semantics** instead of goblin (goblin rejects files pefile accepts and exposes none
+of pefile's tolerance and warnings, D-120); `log`/`log2`/`log2f` are a port of the glibc (ARM
+optimized-routines) algorithms so features are identical on every host (D-121). Parity: the
+vectorizer is bit-exact against thrember on 395 committed (and all 6,315, locally) EMBER2024
+challenge lines, 71 corpus records and 6 edge cases; the extractor equals thrember on the 71
+generated corpus files except two listed deviations (warnings of the unparsed resource and TLS
+directories), 4 of 182,328 dimensions. Fuzz target `ml_features`. The model loader fuzz target
+`ml_model_load` belongs to WP C. Phase 7 stays in progress (WP B–D; Windows CI run of the WP A
+tests pending).
+
+## 4. Threat-model questions (WP A's are written into THREAT_MODEL.md §3.24, T-161..T-164)
 
 Evasion: adversarial padding/section injection (monotone model, ML is one vote), packed files (ML
 sees the shell until Phase 6.5 data feeds v2), feature-space attacks on hashing collisions.

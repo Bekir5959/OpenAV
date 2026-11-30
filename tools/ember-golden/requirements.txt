@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
+# Development-only environment that produced crates/av-ml/tests/golden/ (Python 3.13). Not shipped.
+numpy==2.5.5
+scipy==1.18.1
+scikit-learn==1.9.1
+pefile==2024.8.26
+signify==0.7.1
+asn1crypto==1.5.1
+mscerts==2026.11.17
+typing_extensions==4.16.0
+certvalidator==0.11.1
+joblib==1.6.0
+threadpoolctl==3.8.0
+oscrypto @ git+https://github.com/wbond/oscrypto.git@76bfdcb7285d856c44f8d0fbafe0ecca1c6d2f8b

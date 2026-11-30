@@ -21,6 +21,10 @@ path = [
     ".cargo/*.toml",
     ".gitignore",
     "crates/av-cli/tests/fp_allowlist.txt",
+    # Phase 7 WP A goldens: thrember outputs for our generated corpus and our own edge cases,
+    # and SHA-256 hashes only of EMBER2024 lines (D-122).
+    "crates/av-ml/tests/golden/*.json",
+    "crates/av-ml/tests/golden/*.jsonl",
 ]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 Bekir <195922150+Bekir5959@users.noreply.github.com>"

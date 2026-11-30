@@ -360,3 +360,26 @@ The target CPU baseline is x86-64-v1 (SSE2). Release binaries must also run on o
   (the `Request` payload is 51 bytes, not 50, and "short" cuts at 50: the start flag is part of
   the payload); `av-scan` `emu::tests::failed_handshakes_are_unavailable` (the expected text
   names `VERSION + 1` instead of the literal 2, which is now the current version).
+
+## 16. EMBER2024 feature parity (Phase 7 WP A, D-120..D-123)
+
+- `crates/av-ml/tests/ember_parity.rs` reads only committed goldens (`crates/av-ml/tests/golden/`,
+  produced once by `tools/ember-golden/thrember_golden.py`; Python is never needed to test):
+  - `vectorizing_thrember_raw_features_is_bit_exact`: thrember's raw features of the 71 corpus
+    files → our vector must hash (SHA-256 of the little-endian `f32`s) to thrember's.
+  - `extraction_matches_thrember_on_the_generated_corpus`: the corpus (`tests/corpus`, rebuilt in
+    memory; the SHA-256 of every file is checked against the golden) → our raw features must equal
+    thrember's except the listed deviations (`DEVIATIONS`, `docs/PHASE7_FEATURES.md` §4), and the
+    vector must differ in exactly the listed dimensions (currently 4 of 182,328).
+  - `vectorizer_edge_cases_match_thrember`: hand-written records → exact vector bits.
+  - `vectorization_matches_thrember_on_ember2024_challenge_lines` (`#[ignore]`: needs the dataset
+    in the git-ignored `data/challenge.zip`, or `AV_EMBER_CHALLENGE`): every 16th challenge line
+    must vectorize to thrember's hash; `AV_EMBER_GOLDEN` can point to an all-lines golden.
+- The corpus contains no real samples: av-testkit images, PEs built by the test's own builder
+  (sections, imports incl. `ordlookup` ordinals, exports, relocations, Rich headers, x64 unwind
+  data, malformed headers) and hand-built Authenticode signatures (countersignatures, RFC 3161
+  timestamps, nested signatures); nothing is executed. `cargo run -p av-ml --example ember_corpus
+  -- <dir>` writes it for regenerating the goldens.
+- A changed golden is a changed expectation (CLAUDE.md §5): regenerate with the pinned
+  environment, explain the behaviour change in the commit message.
+- Fuzz target `ml_features` (bytes → raw features → vector; bytes as raw JSON).

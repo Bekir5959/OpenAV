@@ -7,5 +7,26 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[dependencies]
+# Budget (deadline, file-size cap) shared with the scan engine.
+av-core.workspace = true
+serde.workspace = true
+# `float_roundtrip`: EMBER2024 raw-feature JSON carries Python `repr` floats; the vectorizer must
+# read them back bit-exactly (D-121). Additive feature, already supported by the pinned version.
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
+# The thrember string regexes (copied verbatim, D-121); already in the tree (av-scan, yara-x).
+regex = "1.13.2"
+# Correctly rounded, pure-Rust `fma` for the ported glibc/ARM `log`, `log2`, `log2f`
+# (`features::arm_log`), so feature values do not depend on the host C library (D-121). In the tree.
+libm = "0.2.16"
+# The `sha256` field of the raw features (thrember writes it); already in the tree.
+sha2 = "0.11.2"
+
+[dev-dependencies]
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
+av-testkit = { path = "../av-testkit" }
+# Reads the EMBER2024 `challenge.zip` for the (ignored) dataset parity test; already in the tree.
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }
+
 [lints]
 workspace = true
