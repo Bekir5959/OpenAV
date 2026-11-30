@@ -7,6 +7,56 @@
 > Passive mode (D-41) stays the default; every action that stops, quarantines or restores is opt-in
 > until the response policy of P-VK-1 is in place.
 
+## 0a. Refresh (2026-11-30, against the code after Phase 6.5 and Phase 7 WP A/C; research `docs/RESEARCH.md` §6)
+
+This plan is a draft until Phase 8 starts; it is read again immediately before WP 0 and updated
+where it no longer fits. Findings so far:
+
+- **What already exists.** `av-behavior` runs a real-time ETW session with
+  `Microsoft-Windows-Kernel-File` (CREATE, WRITE, DELETE_PATH, RENAME_SETLINK_PATH,
+  CREATE_NEW_FILE), a bounded FileObject→path map and counted drops; rules B-0002 (shadow-copy
+  deletion) and B-0005 (rename burst to one new extension) and the simulators `rename-burst`,
+  `shadow-list`, `shadow-delete-dryrun` exist. `av-quarantine` already provides the encrypted,
+  integrity-checked store, DPAPI key wrapping and the hash-chained audit log; `av-device` reads the
+  USN journal. `av-ransom` is an empty crate; there is no `SignalSource::Ransom`, no `av-cli guard`
+  and no `ransom-sim`.
+- **WP A builds on the existing sensor** instead of a second ETW session: the per-process/per-tree
+  counters consume `av-behavior`'s normalized file events. File identity: FileKey within a session
+  plus the stable NTFS file ID taken from a handle query at first sight or a USN join (ETW has no
+  stable ID); a file that vanished before the query is counted, never ignored. New source
+  `SignalSource::Ransom` with the same shape as `Behavior` (a single indicator capped below
+  `Malicious`, two independent indicators can reach it, D-46); the cap goes into the policy with a
+  test.
+- **Ransom-note patterns** are our own; ThreatLabz `ransomware_notes` (MIT, licence text to be read
+  first) is used only to derive and test them, never committed verbatim (notes can name victims).
+  No third-party extension list is used (none with a verified permissive licence).
+- **WP B (backup) timing.** ETW reports a write after the I/O started, so the earliest user-mode
+  point is the create/open-for-write event (Kernel-File CREATE with write access) of an unknown
+  process: the copy is taken then, and the race with the first write is measured and documented
+  (the real pre-write hook stays Phase 10). The cache reuses `av-quarantine`'s format, key handling
+  and audit log rather than a second crypto design; the overhead is measured with our own benchmark
+  (no published user-mode figures; ShieldFS/Redemption are kernel designs).
+- **WP C (response).** Suspension with `NtSuspendProcess` per process after re-checking PID +
+  creation time; any failure to open a process, a protected/PPL level (`ProcessProtectionLevelInfo`),
+  `IsProcessCritical`, the session-critical system processes and our own process are never
+  touched. Network block through a WFP dynamic session (filters vanish with the session; the CLI
+  holds it for the run, the Phase 9 service later). Job objects are not used for foreign processes.
+- **WP 0.** Raw-disk writes are not visible in Kernel-File: the spike evaluates the DiskIo class /
+  `Microsoft-Windows-Kernel-Disk` on the Windows runner before the rule is written. Vulnerable-driver
+  rules use LOLDrivers data (Apache-2.0, attribution in THIRD_PARTY.md; Authentihash fields checked
+  in `drivers.spec.json` at import); Microsoft's blocklist is a reference only, never embedded.
+- **WP E.** Shadow copies are listed through WMI `Win32_ShadowCopy` via the `windows` crate (no new
+  crate) and read through the GLOBALROOT device path with `SeBackupPrivilege`; creating a snapshot
+  is opt-in (a system change). NTFS undelete: `ntfs` 0.4.0 (MIT OR Apache-2.0, read-only, no release
+  since 2023) versus an own bounded MFT reader is decided at WP E start; either way a fuzz target,
+  and TRIM/cluster-reuse limits are reported to the user, never hidden.
+- **WP F.** Own byte-slice MBR/GPT parsers (small, fuzzable; `gpt`/`mbrman` read from devices),
+  read-only raw disk access; the ESP is read without mounting it (mounting is a system change);
+  Secure Boot state from the registry and `GetFirmwareEnvironmentVariableExW`, with the CI VM's
+  missing variables handled as "unknown", not as an error.
+- **System changes** (snapshots, WFP filters, restores, boot-record writes) stay opt-in and are
+  exercised only on the CI runner or in a VM.
+
 ## 1. Work packages
 
 | WP | What | Crate |
