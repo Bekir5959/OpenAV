@@ -71,7 +71,7 @@ worker `av-emu-worker` (D-105..D-109, private DLL closure D-113), the engine sta
 with `<emu-dump:0x…>` children (D-110..D-112), capability rules `av-scan::capa` over vendored
 capa-rules with Info signals `CAPA-*` (D-114..D-116) and file-infector candidates with
 `VIRUS-SELF-DECRYPT` (D-117..D-119); Windows CI acceptance runs 29, 31, 33 and 34.
-Phase 7 (static ML, `docs/PHASE7_PLAN.md`) is in progress: WP A (`av-ml::features`, the single
+Phase 7 (static ML, `docs/PHASE7_PLAN.md`): WP A (`av-ml::features`, the single
 EMBER2024 feature v3 extractor with pefile semantics and a bit-exact vectorizer, golden parity
 tests against thrember, deviations in `docs/PHASE7_FEATURES.md`, D-120..D-123; Windows CI run 35) and WP C
 (`av-ml::model`/`av-ml::eval`: the size-capped `.oavm` model file with a hostile-input loader and
@@ -81,8 +81,8 @@ streamed, de-duplicated EMBER2024 sampling, `perpetual` 2.5.0 main and monotone 
 (engine stage `Ml` in `av-scan::ml`: both models compiled in, `ML-MALWARE-HIGH` (40, both models
 agree) / `ML-MALWARE-MEDIUM` (15) with margin thresholds calibrated on the EMBER2024 test split by
 `av-train calibrate`, System32 ML distribution in the calibration step, D-130..D-133) are
-implemented; their Windows CI run is still to come (Phase 7 is done only after it). Next: the
-Phase 7 Windows CI run, then Phase 8; the next independent audit follows Phase 8 (D-95). Maintainer protection goals are in
+implemented; **Phase 7 is done** (Windows CI run 38: System32 0/0 with the models on, no object in
+either ML band). Next: Phase 8; the next independent audit follows Phase 8 (D-95). Maintainer protection goals are in
 `docs/PLAN_ADDENDUM_PROTECTION.md` (D-100, D-101).
 
 ## 2. Language map

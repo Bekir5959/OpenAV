@@ -2,9 +2,9 @@
 
 > Status (2026-11-30): the training run of Phase 7 WP B (D-125..D-128) and the engine
 > integration of WP D (D-130..D-133: calibrated thresholds and scores of the `Ml` signals, model
-> size, per-file latency on the x86-64-v1 baseline, a benign-PE sanity run on Linux). The System32
-> score distribution comes from the Windows CI calibration step, which is still to run; its
-> output is copied into "System32 calibration" below when it has run.
+> size, per-file latency on the x86-64-v1 baseline, a benign-PE sanity run on Linux) and the
+> System32 calibration with the models on (Windows CI run 38: 0 Malicious, 0 Suspicious, no
+> object in either band). Phase 7 is done.
 
 ## Training run
 
@@ -232,12 +232,23 @@ of 2.7 s (vet). The stage does not dominate scan time.
 
 ### System32 calibration
 
-Pending: the Windows CI calibration step (D-45, blocking) runs with the model on and prints the
-ML margin distribution (count, quantiles, maximum of both models), the objects at or above each
-threshold and in each band, and the 20 highest main margins. Expected exposure from the last
-run's signals (run 34, before WP D): 8,666 of about 8,775 PE objects carry `SIG-VALID-MICROSOFT`
-(−30), so neither band can make them `Suspicious` alone; the remaining ~110 (90 `SIG-UNSIGNED`,
-12 `SIG-PRESENT`, 4 `SIG-INVALID`, 3 `SIG-VALID`) would become `Suspicious` only through HIGH (or
-MEDIUM next to a 25-point indicator). Child objects (carved PEs, archive members) never have an
-OS trust decision and are exposed the same way.
+Windows CI run 38 (GitHub `windows-latest` runner, 2026-11-30), D-45 calibration step with the
+models on (blocking): 21,524 objects scanned, **0 Malicious, 0 Suspicious** (21,521 clean,
+3 incomplete, 34 errors, 5 skipped — the same non-ML categories as before WP D).
+
+| Quantity | Value |
+|---|---|
+| Native PE objects scored | 8,631 (143 .NET images not applicable, 1 prefix/duplicate) |
+| Main margin | p50 −8.2643, p90 −4.9600, p99 −1.8728, p99.9 −0.3262, **max 1.5383** (MEDIUM threshold 2.7122, HIGH 4.3140) |
+| Monotone margin | p50 −0.2691, p90 1.0412, p99 1.8217, p99.9 2.5437, max 3.5158 (HIGH agreement threshold 1.6153; 160 objects at or above it) |
+| Objects in a band | **HIGH 0, MEDIUM 0** |
+
+The highest main margins were `docker-credential-wincred.exe` (1.5383, unsigned, monotone
+−0.6764), `wextract.exe` (1.4206), `bnadi.sys` (1.2555), `mcupdate_GenuineIntel.dll` (0.5935),
+`iexpress.exe` (0.4373) and `sftp-server.exe` (0.3505); all Microsoft-signed except the docker
+helper, all `Clean` with score 0. The closest System32 object stays 1.17 margin units (a factor of
+about 3.2 in odds) below the MEDIUM threshold. The monotone model alone would have agreed for 160
+objects, which confirms that it is a guard on HIGH and not a detector by itself (D-131). The
+second calibration pass with the clean-hash list (8,755 top-level PE/MZ objects) also stayed
+0/0.
 

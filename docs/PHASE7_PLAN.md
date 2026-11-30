@@ -131,7 +131,18 @@ takes only dense `f64`), the budget is met by the stratified subsample instead; 
 chosen on the validation sample among a few candidate runs, not on the test set (D-128);
 calibrated thresholds and the `Ml` stage remain WP D.
 
-### 3d. WP D status (2026-11-30): implemented, Windows CI pending
+### 3e. Phase 7 status (2026-11-30): done
+
+All four work packages are implemented and Windows CI run 38 is green on every job, including
+the blocking System32 calibration with the models on: 0 Malicious, 0 Suspicious, no object in
+either ML band (main margin max 1.54 against the MEDIUM threshold 2.71; distribution in
+`docs/ML_REPORT.md` "System32 calibration"). Acceptance (§5): evaluation report with ROC AUC,
+TPR at fixed FPRs, challenge numbers, latency on the x86-64-v1 baseline and model size
+(`docs/ML_REPORT.md`); parity tests, evaluator unit tests and fuzz targets (`ml_features`,
+`ml_model_load`, `train_jsonl`); System32 0/0 with the model on. The independent audit covering
+Phases 6.5, 7 and 8 follows Phase 8 (D-95).
+
+### 3d. WP D status (2026-11-30): implemented; Windows CI run 38 green (Phase 7 done)
 
 `av-scan::ml` and the engine stage `Ml` (D-130..D-133; numbers in `docs/ML_REPORT.md` "Engine
 integration"): both committed models are compiled into `av-scan` and loaded once with
