@@ -69,6 +69,27 @@ pub struct FileId {
     pub index: u128,
 }
 
+impl FileId {
+    /// The identity that Windows reports as `FILE_ID_INFO` / `FILE_ID_INFORMATION` (the 64-bit
+    /// volume serial number and the 16 identifier bytes of `FILE_ID_128`, as stored): the one
+    /// mapping used for a handle's own identity ([`file_id`]) and for an identity received from
+    /// another component that read the same structure (the minifilter's requests), so that the
+    /// two compare equal exactly when they name the same file.
+    #[must_use]
+    pub fn from_file_id_info(volume_serial: u64, identifier: [u8; 16]) -> Self {
+        Self {
+            volume: volume_serial,
+            index: u128::from_le_bytes(identifier),
+        }
+    }
+
+    /// The inverse of [`FileId::from_file_id_info`]: volume serial number and identifier bytes.
+    #[must_use]
+    pub fn to_file_id_info(self) -> (u64, [u8; 16]) {
+        (self.volume, self.index.to_le_bytes())
+    }
+}
+
 /// Why a safe open (or a verified destructive operation) was refused.
 #[derive(Debug)]
 pub enum OpenError {

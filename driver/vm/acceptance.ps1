@@ -60,6 +60,10 @@ function Start-Listen([string]$Mode, [int]$Seconds, [string]$Name) {
         '--hashdb', "`"$hashDb`"")
     $p = Start-Process -FilePath $AvCli -ArgumentList $arguments -NoNewWindow -PassThru `
         -RedirectStandardOutput $out -RedirectStandardError $err
+    # Windows PowerShell 5.1: a process object from Start-Process -PassThru only reports its
+    # ExitCode when its handle was read while the process was still running; without this line
+    # the exit code of a finished session is empty and every check of it fails.
+    $null = $p.Handle
     return [pscustomobject]@{ Process = $p; Out = $out; Err = $err }
 }
 
@@ -144,19 +148,28 @@ Write-Output 'OK: fail-open without a client, counters recorded; acceptance step
 # 4. Unload while `driver listen` is connected. A client port that the unload leaves open keeps
 #    the filter from unregistering: the unload would hang or the next load would fail.
 $held = Start-Listen 'audit' 300 'unload-while-connected'
-Wait-Connected $held
-$r = Invoke-WithTimeout 'fltmc.exe' @('unload', $ServiceName) 120 (Join-Path $WorkDir 'unload')
-if ($r.TimedOut) { throw 'fltmc unload did not finish within 120 s while a client was connected (the unload hangs).' }
-if ($r.Code -ne 0) { throw "fltmc unload failed with a client connected ($($r.Code)): $($r.Output)" }
-if (Test-FilterLoaded) { throw 'The filter is still listed after the unload.' }
-Write-Output 'OK: the filter unloaded while a client was connected.'
-# The client lost its port: it must end by itself, long before its 300 s run time.
-if (-not $held.Process.WaitForExit(60000)) {
-    try { $held.Process.Kill() } catch { }
-    throw 'av-cli driver listen kept running for 60 s after the driver was unloaded.'
+# Whatever fails below, the client must not outlive this step: a client that keeps its port open
+# would keep the later unload (uninstall.ps1) waiting.
+try {
+    Wait-Connected $held
+    $r = Invoke-WithTimeout 'fltmc.exe' @('unload', $ServiceName) 120 (Join-Path $WorkDir 'unload')
+    if ($r.TimedOut) { throw 'fltmc unload did not finish within 120 s while a client was connected (the unload hangs).' }
+    if ($r.Code -ne 0) { throw "fltmc unload failed with a client connected ($($r.Code)): $($r.Output)" }
+    if (Test-FilterLoaded) { throw 'The filter is still listed after the unload.' }
+    Write-Output 'OK: the filter unloaded while a client was connected.'
+    # The client lost its port: it must end by itself, long before its 300 s run time.
+    if (-not $held.Process.WaitForExit(60000)) {
+        try { $held.Process.Kill() } catch { }
+        throw 'av-cli driver listen kept running for 60 s after the driver was unloaded.'
+    }
+    $held.Process.WaitForExit()
+    Write-Output "listen after the unload: exit code $($held.Process.ExitCode); $(Get-Content -Raw $held.Err)"
+} finally {
+    if (-not $held.Process.HasExited) {
+        try { $held.Process.Kill() } catch { }
+        Write-Output 'The client of the unload step was still running and was ended.'
+    }
 }
-$held.Process.WaitForExit()
-Write-Output "listen after the unload: exit code $($held.Process.ExitCode); $(Get-Content -Raw $held.Err)"
 $r = Invoke-Program $blocked
 if ($r -ne 'started:0') { throw "Driver unloaded: oav-blocked.exe must start, got $r." }
 # Nothing was left behind: the filter loads again and serves a new client.

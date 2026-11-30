@@ -28,10 +28,11 @@
 //! that changed the file ([`Version::late`]) — it can serve a later writer, but it is worth
 //! less than a baseline copy. When the total quota is full, late versions go first (oldest
 //! first), then versions that are not their file's last baseline copy; **the last baseline
-//! copy of a file is never evicted for another file**. When nothing may be evicted the new
-//! copy is refused ([`CaptureError::Quota`], counted).
+//! copy of a file is never evicted for another file**. When the new copy cannot be made to fit
+//! it is refused ([`CaptureError::Quota`], counted) and **nothing is evicted for it** (the
+//! evictions are planned first and carried out only when they make room; D-237).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -168,8 +169,11 @@ impl BackupCache {
         let mut journal = Journal::new(dir);
         let mut parsed = journal.read()?;
         // A journal that outgrew its limit is rewritten with what was kept of it (D-228).
-        // Best effort: a journal that cannot be rewritten now (in use) was still read.
-        let _ = journal.compact(&mut parsed);
+        // A journal that cannot be rewritten now (in use) was still read; the caller reports
+        // why it stays large.
+        if let Err(e) = journal.compact(&mut parsed) {
+            parsed.compact_error = Some(e.to_string());
+        }
         let mut cache = Self {
             store,
             journal,
@@ -356,43 +360,68 @@ impl BackupCache {
 
     /// Makes room for `incoming` bytes of a new version of `file`: the per-file version limit
     /// evicts that file's oldest versions; the total quota evicts by [`Self::evictable`].
-    /// Returns `false` when the total quota is full of versions that must be kept.
+    /// Returns `false` when the total quota is full of versions that must be kept — and then
+    /// **nothing was evicted**: a copy that is refused costs no other copy.
     fn make_room(&mut self, incoming: u64, file: &FileIdentity) -> bool {
-        while self.versions(file).len() >= self.cfg.max_versions_per_file.max(1) {
-            let Some(oldest) = self.versions(file).first().map(|v| v.id.clone()) else {
-                break;
-            };
-            self.evict(&oldest, *file, "per-file version limit");
-        }
-        while self.stats.bytes.saturating_add(incoming) > self.cfg.max_total_bytes {
-            let Some((id, f)) = self.evictable() else {
-                return false;
-            };
-            self.evict(&id, f, "total size quota");
+        let Some(plan) = self.room_plan(incoming, file) else {
+            return false;
+        };
+        for (id, f, reason) in plan {
+            self.evict(&id, f, reason);
         }
         true
     }
 
-    /// The next version the total quota may evict (module documentation): the oldest late
-    /// version, else the oldest version that is not its file's last baseline copy.
-    fn evictable(&self) -> Option<(String, FileIdentity)> {
+    /// The evictions (in order, with their reason) after which `incoming` bytes of a new
+    /// version of `file` fit; `None` when they cannot be made to fit.
+    fn room_plan(
+        &self,
+        incoming: u64,
+        file: &FileIdentity,
+    ) -> Option<Vec<(String, FileIdentity, &'static str)>> {
+        let mut gone: HashSet<&str> = HashSet::new();
+        let mut plan = Vec::new();
+        let mut bytes = self.stats.bytes;
+        let own = self.versions(file);
+        let excess = own
+            .len()
+            .saturating_add(1)
+            .saturating_sub(self.cfg.max_versions_per_file.max(1));
+        for v in own.iter().take(excess) {
+            gone.insert(&v.id);
+            bytes = bytes.saturating_sub(v.size);
+            plan.push((v.id.clone(), *file, "per-file version limit"));
+        }
+        while bytes.saturating_add(incoming) > self.cfg.max_total_bytes {
+            let (id, f, size) = self.evictable(&gone)?;
+            gone.insert(id);
+            bytes = bytes.saturating_sub(size);
+            plan.push((id.to_owned(), f, "total size quota"));
+        }
+        Some(plan)
+    }
+
+    /// The next version the total quota may evict (module documentation) when the versions
+    /// in `gone` are already evicted: the oldest late version, else the oldest version that
+    /// is not its file's last baseline copy. With its size.
+    fn evictable(&self, gone: &HashSet<&str>) -> Option<(&str, FileIdentity, u64)> {
         let version = |id: &str, f: &FileIdentity| self.versions(f).iter().find(|v| v.id == id);
-        let oldest_late = self
-            .order
-            .iter()
-            .find(|(id, f, _)| version(id, f).is_some_and(|v| v.late));
+        let left = || {
+            self.order
+                .iter()
+                .filter(|(id, _, _)| !gone.contains(id.as_str()))
+        };
+        let oldest_late = left().find(|(id, f, _)| version(id, f).is_some_and(|v| v.late));
         let redundant = || {
-            self.order.iter().find(|(id, f, _)| {
+            left().find(|(id, f, _)| {
                 self.versions(f)
                     .iter()
-                    .filter(|v| !v.late && v.id != *id)
-                    .count()
-                    > 0
+                    .any(|v| !v.late && v.id != *id && !gone.contains(v.id.as_str()))
             })
         };
         oldest_late
             .or_else(redundant)
-            .map(|(id, f, _)| (id.clone(), *f))
+            .map(|(id, f, size)| (id.as_str(), *f, *size))
     }
 
     fn evict(&mut self, id: &str, file: FileIdentity, reason: &str) {
@@ -666,12 +695,14 @@ mod tests {
         }
         // The attack: ten other files touched first, each copied on first sight.
         let mut late_ok = 0;
+        let mut last_decoy = None;
         for i in 0..10u8 {
             let (p, id) = file(&format!("decoy{i}.bin"), 0x80 + i);
             match cache.capture_late(&p, id, None, || 200 + u64::from(i)) {
                 Ok(v) => {
                     assert!(v.late);
                     late_ok += 1;
+                    last_decoy = Some(id);
                 }
                 Err(e) => panic!("a late copy replaces an older late copy: {e}"),
             }
@@ -690,12 +721,18 @@ mod tests {
         let big = work.join("big.bin");
         std::fs::write(&big, vec![7u8; 2000]).unwrap();
         let big_id = FileIdentity::path("big");
-        // (the one late copy left is evicted for it first: 4000 + 2000 still exceeds 5000)
+        // A refused copy costs no other copy (D-237): evicting the one late copy left would
+        // not make room (4000 + 2000 still exceeds 5000), so it stays.
+        let last_decoy = last_decoy.unwrap();
+        let before = cache.stats();
         assert!(matches!(
             cache.capture_late(&big, big_id, None, || 300),
             Err(CaptureError::Quota(2000))
         ));
         assert_eq!(cache.stats().skipped_quota, 1);
+        assert_eq!(cache.versions(&last_decoy).len(), 1, "the late copy stays");
+        assert_eq!(cache.stats().evicted, before.evicted);
+        assert_eq!(cache.stats().bytes, before.bytes);
         // The same holds for a baseline copy of yet another file: it does not evict the only
         // copy of a different file.
         assert!(matches!(
@@ -705,6 +742,8 @@ mod tests {
         for (_, id) in &docs {
             assert_eq!(cache.versions(id).len(), 1);
         }
+        assert_eq!(cache.versions(&last_decoy).len(), 1, "the late copy stays");
+        assert_eq!(cache.stats().evicted, 9);
         // A second baseline version of a document makes the older one redundant: that one
         // may go, the newest stays.
         let (p0, id0) = &docs[0];

@@ -13,9 +13,12 @@
 //! stopped.
 //!
 //! A probe that reaches **another process** on the service's endpoint (the client refuses to
-//! talk to it) is not a missing answer: it says nothing about the service, and counting it
-//! would let whoever answers there have a healthy service killed and restarted. It raises the
-//! alarm `tamper.ipc_server` once per episode and leaves the miss counter alone (D-230).
+//! talk to it) is not a missing answer: counting it would let whoever answers there have a
+//! healthy service killed and restarted. It raises the alarm `tamper.ipc_server` once per
+//! episode, and the supervisor is asked whether the service's process exists
+//! ([`ServiceProcess`]): while it does, the miss counter is left alone (D-230); when it does
+//! not, the name is served by someone else *because* the service is gone, and the probe counts
+//! like an unanswered one, so the service is restarted (D-235).
 
 use std::time::Duration;
 
@@ -71,6 +74,23 @@ pub enum Probe {
     WrongServer {
         /// Which process (pid and image, as the client saw it).
         detail: String,
+        /// What the supervisor knows about the service's own process.
+        service: ServiceProcess,
+    },
+}
+
+/// Whether the supervised service's process exists, as its supervisor sees it (the SCM's
+/// service state on Windows, the supervised child in development mode) — not as the IPC
+/// endpoint suggests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceProcess {
+    /// It exists (running, starting or stopping), or the supervisor could not tell: a service
+    /// that may be healthy is never restarted for another process's answer.
+    Running,
+    /// It does not exist.
+    Gone {
+        /// The service left its stop marker (an authorised stop or a system shutdown).
+        stopped_on_request: bool,
     },
 }
 
@@ -184,50 +204,68 @@ impl WatchdogState {
                 }
                 Decision::Wait
             }
-            // Not an answer of the service and not its silence either: never a reason to kill
-            // and restart it. Reported once per episode.
-            Probe::WrongServer { detail } => {
+            // Not an answer of the service. While the service's process exists this is not its
+            // silence either: never a reason to kill and restart it. When the process is gone,
+            // the service is as dead as with no answer at all. Reported once per episode.
+            Probe::WrongServer { detail, service } => {
                 if !self.wrong_server_reported {
                     self.wrong_server_reported = true;
+                    let state = match service {
+                        ServiceProcess::Running => {
+                            "the service's process exists and is not restarted for it"
+                        }
+                        ServiceProcess::Gone { .. } => "the service's process is gone",
+                    };
                     self.queue(
                         "tamper.ipc_server",
                         format!(
                             "a process that is not the service answered on the service's IPC \
-                             endpoint ({detail}); the service was not restarted for it"
+                             endpoint ({detail}); {state}"
                         ),
                     );
                 }
-                Decision::Wait
-            }
-            Probe::NoAnswer {
-                stopped_on_request: true,
-            } => {
-                self.misses = 0;
-                self.stopped_on_request = true;
-                Decision::StoppedOnRequest
-            }
-            Probe::NoAnswer {
-                stopped_on_request: false,
-            } => {
-                self.misses = self.misses.saturating_add(1);
-                // A starting service gets the start grace before it counts as dead.
-                let limit = if self.answered {
-                    cfg.misses
-                } else {
-                    cfg.start_misses()
-                };
-                if self.misses >= limit {
-                    let pid = self
-                        .last_pid
-                        .map_or_else(|| "unknown".to_string(), |p| p.to_string());
-                    return self.restart(format!(
-                        "the service (last pid {pid}) did not answer {limit} probes: killed, \
-                             frozen, stopped without authorisation or not starting; restarted"
-                    ));
+                match service {
+                    ServiceProcess::Running => Decision::Wait,
+                    ServiceProcess::Gone { stopped_on_request } => {
+                        self.silent(stopped_on_request, cfg)
+                    }
                 }
-                Decision::Wait
             }
+            Probe::NoAnswer { stopped_on_request } => self.silent(stopped_on_request, cfg),
         }
+    }
+
+    /// The first probe of a wrong-server episode is still to be reported.
+    #[must_use]
+    pub fn wrong_server_unreported(&self) -> bool {
+        !self.wrong_server_reported
+    }
+
+    /// No answer of the service (nothing answered, or another process answered while the
+    /// service's process is gone).
+    fn silent(&mut self, stopped_on_request: bool, cfg: &WatchdogConfig) -> Decision {
+        if stopped_on_request {
+            self.misses = 0;
+            self.stopped_on_request = true;
+            return Decision::StoppedOnRequest;
+        }
+        self.misses = self.misses.saturating_add(1);
+        // A starting service gets the start grace before it counts as dead.
+        let limit = if self.answered {
+            cfg.misses
+        } else {
+            cfg.start_misses()
+        };
+        if self.misses >= limit {
+            let pid = self
+                .last_pid
+                .map_or_else(|| "unknown".to_string(), |p| p.to_string());
+            return self.restart(format!(
+                "the service (last pid {pid}) did not answer {limit} probes: killed, \
+                 frozen, stopped without authorisation or not starting; restarted"
+            ));
+        }
+        Decision::Wait
     }
 }
 
@@ -351,6 +389,7 @@ mod tests {
         let cfg = cfg();
         let rogue = || Probe::WrongServer {
             detail: "pid 4242 runs C:\\Users\\a\\rogue.exe".to_string(),
+            service: ServiceProcess::Running,
         };
         let mut s = WatchdogState::default();
         assert!(matches!(s.observe(alive(1), &cfg), Decision::Healthy(_)));
@@ -374,6 +413,76 @@ mod tests {
         assert_eq!(s.observe(DOWN, &cfg), Decision::Wait);
         assert_eq!(s.observe(rogue(), &cfg), Decision::Wait);
         assert_eq!(s.observe(DOWN, &cfg), Decision::Restart { pid: Some(10) });
+    }
+
+    /// D-235: when the service's process is gone, a process that answers on its endpoint does
+    /// not keep the watchdog from restarting it — the probes count like unanswered ones (the
+    /// start grace and a requested stop are respected as for silence), and the tamper alarm is
+    /// raised all the same.
+    #[test]
+    fn a_wrong_server_with_the_service_gone_restarts_it() {
+        let cfg = cfg();
+        let rogue = |service| Probe::WrongServer {
+            detail: "pid 4242 runs C:\\Users\\a\\rogue.exe".to_string(),
+            service,
+        };
+        let gone = ServiceProcess::Gone {
+            stopped_on_request: false,
+        };
+        let mut s = WatchdogState::default();
+        assert!(matches!(s.observe(alive(1), &cfg), Decision::Healthy(_)));
+        assert!(s.wrong_server_unreported());
+        assert_eq!(s.observe(rogue(gone), &cfg), Decision::Wait);
+        assert!(!s.wrong_server_unreported());
+        assert_eq!(
+            s.observe(rogue(gone), &cfg),
+            Decision::Restart { pid: Some(10) }
+        );
+        assert_eq!(s.restarts, 1);
+        let kinds: Vec<&str> = s.queued().iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(kinds, ["tamper.ipc_server", "service.restarted"]);
+        assert!(s.queued()[0].1.contains("is gone"), "{:?}", s.queued());
+        // The restarted service exists but cannot serve the squatted name: it is left alone
+        // (it reports the squat itself and keeps trying to bind).
+        for _ in 0..50 {
+            assert_eq!(
+                s.observe(rogue(ServiceProcess::Running), &cfg),
+                Decision::Wait
+            );
+        }
+        assert_eq!(s.restarts, 1);
+        // It dies again: restarted again, after the start grace of a service that never
+        // answered (zero here, so the normal limit).
+        assert_eq!(s.observe(rogue(gone), &cfg), Decision::Wait);
+        assert_eq!(
+            s.observe(rogue(gone), &cfg),
+            Decision::Restart { pid: Some(10) }
+        );
+        // Mixed with plain silence the misses add up.
+        let mut s = WatchdogState::default();
+        s.observe(alive(1), &cfg);
+        assert_eq!(s.observe(DOWN, &cfg), Decision::Wait);
+        assert_eq!(
+            s.observe(rogue(gone), &cfg),
+            Decision::Restart { pid: Some(10) }
+        );
+        // A service that stopped on request stays stopped, whoever answers on its name.
+        let mut s = WatchdogState::default();
+        s.observe(alive(1), &cfg);
+        for _ in 0..5 {
+            assert_eq!(
+                s.observe(
+                    rogue(ServiceProcess::Gone {
+                        stopped_on_request: true
+                    }),
+                    &cfg
+                ),
+                Decision::StoppedOnRequest
+            );
+        }
+        assert_eq!(s.restarts, 0);
+        assert_eq!(s.queued().len(), 1);
+        assert_eq!(s.queued()[0].0, "tamper.ipc_server");
     }
 
     #[test]

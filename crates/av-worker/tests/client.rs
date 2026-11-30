@@ -144,7 +144,12 @@ fn a_worker_that_cannot_build_its_engine_fails_to_start() {
         tmp.path(),
     ))
     .unwrap_err();
-    assert!(matches!(e, WorkerError::Start(_)), "{e}");
+    // The refusal is the worker's own (it ran, in its sandbox, and names the manifest it could
+    // not read): a launcher that failed to start the program at all is a different error.
+    assert!(
+        matches!(&e, WorkerError::Start(m) if m.contains("no-such-set") && m.contains("manifest.bin")),
+        "{e}"
+    );
 }
 
 /// A fake worker that reports ready and then never answers: the scan deadline kills it.

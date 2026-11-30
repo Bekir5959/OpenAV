@@ -11,7 +11,7 @@ use av_tlog::{Entry, Severity};
 
 use crate::core::ServiceCore;
 use crate::realtime::Realtime;
-use crate::watchdog::{Decision, Probe, WatchdogConfig, WatchdogState};
+use crate::watchdog::{Decision, Probe, ServiceProcess, WatchdogConfig, WatchdogState};
 
 /// A named loop of the service.
 type Loop = (&'static str, fn(&ServiceCore));
@@ -123,6 +123,13 @@ pub trait Supervisor {
     /// # Errors
     /// Why it could not be restarted.
     fn restart(&mut self, pid: Option<u32>) -> Result<(), String>;
+
+    /// Whether the service's process exists right now (running, starting, stopping or
+    /// frozen), asked of whatever owns the process — never of the IPC endpoint. `true` when
+    /// it cannot be determined: the answer decides whether a probe answered by another
+    /// process may lead to a restart, and a service that may be healthy is not restarted for
+    /// that (D-230, D-235).
+    fn service_process_exists(&mut self) -> bool;
 }
 
 /// How the watchdog reaches and judges the service.
@@ -149,9 +156,14 @@ impl WatchdogTarget {
         }
     }
 
-    /// One probe (the answer deadline is `timeout`).
+    /// One probe (the answer deadline is `timeout`). `service_process_exists` is asked only
+    /// when another process answered on the endpoint.
     #[must_use]
-    pub fn probe(&self, timeout: Duration) -> Probe {
+    pub fn probe(
+        &self,
+        timeout: Duration,
+        service_process_exists: &mut dyn FnMut() -> bool,
+    ) -> Probe {
         match av_ipc::call_with_timeout(
             &self.endpoint,
             Some(&self.service_image),
@@ -159,8 +171,18 @@ impl WatchdogTarget {
             timeout,
         ) {
             Ok(Response::Pong { progress, pid }) => Probe::Alive { progress, pid },
-            // Another process answered on the endpoint: tampering, not a dead service.
-            Err(av_ipc::CallError::WrongServer(detail)) => Probe::WrongServer { detail },
+            // Another process answered on the endpoint: tampering. Whether the service is
+            // dead as well is the supervisor's knowledge, not the endpoint's.
+            Err(av_ipc::CallError::WrongServer(detail)) => Probe::WrongServer {
+                detail,
+                service: if service_process_exists() {
+                    ServiceProcess::Running
+                } else {
+                    ServiceProcess::Gone {
+                        stopped_on_request: self.stop_marker.is_file(),
+                    }
+                },
+            },
             _ => Probe::NoAnswer {
                 stopped_on_request: self.stop_marker.is_file(),
             },
@@ -197,12 +219,23 @@ pub fn run_watchdog(
     let timeout = cfg.interval.max(Duration::from_secs(1));
     let mut announced = None;
     while keep_running() {
-        let probe = target.probe(timeout);
-        if let Probe::WrongServer { detail } = &probe {
-            eprintln!(
+        let probe = target.probe(timeout, &mut || supervisor.service_process_exists());
+        if let Probe::WrongServer { detail, service } = &probe {
+            let text = format!(
                 "openav watchdog: the service's endpoint was answered by another process \
-                 ({detail})"
+                 ({detail}); the service's process {}",
+                match service {
+                    ServiceProcess::Running => "exists",
+                    ServiceProcess::Gone { .. } => "is gone",
+                }
             );
+            eprintln!("{text}");
+            // The queued alarm reaches the service's log only once the service answers, which
+            // the other process may prevent for good: the first probe of an episode is also
+            // written where it survives without the service.
+            if state.wrong_server_unreported() {
+                crate::platform::report_alarm(&text);
+            }
         }
         match state.observe(probe.clone(), cfg) {
             Decision::Healthy(queued) => {
@@ -288,10 +321,101 @@ impl Supervisor for ChildSupervisor {
         self.end_child();
         self.spawn()
     }
+
+    fn service_process_exists(&mut self) -> bool {
+        // `Ok(None)`: the child has not exited (a frozen child counts as existing). An error
+        // tells nothing: existing.
+        self.child
+            .as_mut()
+            .is_some_and(|c| !matches!(c.try_wait(), Ok(Some(_))))
+    }
 }
 
 impl Drop for ChildSupervisor {
     fn drop(&mut self) {
         self.end_child();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::arithmetic_side_effects)]
+
+    use std::cell::Cell;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+
+    /// A supervisor whose service "process" exists or not as the test says; a restart brings
+    /// it into existence (it still cannot serve the name another process holds).
+    struct Fake {
+        exists: bool,
+        restarts: u32,
+    }
+
+    impl Supervisor for Fake {
+        fn restart(&mut self, _pid: Option<u32>) -> Result<(), String> {
+            self.restarts += 1;
+            self.exists = true;
+            Ok(())
+        }
+
+        fn service_process_exists(&mut self) -> bool {
+            self.exists
+        }
+    }
+
+    /// D-235 against a real endpoint: this test process serves the service's endpoint, and
+    /// the watchdog expects another image there, so every probe is refused as a wrong server.
+    /// With the service's process gone the watchdog restarts it (once: afterwards the process
+    /// exists); with the process existing it never does.
+    #[test]
+    fn a_squatted_endpoint_does_not_keep_a_dead_service_down() {
+        let tmp = tempfile::tempdir().unwrap();
+        let endpoint = Endpoint(tmp.path().join("ipc.sock").display().to_string());
+        let server = av_ipc::Server::bind(&endpoint).unwrap();
+        let waker = server.waker();
+        let stop = Arc::new(AtomicBool::new(false));
+        let accepting = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    drop(server.accept());
+                }
+            })
+        };
+        let target = WatchdogTarget::new(endpoint, tmp.path(), PathBuf::from("/bin/sh"));
+        assert!(matches!(
+            target.probe(Duration::from_secs(5), &mut || true),
+            Probe::WrongServer {
+                service: ServiceProcess::Running,
+                ..
+            }
+        ));
+        let cfg = WatchdogConfig {
+            interval: Duration::from_millis(1),
+            misses: 2,
+            start_grace: Duration::ZERO,
+        };
+        let run = |exists: bool| {
+            let mut sup = Fake {
+                exists,
+                restarts: 0,
+            };
+            let probes = Cell::new(0_u32);
+            let keep = || {
+                probes.set(probes.get() + 1);
+                probes.get() <= 20
+            };
+            let decided = run_watchdog(&target, &cfg, &mut sup, &keep, false);
+            assert_eq!(decided, u64::from(sup.restarts));
+            sup.restarts
+        };
+        assert_eq!(run(false), 1, "the dead service is restarted");
+        assert_eq!(run(true), 0, "an existing service is left alone");
+        stop.store(true, Ordering::Release);
+        waker.wake();
+        accepting.join().unwrap();
     }
 }

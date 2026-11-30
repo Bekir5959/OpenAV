@@ -24,6 +24,20 @@ pub fn fallback() -> Arc<dyn Fallback> {
     }
 }
 
+/// Writes an alarm that must survive without the service's own log (the watchdog's, while
+/// the service cannot be reached): the Windows Application event log (source `OpenAV`, type
+/// warning); elsewhere the caller's stderr line is all there is.
+pub fn report_alarm(text: &str) {
+    #[cfg(windows)]
+    {
+        win::EventLogFallback::report_warning(text);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+    }
+}
+
 /// Makes sure service `name` runs: `Some(problem)` when it was not running (it is started
 /// again, or the start failed); `None` when it runs. Always `None` off Windows (the
 /// development watchdog is not supervised by the service).

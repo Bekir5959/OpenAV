@@ -744,15 +744,31 @@ pub fn execute(
                 path,
                 expected,
             } => {
-                if std::fs::symlink_metadata(path).is_err() {
-                    (
-                        true,
-                        "already gone".to_owned(),
-                        "created-gone",
+                match std::fs::symlink_metadata(path) {
+                    // Only "no such file" means gone, and a name the operating system
+                    // refuses as a file name (over-long, malformed), which no file can have.
+                    // Any other error (access denied, an I/O error) says nothing about the
+                    // file: it may still be there.
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidFilename
+                        ) =>
+                    {
+                        (
+                            true,
+                            "already gone".to_owned(),
+                            "created-gone",
+                            path.clone(),
+                        )
+                    }
+                    Err(e) => (
+                        false,
+                        format!("cannot tell whether it is still there: {e}"),
+                        "failed",
                         path.clone(),
-                    )
-                } else {
-                    match verify_recorded(Path::new(path), file, expected) {
+                    ),
+                    Ok(_) => match verify_recorded(Path::new(path), file, expected) {
                         // Not the file the attackers created: kept, and said so.
                         Err(why) => (
                             false,
@@ -783,7 +799,7 @@ pub fn execute(
                             ),
                             Err(e) => (false, e.to_string(), "failed", path.clone()),
                         },
-                    }
+                    },
                 }
             }
             Step::Skip { path, reason, .. } => (false, reason.clone(), "skipped", path.clone()),
@@ -808,11 +824,16 @@ pub fn execute(
             detail,
         });
     }
-    if let Err(e) = cache.journal().flush()
-        && let Some(last) = results.last_mut()
-    {
-        last.ok = false;
-        last.detail = format!("{}; journal not flushed: {e}", last.detail);
+    // Every rollback record is flushed when it is appended, so normally nothing is pending
+    // here. If the final flush fails, every record that is not on stable storage yet (and at
+    // least the last one) may be lost: none of those steps counts as done.
+    let pending = usize::try_from(cache.journal().unsynced()).unwrap_or(usize::MAX);
+    if let Err(e) = cache.journal().flush() {
+        let from = results.len().saturating_sub(pending.max(1));
+        for r in results.iter_mut().skip(from) {
+            r.ok = false;
+            r.detail = format!("{}; journal not flushed: {e}", r.detail);
+        }
     }
     results
 }
@@ -1935,6 +1956,41 @@ mod tests {
         assert!(!results[0].ok, "{results:#?}");
         assert!(results[0].detail.contains("NOT journaled"), "{results:#?}");
         assert!(!handled(&results[0]));
+    }
+
+    /// A created file whose path cannot be examined is not "already gone": only "no such
+    /// file" is. Here the lookup fails because a parent is a regular file (`ENOTDIR`; Windows
+    /// reports that case as "path not found", so the test is Unix-only).
+    #[cfg(unix)]
+    #[test]
+    fn a_created_file_that_cannot_be_examined_is_not_reported_gone() {
+        let (_t, work, mut cache, t0) = scene();
+        let attacker = Proc { pid: 50, start: 1 };
+        let blocker = work.join("plain-file");
+        std::fs::write(&blocker, b"x").unwrap();
+        let path = blocker.join("note.locked").to_string_lossy().into_owned();
+        let err = std::fs::symlink_metadata(&path).unwrap_err();
+        assert_ne!(err.kind(), std::io::ErrorKind::NotFound, "{err}");
+        let steps = vec![
+            Step::RemoveCreated {
+                file: FileIdentity::path(&path),
+                path,
+                expected: Expected::default(),
+            },
+            Step::RemoveCreated {
+                file: FileIdentity::path("/x/gone"),
+                path: work.join("gone.locked").to_string_lossy().into_owned(),
+                expected: Expected::default(),
+            },
+        ];
+        let results = execute(&steps, &mut cache, attacker, &|| t0);
+        assert_eq!(results[0].outcome, "failed", "{results:#?}");
+        assert!(!results[0].ok);
+        assert!(results[0].detail.contains("cannot tell"), "{results:#?}");
+        assert!(!handled(&results[0]));
+        // A path that really is not there still counts as gone.
+        assert_eq!(results[1].outcome, "created-gone", "{results:#?}");
+        assert!(results[1].ok && handled(&results[1]));
     }
 
     #[test]

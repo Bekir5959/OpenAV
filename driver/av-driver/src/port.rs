@@ -11,7 +11,7 @@
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::ptr;
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 use av_driver_logic::client::ClientCell;
 use av_driver_logic::control::{ControlResult, ControlTargets, acceptable_len, handle};
@@ -69,6 +69,10 @@ impl ClientPort {
 
 /// The connected client's port.
 pub static CLIENT_PORT: ClientPort = ClientPort(UnsafeCell::new(ptr::null_mut()));
+
+/// Whether [`CLIENT_PORT`] holds a port that is still to be closed: set by the connect callback
+/// after it stored the port, taken by the one [`disconnect_client`] call that closes it.
+static CLIENT_PORT_OPEN: AtomicBool = AtomicBool::new(false);
 
 /// Creates the server port. Returns the status of the first failing call.
 pub fn create(filter: *mut _FLT_FILTER) -> NTSTATUS {
@@ -164,6 +168,7 @@ unsafe extern "C" fn connect_notify(
     // decision that sees the client before this store finds a null port, which FltSendMessage
     // reports as a failure (fail-open, counted).
     unsafe { CLIENT_PORT.as_mut_ptr().write(client_port) };
+    CLIENT_PORT_OPEN.store(true, Ordering::Release);
     if !connection_cookie.is_null() {
         // SAFETY: non-null out pointer provided by the Filter Manager.
         unsafe { connection_cookie.write(ptr::null_mut()) };
@@ -173,16 +178,22 @@ unsafe extern "C" fn connect_notify(
 
 /// Closes the client port, if one is open, and resets the client state (no client, empty
 /// protected table, default mode). Used by the disconnect callback and by the unload, which must
-/// not leave a connected client's port open (D-232). Idempotent: `FltCloseClientPort` does
-/// nothing for a port variable that is already null.
+/// not leave a connected client's port open (D-232). Idempotent by our own state
+/// ([`CLIENT_PORT_OPEN`]): only the call that takes the flag closes the port, so
+/// `FltCloseClientPort` is never called for a port variable that is null or already closed (the
+/// disconnect callback that follows an unload's close finds the flag clear; D-238).
 pub fn disconnect_client() {
     // Readable until FltUnregisterFilter has returned (`state`), so also during the unload.
     let filter = state::filter();
-    if !filter.is_null() {
+    // The variable itself is not read: only the Filter Manager's routines may touch it while a
+    // send can be in flight. Without a filter handle the flag is left for a call that has one.
+    if !filter.is_null() && CLIENT_PORT_OPEN.swap(false, Ordering::AcqRel) {
         // SAFETY: `filter` is the registered filter (it is cleared only after
-        // FltUnregisterFilter returned); the address of the client port variable is passed as
-        // the API requires: the routine closes the port, if any, and sets the variable to null
-        // under the Filter Manager's synchronisation with FltSendMessage.
+        // FltUnregisterFilter returned). The flag was set, so the connect callback stored a
+        // client port in the variable, and this call took the flag, so no other call closes
+        // that port. The address of the variable is passed as the API requires: the routine
+        // closes the port and sets the variable to null under the Filter Manager's
+        // synchronisation with FltSendMessage.
         unsafe { FltCloseClientPort(filter, CLIENT_PORT.as_mut_ptr()) };
     }
     let _ = CLIENT.disconnect();

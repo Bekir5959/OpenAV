@@ -260,6 +260,21 @@ fn local_path(path: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
+/// The identity of the file a request is about: `FileIdInformation` (volume serial number and
+/// 128-bit file ID) as the driver read it from the file object that is being mapped. `None`
+/// when the driver could not read one and sent all zeros (a file system without file IDs,
+/// T-272): such a request names its file by the path alone.
+#[must_use]
+pub fn requested_identity(request: &ScanRequest) -> Option<av_fs::FileId> {
+    if request.volume_serial == 0 && request.file_id == [0; 16] {
+        return None;
+    }
+    Some(av_fs::FileId::from_file_id_info(
+        request.volume_serial,
+        request.file_id,
+    ))
+}
+
 /// The engine as the driver's [`ScanService`].
 #[derive(Debug)]
 pub struct EngineService {
@@ -313,6 +328,9 @@ impl ScanService for EngineService {
         let mut scanner = self.engine.scanner();
         // No-follow open: the driver names the file that is being mapped; a link in its place
         // would be another file (the mapping itself is decided by the driver's file object).
+        // The file opened here must also be that very file (T-263): a name that was moved to
+        // another file since the driver looked is a failed scan, never a verdict about the
+        // other file.
         let record = scan_path(
             &self.engine,
             &mut scanner,
@@ -320,6 +338,7 @@ impl ScanService for EngineService {
             nt_path.clone(),
             false,
             true,
+            requested_identity(request),
         );
         let outcome = Self::outcome_of(&record);
         let reason = record
@@ -493,18 +512,32 @@ mod tests {
     use av_driver_client::mock::MockPort;
     use av_driver_proto::{ExecRequest, Verdict as Wire, WidePath};
 
-    fn request(port: &MockPort, id: u64, path: &std::path::Path) {
+    /// The identity the driver reads from a file object, as it travels in a request: all zeros
+    /// for a file that does not exist (the driver sends zeros when it cannot read one).
+    fn identity_of(path: &std::path::Path) -> (u64, [u8; 16]) {
+        std::fs::File::open(path)
+            .and_then(|f| av_fs::file_id(&f))
+            .map_or((0, [0; 16]), av_fs::FileId::to_file_id_info)
+    }
+
+    /// Sends a request for `path` that carries `identity`, encoded as the driver encodes it.
+    fn request_with(port: &MockPort, id: u64, path: &std::path::Path, identity: (u64, [u8; 16])) {
         let units: Vec<u16> = path.to_string_lossy().encode_utf16().collect();
         port.push_exec_request(&ExecRequest {
             request_id: id,
             pid: 1234,
             process_create_time: 1,
-            volume_serial: 1,
-            file_id: [0; 16],
+            volume_serial: identity.0,
+            file_id: identity.1,
             flags: ExecFlags::IMAGE,
             path: WidePath::Units(&units),
         })
         .unwrap();
+    }
+
+    /// A request as the driver sends it: the path and the identity of the file behind it.
+    fn request(port: &MockPort, id: u64, path: &std::path::Path) {
+        request_with(port, id, path, identity_of(path));
     }
 
     fn stats() -> Stats {
@@ -599,6 +632,165 @@ mod tests {
             assert!(event.to_json().is_object());
             assert!(!event.to_human().is_empty());
         }
+    }
+
+    /// T-263 / T-272: a request is about one file, named by its identity. A path that holds
+    /// another file than the one the driver identified is a failed scan (fallback, reported) —
+    /// never a verdict about the other file, in either direction; without an identity (all
+    /// zeros) the path alone names the file.
+    #[test]
+    fn a_request_is_answered_for_the_identified_file_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let evil = dir.path().join("eicar.com");
+        std::fs::write(&evil, av_testkit::eicar()).unwrap();
+        let good = dir.path().join("hello.txt");
+        std::fs::write(&good, b"hello world\n").unwrap();
+        assert_ne!(identity_of(&evil), identity_of(&good));
+        assert_ne!(identity_of(&evil), (0, [0; 16]));
+
+        let port = Arc::new(MockPort::new());
+        port.set_stats(stats());
+        // 1: the malicious file was mapped, its name now holds the clean file.
+        request_with(&port, 1, &good, identity_of(&evil));
+        // 2: the clean file was mapped, its name now holds the malicious file.
+        request_with(&port, 2, &evil, identity_of(&good));
+        // 3: no identity (file system without file IDs): by name.
+        request_with(&port, 3, &evil, (0, [0; 16]));
+        // 4: only the volume differs.
+        let (volume, id) = identity_of(&good);
+        request_with(&port, 4, &good, (volume ^ 1, id));
+        // 5: the genuine identity.
+        request(&port, 5, &good);
+
+        let engine = Arc::new(build_engine(&EngineOptions::default()).unwrap());
+        let opts = ListenOptions {
+            mode: Mode::Enforce,
+            block_suspicious: false,
+            duration: Some(Duration::from_secs(3)),
+            workers: 2,
+        };
+        let mut events = Vec::new();
+        let summary =
+            run_listen(port.clone(), engine, &opts, &mut |e| events.push(e.clone())).unwrap();
+
+        let scanned = |id: u64| {
+            events
+                .iter()
+                .find_map(|e| match e {
+                    DriverEvent::Scanned {
+                        request_id,
+                        outcome,
+                        reason,
+                        ..
+                    } if *request_id == id => Some((*outcome, reason.clone())),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no scan event for request {id}: {events:?}"))
+        };
+        for id in [1, 2, 4] {
+            assert_eq!(
+                scanned(id),
+                (
+                    ScanOutcome::Failed,
+                    Some(crate::IDENTITY_MISMATCH.to_owned())
+                ),
+                "request {id}"
+            );
+        }
+        assert_eq!(scanned(3).0, ScanOutcome::Malicious);
+        assert_eq!(scanned(5).0, ScanOutcome::Clean);
+        let replies = port.replies();
+        assert_eq!(replies.len(), 5);
+        let verdict = |id| {
+            replies
+                .iter()
+                .find(|r| r.verdict.request_id == id)
+                .unwrap()
+                .verdict
+                .verdict
+        };
+        // A failed scan fails open (D-202) and is counted as a fallback, not as a scan result.
+        assert_eq!(verdict(1), Wire::Allow);
+        assert_eq!(verdict(2), Wire::Allow);
+        assert_eq!(verdict(3), Wire::Block);
+        assert_eq!(verdict(4), Wire::Allow);
+        assert_eq!(verdict(5), Wire::Allow);
+        assert_eq!(summary.metrics.fallback_error, 3, "events: {events:?}");
+        assert_eq!(summary.metrics.scan_replies, 2);
+        assert_eq!(summary.metrics.blocks_sent, 1);
+    }
+
+    /// The identity fields of a request are `FILE_ID_INFORMATION` as the file system fills it;
+    /// they travel through the protocol unchanged and give the identity that a handle to the
+    /// same file has in this process.
+    #[test]
+    fn request_identities_keep_the_file_id_information_layout() {
+        // NTFS: the 64-bit file reference (48-bit record number, 16-bit sequence number) in the
+        // low half of the identifier, the high half zero. ReFS: all 128 bits.
+        let ntfs_reference: u64 = (0x002a << 48) | 0x0000_0001_e240;
+        let mut ntfs = [0u8; 16];
+        ntfs[..8].copy_from_slice(&ntfs_reference.to_le_bytes());
+        let refs: [u8; 16] = std::array::from_fn(|i| 0xf0 - u8::try_from(i).unwrap());
+        for (serial, identifier) in [
+            (0xa4b2_c6d8_e0f2_1436_u64, ntfs),
+            (0x0000_0000_9c1e_55aa, refs),
+            (0, ntfs),
+            (7, [0; 16]),
+        ] {
+            let units: Vec<u16> = "\\Device\\HarddiskVolume4\\a.exe".encode_utf16().collect();
+            let sent = ExecRequest {
+                request_id: 9,
+                pid: 4321,
+                process_create_time: 0,
+                volume_serial: serial,
+                file_id: identifier,
+                flags: ExecFlags::IMAGE,
+                path: WidePath::Units(&units),
+            };
+            let mut wire = [0u8; av_driver_proto::MAX_EXEC_REQUEST_LEN];
+            let len = av_driver_proto::encode_exec_request(&mut wire, &sent).unwrap();
+            let av_driver_proto::Message::ExecRequest(got) =
+                av_driver_proto::Message::decode_from_driver(&wire[..len]).unwrap()
+            else {
+                panic!("not an execution request");
+            };
+            assert_eq!((got.volume_serial, got.file_id), (serial, identifier));
+            let now = Instant::now();
+            let request = ScanRequest {
+                request_id: got.request_id,
+                pid: got.pid,
+                process_create_time: got.process_create_time,
+                volume_serial: got.volume_serial,
+                file_id: got.file_id,
+                flags: got.flags,
+                path: units.clone(),
+                received: now,
+                reply_by: now,
+            };
+            let id = requested_identity(&request).unwrap();
+            assert_eq!(id.volume, serial);
+            assert_eq!(id.index, u128::from_le_bytes(identifier));
+            assert_eq!(id.to_file_id_info(), (serial, identifier));
+        }
+        assert_eq!(
+            u128::from_le_bytes(ntfs),
+            u128::from(ntfs_reference),
+            "an NTFS file reference is the low half"
+        );
+        // All zeros: the driver could not read an identity.
+        let now = Instant::now();
+        let unknown = ScanRequest {
+            request_id: 1,
+            pid: 1,
+            process_create_time: 0,
+            volume_serial: 0,
+            file_id: [0; 16],
+            flags: ExecFlags::IMAGE,
+            path: Vec::new(),
+            received: now,
+            reply_by: now,
+        };
+        assert_eq!(requested_identity(&unknown), None);
     }
 
     #[test]

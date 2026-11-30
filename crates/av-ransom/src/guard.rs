@@ -601,6 +601,11 @@ impl Guard {
                 ),
             });
         }
+        if let Some(e) = &parsed.compact_error {
+            records.push(GuardRecord::Warning {
+                message: format!("the journal is larger than its limit and was not compacted: {e}"),
+            });
+        }
         let (mut baseline_files, mut baseline_errors) = (0u64, 0u64);
         if guard.opts.baseline {
             let (files, errors) = walk_files(
@@ -944,14 +949,10 @@ impl Guard {
         // The subject's image and protection (a subject that is not running any more has
         // neither; its tree is still walked below: a dropper often exits after starting its
         // worker).
-        let subject_by_name = self.subject_name_protection(subject);
-        let (image, protected) = match process::inspect(subject, &self.ancestors) {
-            Ok(f) => {
-                let protected = f.protection(subject_by_name).map(str::to_owned);
-                (f.image, protected)
-            }
-            Err(_) => (None, None),
-        };
+        let inspected = process::inspect(subject, &self.ancestors).ok();
+        let image = inspected.as_ref().and_then(|f| f.image.clone());
+        let subject_by_name = self.subject_name_protection(subject, image.as_deref());
+        let protected = inspected.and_then(|f| f.protection(subject_by_name).map(str::to_owned));
         let interpreter = image
             .as_ref()
             .is_some_and(|p| av_core::is_interpreter(&p.to_string_lossy()));
@@ -1429,15 +1430,20 @@ impl Guard {
         rollback_command(&self.opts.state_dir, subject, members)
     }
 
-    /// Whether name protection may shield the convicted `subject` (D-225). Decided from
-    /// operating-system facts at the time of the response: the subject's **live parent** must
-    /// be a system parent at its exact path (`services.exe`, `wininit.exe`, `winlogon.exe`,
-    /// `smss.exe`; older than the subject, so not a reused PID). What the process tree does
+    /// Whether name protection may shield the convicted `subject` running `image` (D-225).
+    /// Decided from operating-system facts at the time of the response: the subject's **live
+    /// parent** must be the system program that starts `image`, at its exact path
+    /// (`services.exe` for a service host, `winlogon.exe` for the desktop window manager, …;
+    /// [`process::system_parent_images_for`], D-239; older than the subject, so not a reused
+    /// PID). What the process tree does
     /// not know never grants protection — a launcher that starts a hollowed genuine
     /// `svchost.exe` and exits leaves it without a live system parent. The tree is used only
     /// as evidence against: a creator the sensor recorded that is not that parent (parent-PID
     /// spoofing) removes the protection.
-    fn subject_name_protection(&self, subject: ProcessKey) -> bool {
+    fn subject_name_protection(&self, subject: ProcessKey, image: Option<&Path>) -> bool {
+        let Some(image) = image else {
+            return false;
+        };
         let parent = process::live_parent(subject);
         let creator = self
             .ransom
@@ -1445,7 +1451,11 @@ impl Guard {
             .get(&subject)
             .and_then(|n| n.creator)
             .filter(|c| *c != ProcessKey::NONE);
-        name_protection_allowed(parent.as_ref(), creator, &process::system_parent_images())
+        name_protection_allowed(
+            parent.as_ref(),
+            creator,
+            &process::system_parent_images_for(image),
+        )
     }
 
     /// Tells the guard that its sensor has delivered every event up to `sensor_time` (FILETIME
@@ -2146,6 +2156,10 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(t.path()).unwrap();
         let mut g = test_guard(&base, ResponseMode::default());
+        // Every subject is taken to run a name-protected image, so the parent decides.
+        let protected_image = process::protected_images().remove(0);
+        assert!(!process::system_parent_images_for(&protected_image).is_empty());
+        let image = Some(protected_image.as_path());
         let mut launcher = std::process::Command::new("sleep")
             .arg("30")
             .spawn()
@@ -2172,28 +2186,31 @@ mod tests {
         g.on_event(&start_event(orphan, ProcessKey::NONE));
         g.on_event(&start_event(under_placeholder, unseen_parent));
         assert!(
-            !g.subject_name_protection(hollowed),
+            !g.subject_name_protection(hollowed, image),
             "started by a running unprotected launcher"
         );
         assert!(
-            !g.subject_name_protection(orphan),
+            !g.subject_name_protection(orphan, image),
             "no parent known to the tree: no live system parent either"
         );
         assert!(
-            !g.subject_name_protection(under_placeholder),
+            !g.subject_name_protection(under_placeholder, image),
             "a parent the guard never saw grants nothing"
         );
         assert!(
-            !g.subject_name_protection(ProcessKey {
-                pid: 4250,
-                start_time: 9
-            }),
+            !g.subject_name_protection(
+                ProcessKey {
+                    pid: 4250,
+                    start_time: 9
+                },
+                image
+            ),
             "not in the tree"
         );
         // A real running process whose live parent is this test (an ordinary program), and
         // which the tree has never seen: not shielded.
         assert!(
-            !g.subject_name_protection(l),
+            !g.subject_name_protection(l, image),
             "the live parent is not a system parent"
         );
         launcher.kill().unwrap();

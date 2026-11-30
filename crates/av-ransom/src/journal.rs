@@ -53,7 +53,9 @@ pub const JOURNAL_FILE: &str = "journal.jsonl";
 /// The compacted journal while it is written (never read; a stale one is removed).
 const COMPACT_FILE: &str = "journal.jsonl.compact";
 /// The compacted journal once it is complete: its content replaces the journal's, also after
-/// a crash ([`Journal::read`] finishes the copy).
+/// a crash ([`Journal::read`] finishes the copy). It is emptied and removed under the
+/// journal's exclusive lock as soon as the journal holds its content; an **empty** commit file
+/// is one that was already applied and never replaces anything.
 const COMMIT_FILE: &str = "journal.jsonl.commit";
 /// Bad lines remembered (more are possible; the count stops here).
 const MAX_BAD_LINES: usize = 10_000;
@@ -220,6 +222,9 @@ pub struct Parsed {
     pub dropped_activities: u64,
     /// Size of the journal file that was read, in bytes.
     pub bytes: u64,
+    /// Why the journal, although larger than its limit, could not be compacted after this
+    /// read (set by [`crate::backup::BackupCache::open`]; the read itself is complete).
+    pub compact_error: Option<String>,
 }
 
 /// Parses a whole journal held in memory.
@@ -266,6 +271,35 @@ fn replace_content(journal: &av_fs::SafeFile, from: &av_fs::SafeFile) -> io::Res
     dst.seek(SeekFrom::Start(0))?;
     io::copy(&mut src, &mut dst)?;
     dst.sync_all()
+}
+
+/// Retires a commit file whose content the journal holds. A commit file that still has
+/// content is retired under the journal's exclusive lock, held by the caller: once the lock is
+/// released others append to the journal, and a commit file that still had its content then
+/// would make the next read replace the journal by the compacted content, losing those
+/// records. (An already empty one needs no lock: there is nothing left to apply.)
+///
+/// The file is emptied first and then removed. Emptying alone is enough (an empty commit file
+/// is never applied, and a reader that opened the file before it was removed sees it empty
+/// under the lock), so a removal that fails afterwards — another handle on Windows — is left
+/// to the next read. Only when the file can be neither emptied nor removed is it an error.
+fn retire_commit(commit: av_fs::SafeFile) -> io::Result<()> {
+    let emptied = {
+        let f = commit.file();
+        f.set_len(0).and_then(|()| f.sync_all())
+    };
+    let deleted = commit.delete();
+    match (emptied, deleted) {
+        (Ok(()), _) | (_, Ok(())) => Ok(()),
+        (Err(e), Err(d)) => Err(io::Error::new(
+            e.kind(),
+            format!(
+                "the applied commit file {COMMIT_FILE} could be neither emptied ({e}) nor \
+                 removed ({d}); remove it before the journal is read again, or the records \
+                 appended since are lost"
+            ),
+        )),
+    }
 }
 
 fn not_found(e: &av_fs::OpenError) -> bool {
@@ -345,6 +379,12 @@ impl Journal {
         }
         self.unsynced = 0;
         Ok(())
+    }
+
+    /// Appended records that are not flushed to stable storage yet.
+    #[must_use]
+    pub fn unsynced(&self) -> u32 {
+        self.unsynced
     }
 
     /// Reads and parses the journal as a stream (missing file = empty); see the module
@@ -431,23 +471,42 @@ impl Journal {
     }
 
     /// Completes a compaction that was interrupted after its commit point: the commit file
-    /// holds the whole compacted journal and replaces the journal's content.
+    /// holds the whole compacted journal and replaces the journal's content. The decision is
+    /// taken under the journal's exclusive lock, so a compaction that is just finishing in
+    /// another process is seen finished.
+    ///
+    /// An empty commit file was already applied (see [`retire_commit`]) and is only removed.
+    /// That needs neither the lock nor a handle on the journal: a commit file never gains
+    /// content after it was emptied, and the journal may be open for appending — by this
+    /// `Journal` or another process — which on Windows excludes the handle that rewrites it.
     fn recover(&self) -> io::Result<()> {
-        let commit = match self.dir.open_child_for_delete(&OsString::from(COMMIT_FILE)) {
+        let other = |e: av_fs::OpenError| io::Error::other(e.to_string());
+        // Opened for writing: the file is emptied before it is removed.
+        let commit = match self.dir.open_child(&OsString::from(COMMIT_FILE), true) {
             Ok(c) => c,
             Err(e) if not_found(&e) => return Ok(()),
-            Err(e) => return Err(io::Error::other(e.to_string())),
+            Err(e) => return Err(other(e)),
         };
+        if commit.file().metadata()?.len() == 0 {
+            return retire_commit(commit);
+        }
+        // The journal is created when it is missing. That handle is closed before the journal
+        // is opened for rewriting: an append handle shares the file neither with a handle that
+        // may delete it nor with one that excludes writers (a sharing violation on Windows).
+        drop(
+            self.dir
+                .open_append(&OsString::from(JOURNAL_FILE), true)
+                .map_err(other)?,
+        );
         let journal = self
             .dir
-            .open_append(&OsString::from(JOURNAL_FILE), true)
-            .and_then(|_| self.dir.open_child(&OsString::from(JOURNAL_FILE), true))
-            .map_err(|e| io::Error::other(e.to_string()))?;
-        {
-            let _lock = journal.lock(LockMode::Exclusive, LOCK_TIMEOUT)?;
+            .open_child(&OsString::from(JOURNAL_FILE), true)
+            .map_err(other)?;
+        let _lock = journal.lock(LockMode::Exclusive, LOCK_TIMEOUT)?;
+        if commit.file().metadata()?.len() > 0 {
             replace_content(&journal, &commit)?;
         }
-        commit.delete().map_err(|e| io::Error::other(e.to_string()))
+        retire_commit(commit)
     }
 
     /// Rewrites a journal that outgrew its limit: it then holds the records `parsed` kept of
@@ -464,7 +523,8 @@ impl Journal {
     /// # Errors
     /// I/O errors (e.g. the journal is held open by another process on Windows); the journal
     /// is unchanged unless the commit point was passed, in which case the next read completes
-    /// the rewrite.
+    /// the rewrite. An error after the journal was rewritten (the applied commit file could
+    /// not be retired) leaves `parsed` describing the rewritten journal.
     pub fn compact(&mut self, parsed: &mut Parsed) -> io::Result<bool> {
         if parsed.bytes <= self.max_bytes {
             return Ok(false);
@@ -528,8 +588,9 @@ impl Journal {
         self.dir.sync()?;
         replace_content(&journal, &tmp)?;
         parsed.bytes = journal.file().metadata()?.len();
+        // Still under the lock: nobody has appended to the compacted journal yet.
+        let retired = retire_commit(tmp);
         drop(lock);
-        tmp.delete().map_err(other)?;
         let mut kept = lines.iter();
         let before = parsed.records.len();
         parsed
@@ -539,7 +600,9 @@ impl Journal {
         parsed.dropped_activities = parsed
             .dropped_activities
             .saturating_add(u64::try_from(cut).unwrap_or(u64::MAX));
-        Ok(true)
+        // The journal is rewritten and `parsed` describes it; the error is still the caller's
+        // to report.
+        retired.map(|()| true)
     }
 }
 
@@ -792,6 +855,58 @@ mod tests {
         assert!(j.compact(&mut parsed).unwrap());
         assert!(!t.path().join(COMPACT_FILE).exists());
         assert_eq!(j.read().unwrap().records, parsed.records);
+    }
+
+    /// D-236: a commit file that was already applied (emptied under the lock, its removal
+    /// failed or was interrupted) never replaces the journal: the records appended since the
+    /// compaction are still there after the next read, and the leftover is removed.
+    #[test]
+    fn an_applied_commit_file_does_not_replace_the_journal() {
+        let t = tempfile::tempdir().unwrap();
+        let mut j = Journal::new(av_fs::open_dir_no_follow(t.path()).unwrap()).with_limit(1024);
+        let appended = vec![backup(&"cd".repeat(16)), activity_at(7, 1)];
+        for r in &appended {
+            j.append(r).unwrap();
+        }
+        j.flush().unwrap();
+        std::fs::write(t.path().join(COMMIT_FILE), b"").unwrap();
+        assert_eq!(j.read().unwrap().records, appended);
+        assert!(!t.path().join(COMMIT_FILE).exists());
+        // A compaction leaves no commit file behind, and what is appended after it survives
+        // every later read (also through a second handle, as another process would have).
+        for n in 0..50 {
+            j.append(&activity_at(10 + u64::from(n), n)).unwrap();
+        }
+        j.flush().unwrap();
+        let mut parsed = j.read().unwrap();
+        assert!(j.compact(&mut parsed).unwrap());
+        assert!(!t.path().join(COMMIT_FILE).exists());
+        let late = activity_at(99, 99);
+        j.append(&late).unwrap();
+        j.flush().unwrap();
+        let other = Journal::new(av_fs::open_dir_no_follow(t.path()).unwrap()).with_limit(1024);
+        let mut expected = parsed.records.clone();
+        expected.push(late);
+        assert_eq!(other.read().unwrap().records, expected);
+        assert_eq!(j.read().unwrap().records, expected);
+    }
+
+    /// A reader that opened the commit file while a compaction was finishing (it waits for
+    /// the journal's lock) finds the file emptied once it holds the lock, also when the name
+    /// is already gone: `retire_commit` empties the file through the handle before removing
+    /// it, so every other handle sees no content to apply.
+    #[test]
+    fn a_retired_commit_file_is_empty_for_handles_opened_before() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = av_fs::open_dir_no_follow(t.path()).unwrap();
+        std::fs::write(t.path().join(COMMIT_FILE), b"old compacted content\n").unwrap();
+        let commit = dir.open_child(&OsString::from(COMMIT_FILE), true).unwrap();
+        #[cfg(unix)]
+        let earlier = std::fs::File::open(t.path().join(COMMIT_FILE)).unwrap();
+        retire_commit(commit).unwrap();
+        assert!(!t.path().join(COMMIT_FILE).exists());
+        #[cfg(unix)]
+        assert_eq!(earlier.metadata().unwrap().len(), 0);
     }
 
     /// The streaming reader refuses an over-long line without keeping it and goes on with

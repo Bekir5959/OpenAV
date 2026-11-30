@@ -182,6 +182,11 @@ pub(crate) fn wait_for_state(svc: &ScHandle, state: u32, timeout: Duration) -> b
 pub struct EventLogFallback;
 
 impl EventLogFallback {
+    /// Writes `text` as a warning event.
+    pub(crate) fn report_warning(text: &str) {
+        Self::report(EVENTLOG_WARNING_TYPE, text);
+    }
+
     fn report(kind: REPORT_EVENT_TYPE, text: &str) {
         let source = wide_str(EVENT_SOURCE);
         // SAFETY: null server (local machine) and a NUL-terminated source name.
@@ -531,6 +536,16 @@ impl Supervisor for ScmSupervisor {
             std::thread::sleep(Duration::from_millis(250));
         }
         start_service(&svc)
+    }
+
+    fn service_process_exists(&mut self) -> bool {
+        // The SCM owns the service's process: it reports `SERVICE_STOPPED` once the process
+        // has ended, however it ended. Any other state (start or stop pending, running,
+        // paused) has a process. A failed query tells nothing: existing.
+        open_scm(SC_MANAGER_CONNECT)
+            .and_then(|scm| open_service(&scm, self.name, SERVICE_QUERY_STATUS))
+            .and_then(|svc| query_status(&svc))
+            .map_or(true, |s| s.dwCurrentState != SERVICE_STOPPED)
     }
 }
 

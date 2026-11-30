@@ -67,9 +67,41 @@ pub const NEVER_STOP_LINUX: &[&str] = &[
 
 /// The system programs that start the session-critical ones (file names under
 /// `<Windows directory>\System32`): a process is shielded by its image name only when its live
-/// parent is one of these at its exact path ([`started_by_system`], D-225).
+/// parent is one of these at its exact path ([`started_by_system`], D-225) — and, of these,
+/// the one that starts *that* program ([`LEGITIMATE_PARENTS_WINDOWS`], D-239).
 pub const SYSTEM_PARENTS_WINDOWS: &[&str] =
     &["smss.exe", "wininit.exe", "winlogon.exe", "services.exe"];
+
+/// Which system program starts each program of [`NEVER_STOP_WINDOWS`] (D-239). Name
+/// protection asks for exactly this parent: `winlogon.exe` is not a protected process, so an
+/// elevated attacker can name it as the (spoofed) parent of a new process — that must not make
+/// a `svchost.exe`, which only `services.exe` starts, untouchable. The session manager's own
+/// children usually have no live parent (the `smss.exe` instance that starts a session exits)
+/// and the first `smss.exe` is started by the kernel: those are shielded by the
+/// critical-process and protected-process checks, as before.
+pub const LEGITIMATE_PARENTS_WINDOWS: &[(&str, &[&str])] = &[
+    ("smss.exe", &["smss.exe"]),
+    ("csrss.exe", &["smss.exe"]),
+    ("wininit.exe", &["smss.exe"]),
+    ("winlogon.exe", &["smss.exe"]),
+    ("services.exe", &["wininit.exe"]),
+    ("lsass.exe", &["wininit.exe"]),
+    ("lsaiso.exe", &["wininit.exe"]),
+    ("svchost.exe", &["services.exe"]),
+    // Session 0 and the user sessions.
+    ("fontdrvhost.exe", &["wininit.exe", "winlogon.exe"]),
+    ("dwm.exe", &["winlogon.exe"]),
+];
+
+/// The file names of the programs that legitimately start the name-protected Windows program
+/// `name` (compared without regard to case); empty for any other name.
+#[must_use]
+pub fn legitimate_parents_windows(name: &str) -> &'static [&'static str] {
+    LEGITIMATE_PARENTS_WINDOWS
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map_or(&[], |(_, parents)| parents)
+}
 
 /// What [`inspect`] learned.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -139,6 +171,31 @@ pub fn system_parent_images() -> Vec<PathBuf> {
         })
     } else {
         NEVER_STOP_LINUX.iter().map(PathBuf::from).collect()
+    }
+}
+
+/// The exact paths of the programs that legitimately start the name-protected program
+/// `image` (D-239): on Windows the parents [`LEGITIMATE_PARENTS_WINDOWS`] names for it, on
+/// Linux the init system. Empty when `image` is not a name-protected program at its exact
+/// path ([`protected_images`]) or the Windows directory cannot be determined.
+#[must_use]
+pub fn system_parent_images_for(image: &std::path::Path) -> Vec<PathBuf> {
+    if !is_one_of(image, &protected_images()) {
+        return Vec::new();
+    }
+    if cfg!(windows) {
+        let name = image
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        imp::windows_dir().map_or_else(Vec::new, |w| {
+            legitimate_parents_windows(&name)
+                .iter()
+                .map(|n| w.join("System32").join(n))
+                .collect()
+        })
+    } else {
+        system_parent_images()
     }
 }
 
@@ -1110,6 +1167,54 @@ mod name_tests {
                 !system_parent_images()
                     .iter()
                     .any(|p| p.ends_with("svchost.exe"))
+            );
+        }
+    }
+
+    /// D-239: every name-protected program has its own legitimate parent, all of them system
+    /// parents; `winlogon.exe` (not a protected process, so usable as a spoofed parent) vouches
+    /// only for the programs it really starts, never for a service host.
+    #[test]
+    fn each_protected_name_has_its_own_parent() {
+        for name in NEVER_STOP_WINDOWS {
+            let parents = legitimate_parents_windows(name);
+            assert!(!parents.is_empty(), "{name} has no parent row");
+            for p in parents {
+                assert!(SYSTEM_PARENTS_WINDOWS.contains(p), "{name}: {p}");
+            }
+        }
+        assert_eq!(LEGITIMATE_PARENTS_WINDOWS.len(), NEVER_STOP_WINDOWS.len());
+        assert_eq!(legitimate_parents_windows("svchost.exe"), ["services.exe"]);
+        assert_eq!(legitimate_parents_windows("SvcHost.EXE"), ["services.exe"]);
+        assert_eq!(legitimate_parents_windows("lsass.exe"), ["wininit.exe"]);
+        assert_eq!(legitimate_parents_windows("dwm.exe"), ["winlogon.exe"]);
+        for (name, parents) in LEGITIMATE_PARENTS_WINDOWS {
+            let by_winlogon = parents.contains(&"winlogon.exe");
+            assert_eq!(
+                by_winlogon,
+                matches!(*name, "dwm.exe" | "fontdrvhost.exe"),
+                "{name}"
+            );
+        }
+        assert!(legitimate_parents_windows("notepad.exe").is_empty());
+        // The paths: only for a protected image at its exact path.
+        let protected = protected_images();
+        assert!(system_parent_images_for(std::path::Path::new("/tmp/svchost.exe")).is_empty());
+        if cfg!(windows) {
+            let svchost = protected
+                .iter()
+                .find(|p| p.ends_with("svchost.exe"))
+                .unwrap();
+            let parents = system_parent_images_for(svchost);
+            assert_eq!(parents.len(), 1);
+            assert!(parents[0].ends_with("services.exe"));
+            assert_eq!(parents[0].parent(), svchost.parent());
+            let copy = svchost.parent().unwrap().join("Tasks").join("svchost.exe");
+            assert!(system_parent_images_for(&copy).is_empty());
+        } else {
+            assert_eq!(
+                system_parent_images_for(&protected[0]),
+                system_parent_images()
             );
         }
     }
