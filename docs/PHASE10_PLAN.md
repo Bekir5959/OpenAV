@@ -146,10 +146,11 @@ A1 → (B1) → A2 → A3 → A4; 10b runs B1 first, then B2..B5. Each WP: commi
 
 | Can | Cannot |
 |---|---|
-| Host tests of `av-driver-logic` (Linux, all CI) | Loading, unloading, any runtime behaviour in the kernel |
-| Build + clippy of `av-flt-sys`/`av-driver` for `x86_64-pc-windows-msvc` on `windows-2022` | Driver Verifier, stability, deadlocks |
-| INF validation with `infverif` from the runner's WDK, catalog creation (`inf2cat`), test signing | Interaction with Defender/other filters |
-| PowerShell parse check of the VM scripts | The VM scripts' effects |
+| Host tests of `av-driver-logic` (Linux, all CI) | Handle protection with the service (§6 step 5) |
+| Build + clippy of `av-flt-sys`/`av-driver` for `x86_64-pc-windows-msvc` on `windows-2022` | Driver Verifier, long-run stability, deadlocks (§6 step 6) |
+| INF validation with `infverif` from the runner's WDK, catalog creation (`inf2cat`), test signing | Interaction with third-party filters beyond the runner's Defender |
+| PowerShell parse check of the VM scripts | Any machine other than a disposable one |
+| Job `driver-load` (D-223): install, load, `verify.ps1`, §6 steps 2–4 with `av-cli driver` (`acceptance.ps1`), unload, uninstall, clean check — on the disposable runner, which ships with test signing on | |
 
 On the Linux development container none of the Windows-only crates can build (no WDK headers,
 no MSVC linker); this is stated in every commit report.

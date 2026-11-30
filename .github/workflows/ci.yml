@@ -158,9 +158,9 @@ jobs:
 
   driver:
     # Phase 10 minifilter (docs/PHASE10_PLAN.md, D-207). BUILDS, lints, packages and test-signs
-    # the driver only: never installs, loads or starts it, never runs bcdedit, sc, fltmc or an INF
-    # installer; the driver is loaded only in the maintainer's test-signing VM (driver/vm/,
-    # docs/VM_SETUP.md section 5).
+    # the driver only: this job never installs, loads or starts it. The package is loaded only on
+    # a disposable runner by the `driver-load` job below (D-223) and in the maintainer's
+    # test-signing VM (driver/vm/, docs/VM_SETUP.md section 5); never on a real machine.
     name: Driver (build, lint, package, test-sign)
     # windows-2022 is the GitHub image that ships the WDK (10.1.26100.x) and LLVM; windows-2025
     # (windows-latest) has only the WDK Visual Studio extension (docs/RESEARCH.md §7).
@@ -258,6 +258,63 @@ jobs:
           name: openav-driver-test-signed
           path: openav-driver
           if-no-files-found: error
+
+  driver-load:
+    # Phase 10 runtime test on a disposable GitHub-hosted runner (D-223): the runner images ship
+    # with test signing on and Secure Boot off, so the throw-away test-signed package of the
+    # `driver` job loads without a reboot. Install, load, the user-mode acceptance steps 2-4 of
+    # docs/PHASE10_PLAN.md section 6, unload and the clean check, all with the driver/vm scripts.
+    # Handle protection with the service, Driver Verifier and the one-hour run stay in the VM.
+    name: Driver load and acceptance (test signing, disposable runner)
+    needs: driver
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      # The client and the two worker programs the engine starts from beside av-cli.exe.
+      - run: cargo build --release --locked -p av-cli -p av-emu-worker -p av-rar-worker
+      - uses: actions/download-artifact@v4
+        with:
+          name: openav-driver-test-signed
+          path: openav-driver
+      - name: Test-signing preconditions
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          bcdedit.exe /enum '{current}'
+          try { Write-Output "Secure Boot: $(Confirm-SecureBootUEFI)" } catch { Write-Output "Secure Boot: not UEFI or not readable ($($_.Exception.Message))" }
+          # Import-Certificate needs the machine TrustedPublisher store to exist.
+          $key = 'HKLM:\SOFTWARE\Microsoft\SystemCertificates\TrustedPublisher'
+          if (-not (Test-Path $key)) { New-Item -Path $key -Force | Out-Null; Write-Output 'Created the TrustedPublisher store.' }
+      # install.ps1 itself refuses to continue when test signing is off.
+      - name: Install and load the minifilter
+        shell: powershell
+        run: |
+          Set-ExecutionPolicy -Scope Process Bypass -Force
+          & .\openav-driver\vm\install.ps1 -Package .\openav-driver -Snapshot "$env:RUNNER_TEMP\state-before.json" -IAmInTheTestVm
+      - name: Acceptance with the user-mode client (audit, enforce, fail-open)
+        shell: powershell
+        run: |
+          Set-ExecutionPolicy -Scope Process Bypass -Force
+          & .\openav-driver\vm\acceptance.ps1 -AvCli .\target\release\av-cli.exe -WorkDir "$env:RUNNER_TEMP\oav-acceptance" -IAmInTheTestVm
+      - name: Unload, uninstall and clean check
+        if: always()
+        shell: powershell
+        run: |
+          Set-ExecutionPolicy -Scope Process Bypass -Force
+          & .\openav-driver\vm\uninstall.ps1 -Package .\openav-driver -IAmInTheTestVm
+          & .\openav-driver\vm\clean-check.ps1 -Before "$env:RUNNER_TEMP\state-before.json" -IAmInTheTestVm
+          if ($LASTEXITCODE -ne 0) { throw 'clean-check found leftovers' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: openav-driver-acceptance-logs
+          path: ${{ runner.temp }}/oav-acceptance
+          if-no-files-found: warn
 
   msrv:
     name: MSRV 1.95 (check)

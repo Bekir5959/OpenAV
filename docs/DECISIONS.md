@@ -4,6 +4,12 @@
 >
 > Numbering note: D-67, D-68 and D-69 were never assigned (no entry, no reference); the numbers are not reused.
 
+## 2026-11-30 (d) — Phase 10 driver loaded on a disposable CI runner
+
+| # | Decision | Rationale |
+|---|---|---|
+| D-223 | **A new CI job `driver-load` (after `driver`, `windows-2022`) installs, loads and exercises the throw-away test-signed driver package on the disposable GitHub-hosted runner, then unloads, uninstalls and runs the clean check.** The runner images ship with test signing on and Secure Boot off, so no boot setting is changed and no reboot happens; `install.ps1` still refuses to run when test signing is off, so a changed image fails the job visibly instead of skipping it. The job uses the existing `driver/vm` scripts unchanged (the runner counts as the disposable test-signing machine their `-IAmInTheTestVm` switch asks for) plus a new `driver/vm/acceptance.ps1` for steps 2–4 of `docs/PHASE10_PLAN.md` §6 with `av-cli driver`: in audit a hash-listed copy of `whoami.exe` (16 extra overlay bytes, so only our list knows its SHA-256; the program is unchanged and harmless) is reported malicious and still starts; in enforce it fails with "Access is denied" while an unchanged copy starts; with no client it starts again (fail open), the driver counts `no_client` and is back in audit. Every listen session must exit 0 (nothing lost). Logs are uploaded as `openav-driver-acceptance-logs`. Handle protection with the service (step 5), Driver Verifier and the one-hour run (step 6) stay in the maintainer's VM, so Phase 10 still needs the VM acceptance. The `driver` job itself still never loads anything (D-207 unchanged for that job). | The driver had never run anywhere; a hosted runner is a throw-away VM, so loading there is as safe as the maintainer's VM and gives every CI run a real kernel test of load, port, verdicts, fail-open and clean unload. A bug check only ends the job. |
+
 ## 2026-11-30 (c) — Integration of Phases 8, 9, 10 and 11
 
 | # | Decision | Rationale |

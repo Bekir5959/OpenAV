@@ -53,8 +53,11 @@ host or on a real machine.
    (`LocalMachine\Root` and `TrustedPublisher`), installs from the INF and runs `fltmc load`.
 3. `.\vm\verify.ps1 -IAmInTheTestVm`: `fltmc filters` lists `OpenAV` at 328010 and there is an
    instance on the system volume.
-4. Acceptance steps of `docs/PHASE10_PLAN.md` §6 (audit/enforce with the user-mode client from
-   lane 10b, handle protection, one hour of use).
+4. Acceptance steps of `docs/PHASE10_PLAN.md` §6: steps 2–4 (audit, enforce, fail-open with
+   the user-mode client) run with
+   `.\vm\acceptance.ps1 -AvCli <path>\av-cli.exe -WorkDir C:\avtest\acceptance -IAmInTheTestVm`
+   (the CI job `driver-load` runs the same script on a disposable runner, D-223); then handle
+   protection and one hour of use.
 5. `.\vm\uninstall.ps1 -Package . -IAmInTheTestVm` (unload, INF uninstall, explicit removal of
    anything left, removal of the test certificate), then
    `.\vm\clean-check.ps1 -Before C:\avtest\state-before.json -IAmInTheTestVm` must print `CLEAN`
