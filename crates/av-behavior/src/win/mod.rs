@@ -9,7 +9,7 @@
 //! |---|---|---|
 //! | `<name>` | `Microsoft-Windows-Kernel-Process` (keywords PROCESS, IMAGE) | process start (full image, creation time, integrity label), stop, image load |
 //! | | `Microsoft-Windows-Kernel-File` (CREATE, WRITE, DELETE_PATH, RENAME_SETLINK_PATH, CREATE_NEW_FILE) | create (names file objects), write, delete, rename |
-//! | | `Microsoft-Windows-Kernel-Registry` (CreateKey, OpenKey, DeleteKey, SetValueKey, DeleteValueKey) | key create, value set, key/value delete |
+//! | | `Microsoft-Windows-Kernel-Registry` (CreateKey, OpenKey, DeleteKey, SetValueKey, DeleteValueKey) | key create, value set (service-key values without captured data are read back when released, `registry`), key/value delete |
 //! | | `Microsoft-Windows-Kernel-Network` (IPV4, IPV6) | TCP connect attempts |
 //! | | `Microsoft-Windows-DNS-Client` (event 3008) | DNS queries |
 //! | `<name>-kernel` | private system logger, `EVENT_TRACE_FLAG_PROCESS` | process start **with command line** and user SID (not in `Kernel-Process`) |
@@ -24,6 +24,7 @@
 //! never silent. Passive: the sensor only observes.
 
 mod decode;
+mod registry;
 mod session;
 mod snapshot;
 
@@ -358,7 +359,8 @@ pub fn run_etw_sensor(
     let started = Instant::now();
     let mut stats = EtwStats::default();
     let mut c = Consumer {
-        norm: Normalizer::new(cfg.limits, cfg.reorder_holdback),
+        norm: Normalizer::new(cfg.limits, cfg.reorder_holdback)
+            .with_value_reader(registry::read_value),
         out: Vec::new(),
         sink,
         sink_open: true,

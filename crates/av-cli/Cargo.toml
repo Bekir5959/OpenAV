@@ -21,7 +21,20 @@ av-rt = { path = "../av-rt" }
 av-device = { path = "../av-device" }
 av-behavior = { path = "../av-behavior" }
 av-amsi = { path = "../av-amsi" }
+av-boot = { path = "../av-boot" }
 av-memscan = { path = "../av-memscan" }
+av-ransom = { path = "../av-ransom" }
+# Phase 9 WP J clients: `service …` over the ACL'd IPC, `tlog verify` (D-178).
+av-ipc = { path = "../av-ipc" }
+av-tlog = { path = "../av-tlog" }
+# Phase 11: consent, transports and the analysis log; CAPE client; LLM analyst (D-180..D-189).
+av-remote = { path = "../av-remote" }
+av-detonate = { path = "../av-detonate" }
+av-llm = { path = "../av-llm" }
+toml.workspace = true
+# Phase 10 minifilter client (`driver status|listen`, PHASE10_PLAN WP B2).
+av-driver-client = { path = "../av-driver-client" }
+av-driver-proto = { path = "../av-driver-proto", features = ["std"] }
 serde.workspace = true
 serde_json.workspace = true
 clap = { version = "4.5", features = ["derive"] }

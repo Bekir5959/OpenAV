@@ -27,6 +27,8 @@ av-memscan = { path = "../crates/av-memscan" }
 av-rar-proto = { path = "../crates/av-rar-proto" }
 # Permissive emulation protocol (Phase 6.5, D-102).
 av-emu-proto = { path = "../crates/av-emu-proto" }
+# Driver <-> service messages (Phase 10).
+av-driver-proto = { path = "../crates/av-driver-proto" }
 # The emulator worker library (AGPL, libmwemu inside) for emu_worker_run (D-107).
 av-emu-worker = { path = "../crates/av-emu-worker" }
 # The EMBER2024 v3 feature extractor (Phase 7 WP A, D-123).
@@ -34,8 +36,35 @@ av-ml = { path = "../crates/av-ml" }
 # The training pipeline's JSONL reader and stage-1 sampler (Phase 7 WP B, D-126); pulls the
 # development-only trainer `perpetual` into this (nightly) workspace.
 av-train = { path = "../crates/av-train" }
+# Ransomware protection (Phase 8): note patterns, content sampling, the remediation journal,
+# persistence snapshots.
+av-ransom = { path = "../crates/av-ransom" }
+av-boot = { path = "../crates/av-boot" }
+# The baseline key type of av-boot (already in the lock file through av-quarantine).
+zeroize = "1"
+# The tamper-evident event log (Phase 9 WP A, D-161).
+av-tlog = { path = "../crates/av-tlog" }
+# The signed update channel (Phase 9 WP B, D-163); ed25519-dalek is already in the lock file
+# through it (the structured part signs manifests with a fixed test key).
+av-update = { path = "../crates/av-update" }
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"] }
+# IPC frames and messages (Phase 9 WP C, D-168).
+av-ipc = { path = "../crates/av-ipc" }
+# The parsing worker protocol (Phase 9 WP D, D-169).
+av-worker = { path = "../crates/av-worker" }
+# The service configuration (Phase 9 WP E, D-171).
+av-service = { path = "../crates/av-service" }
+# The service clients: av-cli's response rendering and the session agent's relay lines (Phase 9
+# WP J, D-178, D-179); av-cli is already in the lock file through av-worker.
+av-cli = { path = "../crates/av-cli" }
+av-agent = { path = "../crates/av-agent" }
 # Already in the lock file (through av-scan); icon_decode compresses PNG IDAT data.
 flate2 = "1.1.11"
+# Phase 11 remote-analysis plumbing (D-180..D-183).
+av-remote = { path = "../crates/av-remote" }
+# Phase 11 CAPE client (D-184) and LLM analyst (D-187, D-188).
+av-detonate = { path = "../crates/av-detonate" }
+av-llm = { path = "../crates/av-llm" }
 
 # Standalone workspace so the root workspace does not try to include this crate.
 [workspace]
@@ -178,6 +207,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "driver_proto_decode"
+path = "fuzz_targets/driver_proto_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "emu_proto_decode"
 path = "fuzz_targets/emu_proto_decode.rs"
 test = false
@@ -257,6 +293,139 @@ bench = false
 [[bin]]
 name = "train_jsonl"
 path = "fuzz_targets/train_jsonl.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ransom_note"
+path = "fuzz_targets/ransom_note.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ransom_journal"
+path = "fuzz_targets/ransom_journal.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "persist_snapshot"
+path = "fuzz_targets/persist_snapshot.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ntfs_mft"
+path = "fuzz_targets/ntfs_mft.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ransom_families"
+path = "fuzz_targets/ransom_families.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "boot_mbr_gpt"
+path = "fuzz_targets/boot_mbr_gpt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "boot_baseline"
+path = "fuzz_targets/boot_baseline.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "boot_fat"
+path = "fuzz_targets/boot_fat.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tlog_verify"
+path = "fuzz_targets/tlog_verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "update_manifest"
+path = "fuzz_targets/update_manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ipc_frame"
+path = "fuzz_targets/ipc_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "worker_proto"
+path = "fuzz_targets/worker_proto.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "service_config"
+path = "fuzz_targets/service_config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ipc_client_render"
+path = "fuzz_targets/ipc_client_render.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_response_parse"
+path = "fuzz_targets/http_response_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "analysis_log_verify"
+path = "fuzz_targets/analysis_log_verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cape_report_parse"
+path = "fuzz_targets/cape_report_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cape_api_parse"
+path = "fuzz_targets/cape_api_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "llm_response_parse"
+path = "fuzz_targets/llm_response_parse.rs"
 test = false
 doc = false
 bench = false

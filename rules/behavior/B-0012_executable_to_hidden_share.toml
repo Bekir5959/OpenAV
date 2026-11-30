@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
+# An executable or script written to an administrative or hidden share (C$, ADMIN$, NAME$): lateral
+# tool transfer before remote execution (T1021.002, T1570; P-5).
+[[rule]]
+id = "B-0012"
+name = "Executable written to an administrative or hidden share"
+description = "A process created or wrote an executable or script file on a share whose name ends in $ (C$, ADMIN$, hidden shares)."
+attack = ["T1021.002", "T1570"]
+false_positives = [
+    "Software-deployment tools and administrators copying installers to admin shares.",
+]
+severity = "medium"
+score = 50
+
+[[rule.condition]]
+name = "executable_created_on_hidden_share"
+event = "file_create"
+match.path = { glob = ['\\*\*$\*', '\device\mup\*\*$\*'] }
+match.extension = { any_of = ["exe", "dll", "sys", "scr", "bat", "cmd", "ps1", "vbs", "js", "hta"] }
+
+[[rule.condition]]
+name = "executable_written_on_hidden_share"
+event = "file_write"
+match.path = { glob = ['\\*\*$\*', '\device\mup\*\*$\*'] }
+match.extension = { any_of = ["exe", "dll", "sys", "scr", "bat", "cmd", "ps1", "vbs", "js", "hta"] }
+
+[rule.tests]
+positive = ["exe-to-admin-share-unc", "exe-to-hidden-share-mup"]
+negative = ["exe-to-normal-share", "document-to-admin-share"]

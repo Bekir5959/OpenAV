@@ -9,8 +9,14 @@
 //!   Authenticode signatures for chosen signer certificates (D-64).
 //! - [`emu`] builds synthetic write → execute stubs (raw code and minimal PEs) for the emulator
 //!   tests; they are only ever emulated (D-109).
+//! - [`disk`] builds synthetic disk images (protective MBR + GPT, legacy MBR, FAT12/16/32 ESPs,
+//!   NTFS-like boot sectors) for the boot-record tests (Phase 8 WP F).
+//! - [`ntfs`] builds synthetic NTFS volume images (boot sector, `$MFT`, `$Bitmap`, live and
+//!   deleted records) for the undelete tests of the recovery assistant (Phase 8 WP E).
 //! - [`icons`] draws synthetic icons (no third-party icon files, ever), encodes them as DIB and
 //!   PNG `RT_ICON` data and builds PEs with a `.rsrc` section (H-8, D-76..D-78).
+//! - [`mock_http`] is a loopback HTTP/1.1 server that records requests: the mock CAPE and LLM
+//!   servers of the Phase 11 tests (D-180).
 //!
 //! Panics are allowed (test code): failures surface immediately via `expect`.
 
@@ -23,8 +29,11 @@
 )]
 
 pub mod authenticode;
+pub mod disk;
 pub mod emu;
 pub mod icons;
+pub mod mock_http;
+pub mod ntfs;
 
 use std::io::{Cursor, Write};
 

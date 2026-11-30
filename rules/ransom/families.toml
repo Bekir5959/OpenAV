@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
+#
+# Offline ransomware family identification (Phase 8 WP E, docs/DECISIONS.md D-152).
+#
+# Our own summary of publicly documented indicators: name patterns of encrypted files and of
+# ransom notes (case-insensitive glob, `*` and `?`), and fixed byte markers in encrypted files.
+# No ransom-note text is stored here. Only families whose indicators are distinctive enough
+# to be a useful hint are listed; families with random per-victim extensions and generic note
+# names (e.g. `README.txt`) are deliberately left out because they would match innocent files.
+#
+# Decryptor entries are links only (nothing is bundled or downloaded). The No More Ransom
+# website disclaimer was read on 2026-11-30: linking is not restricted; tools are supplied and
+# supported by their owners; their use is at the user's own risk; no decryption is guaranteed.
+# Each `note` records what the portal listed on that date — always check the portal's current
+# how-to guide before using a tool.
+
+schema = 1
+
+[[general]]
+title = "No More Ransom: Crypto Sheriff (identify the family online, upload is your choice)"
+url = "https://www.nomoreransom.org/crypto-sheriff.php"
+note = "Optional and online: OpenAV never uploads files; using the portal is the user's decision."
+
+[[general]]
+title = "No More Ransom: decryption tools"
+url = "https://www.nomoreransom.org/en/decryption-tools.html"
+note = "Free tools from security vendors and law enforcement; read each tool's how-to guide first."
+
+[[family]]
+id = "wannacry"
+name = "WannaCry (WanaCrypt0r)"
+encrypted_names = ["*.wncry", "*.wncryt"]
+note_names = ["@Please_Read_Me@.txt", "@WanaDecryptor@.exe"]
+# Encrypted files start with the 8-byte tag "WANACRY!".
+markers = [{ offset = 0, hex = "57414e4143525921" }]
+
+[[family]]
+id = "dharma"
+name = "Dharma / CrySiS"
+encrypted_names = ["*.id-????????.[*].*"]
+note_names = ["FILES ENCRYPTED.txt", "Info.hta"]
+
+[[family.decryptors]]
+title = "No More Ransom: decryption tools (Dharma, CrySiS)"
+url = "https://www.nomoreransom.org/en/decryption-tools.html"
+note = "Listed on 2026-11-30 with tools from Kaspersky (Rakhni Decryptor) and, for CrySiS, Trend Micro; only for the variants whose keys were published."
+
+[[family]]
+id = "phobos"
+name = "Phobos"
+encrypted_names = ["*.id[????????-????].[*].*"]
+note_names = ["info.hta"]
+
+[[family.decryptors]]
+title = "No More Ransom: decryption tools (Phobos / 8base)"
+url = "https://www.nomoreransom.org/en/decryption-tools.html"
+note = "Listed on 2026-11-30 with a tool from the Japanese police; check which variants it covers."
+
+[[family]]
+id = "gandcrab"
+name = "GandCrab"
+encrypted_names = ["*.gdcb", "*.crab", "*.krab"]
+note_names = ["GDCB-DECRYPT.txt", "CRAB-DECRYPT.txt", "KRAB-DECRYPT.txt"]
+
+[[family.decryptors]]
+title = "No More Ransom: decryption tools (GandCrab)"
+url = "https://www.nomoreransom.org/en/decryption-tools.html"
+note = "Listed on 2026-11-30 with a Bitdefender tool for versions 1, 4 and 5 up to 5.2 only."
+
+[[family]]
+id = "locky"
+name = "Locky"
+encrypted_names = ["*.locky"]
+note_names = ["_Locky_recover_instructions.txt"]

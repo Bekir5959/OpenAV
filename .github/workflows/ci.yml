@@ -108,6 +108,26 @@ jobs:
       # sensor + behaviour engine (GitHub Windows runners are administrators). Blocking.
       - name: Behaviour simulators acceptance (ETW)
         run: cargo test -p av-sim --locked --test acceptance -- --ignored --nocapture
+      # Phase 8 WP 0 acceptance (P-VK-12, D-71, D-134): every rule pack 2 simulator (B-0007 raw
+      # disk write on an own scratch VHD, B-0008 throw-away kernel-driver service key, B-0009
+      # autorun.inf on an own scratch volume, B-0010 loopback port-135 fan-out, B-0011 sc.exe
+      # against an unresolvable host, B-0012 write through an own hidden share) is detected by the
+      # live ETW sensor; every simulator removes its change again. Blocking.
+      - name: Behaviour rule pack 2 acceptance (ETW)
+        run: cargo test -p av-sim --locked --test pack2_acceptance -- --ignored --nocapture
+      # Phase 8 acceptance (D-149): the live ETW sensor drives the ransomware guard while
+      # `av-sim ransom-sim` encrypts its own generated test files (single process and two child
+      # processes): detected, suspended and terminated (opt-in response), its image copy
+      # quarantined and every file rolled back byte-identically; `remediation-sim --system` adds a
+      # Run value, a scheduled task, a never-started service and a hosts line that the persistence
+      # baseline restores item by item (the test undoes them itself on failure); the WFP dynamic
+      # session blocks and releases the test binary's own connections (D-146). Blocking.
+      - name: Ransomware guard acceptance (ETW)
+        run: |
+          cargo test -p av-sim --locked --test ransom_acceptance --test remediation_acceptance -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { throw "ransomware guard acceptance failed" }
+          cargo test -p av-ransom --locked --lib netblock -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { throw "WFP dynamic-session test failed" }
       # Phase 5 acceptance (D-49): an obfuscated PowerShell script is scanned in its deobfuscated
       # form by the registered av_amsi.dll (passive; the test unregisters it again). Blocking.
       - name: Build AMSI provider DLL
@@ -119,6 +139,125 @@ jobs:
       # regions and MEM-PRIVATE-EXEC on the RX page (and no YARA hit before decryption). Blocking.
       - name: Memory scanner acceptance (payload decrypted in memory)
         run: cargo test -p av-sim --locked --test memscan_acceptance -- --ignored --nocapture
+      # Phase 8 WP E/F (D-151, D-153): creates one client-accessible shadow copy of C: and
+      # copies a file out of it (the shadow is deleted again by the test), and runs the NTFS
+      # undelete scan on \\.\C: raw and read-only; reads PhysicalDrive0 read-only for the boot
+      # baseline/check and the Secure Boot report (D-158). Disposable runner only. Blocking.
+      - name: Recovery and boot-record acceptance
+        run: cargo test -p av-cli --locked --test recover_windows --test boot_windows -- --ignored --nocapture
+      # Phase 9 acceptance (D-175): the real OpenAV and OpenAVWatchdog services are installed
+      # from a private directory, every Windows-only tamper row (pipe squatting, unknown IPC
+      # client, unauthorised SCM stop, stopped watchdog, SCM configuration change, configuration
+      # edit, planted module, killed service) must raise its alarm in the service's
+      # tamper-evident log, EICAR in a watched directory is quarantined by the AppContainer worker,
+      # then the stop is authorised and both services are removed. Blocking.
+      - name: Service self-protection acceptance (SCM tamper tests)
+        run: |
+          cargo build -p av-service -p av-worker -p av-cli --locked
+          cargo test -p av-service --locked --test windows_scm -- --ignored --nocapture --test-threads=1
+
+  driver:
+    # Phase 10 minifilter (docs/PHASE10_PLAN.md, D-207). BUILDS, lints, packages and test-signs
+    # the driver only: never installs, loads or starts it, never runs bcdedit, sc, fltmc or an INF
+    # installer; the driver is loaded only in the maintainer's test-signing VM (driver/vm/,
+    # docs/VM_SETUP.md section 5).
+    name: Driver (build, lint, package, test-sign)
+    # windows-2022 is the GitHub image that ships the WDK (10.1.26100.x) and LLVM; windows-2025
+    # (windows-latest) has only the WDK Visual Studio extension (docs/RESEARCH.md §7).
+    runs-on: windows-2022
+    defaults:
+      run:
+        working-directory: driver
+    env:
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+    steps:
+      # The runner's git converts to CRLF on checkout (core.autocrlf=true), which rustfmt's
+      # default newline style reports on every file. Check out exactly the committed LF bytes,
+      # so the fmt check below sees what the Linux fmt check sees and the package hashes are
+      # reproducible. Runs before checkout, so not in driver/ (it does not exist yet).
+      - name: Keep the committed line endings
+        working-directory: ${{ github.workspace }}
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: WDK present
+        shell: pwsh
+        run: |
+          $root = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots').KitsRoot10
+          Write-Output "KitsRoot10 = $root"
+          Get-ChildItem -Recurse -Filter fltKernel.h (Join-Path $root 'Include') | Select-Object -ExpandProperty FullName
+          if (-not (Get-ChildItem -Recurse -Filter fltMgr.lib (Join-Path $root 'Lib'))) { throw 'WDK fltMgr.lib not found' }
+      # Only the driver workspace's own crates: `--all` would follow the path dependency
+      # ../crates/av-driver-proto into the whole main workspace, which the Linux job checks.
+      # Nothing else formats driver/, so the check stays here.
+      - run: cargo fmt --check -p av-flt-sys -p av-driver -p av-driver-logic
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test -p av-driver-logic --locked
+      - run: cargo build -p av-driver --release --locked
+      - name: Package, validate INF, catalog, throw-away test signature
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots').KitsRoot10
+          function Find-KitTool([string]$name, [string]$arch) {
+            $tool = Get-ChildItem -Recurse -Filter $name (Join-Path $root 'bin'), (Join-Path $root 'Tools') -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match "\\$arch\\" } | Sort-Object FullName -Descending | Select-Object -First 1
+            if (-not $tool) { throw "$name ($arch) not found in the WDK" }
+            return $tool.FullName
+          }
+          $signtool = Find-KitTool 'signtool.exe' 'x64'
+          $inf2cat = Find-KitTool 'inf2cat.exe' 'x86'
+          $infverif = Find-KitTool 'infverif.exe' 'x64'
+
+          $pkg = Join-Path $env:GITHUB_WORKSPACE 'openav-driver'
+          New-Item -ItemType Directory -Force $pkg | Out-Null
+          Copy-Item target\release\av_driver.dll (Join-Path $pkg 'openav.sys')
+          Copy-Item target\release\av_driver.pdb (Join-Path $pkg 'openav.pdb')
+          Copy-Item openav.inf $pkg
+          Copy-Item -Recurse vm (Join-Path $pkg 'vm')
+
+          & $infverif /v (Join-Path $pkg 'openav.inf')
+          if ($LASTEXITCODE -ne 0) { throw "infverif failed ($LASTEXITCODE)" }
+          & $inf2cat "/driver:$pkg" '/os:10_X64'
+          if ($LASTEXITCODE -ne 0) { throw "inf2cat failed ($LASTEXITCODE)" }
+
+          # A fresh self-signed code-signing certificate per run (D-207). Its private key is not
+          # exportable and is deleted with the certificate at the end of this step; only the public
+          # .cer is published so the VM can trust exactly this build.
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert `
+            -Subject 'CN=OpenAV Test Signing (throw-away CI certificate)' `
+            -CertStoreLocation Cert:\CurrentUser\My -KeyExportPolicy NonExportable `
+            -HashAlgorithm SHA256 -NotAfter (Get-Date).AddDays(30)
+          try {
+            Export-Certificate -Cert $cert -FilePath (Join-Path $pkg 'openav-test.cer') | Out-Null
+            foreach ($file in 'openav.sys', 'openav.cat') {
+              & $signtool sign /fd SHA256 /sha1 $cert.Thumbprint /s My (Join-Path $pkg $file)
+              if ($LASTEXITCODE -ne 0) { throw "signtool failed for $file ($LASTEXITCODE)" }
+            }
+            Set-Content -Path (Join-Path $pkg 'openav-test.thumbprint') -Value $cert.Thumbprint
+          } finally {
+            Remove-Item -Path "Cert:\CurrentUser\My\$($cert.Thumbprint)" -DeleteKey
+          }
+          # Files only: the package also contains the vm\ folder, and Get-FileHash fails on a directory.
+          Get-ChildItem -File -Recurse $pkg | Get-FileHash -Algorithm SHA256 | Format-Table -AutoSize | Out-String -Width 200
+      - name: PowerShell parse check of the VM scripts (parsed, never executed)
+        shell: pwsh
+        run: |
+          $failed = $false
+          foreach ($script in Get-ChildItem vm -Filter *.ps1) {
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($script.FullName, [ref]$null, [ref]$errors) | Out-Null
+            if ($errors) { $failed = $true; $errors | ForEach-Object { Write-Output "$($script.Name): $_" } }
+          }
+          if ($failed) { throw 'VM script parse errors' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openav-driver-test-signed
+          path: openav-driver
+          if-no-files-found: error
 
   msrv:
     name: MSRV 1.95 (check)
@@ -151,6 +290,9 @@ jobs:
       # The RAR worker's own permissive fuzz workspace (D-80), same policy.
       - name: cargo-deny (RAR worker fuzz workspace)
         run: cargo deny --manifest-path crates/av-rar-worker/fuzz/Cargo.toml --config fuzz/deny.toml check
+      # The Phase 10 driver workspace (D-200): root policy plus its build-only advisory exception.
+      - name: cargo-deny (driver workspace)
+        run: cargo deny --manifest-path driver/Cargo.toml --config driver/deny.toml check
 
   audit:
     name: cargo-audit
@@ -166,6 +308,10 @@ jobs:
       # test-only `tempdir` exceptions RUSTSEC-2023-0018/RUSTSEC-2018-0017 (D-105 (b), guarded by
       # crates/av-emu-worker/tests/libmwemu_guard.rs) and the build-only chrono advisory.
       - run: cargo audit --deny warnings
+      # The driver workspace has its own lock file and exceptions (driver/.cargo/audit.toml, D-200).
+      - name: cargo-audit (driver workspace)
+        working-directory: driver
+        run: cargo audit --deny warnings
 
   fuzz:
     name: Fuzz targets (build + 30 s smoke run each)

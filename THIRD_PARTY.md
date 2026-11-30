@@ -282,6 +282,8 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `ctr` | 0.9.2 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/block-modes |
 | `ctrlc` | 3.5.3 | MIT/Apache-2.0 | product / build | https://github.com/Detegr/rust-ctrlc.git |
 | `ctutils` | 0.4.8 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/utils |
+| `curve25519-dalek` | 5.1.0 | BSD-3-Clause | product / build | https://github.com/dalek-cryptography/curve25519-dalek — through `ed25519-dalek` (Phase 9 WP B, D-163) |
+| `curve25519-dalek-derive` | 0.1.1 | MIT/Apache-2.0 | product / build | https://github.com/dalek-cryptography/curve25519-dalek |
 | `daachorse` | 5.1.0 | MIT OR Apache-2.0 | product / build | https://github.com/daac-tools/daachorse |
 | `darling` | 0.24.1 | MIT | product / build | https://github.com/TedDriggs/darling |
 | `darling_core` | 0.24.1 | MIT | product / build | https://github.com/TedDriggs/darling |
@@ -301,6 +303,8 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `dsa` | 0.7.0 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/signatures |
 | `dunce` | 1.0.5 | CC0-1.0 OR MIT-0 OR Apache-2.0 | product / build | https://gitlab.com/kornelski/dunce |
 | `ecdsa` | 0.17.0 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/signatures |
+| `ed25519` | 3.0.0 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/signatures |
+| `ed25519-dalek` | 3.0.0 | BSD-3-Clause | product / build | https://github.com/dalek-cryptography/curve25519-dalek — update manifest signatures, `verify_strict` (`av-update`, Phase 9 WP B, D-163) |
 | `either` | 1.19.0 | MIT OR Apache-2.0 | product / build | https://github.com/rayon-rs/either |
 | `elliptic-curve` | 0.14.3 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/traits |
 | `embedded-io` | 0.4.0 | MIT OR Apache-2.0 | product / build | https://github.com/embassy-rs/embedded-io |
@@ -530,7 +534,7 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `sha1` | 0.10.7 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/hashes |
 | `sha1` | 0.11.0 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/hashes |
 | `sha2` | 0.10.9 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/hashes |
-| `sha2` | 0.11.2 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/hashes — also `av-ml` (the raw features' `sha256`) |
+| `sha2` | 0.11.3 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/hashes — also `av-ml` (the raw features' `sha256`) |
 | `shlex` | 2.0.1 | MIT OR Apache-2.0 | product / build | https://github.com/comex/rust-shlex |
 | `signature` | 3.0.0 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/traits |
 | `simd-adler32` | 0.3.10 | MIT | product / build | https://github.com/mcountryman/simd-adler32 |
@@ -626,21 +630,21 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `winapi-i686-pc-windows-gnu` | 0.4.0 | MIT/Apache-2.0 | product / build | https://github.com/retep998/winapi-rs |
 | `winapi-util` | 0.1.11 | Unlicense OR MIT | product / build | https://github.com/BurntSushi/winapi-util |
 | `winapi-x86_64-pc-windows-gnu` | 0.4.0 | MIT/Apache-2.0 | product / build | https://github.com/retep998/winapi-rs |
-| `windows` | 0.62.2 | MIT OR Apache-2.0 | training tool only (`av-train`, never shipped) | https://github.com/microsoft/windows-rs |
-| `windows-collections` | 0.3.2 | MIT OR Apache-2.0 | training tool only (`av-train`, never shipped) | https://github.com/microsoft/windows-rs |
+| `windows` | 0.62.2 | MIT OR Apache-2.0 | product / build (Windows only: `av-ransom` WMI queries, D-148; shadow-copy listing, D-153) and training tool (`av-train`) | https://github.com/microsoft/windows-rs |
+| `windows-collections` | 0.3.2 | MIT OR Apache-2.0 | product / build (Windows only: `av-ransom` WMI queries, D-148; shadow-copy listing, D-153) and training tool (`av-train`) | https://github.com/microsoft/windows-rs |
 | `windows-core` | 0.62.2 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
-| `windows-future` | 0.3.2 | MIT OR Apache-2.0 | training tool only (`av-train`, never shipped) | https://github.com/microsoft/windows-rs |
+| `windows-future` | 0.3.2 | MIT OR Apache-2.0 | product / build (Windows only: `av-ransom` WMI queries, D-148; shadow-copy listing, D-153) and training tool (`av-train`) | https://github.com/microsoft/windows-rs |
 | `windows-implement` | 0.60.2 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
 | `windows-interface` | 0.59.3 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
 | `windows-link` | 0.2.1 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
-| `windows-numerics` | 0.3.1 | MIT OR Apache-2.0 | training tool only (`av-train`, never shipped) | https://github.com/microsoft/windows-rs |
+| `windows-numerics` | 0.3.1 | MIT OR Apache-2.0 | product / build (Windows only: `av-ransom` WMI queries, D-148; shadow-copy listing, D-153) and training tool (`av-train`) | https://github.com/microsoft/windows-rs |
 | `windows-result` | 0.4.1 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
 | `windows-strings` | 0.5.1 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
 | `windows-sys` | 0.52.0 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
 | `windows-sys` | 0.59.0 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
 | `windows-sys` | 0.61.2 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
 | `windows-targets` | 0.52.6 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
-| `windows-threading` | 0.2.1 | MIT OR Apache-2.0 | training tool only (`av-train`, never shipped) | https://github.com/microsoft/windows-rs |
+| `windows-threading` | 0.2.1 | MIT OR Apache-2.0 | product / build (Windows; `av-ransom` shadow-copy listing over WMI, D-153; also `av-train`) | https://github.com/microsoft/windows-rs |
 | `windows_aarch64_gnullvm` | 0.52.6 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
 | `windows_aarch64_msvc` | 0.52.6 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
 | `windows_i686_gnu` | 0.52.6 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
@@ -696,6 +700,34 @@ The RAR worker's own fuzz workspace (`crates/av-rar-worker/fuzz/Cargo.lock`, `MI
 never shipped) contains only crates listed above, at the same versions (`libfuzzer-sys` and
 `jobserver` from this table, everything else from the main table).
 
+### Driver workspace only (`driver/Cargo.lock`, build-time only)
+
+The Phase 10 driver workspace (D-200) uses `wdk-build` and `bindgen` in build scripts only; no
+third-party crate is linked into `openav.sys` (it links only the WDK import libraries `ntoskrnl`,
+`hal`, `wmilib`, `BufferOverflowFastFailK` and `fltMgr`, which are part of Windows/the WDK and are
+not redistributed). Every other crate in `driver/Cargo.lock` has the same version as in the main
+table above, except these:
+
+| Crate | Version | Licence (as declared) | Used for | Source |
+|---|---|---|---|---|
+| `bindgen` | 0.73.2 | BSD-3-Clause | driver build | https://github.com/rust-lang/rust-bindgen |
+| `camino` | 1.2.6 | MIT OR Apache-2.0 | driver build | https://github.com/camino-rs/camino |
+| `cargo-platform` | 0.3.3 | MIT OR Apache-2.0 | driver build | https://github.com/rust-lang/cargo |
+| `cargo_metadata` | 0.23.1 | MIT | driver build | https://github.com/oli-obk/cargo_metadata |
+| `cexpr` | 0.6.0 | Apache-2.0/MIT | driver build | https://github.com/jethrogb/rust-cexpr |
+| `clang-sys` | 1.9.1 | Apache-2.0 | driver build | https://github.com/KyleMayes/clang-sys |
+| `clap-cargo` | 0.19.1 | MIT OR Apache-2.0 | driver build | https://github.com/crate-ci/clap-cargo |
+| `glob` | 0.3.4 | MIT OR Apache-2.0 | driver build | https://github.com/rust-lang/glob |
+| `libloading` | 0.8.9 | ISC | driver build | https://github.com/nagisa/rust_libloading/ |
+| `paste` | 1.0.15 | MIT OR Apache-2.0 | driver build | https://github.com/dtolnay/paste |
+| `prettyplease` | 0.3.0 | MIT OR Apache-2.0 | driver build | https://github.com/dtolnay/prettyplease |
+| `wdk-build` | 0.6.0 | MIT OR Apache-2.0 | driver build | https://github.com/microsoft/windows-drivers-rs |
+
+The bindings are generated at build time from the headers of the installed Windows Driver Kit
+(Microsoft; WDK licence terms) into `OUT_DIR`; no WDK header, library or generated binding is in
+this repository. `bindgen` needs `libclang` from an LLVM installation (Apache-2.0 WITH
+LLVM-exception; build tool, not distributed).
+
 ## 3. Claude Code skills, agents and commands
 
 Imported into `.claude/` (development tooling, not part of the product). Sources, pinned commits,
@@ -729,7 +761,8 @@ Apache-2.0), `reuse` (REUSE lint in the `audit` skill; GPL-3.0-or-later, run onl
 clang-tidy, cppcheck, and UPX 4.2.4 (`upx-4.2.4-win64.zip` from the official GitHub release,
 SHA-256 verified; GPL-2.0-or-later with the UPX stub exception; run only by the Windows CI step
 "Emulation acceptance (UPX-packed test program)" to pack an own test program at test time,
-never linked, shipped or committed; D-111 (g)).
+never linked, shipped or committed; D-111 (g)). The CI `driver` job (D-207) uses the WDK tools of
+the `windows-2022` runner image (`infverif`, `inf2cat`, `signtool`) and LLVM's `libclang` for bindgen.
 
 ## 5. Data, standards and specifications
 
@@ -743,6 +776,9 @@ never linked, shipped or committed; D-111 (g)).
 | International standards (NIST SP 800-38D / 800-56C, ISO/IEC 29147 / 30111, CVSS, CWE, …) | Cited in `docs/STANDARDS.md`, `docs/CRYPTO_POLICY.md`, `SECURITY.md` | Referenced, not reproduced |
 | **Public Suffix List** | Compiled into the `psl` crate (via `yara-x`), see §2 | MPL-2.0 — binary distributions point to its source |
 | **EMBER2024** feature dataset (Hugging Face `joyce8/EMBER2024`) | Test data of the Phase 7 parity test: `challenge.zip` is downloaded into the git-ignored `/data`; only SHA-256 hashes of 395 of its lines and of thrember's vectors for them are committed (`crates/av-ml/tests/golden/ember_challenge.json`, D-122). Training, validation and test data of Phase 7 WP B (never committed; streamed from the archives, D-126); the models in `models/` are our own artefacts trained on it (`docs/ML_REPORT.md`) | Apache-2.0; cite Joyce et al., "EMBER2024 — A Benchmark Dataset for Holistic Evaluation of Malware Classifiers" (KDD 2025) |
+| **No More Ransom** (nomoreransom.org) | Links only in `rules/ransom/families.toml` (Crypto Sheriff, decryption-tools page; per-family notes of what the portal listed on 2026-11-30); nothing downloaded, bundled or uploaded (D-152) | Website disclaimer read 2026-11-30: linking is not restricted, tools are supplied and supported by their owners, use is at the user's own risk, decryption is not guaranteed; the participants' names and logos are not used |
+| Publicly documented ransomware indicators (encrypted-file name patterns, note file names, fixed file markers) | Our own summary in `rules/ransom/families.toml`; no note text | Facts, written in our own words |
+| NTFS on-disk format (Linux-NTFS project documentation, Microsoft `FILE_RECORD_SEGMENT_HEADER` / attribute documentation) | Layouts implemented by `av-ransom::recovery::ntfs` (D-150); no code taken | Specifications only |
 
 <!-- REUSE-IgnoreEnd -->
 
@@ -776,7 +812,8 @@ committed):
 | Windows system DLLs needed by libmwemu | Microsoft software | Never bundled or downloaded by OpenAV; on Windows the worker reads the host's own `System32`/`SysWOW64` in place, elsewhere PE images are not emulated (D-99, D-107) |
 | Mandiant capa-rules (https://github.com/mandiant/capa-rules) | Apache-2.0 (upstream `LICENSE.txt` is the standard text, `LICENSES/Apache-2.0.txt`; no NOTICE file, no per-file headers; copyright 2020 Google LLC and the rule authors named in each rule's `meta.authors`) | Vendored **unmodified** at commit `ffd03fc584e87fed57ddf225c8ab3cd0345dc8cf` (2026-11-06) under `rules/capa/`: the 16 main folders (663 rules, plus upstream's `internal/limitation/static/README.md`), without `nursery/`, `malware-family/` and the repository files; compiled into `av-scan` and matched by the own Rust matcher `av-scan::capa` (the capa engine, Python, is not used). Every match shows the rule's authors, references, ATT&CK and MBC; `REUSE.toml` annotates the folder. Update procedure: `docs/RULES.md` section 9 (D-114, D-115) |
 | Neo23x0 signature-base (YARA rules) | To be verified before import | Import only after recording the exact licence; keep author/reference metadata; calibration required |
-| CAPE Sandbox | GPL-3.0 | Separate service over REST only (Phase 11); never embedded or linked |
+| CAPE Sandbox (CAPEv2) | GPL-3.0 | Separate service operated by the user, reached only over its REST API `apiv2` by `av-detonate` (Phase 11, D-99 (e), D-184); no code linked, vendored or ported; the endpoint list and answer shapes were read from `web/apiv2/urls.py` and `views.py` (2026-11-30) |
+| Claude API (Anthropic) / OpenAI-compatible chat-completions servers | Provider terms of service | Optional LLM analyst providers chosen and configured by the user (Phase 11, D-187); reached over HTTPS/HTTP only after consent; no SDK or provider code is used (requests are built by `av-llm`) |
 | Speakeasy, Unicorn, Qiling, DRAKVUF | MIT on GPL-2.0 Unicorn / GPL-2.0 / GPL / IPC-reaching licence | Not used (D-99) |
 
 ## 6. Ideas and references (no code taken)
@@ -784,6 +821,7 @@ committed):
 | Source | Licence | What was taken |
 |---|---|---|
 | HydraDragonAntivirus | GPL-2.0 / AGPL-3.0 | Ideas only, from a written review (`docs/PLAN_ADDENDUM_HYDRADRAGON.md`); its source was not copied or read-and-rewritten (D-04, clean room) |
+| Windows-driver-samples, `filesys/miniFilter/scanner` (Microsoft) | MIT | The user-mode pattern of overlapped `FilterGetMessage` calls with synchronous `FilterReplyMessage` from worker threads (`av-driver-client`, D-212); no code copied |
 | pe-sieve (hasherezade) | BSD-2-Clause | Approach for comparing loaded images with files on disk (planned, Phase 6) |
 | pefile 2024.8.26, signify 0.7.1, scikit-learn `FeatureHasher`, NumPy reductions | MIT, MIT, BSD-3-Clause, BSD-3-Clause | Their observable behaviour, reproduced bit for bit by `av-ml::features` for EMBER2024 feature parity (D-120, D-121); the copied tables are listed in section 1a |
 | Published research cited in `docs/RESEARCH.md` and `docs/THREAT_MODEL.md` (EMBER papers, monotonic classifiers, confident learning, vendor and CVE write-ups) | various | Ideas and threat scenarios; cited with links |

@@ -1,0 +1,14 @@
+[package]
+name = "av-driver-logic"
+description = "Kernel-independent decision logic of the OpenAV minifilter (no_std, no FFI, host-tested)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+av-driver-proto.workspace = true
+
+[lints]
+workspace = true

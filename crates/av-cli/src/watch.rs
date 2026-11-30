@@ -203,7 +203,7 @@ impl Observer for NoticePrinter {
 /// Checks a watch root: it must be an existing directory reachable without links. Returns the
 /// absolute path; on Windows its verbatim form (resolved once as typed, then never normalised
 /// again, so names below it keep trailing dots and spaces, THREAT_MODEL T-68).
-fn check_root(root: &Path) -> Result<PathBuf, String> {
+pub fn check_root(root: &Path) -> Result<PathBuf, String> {
     let abs = std::path::absolute(root)
         .map_err(|e| format!("{}: {e}", display_safe(&root.display().to_string())))?;
     let abs = av_fs::verbatim_exact(&abs);
@@ -217,10 +217,16 @@ fn check_root(root: &Path) -> Result<PathBuf, String> {
 }
 
 /// The sensors for this platform, plus a counter of directories they could not watch.
-type Sensors = (Vec<Box<dyn av_rt::Sensor>>, Option<Arc<AtomicU64>>);
+pub type Sensors = (Vec<Box<dyn av_rt::Sensor>>, Option<Arc<AtomicU64>>);
 
+/// The real-time sensors of this platform for `roots` (and device arrival with `devices`),
+/// plus a counter of directories they could not watch. Public for the service (Phase 9 WP I,
+/// D-174), which runs the same sensors.
+///
+/// # Errors
+/// A sensor that cannot start.
 #[cfg(target_os = "linux")]
-fn platform_sensors(
+pub fn platform_sensors(
     roots: &[PathBuf],
     devices: bool,
     _volume_notes: &mpsc::Sender<VolumeNote>,
@@ -234,8 +240,12 @@ fn platform_sensors(
     Ok((vec![Box::new(sensor)], Some(unwatched)))
 }
 
+/// See the Linux variant.
+///
+/// # Errors
+/// A sensor that cannot start.
 #[cfg(windows)]
-fn platform_sensors(
+pub fn platform_sensors(
     roots: &[PathBuf],
     devices: bool,
     volume_notes: &mpsc::Sender<VolumeNote>,
@@ -269,8 +279,12 @@ fn platform_sensors(
     Ok((sensors, None))
 }
 
+/// No sensors on this platform.
+///
+/// # Errors
+/// Always.
 #[cfg(not(any(target_os = "linux", windows)))]
-fn platform_sensors(
+pub fn platform_sensors(
     _roots: &[PathBuf],
     _devices: bool,
     _volume_notes: &mpsc::Sender<VolumeNote>,
@@ -341,7 +355,8 @@ mod win {
 /// Advisory only: the stream is read by path (THREAT_MODEL T-21/T-22, T-64). Links and other
 /// non-regular files are skipped, so a planted link cannot make the probe open a remote share
 /// (credential leak, a stalled probe thread).
-struct MotwProbe;
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MotwProbe;
 
 impl av_rt::OriginProbe for MotwProbe {
     fn origin(&self, path: &Path, _file: Option<av_core::FileRef>) -> av_rt::Origin {

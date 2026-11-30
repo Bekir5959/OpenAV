@@ -82,7 +82,31 @@ streamed, de-duplicated EMBER2024 sampling, `perpetual` 2.5.0 main and monotone 
 agree) / `ML-MALWARE-MEDIUM` (15) with margin thresholds calibrated on the EMBER2024 test split by
 `av-train calibrate`, System32 ML distribution in the calibration step, D-130..D-133) are
 implemented; **Phase 7 is done** (Windows CI run 38: System32 0/0 with the models on, no object in
-either ML band). Next: Phase 8; the next independent audit follows Phase 8 (D-95). Maintainer protection goals are in
+either ML band).
+Phases 8 to 11 were developed in parallel lanes and are integrated on one tree (D-222); each lane
+was green on Windows CI on its own, and the integrated tree needs one full `ci.yml` run before any
+of them counts as done there.
+Phase 8 (`docs/PHASE8_PLAN.md`, D-134..D-159, D-220, D-221) is implemented: behaviour rule pack 2
+(B-0007…B-0012), ransomware protection in `av-ransom` (detection with the signal source `Ransom`,
+backup cache, remediation journal, opt-in process response and WFP network block, rollback by
+process tree, persistence baseline; `av-cli guard`), the recovery assistant (shadow copies, NTFS
+undelete, family identification; `av-cli recover`) and user-mode boot-record protection (`av-boot`,
+`av-cli boot`).
+Phase 9 (`docs/PHASE9_PLAN.md`, D-160..D-179) is implemented: the tamper-evident log `av-tlog`,
+signed updates with anti-rollback (`av-update`), ACL'd IPC with client verification (`av-ipc`), the
+sandboxed parsing worker (`av-worker`, `av-sandbox`), the service with watchdog, default response,
+real-time protection and user-mode self-protection (`av-service`), and the clients
+(`av-cli service`, `av-cli tlog verify`, `av-agent`).
+Phase 11 (`docs/PHASE11_PLAN.md`, D-180..D-189) is implemented: opt-in CAPE sandbox detonation
+(`av-detonate`), the optional LLM analyst (`av-llm`), consent scopes and the hash-chained analysis
+log (`av-remote`); `av-cli consent|detonate|analyze|analysis-log`.
+Phase 10 (`docs/PHASE10_PLAN.md`, D-200..D-214): the user-mode parts (`av-driver-proto`,
+`av-driver-client`, `av-cli driver`) and the build, lint, packaging and throw-away test signing of
+the minifilter driver (`driver/`, CI job `driver`) are implemented; the driver has **never been
+loaded** — the load and acceptance tests in the test-signing VM (`docs/VM_SETUP.md`,
+`docs/PHASE10_PLAN.md` §6) are pending at the maintainer, so Phase 10 is not done.
+Next: the full Windows CI run of the integrated tree, then the independent audit that follows
+Phase 8 (D-95). Maintainer protection goals are in
 `docs/PLAN_ADDENDUM_PROTECTION.md` (D-100, D-101).
 
 ## 2. Language map
@@ -94,6 +118,7 @@ either ML band). Next: Phase 8; the next independent audit follows Phase 8 (D-95
 | **C / assembly** (third-party only) | inside the `ring` crate (BoringSSL-derived; via `rustls` ← `ureq` ← `libmwemu`) | Linked only into the AGPL program `av-emu-worker`; dead code there (libmwemu's symbol-server download path, never enabled, D-106, D-107) | `ring/build.rs` via the `cc` crate (needs MSVC tools for the Windows target) |
 | **Win32 C ABI** | `windows-sys` / `windows` crates | Raw FFI to OS APIs (Windows-only code paths) | Rust bindings, no C compiler |
 | **C ABI exports** | `av-amsi` (cdylib) | COM entry points for the AMSI provider (hand-written vtables, D-48) | Cargo `cdylib` |
+| **Rust (kernel mode)** | `driver/` (own Cargo workspace: `av-flt-sys`, `av-driver`, `av-driver-logic`) | Phase 10 minifilter: pre-execution decision at image-section creation, filter communication port, handle protection; test-signing VM only | `cd driver && cargo build --release` on a Windows host with the WDK + LLVM (`windows-2022` CI job); `wdk-build` + bindgen over `fltKernel.h` at build time |
 | YARA rule language | `rules/yara/` (Phase 1) | Detection rules compiled by yara-x | yara-x at run time |
 | TOML / YAML / Markdown | config, `.github/workflows/`, docs; `rules/capa/` (third-party capa-rules YAML, Phase 6.5 WP D) | Build config, CI, documentation; capability rules (compiled into `av-scan` by `build.rs`, matched by `av-scan::capa`, D-114) | — |
 
@@ -101,9 +126,10 @@ Cross-language links today: **Rust → C++** only through `unrar_sys` (hand-writ
 declarations, no bindgen), linked into `av-rar-worker` alone (`cargo tree -i unrar_sys`);
 **Rust → C/asm** through `ring` (its own bindings), linked into `av-emu-worker` alone
 (`cargo tree -i ring`). Deliberately pure-Rust replacements: `libbz2-rs-sys` (bzip2),
-`miniz_oxide` (deflate), `lzma-rust2` (xz/LZMA). `yara-x` (pure Rust + wasmtime JIT) runs the YARA rules in `av-scan`. Planned:
-kernel driver with `windows-drivers-rs` + bindgen over `fltKernel.h` (Phase 10, test-signing VM
-only). Known upstream issue: `unrar_sys/build.rs` uses host `cfg!(windows)` instead of
+`miniz_oxide` (deflate), `lzma-rust2` (xz/LZMA). `yara-x` (pure Rust + wasmtime JIT) runs the YARA rules in `av-scan`.
+**Rust → Windows kernel (C ABI)** through our own bindgen output over `fltKernel.h`
+(`driver/av-flt-sys`, generated into `OUT_DIR`, never committed; `wdk-build` for the WDK
+configuration and kernel linker arguments, D-200; test-signing VM only). Known upstream issue: `unrar_sys/build.rs` uses host `cfg!(windows)` instead of
 `CARGO_CFG_TARGET_OS`, so Linux→Windows cross-builds of `av-rar-worker` link the wrong libraries.
 
 When a new language or native component is added, update this table, `docs/ARCHITECTURE.md`,
@@ -118,32 +144,41 @@ paths, never re-resolved paths.
 
 | Crate | Kind | Responsibility |
 |---|---|---|
-| `av-core` | lib | Signal, Verdict, `decide` (per-source caps, dedup by (source,id), decisive sources), `Budget`/`BudgetReader`, `ScanStatus`, `Reputation` |
+| `av-core` | lib | Signal, Verdict, `decide` (per-source caps, dedup by (source,id), decisive sources; sources `Ransom` cap 130, `Detonation` cap 60 and `Llm` cap 25 are never decisive), `Budget`/`BudgetReader`, `ScanStatus`, `Reputation`, `Entropy` (D-137), response policy `plan_response` (D-144) |
 | `av-scan` | lib | Hash DB (text + `AVHASHDB` v2), YARA-X, file type, bounded archive walk (zip/7z/tar/gz; rar through the `av-rar-worker` process, `EngineConfig::rar_worker`), PE analysis, overlay/slack/certificate carving and padding removal, identical objects scanned once, TLSH family list, icon pHash, cost-ordered stages with allow-only early exit, name tricks; `emu` client of the separate emulator worker (`emu::emulate`) and the emulation stage (`EngineConfig::emulation`, dumps as `<emu-dump:0x…>` children, D-110); `capa` capability rules (vendored capa-rules, `EngineConfig::capabilities`, `CAPA-*` Info signals, D-114); `pe::infector` file-infector candidates emulated from their address (`VIRUS-SELF-DECRYPT`, D-117..D-119); `ml` static ML stage (committed models compiled in, `EngineConfig::ml`, margins in `ObjectReport::ml`, `ML-MALWARE-HIGH`/`-MEDIUM`, D-130..D-132) |
 | `av-sig` | lib | Authenticode: WinVerifyTrust + catalog (Windows), pure-Rust digest check, signer thumbprints and signer lists (`rules/signers/`) |
 | `av-ml` / `av-train` | lib / bin | `features`: the single EMBER2024 v3 (thrember) extractor, pefile-semantics PE reader, bit-exact vectorizer (2,568 dims), golden parity tests (D-120..D-123); `model`: `.oavm` format + hostile-input loader, `eval`: iterative flat-array tree evaluator (D-124) / `av-train` (development tool, never shipped): stage-1 sampler, `perpetual` training of the main and monotone models, export, bit-exact cross-check, metrics (D-125..D-128), `calibrate` chooses the engine's margin thresholds on the test split (D-131) |
 | `av-behavior` | lib | ETW consumer, process tree, ATT&CK-tagged rules, scoring |
 | `av-memscan` | lib | Process memory scanning: bounded region reads + pluggable YARA matcher, memory heuristics, main-image code check; Windows backend, Linux `/proc` dev backend |
 | `av-amsi` | cdylib + rlib | AMSI provider (COM) |
-| `av-ransom` | lib | Canaries, entropy/magic counters, backup and rollback |
+| `av-ransom` | lib | Ransomware protection (Phase 8): `detect` (`RANSOM-*` indicators), content samples and note patterns, opt-in canaries, backup cache, remediation journal, process response, WFP network block, rollback by process tree, persistence baseline, the `guard` pipeline (D-137..D-149); `recovery`: shadow copies, bounded NTFS undelete, family identification (D-150..D-153) |
+| `av-boot` | lib | Boot-record protection (Phase 8 WP F): MBR/GPT/VBR parsers, read-only disk layer, bounded FAT reader for the ESP, HMAC-SHA256 baseline, check/diff, image-only restore, Secure Boot report (D-154..D-159) |
 | `av-quarantine` | lib | Encrypted, handle-based, junction-safe quarantine |
 | `av-device` | lib | Windows sensors: USN journal, `ReadDirectoryChangesW`, device arrival, MotW parser, USB tricks |
 | `av-rt` | lib | Real-time pipeline: debounce, bounded priority queue, verdict cache, rate limit, never-silent drops; inotify dev sensor |
-| `av-update` | lib | Ed25519-signed updates with anti-rollback |
-| `av-worker` / `av-sandbox` | bin / lib | Low-privilege parsing worker and its launcher |
+| `av-update` | lib | Signed updates (Phase 9 WP B): canonical manifest, Ed25519 `verify_strict`, threshold keysets with rotation, anti-rollback state, atomic definition store with last-known-good (D-163..D-167) |
+| `av-tlog` | lib | Tamper-evident event log (Phase 9 WP A): hash-chained, HMAC-SHA256 JSON Lines records with an anchor, sealed segments, offline verifier (D-161, D-162) |
+| `av-worker` / `av-sandbox` | bin + lib / lib | Low-privilege parsing worker (`av-worker serve`: the whole engine, bytes in, bounded report out; `client::WorkerPool`) and its launcher (AppContainer, job object, handle list, mitigation policies on Windows; plain child elsewhere) (D-169, D-170) |
 | `av-rar-proto` | lib (MIT OR Apache-2.0) | RAR worker pipe protocol: bounded frames, archive in, entries out (std only) |
 | `av-emu-proto` | lib (MIT OR Apache-2.0) | Emulator worker pipe protocol: bounded frames, sample in (optional start address, D-117), facts out (events, API trace, dumps, final status; std only, D-102); checked by the licence-boundary test |
 | `av-emu-worker` | bin + lib | Separate emulator program: libmwemu (`=1.0.2`) behind `av-emu-proto`, one emulation per process, stdio isolated, no network/host files, raw code everywhere and PE images on Windows with the host's own DLLs, W→X/self-modification/exception/unsupported facts, bounded dumps and API trace (D-105..D-109); `EngineConfig::emu_worker` |
 | `av-rar-worker` | bin + lib (MIT OR Apache-2.0) | Separate RAR program: UnRAR (`unrar_sys`) + D-19/D-35 wrapper, own budget; no AGPL dependency (licence-boundary test); own fuzz workspace `crates/av-rar-worker/fuzz` |
 | `av-fs` | lib | Safe file primitives (`OBJ_DONT_REPARSE`, file IDs, POSIX delete) |
-| `av-ipc` | lib | ACL'd named-pipe IPC with client verification |
-| `av-service` / `av-agent` | bin | Windows service / per-session user agent |
-| `av-cli` | bin + lib | Command-line scanner (`scan`, `watch`, `quarantine`, `behave`, `amsi`, `memscan`, `rules check`, `hashdb`, `icon-hash`, `version`), JSON Lines report |
-| `av-llm` | lib | Optional LLM analyst — a single vote that can only raise suspicion |
-| `av-testkit` | lib (test-only) | EICAR generator, in-memory archive builders, synthetic Authenticode images; never shipped |
+| `av-ipc` | lib | ACL'd named-pipe IPC with client verification: bounded JSON frames, closed verb list, authorization table; Unix-socket development transport (D-168) |
+| `av-service` / `av-agent` | bin + lib | Windows service (`ServiceCore`, SCM host, watchdog, integrity monitor, default response, real-time protection; D-171..D-177) / per-session alarm relay (D-179) |
+| `av-cli` | bin + lib | Command-line scanner (`scan`, `watch`, `quarantine`, `behave`, `amsi`, `memscan`, `rules check`, `hashdb`, `icon-hash`, `guard`, `recover`, `boot`, `service`, `tlog verify`, `consent`, `detonate`, `analyze`, `analysis-log`, `driver`, `version`), JSON Lines report |
+| `av-remote` | lib | Remote-analysis plumbing (Phase 11 WP A): endpoint validation, bounded HTTP transports (first-party HTTP/1.1, WinHTTP on Windows), secrets, consent scopes, hash-chained analysis log (D-180..D-183) |
+| `av-detonate` | lib | CAPE REST client (Phase 11 WP B): hash lookup first, upload with consent, bounded report subset, `Detonation` signals; CAPE itself stays a separate service (D-184, D-185) |
+| `av-llm` | lib | Optional LLM analyst (Phase 11 WP C): minimised evidence, nonce-fenced prompt, strict vote parser — a single `Llm` vote that can only raise suspicion (D-186..D-188) |
+| `av-driver-proto` | lib (`no_std`) | Driver ↔ service messages for the port `\OpenAvPort`: fixed layout, versioned, no allocation, no `unsafe`; compiled into the driver and the user-mode client (D-205, D-210) |
+| `av-driver-client` | lib | Minifilter port client: `Port` trait, Windows `CommPort`, scripted `MockPort`, `Dispatcher` (exactly one reply per request below the driver's timeout, fail open), controls; never loads a driver (D-211, D-212) |
+| `av-testkit` | lib (test-only) | EICAR generator, in-memory archive builders, synthetic Authenticode images, disk and NTFS images, loopback mock HTTP server; never shipped |
 
 Other directories: `fuzz/` (cargo-fuzz targets, separate workspace), `rules/`, `models/` (trained static ML models, `.oavm`), `simulators/`
-(harmless test simulators), `driver/` (Phase 10), `docs/`, `.claude/`.
+(harmless test simulators), `driver/` (Phase 10 minifilter, its own Cargo workspace with its own
+lock file, `deny.toml` and audit exceptions: `av-flt-sys` raw WDK bindings, `av-driver` kernel
+image, `av-driver-logic` host-tested decisions; `openav.inf`; `vm/` scripts for the test-signing
+VM, D-200..D-208), `docs/`, `.claude/`.
 
 ## 4. Build and test commands
 
@@ -164,6 +199,9 @@ cargo deny --manifest-path crates/av-rar-worker/fuzz/Cargo.toml --config fuzz/de
 cargo +nightly fuzz build                                               # all fuzz targets compile
 cargo +nightly fuzz build --fuzz-dir crates/av-rar-worker/fuzz          # the worker's own (permissive) fuzz workspace
 cargo +nightly fuzz run <target> -- -max_total_time=60                  # targets: cargo fuzz list
+(cd driver && cargo test -p av-driver-logic)                            # driver decisions on the host; the kernel crates build only on Windows with the WDK (D-200)
+cargo deny --manifest-path driver/Cargo.toml --config driver/deny.toml check
+(cd driver && cargo audit --deny warnings)                              # exceptions in driver/.cargo/audit.toml
 ```
 
 `cargo test --workspace` builds the `av-rar-worker` program; the RAR tests of `av-scan` and
@@ -298,8 +336,9 @@ Phase 9).
   `docs/audits/`, and the last audited commit is recorded there. Every phase still meets its own
   acceptance criterion and Windows CI before it counts as done. The old six-agent parallel review
   is not used. The review model may also be used for research and planning. No phase is shortened
-  or skipped to save time. Phases since the last audit (Phase 1.5): Phase 6.5, 7, 8 → next audit
-  after Phase 8 unless one is marked "audit now".
+  or skipped to save time. Phases since the last audit (Phase 1.5): Phase 6.5, 7, 8, 9, 11 and the
+  implemented parts of Phase 10 → the audit that follows Phase 8 is due on the integrated tree
+  (D-222) before the next phase starts.
 - **Agents:** do small things yourself (reading, grep, edits, running tests, short research);
   delegate only broad code searches, long background research, escalations and audits. At most
   two agents run at a time, agents never start agents, and never two Fable agents at once. The

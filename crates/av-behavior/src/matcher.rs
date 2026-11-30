@@ -84,6 +84,35 @@ impl DeviceMap {
         self.entries.is_empty()
     }
 
+    /// The DOS form of a raw sensor path with its case preserved (for opening the file, not
+    /// for matching): `\\?\` / `\??\` / `\\.\` prefixes are stripped and a mapped NT device prefix is
+    /// replaced by its drive (`\Device\HarddiskVolume3\Users\A.txt` → `C:\Users\A.txt`).
+    /// Paths without a mapped device are returned with only the prefix stripped.
+    #[must_use]
+    pub fn to_dos(&self, raw: &str) -> String {
+        let s = raw.replace('/', "\\");
+        let s = if let Some(rest) =
+            strip_prefix_ci(&s, r"\\?\unc\").or_else(|| strip_prefix_ci(&s, r"\??\unc\"))
+        {
+            format!(r"\\{rest}")
+        } else {
+            strip_prefix_ci(&s, r"\\?\")
+                .or_else(|| strip_prefix_ci(&s, r"\??\"))
+                .or_else(|| strip_prefix_ci(&s, r"\\.\"))
+                .unwrap_or(&s)
+                .to_owned()
+        };
+        for (device, replacement) in &self.entries {
+            if let Some(rest) = strip_prefix_ci(&s, device)
+                && (rest.is_empty() || rest.starts_with('\\'))
+            {
+                let drive = replacement.to_uppercase();
+                return format!("{drive}{rest}");
+            }
+        }
+        s
+    }
+
     fn apply(&self, lower: &str) -> Option<String> {
         for (device, replacement) in &self.entries {
             if let Some(rest) = lower.strip_prefix(device.as_str())
@@ -94,6 +123,14 @@ impl DeviceMap {
         }
         None
     }
+}
+
+/// `s` without `prefix` when it starts with it, ignoring ASCII case.
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| s.get(prefix.len()..))
+        .flatten()
 }
 
 /// Cuts `s` to at most `max` characters (on a character boundary).
@@ -638,6 +675,23 @@ mod tests {
         );
         assert_eq!(normalize_registry_key(r"HKLM\X\\"), r"\registry\machine\x");
         assert_eq!(normalize_dns("Example.COM."), "example.com");
+    }
+
+    #[test]
+    fn dos_form_keeps_case() {
+        let mut m = DeviceMap::new();
+        m.insert(r"\Device\HarddiskVolume3", "c:");
+        assert_eq!(
+            m.to_dos(r"\Device\HarddiskVolume3\Users\Ann\Report.DOCX"),
+            r"C:\Users\Ann\Report.DOCX"
+        );
+        assert_eq!(m.to_dos(r"\??\C:\X\y.txt"), r"C:\X\y.txt");
+        assert_eq!(m.to_dos(r"\\?\UNC\srv\Share\a"), r"\\srv\Share\a");
+        assert_eq!(
+            m.to_dos(r"\Device\HarddiskVolume30\a"),
+            r"\Device\HarddiskVolume30\a"
+        );
+        assert_eq!(m.to_dos("/tmp/a/B.txt"), r"\tmp\a\B.txt");
     }
 
     #[test]

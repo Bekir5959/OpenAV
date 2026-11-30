@@ -137,6 +137,12 @@ pub struct NormalizerStats {
     pub stale_pid_owner: u64,
     /// Renames emitted with an unknown source name (`from` empty: file object never seen).
     pub renames_from_unknown: u64,
+    /// Registry set-value events under a services key whose data the event did not carry and
+    /// that were completed by reading the value back ([`Normalizer::with_value_reader`]).
+    pub registry_values_read_back: u64,
+    /// Such events whose value could not be read back any more (deleted or changed type);
+    /// emitted without data.
+    pub registry_values_unreadable: u64,
 }
 
 /// Number of [`NormalizerStats`] loss counters.
@@ -530,6 +536,19 @@ pub struct Normalizer {
     watermark: u64,
     /// Loss counters already reported as `Lost` events.
     reported: [u64; LOSS_COUNTERS],
+    /// Reads a registry value back when a set-value event carries no data.
+    value_reader: Option<ValueReader>,
+}
+
+/// Reads the current data of registry value `value` under the full key path `key`
+/// (`\REGISTRY\MACHINE\…`) as a bounded preview (the form of
+/// [`crate::etw_decode::registry_preview`]); `None` when it cannot be read.
+pub type ValueReader = fn(key: &str, value: &str) -> Option<String>;
+
+/// Whether a set-value event on `key` without data is completed by reading the value back: only
+/// service keys, the one place the rule pack matches data (B-0008), so the cost stays bounded.
+fn reads_back(key: &str) -> bool {
+    key.to_ascii_lowercase().contains("\\services\\")
 }
 
 /// Two start parts belong together when their timestamps are this close.
@@ -556,7 +575,19 @@ impl Normalizer {
             stats: NormalizerStats::default(),
             watermark: 0,
             reported: [0; LOSS_COUNTERS],
+            value_reader: None,
         }
+    }
+
+    /// Completes registry set-value events under service keys whose record carries no data
+    /// (`Microsoft-Windows-Kernel-Registry` captures none for most writes) by reading the
+    /// value back with `reader` when the event is released. The data read is the value's state
+    /// at that moment (a later write or a deleted value gives other data or none — counted in
+    /// [`NormalizerStats::registry_values_unreadable`]).
+    #[must_use]
+    pub fn with_value_reader(mut self, reader: ValueReader) -> Self {
+        self.value_reader = Some(reader);
+        self
     }
 
     /// Counters so far.
@@ -1031,11 +1062,30 @@ impl Normalizer {
                 key_name,
                 value,
                 data_preview,
-            } => EventKind::RegistrySetValue {
-                key: self.resolve_key(key_object, key_name),
-                value,
-                data_preview,
-            },
+            } => {
+                let key = self.resolve_key(key_object, key_name);
+                let data_preview = match (data_preview, self.value_reader) {
+                    (Some(p), _) if !p.is_empty() => Some(p),
+                    (none, Some(read)) if reads_back(&key) => match read(&key, &value) {
+                        Some(p) => {
+                            self.stats.registry_values_read_back =
+                                self.stats.registry_values_read_back.saturating_add(1);
+                            Some(p)
+                        }
+                        None => {
+                            self.stats.registry_values_unreadable =
+                                self.stats.registry_values_unreadable.saturating_add(1);
+                            none
+                        }
+                    },
+                    (other, _) => other,
+                };
+                EventKind::RegistrySetValue {
+                    key,
+                    value,
+                    data_preview,
+                }
+            }
             RawKind::RegistryDelete {
                 key_object,
                 key_name,
@@ -1424,6 +1474,79 @@ mod tests {
         assert_eq!(out[0].kind.name(), "file_create");
         assert_eq!(out[1].kind.name(), "file_delete");
         assert_eq!(n.stats().file_name_unknown, 1);
+    }
+
+    /// A stand-in for the Windows registry: one service with `Type` and `ImagePath`.
+    fn fake_registry(key: &str, value: &str) -> Option<String> {
+        if !key.eq_ignore_ascii_case(r"\REGISTRY\MACHINE\SYSTEM\ControlSet001\Services\Svc") {
+            return None;
+        }
+        match value {
+            "Type" => Some("1".to_owned()),
+            "ImagePath" => Some(r"\??\C:\Users\u\x.sys".to_owned()),
+            _ => None,
+        }
+    }
+
+    /// Kernel-Registry set-value records carry no data for most writes: under service keys the
+    /// value is read back when the event is released; captured data wins; other keys are never
+    /// read; a vanished value is counted and emitted without data.
+    #[test]
+    fn service_values_without_data_are_read_back() {
+        let mut n = norm().with_value_reader(fake_registry);
+        let svc = r"\REGISTRY\MACHINE\SYSTEM\ControlSet001\Services\Svc";
+        let set = |t: u64, key: &str, value: &str, data: Option<&str>| {
+            raw(
+                t,
+                7,
+                RawKind::RegistrySetValue {
+                    key_object: 0,
+                    key_name: key.to_owned(),
+                    value: value.to_owned(),
+                    data_preview: data.map(str::to_owned),
+                },
+            )
+        };
+        let out = run(
+            &mut n,
+            vec![
+                set(1, svc, "Type", None),
+                set(2, svc, "ImagePath", Some("")),
+                set(3, svc, "Start", None),
+                set(4, svc, "Type", Some("16")),
+                set(5, r"\REGISTRY\MACHINE\SOFTWARE\App", "Type", None),
+            ],
+        );
+        let data: Vec<Option<String>> = out
+            .iter()
+            .map(|e| match &e.kind {
+                EventKind::RegistrySetValue { data_preview, .. } => data_preview.clone(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            data,
+            vec![
+                Some("1".to_owned()),
+                Some(r"\??\C:\Users\u\x.sys".to_owned()),
+                None,
+                Some("16".to_owned()),
+                None
+            ]
+        );
+        assert_eq!(n.stats().registry_values_read_back, 2);
+        assert_eq!(n.stats().registry_values_unreadable, 1);
+        // Without a reader nothing is read.
+        let mut plain = norm();
+        let out = run(&mut plain, vec![set(1, svc, "Type", None)]);
+        assert!(matches!(
+            &out[0].kind,
+            EventKind::RegistrySetValue {
+                data_preview: None,
+                ..
+            }
+        ));
+        assert_eq!(plain.stats().registry_values_read_back, 0);
     }
 
     #[test]

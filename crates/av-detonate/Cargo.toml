@@ -1,0 +1,22 @@
+[package]
+name = "av-detonate"
+description = "Sandbox detonation through a separate CAPE service over its REST API (Phase 11): bounded report parsing and Detonation signals"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+av-core.workspace = true
+av-remote = { path = "../av-remote" }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+
+[dev-dependencies]
+av-testkit = { path = "../av-testkit" }
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

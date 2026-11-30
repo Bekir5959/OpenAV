@@ -7,5 +7,48 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[dependencies]
+av-core.workspace = true
+av-quarantine = { path = "../av-quarantine" }
+# The platform sensors and the MotW probe of `av-cli watch` (Phase 9 WP I, D-174).
+av-cli = { path = "../av-cli" }
+av-rt = { path = "../av-rt" }
+av-fs = { path = "../av-fs" }
+av-ipc = { path = "../av-ipc" }
+av-tlog = { path = "../av-tlog" }
+av-update = { path = "../av-update" }
+av-worker = { path = "../av-worker" }
+av-sandbox = { path = "../av-sandbox" }
+serde.workspace = true
+serde_json.workspace = true
+# SHA-256 of the protected items (integrity monitor, D-176) and of files larger than the worker
+# limit (the quarantine checks the whole file); already in the tree.
+sha2 = "0.10"
+# `display`: the installer writes the initial configuration file.
+toml = { workspace = true, features = ["display"] }
+clap = { version = "4.5", features = ["derive"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_EventLog",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+av-testkit = { path = "../av-testkit" }
+# The calibrated thresholds delivered with the committed models in the ML tamper test.
+av-scan.workspace = true
+# Names the update signing key type in the tests (keys are generated at run time).
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"] }
+tempfile = "3.27.0"
+
+[target.'cfg(unix)'.dev-dependencies]
+# Kills and freezes the supervised service in the watchdog tests.
+rustix = { version = "1.1.6", features = ["process"] }
+
 [lints]
 workspace = true

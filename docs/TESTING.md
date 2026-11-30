@@ -465,3 +465,384 @@ The target CPU baseline is x86-64-v1 (SSE2). Release binaries must also run on o
   report 0 Malicious / 0 Suspicious with the model on.
 - Latency: `cargo run -p av-scan --release --example ml_latency -- <FILE|DIR>...` (extraction,
   vectorization and evaluation per file, median of 5 runs; median/p95/max over the files).
+
+## 20. Ransomware detection, response and rollback (Phase 8 WP A–D, D-137..D-149)
+
+- `av-core`: `entropy::unit_is_bits_per_byte` pins the entropy scale (0, 8, English text band,
+  exactly 1 bit for two values; nothing outside 0..=8 constructs); `ransom_source_needs_two_indicators`
+  pins the `Ransom` cap and that one indicator stays below `Malicious`; `response` tests cover the
+  P-VK-1 (b) table (trust softens only the irreversible part, never for listed signers, hash
+  mismatches, memory findings or interpreters; protected processes never stopped; the opt-in mode
+  and its reasons).
+- `av-ransom` unit tests: detection (burst alone `Suspicious`, burst + content `Malicious`, slow
+  encryption by lifetime counters, rename chains count once, family of workers but not through a
+  shell, canary/note/spread, the state table keeps evidence longest, weights below the protected
+  root); content evidence and note patterns (positive and negative); canaries (identity, path and
+  name matching, never an empty path, removal only of unchanged canaries, links refused); backup
+  (pre-write selection with the capture margin, quota and per-file eviction, reload from the
+  journal); journal (round trip, damaged lines counted, long lines refused); rollback
+  (`tree_rollback_with_last_writer_rule`: two children of a launcher, an unrelated editor, a newer
+  edit kept with the pre-attack version beside it, PID reuse not convicted, everything moved kept
+  in the store); process response on Linux (suspend / resume / terminate of an own child, a wrong
+  creation time refused, own and ancestor processes protected); persistence (snapshot / diff /
+  restore round trip on file points, hostile snapshots refused); Windows-only: the WFP test
+  (`#[ignore]`, CI step).
+- `crates/av-ransom/tests/negative_workloads.rs`: compiler, archiver, photo editor, video export,
+  backup tool, database, git checkout, cloud sync and an encrypting sync client through the guard
+  pipeline: none `Malicious`; the three bulk-rewrite workloads reach `Suspicious` (burst only).
+- `crates/av-quarantine/tests/store.rs::copy_in_keeps_the_original_and_restores_byte_identically`.
+- Acceptance (`simulators/av-sim/tests/ransom_acceptance.rs`, `remediation_acceptance.rs`): on
+  Linux with the polling development sensor (the test attributes the changes to the simulator it
+  started): detect → suspend + terminate → image copy quarantined → `ransom-sim --verify`
+  (byte-identical) with a sentinel next to the test directory unchanged; the slow / Base64 /
+  random-extension / application-data variant; a run that **finished before detection** (nothing
+  to stop: the response records `not-running` / `already-stopped`, every action ok, and the
+  rollback still restores every file); the remediation flow (persistence items restored one by
+  one, created files removed, modified files restored). Every variant asserts that the rollback
+  was not forced by the `max_drain` deadline. The Windows variants (live ETW at 100 ms per file:
+  single process with 200 and two children with 400 prepared files, so the tree is alive at
+  detection; finished before detection; `remediation-sim --system`) and the WFP test run in the
+  blocking CI step "Ransomware guard acceptance (ETW)".
+- Response and rollback timing (D-220): `process` tests for running, exited (zombie / exited but
+  still referenced) and reaped instances on Linux and, not elevated, on Windows (`AlreadyGone` for
+  suspend/terminate, "exited" from inspect, resume an error, another creation time refused);
+  `guard` tests: the rollback waits for an ordered event past the stop, a `Lost` notice never
+  releases it, the deadline forces it with a warning, and an exited subject's live child is still
+  suspended and terminated before the rollback is planned, a rollback blocked by a process
+  that could not be stopped runs only after that process has exited (also through `respond`,
+  with the deferral warning), and a tree process whose exit cannot be observed refuses the
+  rollback with the offline `PID:START` command, suspended members never block a deferral and
+  processes the tree starts meanwhile get the allowed stop, a late process whose exit cannot be
+  observed refuses the deferred rollback, and the subject's name protection needs an innocent
+  parent (unknown, placeholder or protected); `process` tests that protected names count
+  only for the exact system paths (not `C:\Windows\Temp\svchost.exe` and look-alikes) and
+  that name protection is optional for the guard (ignored for the convicted tree) while OS
+  protection is not; `rollback` tests for a rename without
+  its old name and for overlapping convictions of one incident (family, then a child alone, and
+  offline again: each file restored once, no `.openav-restored` duplicates, a later attack
+  rolled back again), for the children variant of the Windows run (writes delivered after
+  the rename, a rename without its old name, then a write on the renamed file attributed to
+  `System` or to an unknown key: content unchanged, so every file returns to its original
+  path), for real newer work (kept; the pre-attack version at the original path or
+  `<name>.openav-restored.<ext>`, never a name with the attacker's extension; a second run adds
+  nothing) and for an incident split over two convictions that are not each other's
+  descendants; `guard` test that a member convicted after an unstoppable head (unknown
+  creation time) still gets its own response and is suspended and terminated, and (Linux) the
+  same children case through the guard's own events, journal samples and rollbacks. The Windows ETW cases share one session name and run one at a time (a lock in
+  the test).
+- `av-cli`: `ransom::tests::guard_run_on_linux_is_passive_and_reports` (start record, canaries
+  planted and removed, user file untouched).
+- Fuzz targets: `ransom_note` (note patterns, name hint, magic, sampling), `ransom_journal`,
+  `persist_snapshot`.
+- Backup overhead: `cargo run -p av-ransom --example backup_bench -- [FILES] [SIZE_KIB]`
+  (numbers in D-142).
+
+## 22. Recovery assistant (Phase 8 WP E, D-150..D-153)
+
+- `av-ransom::recovery::ntfs` unit tests: data runs with negative deltas and sparse runs; negative
+  cluster numbers, zero-length, truncated and over-wide runs and the run cap are rejected; a torn
+  record (sector tail ≠ update sequence number) is rejected; the FILETIME epoch.
+- `crates/av-ransom/tests/recovery_undelete.rs` over synthetic NTFS images built by
+  `av_testkit::ntfs` (boot sector, `$MFT` contiguous and split through an `$ATTRIBUTE_LIST`
+  extension record, `$Bitmap`, live and deleted records): deleted files are listed with their
+  rebuilt path, size, time and the right state (clusters free, resident, partly reused 1/3,
+  unsupported for compression); live files and directories are not; extraction is
+  byte-identical with the right SHA-256; `inspect` reports a deleted file, a live file, a live and a
+  deleted directory and an empty record, refuses a torn record and one beyond `$MFT`; the volume
+  serial is read from the boot sector; a trimmed file is flagged all-zero; reused,
+  unsupported, live and re-sequenced records and files over the size limit are refused with
+  nothing written; name/extension filters, the listing cap and the record budget; a torn record
+  is counted as damaged; non-NTFS input, a broken `$MFT` record and a truncated image are errors.
+- `recovery::family` unit tests: the shipped database parses and links only to the No More
+  Ransom portal; glob semantics including a pathological pattern; identification from names, a
+  note name and the WannaCry header marker; markers outside the file length or from the end;
+  bad databases (schema, unknown field, id, empty or path patterns, short markers, `http://`
+  links, duplicate ids, oversize) are rejected.
+- `recovery::vss` unit tests: strict device-path and relative-path validation, the bounded copy;
+  off Windows listing and copying are `Unsupported` and create no file. `recovery::volume`:
+  aligned reads equal plain reads.
+- `crates/av-cli/tests/recover.rs`: `recover undelete list/extract` on an image file (JSON
+  states, the limits text, byte-identical output, no overwrite on a second run, the image itself
+  refused as output and unchanged); `recover identify` (WannaCry by name + marker, a synthetic
+  note in our own words, the disclaimer; "No known family matched." for an innocent file);
+  shadows and drive letters are Windows-only.
+- **Windows CI (blocking step "Recovery and boot-record acceptance",
+  `crates/av-cli/tests/recover_windows.rs`, `#[ignore]` locally):** creates a client-accessible
+  shadow copy of `C:`, overwrites a test file, lists the snapshot through WMI, copies the file
+  out through the GLOBALROOT path and gets the pre-change bytes, refuses a second copy over the
+  output, and deletes the snapshot. Undelete (up to five fresh 96 KiB files): the temp
+  directory must be on `C:`; the file's NTFS reference comes from its handle (`av_fs::file_id`),
+  its volume serial must equal the boot sector's, and — race-free, before the deletion — the
+  record read raw (`NtfsVolume::inspect`) must be the live file with its own name and sequence.
+  After deletion and a volume flush the record must hold the deleted file with its name and
+  size, which then extracts byte-identically, is flagged all-zero (trimmed), or is reported
+  partly reused with extraction refused (a `NotDeleted` from extraction must show a reuse: in
+  use under another name, or freed again with another sequence). A record already reused by
+  another file (in use, another name and sequence) or reused and freed again (another deleted
+  name, or another kind of record) is recorded and the next attempt starts; if no attempt reaches the deleted record
+  the test fails. The name-filtered scan of `C:` must complete without a limit and must list the
+  file if its record still holds it after the scan. (The first CI run followed the file by a
+  volume-wide scan; the record was reused during those minutes, so the test now follows the
+  record itself; changes recorded in the decision log.)
+- Fuzz targets `ntfs_mft` (single records and whole images, small limits) and
+  `ransom_families` (database text + name + marker matching).
+
+## 23. Boot-record protection (Phase 8 WP F, D-154..D-159)
+
+- `av-boot` unit tests: GUID text/disk order; MBR forms (protective, hybrid, legacy, invalid
+  boot indicator, short input); baseline round trip, tamper detection at several offsets and
+  with another key, malformed bodies (region outside the disk, partial sector), key files
+  (create-new, mode 0600 enforced); EFI signature lists counted by type, truncated and lying
+  list sizes flagged; boolean variables; the Secure Boot report never fails and an unknown state
+  carries a reason; FAT long-name checksum and short names with NT case flags.
+- `crates/av-boot/tests/boot.rs` over `av_testkit::disk` images: protective MBR + GPT with a
+  FAT16 ESP (three files with their SHA-256) and an NTFS-like partition, no structural findings;
+  a 4,096-byte-sector GPT disk; a legacy MBR disk with FAT32 and NTFS partitions; a damaged
+  primary header or entry array is critical and the partitions come from the backup; a destroyed
+  backup is critical; the baseline diff reports exactly `MBR-BOOT-CODE-CHANGED`,
+  `MBR-TABLE-CHANGED`, `VBR-CHANGED` and `ESP-FILE-CHANGED` (warning) for the matching tampering;
+  FAT32 FSInfo changes are not findings but boot-code changes in the same area are; restore of a
+  bootkit-style overwrite (MBR, primary GPT, a boot area) on an image file is byte-identical, a
+  second restore writes nothing, a tampered baseline is refused; restore refuses a larger disk
+  and another sector size without writing; FAT12 long names, a looping FAT16 chain (error on
+  that file, no content), a broken long-name checksum (short-name fallback, counted), the file
+  limit, a non-FAT volume.
+- `crates/av-cli/tests/boot.rs`: baseline with a new key, check without findings, tamper →
+  exit 2 with exactly the two expected codes, dry-run restore writes nothing, `--region mbr`
+  then a full restore gives the original image, a forged baseline exits 3; restore refuses
+  another geometry; `--scan-esp` finds EICAR in `bootx64.efi` (exit 2); the Secure Boot report
+  is JSON; `--disk` is Windows-only and `restore` has no `--disk` option.
+- **Windows CI** (`crates/av-cli/tests/boot_windows.rs`, same blocking step as WP E): reads
+  `\\.\PhysicalDrive0` read-only — no critical structural findings, a baseline and an
+  immediate re-check without critical differences, the CLI baseline/check with a DPAPI key;
+  the Secure Boot report is consistent (registry and variable agree when both are known).
+- Fuzz targets `boot_mbr_gpt`, `boot_baseline`, `boot_fat`. Cross-checks on the development
+  machine (not in CI): `sgdisk`-made GPT, `mkfs.fat` + `mtools` FAT12/16/32 images with long
+  names, `mkntfs` + `ntfscp` NTFS image — results identical to the tools' own (D-154).
+
+## 24. Self-protection tamper tests (Phase 9 WP G, D-176, D-177)
+
+The Linux part of the Phase 9 acceptance ("tamper tests raise alarms", `docs/PHASE9_PLAN.md`
+§2) is `crates/av-service/tests/tamper.rs`: a private installation in a temporary directory
+(copy of the worker, test update key), one test per row of the tamper table, each asserting that
+the check finds the change and that an `alarm` record of the expected kind is in the verified
+log. No test changes anything outside its temporary directory.
+
+| Test | Tamper action | Alarm |
+|---|---|---|
+| `tamper_definitions_modify_delete_add` | modify, delete, add a file in the active set | `tamper.definitions` |
+| `tamper_ml_model_byte_flip` | flip a byte of a delivered model (committed models + thresholds) | `tamper.definitions` |
+| `tamper_update_manifest_rejections` | edited, unsigned, wrong key, expired, older counter replayed, rotation without the cross-signature | `update.rejected` (alarm except for expiry) |
+| `tamper_update_state_rollback_and_edit` | roll the state file back / edit it while running; roll back while stopped | `tamper.update_state` |
+| `tamper_event_log_edit_delete_reorder_truncate_anchor` | edit, delete, reorder, truncate a record, put an old anchor back, remove the log (while running on Unix; on Windows the running writer holds the segment without `FILE_SHARE_DELETE`, so removal and renaming are asserted to fail with a sharing violation), and remove the log while the service is stopped (every platform: detected at the next start) | `tamper.log` (new segment, `log.tampered` first) |
+| `tamper_configuration` | edit `service.toml` | `tamper.config` (once) |
+| `tamper_binary_modified_and_planted` | replace the worker program, plant a module | `tamper.binary` (`modified`, `appeared`) |
+| `tamper_key_file_replaced` | replace `install.key` (and restart) | `tamper.key`, then `tamper.log` |
+| `tamper_data_directory_exposed` (Unix) | `chmod 755` the data directory | `tamper.data_dir` |
+| `tamper_ipc_client_unexpected_image` | client from a non-allowed image | `tamper.ipc_client` |
+| `tamper_ipc_client_privileged_verb_from_agent` | `check_integrity`/`authorise_stop`/`apply_update` from the agent role | `tamper.ipc_client` |
+| `tamper_service_stop_unauthorised` | stop request without / after an authorisation, and a second stop | `tamper.stop_attempt` |
+| `the_monitor_loop_finds_tampering_without_a_request` | edit the configuration with a 1 s interval | `tamper.config` from the monitor loop |
+
+Unit tests in `av-service::integrity`: change, restore, removal, link replacement, expected-digest
+items, planted modules (bounded per check), exposed directories, registration validation, SCM
+snapshot diffs; on Windows `scm_win::tests` reads the registration of the `EventLog` service
+twice (stable, complete) and a missing service (`None`). The Windows-only rows (pipe squatting,
+SCM stop and configuration changes, watchdog) belong to the WP K Windows CI step.
+
+## 25. Service clients (Phase 9 WP J, D-178, D-179)
+
+`crates/av-service/tests/clients.rs` runs the real `av-cli` program (built by
+`cargo test --workspace` for av-cli's own integration tests) and `crates/av-agent/tests/relay.rs`
+the real `av-agent` program (`CARGO_BIN_EXE_av-agent`: a program is built only for the
+integration tests of its own package, so the agent tests live there and share the service's test
+helpers) against a service core in the test process; the service allows exactly the program
+under test (path + SHA-256) and the clients are told to expect the test binary as the server
+(`--server`). The service's client verifier primes its hash cache at start (image hashed between
+two `stat`s, cached only when unchanged and equal to the allowed hash), so a client's first
+request is not delayed by hashing a large debug image under the IPC deadline; `sha2` is built
+optimized in the dev profile for the same reason.
+
+| Test | What it shows |
+|---|---|
+| `cli_service_status_alarms_check_stop_and_update` | `status` (human, JSON; exit 1 once integrity findings exist), `alarms` (escaped human text, exact JSON, `next_since` cursor), `check` (0 intact, 1 with `tamper.config`), `authorise-stop` (one stop accepted, reason logged), `update-apply` with a relative directory (made absolute) and a refused replay (exit 3, `service_error`) |
+| `cli_refuses_an_unexpected_server` | a client expecting another server image exits 3 and sends nothing |
+| `cli_privileged_verbs_need_the_cli_role` | `check` from an image allowed only as agent: exit 3, one `tamper.ipc_client` alarm |
+| `tlog_verify_reports_intact_tampered_and_sealed_segments` | intact log (0), an edited record (1, JSON names the current segment), after the service sealed it (0, sealed segment listed), a wrong key (1) |
+| `agent_relays_new_alarms_to_its_session` (av-agent) | the agent relays an alarm written after it connected and not one written before |
+| `agent_reports_an_untrusted_server_and_sends_nothing` (av-agent) | wrong server image: one `agent_untrusted_server` line, no connection, no service-side alarm |
+
+Unit tests: `av-cli::service` (exit codes, escaping, summaries, mismatched responses as errors,
+request bounds, target resolution, verification rendering), `av-agent` (escaped lines, JSON,
+targets), `av-tlog` `offline_verification_of_a_log_directory`. Fuzz target
+`ipc_client_render`: any decodable response rendered for every command never panics, never
+puts a control character into human output, always yields valid JSON lines, and an error
+response never exits 0.
+
+
+## 26. Worker, service, watchdog, response, real-time and the Windows acceptance (Phase 9 WP D–F, H, I, K; D-169..D-175)
+
+All of these run in `cargo test` on Linux and Windows; they need the `av-worker` program next to
+the test binaries (`cargo test --workspace` builds it; with `-p av-service` run
+`cargo build -p av-worker` first, the tests fail with that hint otherwise).
+
+| Test | What it shows |
+|---|---|
+| `av-worker` unit tests, `crates/av-worker/tests/client.rs` | protocol and report bounds (strict UTF-8, unknown JSON fields refused, a report that fails its bounds is a protocol error); the real worker through `WorkerPool` with the compiled-in definitions, with a delivered rule, and with a set that does not load; a hanging fake worker killed at the deadline and replaced; a lying fake worker is a protocol error (Unix) |
+| `av-sandbox` unit tests | development backend: exact environment, kill, helpers of an exited worker killed with it; Windows: an AppContainer child (`cmd.exe`) writes only into its granted directory, MSVC quoting |
+| fuzz targets `worker_proto`, `service_config` | the worker's frames, responses and reports; the service configuration (`Config::parse`, rendering round trip) and the `ml-thresholds` artefact (`parse_thresholds`) |
+| `crates/av-service/tests/core.rs` (WP E) | start and restart with an intact continuing log, IPC status/ping/alarms with heartbeat progress, a signed update applied through the worker, unsigned and non-compiling updates rejected, fallback to the last known good set |
+| `crates/av-service/tests/watchdog.rs` (WP F, Unix) | `av-service watchdog --supervise` with the real programs: SIGKILL and then SIGSTOP of the service each lead to a new service process and one more `service.restarted` alarm (source `watchdog`) in one intact log; `watchdog` unit tests cover progress, freeze, death, the start grace, a requested stop, an SCM-made restart (pid change) and the bounded queue |
+| `crates/av-service/tests/response.rs` (WP H) | every P-VK-1 row with a real quarantine store: decisive Malicious quarantined, trusted file softened to alert-and-ask, no softening for a script host, a listed signer or a hash mismatch, score-only and Suspicious alert only, clean not recorded, a file changed after the scan is not quarantined (TOCTOU), passive mode alerts only; `response` unit tests hold the addendum's rows |
+| `crates/av-service/tests/realtime.rs` (WP I) | EICAR in a watched root that contains the service's own data directory is quarantined and logged (no records about the data directory), a clean file is scanned without a record, a YARA rule from a signed update reaches the real-time path |
+| `crates/av-service/tests/windows_scm.rs` (WP K, Windows, `#[ignore]`) | the Windows CI step "Service self-protection acceptance (SCM tamper tests)": installs `OpenAV` and `OpenAVWatchdog` from a private install directory and plays the Windows rows of the tamper table — pipe squatted before the start (`tamper.pipe_squat`, then served), a test binary as IPC client (`tamper.ipc_client`), the genuine CLI answered, EICAR in a watched directory quarantined by the AppContainer worker, `sc stop` refused (`tamper.stop_attempt`, still running), the watchdog stopped (`tamper.watchdog`, running again), `service.toml` edited (`tamper.config`), a module planted (`tamper.binary`), `sc config start= demand` (`tamper.service_config`), the service process killed (`service.restarted` from the watchdog, a new process) — then authorises the stop with `av-cli service authorise-stop` and uninstalls both services. It refuses to run when an `OpenAV` service exists. Never run it on a development machine (CLAUDE.md §5). |
+
+The phase acceptance "tamper tests raise alarms" is the union of §24 (Linux, every
+platform-independent row), the watchdog test above (kill/freeze) and the Windows CI step (the
+SCM rows).
+
+## 27. Remote analysis: sandbox detonation and the LLM analyst (Phase 11, D-180..D-189)
+
+No test talks to a real sandbox or model: `av_testkit::mock_http::MockServer` is a loopback
+HTTP/1.1 server that records every request; the only sample is the EICAR test file.
+
+- `av-remote` unit tests: endpoint rules (loopback-only plain HTTP, user info, query, fragment,
+  control characters, odd paths and ports refused), the response parser (Content-Length, chunked,
+  interim 1xx, EOF bodies, every cap, ambiguous framing refused), request validation (header
+  injection, reserved headers, redacted secrets), multipart encoding, secrets, the analysis log
+  (append/reopen/verify, concurrent writers, edits/removals/reordering/unterminated/unknown fields
+  detected, a damaged log is never extended, oversized payloads replaced) and consent (grant,
+  revoke, implied scopes, other endpoints, logged refusals, `once` not persistent).
+- `crates/av-remote/tests/transport.rs`: `system_transport()` (WinHTTP on the Windows runner, the
+  plain client elsewhere) and the plain client against the mock server — request shape, no
+  redirects followed, body limit, timeout, refused connection, malformed framing.
+- `av-detonate`: bounded lenient helpers, the report subset (old and new CAPE shapes, odd types,
+  caps on 1,000-entry lists, depth limit in kept fields, iterative skipping of deep unknown
+  fields, error objects, oversize, non-objects), API answers, signal mapping and its policy
+  properties; `tests/cape.rs` against a mock CAPE: no consent → zero requests and a logged
+  refusal (also for another endpoint and after revocation); lookup miss → upload (neutral name,
+  EICAR content, token header) → backoff polling (fake clock) → report → logged records in order;
+  reuse of an existing report without upload; lookup-only miss; consent-once; and every failure
+  logged (deadline → `timeout`, `failed_analysis`, HTTP 500, malformed/error/oversized report,
+  unreachable server).
+- `av-llm`: evidence redaction (path, file name, stem, container paths never sent; `<`/`>`
+  escaped; size bound), prompt fencing with fresh nonces, envelope parsing (refusal, truncation,
+  tool use, oversize), strict vote parsing (prose, two objects, extra keys, wrong types, ranges,
+  malformed ATT&CK ids rejected) and the policy properties (alone never `Suspicious`, never
+  decisive even if forged, never lowers a verdict or score, raises by at most 25 — over a grid of
+  base signal sets, verdicts and confidences); `tests/analyst.rs` against mock providers: request
+  shape (headers, model, effort, structured output, fallbacks, no tools, no path/file bytes), the
+  exact evidence and the vote in the log, OpenAI-compatible provider on loopback, and every
+  non-vote logged (refusal, injection text, extra keys, HTTP 529, timeout).
+- `av-core`: `detonation_is_capped_below_malicious_and_never_decisive`,
+  `llm_vote_is_capped_below_suspicious_and_never_decisive`.
+- **Acceptance** `crates/av-cli/tests/phase11_acceptance.rs` (real binary, mock CAPE + mock
+  Claude API): consent without `--accept` records nothing; `analyze --detonate` on EICAR gives the
+  detonation, the vote, the evidence (no file name) and a `malicious` combined verdict; the log
+  holds consent, lookup, submission, report, request and vote records in a valid chain,
+  `analysis-log verify` agrees, tampering is detected, secrets are absent; a deadline and a refusal
+  are logged as `detonation_failure`/`timeout` and `llm_failure`; without consent nothing reaches
+  either server and both refusals are logged; `--dry-run` sends nothing; bad configurations
+  (insecure remote http, user info, unknown keys, a key in the file) are refused.
+- Fuzz targets: `http_response_parse`, `analysis_log_verify`, `cape_report_parse`,
+  `cape_api_parse`, `llm_response_parse` (60 s each locally without findings).
+
+## 28. Driver protocol (Phase 10 WP B1, D-210)
+
+No driver is loaded, installed or started by any test, locally or on CI (the driver runs only in
+the maintainer's test-signing VM, `docs/VM_SETUP.md`, PHASE10_PLAN §6).
+
+- `av-driver-proto` unit tests: the exact byte layout of an `ExecRequest`, `ExecVerdict`, `Stats`
+  and every control message; the port name constants; the driver entry points
+  (`encode_exec_request`, `encode_stats`, `decode_exec_verdict`, `decode_control`) check kind and
+  length, and `decode_control` refuses more than 24 bytes before decoding; header errors
+  (truncation, magic, version, kind, reserved, trailing bytes, body lengths); request field rules
+  (PID, IMAGE/DATA exclusivity, unknown flags, cut-path flag only on a full path, unit count vs
+  body length, the 1,024-unit cap, NUL units, reserved bytes, creation time 0 allowed); unknown codes and
+  non-zero reserved bytes in verdicts, modes and statistics; the Filter Manager header layout.
+  Seeded property tests (xorshift, no dependency): 20,000 random valid messages round-trip
+  canonically and every prefix and extension fails; 5,000 single-byte mutations either fail or
+  re-encode to the mutated bytes; 50,000 random bodies behind valid headers never panic and are
+  canonical when accepted (the test asserts that over 1,000 are accepted, so the property is not
+  vacuous). `cargo check -p av-driver-proto --target x86_64-unknown-none` checks the `no_std`
+  build.
+- Fuzz target `driver_proto_decode` (`fuzz/`): every decoder (generic, both directions,
+  `decode_exec_verdict`, `decode_control`) never panics and agrees with the others; accepted
+  messages pass `validate`, re-encode to the same bytes and are refused by a one-byte-short
+  buffer; the same after splitting a Filter Manager header. Seed inputs: one valid message of
+  each kind, with and without the Filter Manager header (generated, not committed).
+
+## 29. Driver client, dispatcher and `av-cli driver` (Phase 10 WP B2, D-211, D-212, D-214)
+
+Still no driver anywhere: every test runs against `av_driver_client::mock::MockPort`, a scripted
+driver that refuses replies after its own timeout (as `ERROR_FLT_NO_WAITER_FOR_REPLY` does) and
+decodes replies and control messages with the driver's own entry points (`decode_exec_verdict`,
+`decode_control`).
+
+- `av-driver-client` unit tests: the exactly-once answer slot, saturating counters, the default
+  reply deadline below the driver timeout, both readings of the transferred byte count.
+- Integration tests (`crates/av-driver-client/tests/dispatch.rs`): verdicts follow scan results
+  (clean/suspicious allow, malicious block, failed scan → allow with the error fallback); a held
+  scan is answered `Allow` **while the mock driver still waits** and is then reported once as a
+  late result; `block_suspicious` and the session mode reach the driver; a full queue is answered
+  at once with the overload fallback; garbage, service-direction messages and a request without a
+  reply buffer are counted and reported while the next request is still served; `Stats` arrive
+  through the get loop without a reply; a disconnect stops the receivers and is reported once per
+  receiver; `stop()` answers the running and the queued request at once (the running scan is
+  reported late, the queued one never scanned); 300 concurrent requests get exactly one in-time
+  reply each with the right message and request IDs; a refused mode or a bad setting (zero
+  threads, a deadline at or above the driver timeout) prevents start; controls and `read_stats`
+  without a dispatcher (requests meanwhile answered `Allow` and counted, driver refusals passed
+  on, no statistics → error).
+- Windows-only unit tests (`av-driver-client::windows`, Windows CI runner):
+  `FILTER_MESSAGE_HEADER` / `FILTER_REPLY_HEADER` sizes and offsets match the protocol's
+  statement; connecting to a port that does not exist fails cleanly; `HRESULT_FROM_NT` and Win32
+  forms of the driver's statuses map to the same errors.
+- `av-cli` (`driver` module tests, Linux): `run_listen` with the real engine over the mock driver
+  blocks an EICAR file (built at run time), allows a clean file, fails open on a missing file,
+  sets the mode first and ends with the driver's statistics; a disconnect ends the session with
+  exit code 3; statistics render in the driver's counter order; request paths map to openable Win32 paths
+  (NT `\Device\…` and `\??\` names, Win32 paths unchanged) on every platform. `av-cli driver …` exits with an
+  error outside Windows.
+- VM acceptance (PHASE10_PLAN §6, maintainer): the real port, `STATUS_TIMEOUT`, the
+  transferred-length reading, the `fltlib` status form and the deadlock test are verified there.
+
+## 30. Minifilter driver (Phase 10 lane 10a, D-200..D-209)
+
+The driver is **never loaded** on a development machine or a CI runner; what can be verified where:
+
+- **Host tests** (`cd driver && cargo test -p av-driver-logic`, Linux and the CI `driver`
+  workflow): `policy` (the full mode × outcome table — only `Block` in `Enforce` denies; every
+  failure outcome allows; the mode cell round-trips and unknown raw values read as `Audit`; the
+  verdict timeout is a compile-time bounded constant), `inflight` (admits exactly `max`,
+  releases on drop, never exceeds the bound under 16 contending threads), `client` (one client,
+  PID 0 refused), `protected` (insert/contains/remove/clear, PID 0, duplicates use one slot, a
+  full table is an error and nothing is silently dropped, 8 threads inserting the same PID leave
+  exactly one entry, distinct concurrent inserts fill distinct slots), `access` (exactly the
+  denied rights are removed from `PROCESS_ALL_ACCESS` and from all thread rights, reading rights
+  stay, kernel handles / self-access / unprotected targets untouched, documented numeric values),
+  `section` (image and executable data sections are decision points, data sections and
+  `SyncTypeOther` are not, pass-through rules) and `volume` (local file systems attached,
+  network/RAW/unknown declined), `stats` (one counter per outcome, `Audit` counts a block
+  without a denial, counters saturate at `u64::MAX`, the wire `Stats` encodes with the protocol
+  crate), `control` (mode changes and protect/unprotect only from the client, the client cannot
+  unprotect itself, a full table is reported, `QueryStats` asks for a `Stats` message, malformed
+  input changes nothing, the length gate before any copy) and `exchange` (a reply counts only at
+  exactly `EXEC_VERDICT_LEN` bytes, decoded and with the request's ID; replies for another
+  request, short/long/garbage replies, timeouts, disconnects and failures map to their
+  fail-open outcomes; paths are cut at 1,024 units with the truncation flag; the timeout is a
+  negative 100 ns value). The protocol crate's own tests and fuzz target belong to lane 10b.
+- **Kernel crates on their real target** (CI `driver` job on `windows-2022`, D-207):
+  `cargo fmt --check`, `cargo clippy --workspace --all-targets -D warnings`, release build,
+  `infverif`, `inf2cat`, throw-away test signature. Compile-time assertions check the access
+  rights against the kernel headers and the registration size.
+- **Linux development container** (not CI, D-200 (f)): the kernel crate is type-checked, linted
+  and linked with `lld-link` against bindgen output generated from the WDK NuGet headers and
+  import libraries with the same `bindings_spec.rs`; the resulting image was inspected
+  (native subsystem, `FORCE_INTEGRITY`, imports only from `ntoskrnl.exe` and `FLTMGR.SYS` — the
+  Filter Manager port, name, file-ID, volume and message APIs, `MmCopyMemory`, pool and object
+  callbacks, no CRT import —, the `PsProcessType` access compiled to one IAT load plus one
+  dereference like C's `dllimport`).
+- **Test-signing VM** (maintainer only, `docs/PHASE10_PLAN.md` §6): load/unload, audit and
+  enforce runs with the 10b client, handle protection, one hour of use, Driver Verifier, and the
+  clean-state check after uninstall.

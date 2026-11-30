@@ -1434,3 +1434,39 @@ fn read_only_files_are_quarantined_and_purged() {
     store.purge(&out.id).unwrap();
     assert!(fx.item_files().is_empty());
 }
+
+/// D-142: `copy_in` stores a verified encrypted copy, leaves the original untouched, follows no
+/// link and is recorded as a `copy` action.
+#[test]
+fn copy_in_keeps_the_original_and_restores_byte_identically() {
+    let fx = Fixture::new();
+    let store = fx.store();
+    let path = fx.work.join("report.docx");
+    let content = b"PK\x03\x04 user document body".to_vec();
+    fs::write(&path, &content).unwrap();
+
+    let out = store.copy_in(&path, &request("pre-write backup")).unwrap();
+    assert!(!out.original_deleted);
+    assert!(out.delete_error.is_none() && out.audit_error.is_none());
+    assert_eq!(fs::read(&path).unwrap(), content, "original untouched");
+    assert_eq!(out.metadata.sha256, hex_encode(&sha256(&content)));
+
+    // The user's file is then destroyed; the copy restores it byte-identically.
+    fs::write(&path, b"\x8f\x13 ciphertext").unwrap();
+    let elsewhere = fx.work.join("report.restored.docx");
+    store.restore(&out.id, Some(&elsewhere)).unwrap();
+    assert_eq!(fs::read(&elsewhere).unwrap(), content);
+
+    let log = store.audit_log().unwrap();
+    assert_eq!(log[0].action, av_quarantine::AuditAction::Copy);
+    assert_eq!(log[0].outcome, av_quarantine::AuditOutcome::Ok);
+
+    // A link is refused like in quarantine, and the target stays as it was.
+    let target = fx.protected_file();
+    let link = fx.work.join("link.docx");
+    if link_file(&target, &link) {
+        assert_link_refused(store.copy_in(&link, &request("x")));
+        assert_eq!(fs::read(&target).unwrap(), PROTECTED);
+    }
+    assert_eq!(fx.item_files().len(), 1, "a refused copy leaves no item");
+}

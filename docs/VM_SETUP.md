@@ -32,3 +32,34 @@
 3. During testing use Defender with an exclusion folder (`C:\avtest`); no conflict is expected in passive mode.
 4. Snapshot: "test-ready". Revert to this snapshot after every malware/simulator test.
 5. On older CPUs without SSE4.2, Windows 11 24H2 does not install; use GitHub `windows-latest` (Server 2025) or newer hardware for Windows 11 tests.
+
+## 5. Phase 10 minifilter driver (test-signing VM only; D-206..D-208)
+
+The driver is built, packaged and signed with a throw-away test certificate by the `driver` job
+of the manual CI workflow (`.github/workflows/ci.yml`); download its artifact
+`openav-driver-test-signed` (contains `openav.sys`, `openav.pdb`, `openav.inf`, `openav.cat`,
+`openav-test.cer`, `openav-test.thumbprint` and `vm\*.ps1`). Nothing here is ever done on the
+host or on a real machine.
+
+1. **Snapshot** the VM ("before-driver"). Secure Boot off (VM settings → EFI), then in the VM
+   from an elevated prompt: `bcdedit /set testsigning on` and reboot ("Test Mode" appears on the
+   desktop). Optional, recommended for the acceptance run:
+   `verifier /standard /driver openav.sys` and reboot (Driver Verifier).
+2. Copy the artifact into the VM (e.g. `C:\avtest\openav-driver`), then in an elevated
+   PowerShell: `Set-ExecutionPolicy -Scope Process Bypass` and
+   `.\vm\install.ps1 -Package . -Snapshot C:\avtest\state-before.json -IAmInTheTestVm`.
+   The script refuses to run without the switch, without Administrator rights or with test
+   signing off; it records the pre-install state, trusts only this build's certificate
+   (`LocalMachine\Root` and `TrustedPublisher`), installs from the INF and runs `fltmc load`.
+3. `.\vm\verify.ps1 -IAmInTheTestVm`: `fltmc filters` lists `OpenAV` at 328010 and there is an
+   instance on the system volume.
+4. Acceptance steps of `docs/PHASE10_PLAN.md` §6 (audit/enforce with the user-mode client from
+   lane 10b, handle protection, one hour of use).
+5. `.\vm\uninstall.ps1 -Package . -IAmInTheTestVm` (unload, INF uninstall, explicit removal of
+   anything left, removal of the test certificate), then
+   `.\vm\clean-check.ps1 -Before C:\avtest\state-before.json -IAmInTheTestVm` must print `CLEAN`
+   (exit code 0); any difference is listed and is a Phase 10 failure.
+6. `bcdedit /set testsigning off` (and `verifier /reset` if used), reboot; revert to the
+   "before-driver" snapshot when in doubt. A bug check during any step: keep the memory dump
+   (`C:\Windows\MEMORY.DMP`, bug-check code `0x4F415650` "OAVP" = a Rust panic in the driver),
+   revert the snapshot and report it.

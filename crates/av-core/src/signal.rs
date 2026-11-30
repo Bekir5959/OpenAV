@@ -50,6 +50,20 @@ pub enum SignalSource {
     /// (it explains what a sample does); the cap of 20 bounds any later, calibrated scoring to
     /// a corroborating vote, and the source is never decisive.
     Capability,
+    /// Ransomware indicators (Phase 8, `av-ransom`, D-138): distinct-file bursts, content
+    /// evidence (magic loss, entropy rise), extension changes, ransom notes and touched canary
+    /// files. Capped at 130 like `Behavior`, never decisive: every indicator scores at most 70,
+    /// so one alone stays below `Malicious`; two independent indicators can reach it.
+    Ransom,
+    /// Sandbox detonation (Phase 11, D-185): facts from a CAPE report (`av-detonate`):
+    /// malscore, family detections and fired signatures. Capped at 60 and never decisive, so a
+    /// sandbox report alone reaches `Suspicious` at most; it never emits `Benign` signals (an
+    /// empty report of a sandbox-aware sample cannot clear another layer's finding).
+    Detonation,
+    /// The optional LLM analyst's vote (Phase 11, D-188, `av-llm`): one `Suspicious` signal of
+    /// at most 25 points or an `Info` non-vote. Capped at 25 and never decisive: the vote can
+    /// only raise suspicion, never lower a verdict, and never reaches `Suspicious` on its own.
+    Llm,
 }
 
 /// Direction of a signal.

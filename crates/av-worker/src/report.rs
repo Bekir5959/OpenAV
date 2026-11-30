@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
+//! The verdict summary a worker returns for one file (bounded; never file content).
+
+use av_core::{Direction, Policy, Reputation, ScanStatus, SignalSource, Verdict};
+use av_scan::engine::ObjectReport;
+use serde::{Deserialize, Serialize};
+
+/// Most signals summarised.
+pub const MAX_SIGNALS: usize = 64;
+/// Most incompleteness reasons.
+pub const MAX_REASONS: usize = 16;
+const MAX_TEXT: usize = 512;
+const MAX_ID: usize = 128;
+
+/// One signal of the scanned file or one of its objects.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignalSummary {
+    /// Producing layer.
+    pub source: SignalSource,
+    /// Signal id (`HASH-SHA256`, a YARA rule name, …).
+    pub id: String,
+    /// Direction.
+    pub direction: Direction,
+    /// Score contribution.
+    pub score: i32,
+    /// Object path inside containers (`/`-joined, empty for the file itself).
+    pub path: String,
+}
+
+/// The result of scanning one file in the worker.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerReport {
+    /// Worst verdict of the file and every object in it.
+    pub verdict: Verdict,
+    /// The top-level object's score.
+    pub score: i32,
+    /// Every object was scanned completely.
+    pub complete: bool,
+    /// Why not (bounded).
+    pub reasons: Vec<String>,
+    /// The file's reputation (D-64).
+    pub reputation: Reputation,
+    /// A decisive source (hash database, YARA, signer block list; `Policy::decisive_sources`)
+    /// reported a Malicious signal at decisive confidence somewhere in the file.
+    pub decisive: bool,
+    /// A `pua` / `revoked-malicious` signer-list signal is present (P-VK-1: no softening).
+    pub listed_signer: bool,
+    /// An embedded signature does not match the file (`SIG-HASH-MISMATCH`; no softening).
+    pub hash_mismatch: bool,
+    /// Harmful signals (Malicious / Suspicious direction), bounded.
+    pub signals: Vec<SignalSummary>,
+    /// SHA-256 of the scanned bytes (hex).
+    pub sha256: String,
+    /// Objects scanned (file, archive members, carved objects, …).
+    pub objects: u64,
+}
+
+fn cut(text: &str, max: usize) -> String {
+    text.get(..text.floor_char_boundary(max))
+        .unwrap_or_default()
+        .to_string()
+}
+
+impl WorkerReport {
+    /// Summarises an engine report.
+    #[must_use]
+    pub fn from_report(report: &ObjectReport) -> Self {
+        let policy = Policy::default();
+        let mut verdict = Verdict::Clean;
+        let mut complete = true;
+        let mut reasons = Vec::new();
+        let mut signals = Vec::new();
+        let mut decisive = false;
+        let mut listed_signer = false;
+        let mut hash_mismatch = false;
+        let mut objects = 0u64;
+        report.walk(&mut |path, obj| {
+            objects = objects.saturating_add(1);
+            verdict = verdict.max(obj.verdict);
+            match &obj.status {
+                ScanStatus::Complete => {}
+                ScanStatus::Partial { reasons: r } | ScanStatus::Unscanned { reasons: r } => {
+                    complete = false;
+                    for reason in r {
+                        if reasons.len() < MAX_REASONS {
+                            reasons.push(cut(reason, MAX_TEXT));
+                        }
+                    }
+                }
+            }
+            for s in &obj.signals {
+                if s.direction == Direction::Malicious
+                    && policy.decisive_sources.contains(&s.source)
+                    && u8::from(s.confidence) >= policy.decisive_confidence
+                {
+                    decisive = true;
+                }
+                if s.id.starts_with("SIG-SIGNER-BLOCKLIST") || s.id == "SIG-SIGNER-PUA" {
+                    listed_signer = true;
+                }
+                if s.id == "SIG-HASH-MISMATCH" {
+                    hash_mismatch = true;
+                }
+                let harmful = matches!(s.direction, Direction::Malicious | Direction::Suspicious);
+                if harmful && signals.len() < MAX_SIGNALS {
+                    signals.push(SignalSummary {
+                        source: s.source,
+                        id: cut(&s.id, MAX_ID),
+                        direction: s.direction,
+                        score: s.score,
+                        path: cut(&path.join("/"), MAX_TEXT),
+                    });
+                }
+            }
+        });
+        Self {
+            verdict,
+            score: report.score,
+            complete,
+            reasons,
+            reputation: report.reputation,
+            decisive,
+            listed_signer,
+            hash_mismatch,
+            signals,
+            sha256: cut(&report.sha256, 64),
+            objects,
+        }
+    }
+
+    /// Checks every bound (the service calls this on what a worker sent).
+    ///
+    /// # Errors
+    /// The first violated bound.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.reasons.len() > MAX_REASONS || self.reasons.iter().any(|r| r.len() > MAX_TEXT) {
+            return Err("too many or too long reasons".into());
+        }
+        if self.signals.len() > MAX_SIGNALS {
+            return Err("too many signals".into());
+        }
+        if self
+            .signals
+            .iter()
+            .any(|s| s.id.len() > MAX_ID || s.path.len() > MAX_TEXT)
+        {
+            return Err("signal text too long".into());
+        }
+        if self.sha256.len() != 64 || !self.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("bad sha256".into());
+        }
+        if self.complete && !self.reasons.is_empty() {
+            return Err("complete report with reasons".into());
+        }
+        Ok(())
+    }
+
+    /// A small valid report (tests).
+    #[must_use]
+    pub fn example() -> Self {
+        Self {
+            verdict: Verdict::Malicious,
+            score: 100,
+            complete: true,
+            reasons: Vec::new(),
+            reputation: Reputation::Unknown,
+            decisive: true,
+            listed_signer: false,
+            hash_mismatch: false,
+            signals: vec![SignalSummary {
+                source: SignalSource::Yara,
+                id: "EICAR_TEST_FILE".into(),
+                direction: Direction::Malicious,
+                score: 100,
+                path: String::new(),
+            }],
+            sha256: "ab".repeat(32),
+            objects: 1,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validation_bounds() {
+        let ok = WorkerReport::example();
+        ok.validate().unwrap();
+        let mut bad = ok.clone();
+        bad.sha256 = "x".into();
+        assert!(bad.validate().is_err());
+        let mut bad = ok.clone();
+        bad.reasons = vec!["r".into()];
+        assert!(bad.validate().is_err());
+        let mut bad = ok.clone();
+        bad.signals = vec![ok.signals[0].clone(); MAX_SIGNALS + 1];
+        assert!(bad.validate().is_err());
+        let json = serde_json::to_string(&ok).unwrap();
+        assert!(serde_json::from_str::<WorkerReport>(&json.replacen('{', "{\"x\":1,", 1)).is_err());
+    }
+}

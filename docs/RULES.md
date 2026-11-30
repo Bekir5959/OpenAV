@@ -38,6 +38,7 @@ score = 60                           # 1..=90: one rule alone never reaches Mali
 # window_secs = 60                   # required for all / sequence / at_least (1..=86400), invalid for any
 # count = 20                         # at_least only (2..=1024)
 # group_by = "to_extension"          # at_least only: the counted events share this field's value
+# distinct = "remote_ip"             # at_least only: only events with different values count (D-134)
 
 [[rule.condition]]
 name = "script_host_from_office"     # mandatory, unique in the rule, [a-z0-9_-]
@@ -80,7 +81,7 @@ Matching is case-insensitive; values and patterns are normalized the same way:
 | `image_load`, `file_create`, `file_write`, `file_delete` | `path`, `file_name`, `extension` |
 | `file_rename` | `from`, `to`, `to_name`, `from_extension`, `to_extension`, `extension_changed` |
 | `registry_create_key` | `key` |
-| `registry_set_value` | `key`, `value`, `data` (bounded preview) |
+| `registry_set_value` | `key`, `value`, `data` (bounded preview: `REG_SZ`/`REG_EXPAND_SZ` text, `REG_DWORD` decimal; the Windows sensor reads service-key values back when the Kernel-Registry record carries no data, which is the usual case — elsewhere `data` is usually absent, so data conditions belong on service keys) |
 | `registry_delete` | `key`, `value` |
 | `network_connect` | `transport`, `remote_ip`, `remote_port` |
 | `dns_query` | `name` |
@@ -100,8 +101,12 @@ descendants at that moment).
 
 **Logic.** `any`: one matching event. `all`: every condition within `window_secs`, any order.
 `sequence`: conditions in file order within `window_secs` (one step per event). `at_least`:
-`count` matching events within `window_secs`, grouped by `group_by` if set. State is per rule and
-subject (and group), bounded; evictions are counted, never silent.
+`count` matching events within `window_secs`, grouped by `group_by` if set; with `distinct`
+(Phase 8, D-134) only events with **different** values of that field count — a repeated value
+refreshes its time instead of counting again (B-0010: ten distinct hosts, not ten connections to
+one server), and an event without the field never matches. `distinct` and `group_by` must name
+different fields valid for every condition. State is per rule and subject (and group), bounded;
+evictions are counted, never silent.
 
 **Scoring.** A hit emits an `av_core::Signal` (source `Behavior`, the rule's score after the
 allow-list, ATT&CK tags). Each rule counts once per process within the score window (default

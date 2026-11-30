@@ -1,0 +1,23 @@
+[package]
+name = "av-driver-client"
+description = "User-mode client of the OpenAV minifilter: communication port, verdict dispatcher with deadlines, driver control"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+av-driver-proto = { path = "../av-driver-proto", features = ["std"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_InstallableFileSystems",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+] }
+
+[lints]
+workspace = true

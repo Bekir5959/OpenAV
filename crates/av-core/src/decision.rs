@@ -86,6 +86,17 @@ impl Default for Policy {
                 // Capability rules (D-114): only `Info` signals in Phase 6.5 WP D; the cap
                 // keeps any later scored capability below `Suspicious` on its own.
                 (SignalSource::Capability, 20),
+                // Ransomware indicators (D-138): same shape as `Behavior`. Each indicator scores
+                // at most 70 (`av-ransom` pins this), so one alone is `Suspicious`; two
+                // independent indicators (e.g. a distinct-file burst and content evidence) reach
+                // `Malicious`, even against the maximum benign reduction.
+                (SignalSource::Ransom, 130),
+                // Sandbox detonation (D-185): a report alone reaches `Suspicious` at most
+                // (60 < 100); corroborating static evidence of another source can convict.
+                (SignalSource::Detonation, 60),
+                // LLM analyst (D-188): one vote of at most 25 points, below `Suspicious` on its
+                // own; never decisive and never benign, so it can only raise a score.
+                (SignalSource::Llm, 25),
             ],
         }
     }
@@ -293,6 +304,50 @@ mod tests {
             decide(&plain, &Policy::default()),
             decide(&with, &Policy::default())
         );
+    }
+
+    /// D-138: one ransom indicator (≤ 70) never convicts; two independent ones do; three still
+    /// do against the maximum benign reduction (trust is applied by `plan_response`, not here);
+    /// a flood of indicators is capped.
+    #[test]
+    fn ransom_source_needs_two_indicators() {
+        let p = Policy::default();
+        let one = [sig_src(SignalSource::Ransom, 70, "RANSOM-CANARY")];
+        assert_eq!(decide(&one, &p).verdict, Verdict::Suspicious);
+        let two = [
+            sig_src(SignalSource::Ransom, 50, "RANSOM-FILE-BURST"),
+            sig_src(SignalSource::Ransom, 60, "RANSOM-CONTENT"),
+        ];
+        let d = decide(&two, &p);
+        assert_eq!(d.verdict, Verdict::Malicious, "{d:?}");
+        let three_and_trust = [
+            sig_src(SignalSource::Ransom, 50, "RANSOM-FILE-BURST"),
+            sig_src(SignalSource::Ransom, 60, "RANSOM-CONTENT"),
+            sig_src(SignalSource::Ransom, 50, "RANSOM-NOTE"),
+            sig_full(
+                SignalSource::Signature,
+                Direction::Benign,
+                100,
+                -30,
+                "SIG-VALID-MICROSOFT",
+            ),
+        ];
+        let d = decide(&three_and_trust, &p);
+        assert_eq!((d.verdict, d.score), (Verdict::Malicious, 100), "{d:?}");
+        let flood: Vec<Signal> = (0..20)
+            .map(|i| sig_src(SignalSource::Ransom, 70, &format!("RANSOM-{i}")))
+            .collect();
+        assert_eq!(decide(&flood, &p).score, 130);
+        assert!(!p.decisive_sources.contains(&SignalSource::Ransom));
+        // A Malicious-direction ransom signal is still not decisive.
+        let m = [sig_full(
+            SignalSource::Ransom,
+            Direction::Malicious,
+            100,
+            70,
+            "RANSOM-CANARY",
+        )];
+        assert_eq!(decide(&m, &p).verdict, Verdict::Suspicious);
     }
 
     #[test]
@@ -691,6 +746,69 @@ mod tests {
             &p,
         );
         assert_eq!((flood.verdict, flood.score), (Verdict::Clean, 20));
+    }
+
+    /// D-185: sandbox detonation alone is `Suspicious` at most and never decisive.
+    #[test]
+    fn detonation_is_capped_below_malicious_and_never_decisive() {
+        let p = Policy::default();
+        assert!(!p.decisive_sources.contains(&SignalSource::Detonation));
+        let flood = decide(
+            &[
+                sig_src(SignalSource::Detonation, 40, "DETONATE-MALSCORE-HIGH"),
+                sig_src(SignalSource::Detonation, 40, "DETONATE-FAMILY"),
+                sig_full(
+                    SignalSource::Detonation,
+                    Direction::Malicious,
+                    100,
+                    100,
+                    "DETONATE-X",
+                ),
+            ],
+            &p,
+        );
+        assert_eq!((flood.verdict, flood.score), (Verdict::Suspicious, 60));
+        // With corroborating static evidence it can convict (60 + 35 + 35 >= 100).
+        let corroborated = decide(
+            &[
+                sig_src(SignalSource::Detonation, 60, "DETONATE-FAMILY"),
+                sig_src(SignalSource::Pe, 35, "PE-X"),
+                sig_src(SignalSource::Name, 35, "NAME-X"),
+            ],
+            &p,
+        );
+        assert_eq!(corroborated.verdict, Verdict::Malicious);
+    }
+
+    /// D-188: the LLM vote is capped at 25, never decisive and never `Suspicious` alone.
+    #[test]
+    fn llm_vote_is_capped_below_suspicious_and_never_decisive() {
+        let p = Policy::default();
+        assert!(!p.decisive_sources.contains(&SignalSource::Llm));
+        let alone = decide(
+            &[
+                sig_src(SignalSource::Llm, 25, "LLM-VOTE-MALICIOUS"),
+                sig_src(SignalSource::Llm, 15, "LLM-VOTE-SUSPICIOUS"),
+                sig_full(
+                    SignalSource::Llm,
+                    Direction::Malicious,
+                    100,
+                    1000,
+                    "LLM-FORGED",
+                ),
+            ],
+            &p,
+        );
+        assert_eq!((alone.verdict, alone.score), (Verdict::Clean, 25));
+        // Next to a 15-point indicator it tips the object into `Suspicious`.
+        let with = decide(
+            &[
+                sig_src(SignalSource::Llm, 25, "LLM-VOTE-MALICIOUS"),
+                sig_src(SignalSource::Pe, 15, "PE-X"),
+            ],
+            &p,
+        );
+        assert_eq!(with.verdict, Verdict::Suspicious);
     }
 
     #[test]

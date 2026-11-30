@@ -1,0 +1,81 @@
+;;; SPDX-License-Identifier: AGPL-3.0-or-later
+;;; SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
+;;;
+;;; OpenAV minifilter (Phase 10) - TEST-SIGNING VM ONLY (docs/PHASE10_PLAN.md).
+;;;
+;;; Layout follows Microsoft's minifilter sample INFs (Windows-driver-samples, avscan.inf) in the
+;;; form for Windows 10 (files in %windir%\system32\drivers, Instances under the service key).
+;;; Demand start only (D-206): a broken driver can never stop the VM from booting.
+;;; The altitude 328010 lies in the FSFilter Anti-Virus range but is NOT allocated by Microsoft;
+;;; it is used only in the test VM.
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = "AntiVirus"
+ClassGuid   = {b1d1a169-c54f-4379-81db-bee7d88d7454}
+Provider    = %ProviderString%
+DriverVer   = 11/30/2026,0.0.1.0
+CatalogFile = openav.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+OpenAv.CopyDriverFiles = 12            ; %windir%\system32\drivers
+OpenAv.DelDriverFiles  = 12            ; %windir%\system32\drivers
+
+[DefaultInstall.NTamd64]
+OptionDesc = %ServiceDescription%
+CopyFiles  = OpenAv.CopyDriverFiles
+
+[DefaultInstall.NTamd64.Services]
+AddService = %ServiceName%,,OpenAv.Service
+
+[DefaultUninstall.NTamd64]
+LegacyUninstall = 1
+DelFiles        = OpenAv.DelDriverFiles
+DelReg          = OpenAv.DelRegistry
+
+[DefaultUninstall.NTamd64.Services]
+DelService = %ServiceName%,0x200       ; SPSVCINST_STOPSERVICE: stop before deleting
+
+[OpenAv.Service]
+DisplayName    = %ServiceName%
+Description    = %ServiceDescription%
+ServiceBinary  = %12%\%DriverName%.sys
+Dependencies   = "FltMgr"
+ServiceType    = 2                     ; SERVICE_FILE_SYSTEM_DRIVER
+StartType      = 3                     ; SERVICE_DEMAND_START
+ErrorControl   = 1                     ; SERVICE_ERROR_NORMAL
+LoadOrderGroup = "FSFilter Anti-Virus"
+AddReg         = OpenAv.AddRegistry
+
+[OpenAv.AddRegistry]
+HKR,"Instances","DefaultInstance",0x00000000,%DefaultInstance%
+HKR,"Instances\"%Instance1.Name%,"Altitude",0x00000000,%Instance1.Altitude%
+HKR,"Instances\"%Instance1.Name%,"Flags",0x00010001,%Instance1.Flags%
+HKR,,"SupportedFeatures",0x00010001,0x3
+
+[OpenAv.DelRegistry]
+HKLM,"SYSTEM\CurrentControlSet\Services\%ServiceName%"
+
+[OpenAv.CopyDriverFiles]
+%DriverName%.sys
+
+[OpenAv.DelDriverFiles]
+%DriverName%.sys
+
+[SourceDisksFiles]
+openav.sys = 1,,
+
+[SourceDisksNames]
+1 = %DiskId1%,,,
+
+[Strings]
+ProviderString     = "OpenAV project (test build)"
+ServiceDescription = "OpenAV minifilter (test-signing VM only)"
+ServiceName        = "OpenAV"
+DriverName         = "openav"
+DiskId1            = "OpenAV driver package"
+DefaultInstance    = "OpenAV Instance"
+Instance1.Name     = "OpenAV Instance"
+Instance1.Altitude = "328010"
+Instance1.Flags    = 0x0               ; automatic attachment; InstanceSetup declines unwanted volumes

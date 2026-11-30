@@ -20,11 +20,30 @@
 //! av-cli hashdb bench <FILE> [--lookups N] [--seed S] [--format human|jsonl]
 //! av-cli hashdb synth --count N [--seed S] --out FILE.txt   (synthetic test digests)
 //! av-cli icon-hash [--format human|jsonl] <FILE>...   (main icon pHash, for reference sets)
+//! av-cli guard run --protect DIR... --state DIR [--suspend] [--terminate] [--quarantine-image]
+//!             [--rollback] [--block-network] [--canaries] [--no-baseline] [--for-secs N]
+//! av-cli guard rollback --state DIR --process PID:START [--member PID:START]... [--execute]
+//! av-cli guard persist baseline --out FILE | diff --baseline FILE
+//!             | restore --baseline FILE --store DIR (--id ID... | --all) --yes   [test roots]
+//! av-cli service [--data-dir DIR] [--endpoint E] [--server FILE] [--format human|jsonl]
+//!             status | alarms [--since N] [--max N] | check | authorise-stop --reason TEXT
+//!             | update-apply <DIR>          (talks to the running service, Phase 9)
+//! av-cli tlog verify [--key FILE] [--format human|jsonl] <LOG_DIR>   (offline log check)
 //! av-cli version
+//! av-cli recover shadows | shadow-copy | undelete list|extract | identify   (see recover.rs)
+//! av-cli boot baseline | check | restore | secureboot                          (see boot.rs)
+//! av-cli consent --config CFG grant <cape-lookup|cape-upload|llm> [--accept] | revoke <SCOPE> | status
+//! av-cli detonate --config CFG <FILE> [--lookup-only] [--consent-once] [--format human|jsonl]
+//! av-cli analyze --config CFG <FILE> [--detonate] [--lookup-only] [--consent-once] [--dry-run] …
+//! av-cli analysis-log verify (--config CFG | --log FILE) [--format human|jsonl]
 //! ```
 //!
+//! `guard` prints JSON Lines (one record per line, a summary last).
+//!
 //! Exit codes: 0 clean, 1 suspicious found, 2 malicious found, 3 errors, incomplete scans or
-//! usage errors (nothing found but not everything could be scanned).
+//! usage errors (nothing found but not everything could be scanned). `service` and `tlog`: 0
+//! fine, 1 the service or the log reports a problem (findings, tampering), 3 the request failed
+//! or was refused.
 //! Platform-independent.
 
 use std::io::Write;
@@ -37,6 +56,7 @@ use av_cli::behave::{
 };
 use av_cli::memscan::{Target as MemTarget, human_lines, human_summary, run_memscan};
 use av_cli::quarantine;
+use av_cli::service;
 use av_cli::watch::{WatchOptions, WatchRecord, run_watch};
 use av_cli::{
     EngineOptions, build_engine, collect_targets, display_safe, explain, label, reputation_text,
@@ -216,8 +236,266 @@ enum Command {
         #[arg(long, value_enum, default_value_t = Format::Human)]
         format: Format,
     },
+    /// Ransomware guard: detection, opt-in response and rollback, persistence remediation
+    /// (Windows: ETW sensor, elevated administrator; Linux: polling development sensor without
+    /// process attribution). Passive unless a response flag is given.
+    Guard {
+        #[command(subcommand)]
+        command: GuardCommand,
+    },
+    /// Talk to the running OpenAV service over its ACL'd IPC. The client verifies that the
+    /// endpoint is served by the service program before it sends anything; administrative
+    /// verbs need an elevated administrator.
+    Service {
+        /// The service's data directory (locates the IPC socket outside Windows).
+        #[arg(long, global = true)]
+        data_dir: Option<PathBuf>,
+        /// The IPC endpoint (pipe name or socket path) instead of the default.
+        #[arg(long, global = true)]
+        endpoint: Option<String>,
+        /// The program that must be serving the endpoint (default: av-service next to av-cli).
+        #[arg(long, global = true)]
+        server: Option<PathBuf>,
+        /// Output format.
+        #[arg(long, global = true, value_enum, default_value_t = Format::Human)]
+        format: Format,
+        #[command(subcommand)]
+        command: ServiceCommand,
+    },
+    /// Tamper-evident event log tools.
+    Tlog {
+        #[command(subcommand)]
+        command: TlogCommand,
+    },
+    /// Phase 10 minifilter client (Windows, test-signing VM only; docs/PHASE10_PLAN.md). The
+    /// driver accepts one client at a time and returns to audit mode when it disconnects.
+    Driver {
+        #[command(subcommand)]
+        command: DriverCommand,
+    },
     /// Print version, rule and limit information.
     Version,
+    /// Phase 11: consent, detonate, analyze, analysis-log (opt-in; `av_cli::remote`).
+    #[command(flatten)]
+    Remote(av_cli::remote::RemoteCommand),
+    /// Recovery assistant after an infection: shadow copies, NTFS undelete, family
+    /// identification (reads; writes only new files you name; never promises decryption).
+    Recover {
+        #[command(subcommand)]
+        command: av_cli::recover::RecoverCommand,
+    },
+    /// Boot-record protection: baseline, check, image-only restore, Secure Boot state
+    /// (physical disks are only read).
+    Boot {
+        #[command(subcommand)]
+        command: av_cli::boot::BootCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum GuardCommand {
+    /// Watch protected folders: baseline backup, detection, opt-in response and rollback.
+    Run {
+        /// Protected folders.
+        #[arg(long = "protect", required = true)]
+        protect: Vec<PathBuf>,
+        /// Private state directory (backup store, journal); created if missing.
+        #[arg(long)]
+        state: PathBuf,
+        /// Allow suspending a convicted process tree.
+        #[arg(long)]
+        suspend: bool,
+        /// Allow terminating a convicted process tree (implies suspending first).
+        #[arg(long)]
+        terminate: bool,
+        /// Allow quarantining the convicted image (never victim files, never interpreters).
+        #[arg(long)]
+        quarantine_image: bool,
+        /// Allow restoring files from the backup cache after the tree is stopped.
+        #[arg(long)]
+        rollback: bool,
+        /// Block the convicted image's network access (WFP dynamic session; Windows, admin).
+        #[arg(long)]
+        block_network: bool,
+        /// Plant canary files in the protected folders (removed at exit).
+        #[arg(long)]
+        canaries: bool,
+        /// Do not copy the protected folders at start (only capture on first sight).
+        #[arg(long)]
+        no_baseline: bool,
+        /// Stop after N seconds (default: until Ctrl+C).
+        #[arg(long)]
+        for_secs: Option<u64>,
+        /// Backup quota in MiB.
+        #[arg(long, default_value_t = 1024)]
+        quota_mb: u64,
+    },
+    /// Plan the rollback of a process tree from the journal; `--execute` carries it out (the
+    /// tree must be stopped).
+    Rollback {
+        /// State directory of the guard run.
+        #[arg(long)]
+        state: PathBuf,
+        /// The convicted process as PID:START (from the guard's records).
+        #[arg(long)]
+        process: String,
+        /// Further members of the convicted set (PID:START, repeatable).
+        #[arg(long = "member")]
+        members: Vec<String>,
+        /// Carry out the plan (default: print it only).
+        #[arg(long)]
+        execute: bool,
+    },
+    /// Persistence baseline: snapshot, diff, confirmed restore.
+    Persist {
+        #[command(subcommand)]
+        command: PersistCommand,
+        /// Hosts file to use instead of the platform default (tests).
+        #[arg(long, global = true)]
+        hosts: Option<PathBuf>,
+        /// Startup folder instead of the platform defaults (tests; repeatable).
+        #[arg(long = "startup", global = true)]
+        startup: Vec<PathBuf>,
+        /// Task folder instead of the platform default (tests; repeatable).
+        #[arg(long = "tasks", global = true)]
+        tasks: Vec<PathBuf>,
+        /// Do not read the registry and WMI points.
+        #[arg(long, global = true)]
+        no_registry: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum PersistCommand {
+    /// Take a snapshot and write it to a new file.
+    Baseline {
+        /// Output file (must not exist).
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Compare the baseline with the current state.
+    Diff {
+        /// Baseline file.
+        #[arg(long)]
+        baseline: PathBuf,
+    },
+    /// Undo selected changes (asks for `--yes`; moved files are kept in the store).
+    Restore {
+        /// Baseline file.
+        #[arg(long)]
+        baseline: PathBuf,
+        /// Store for files moved away (an `av-quarantine` store directory).
+        #[arg(long)]
+        store: PathBuf,
+        /// Change ids to undo (from `diff`).
+        #[arg(long = "id")]
+        ids: Vec<String>,
+        /// Undo every change.
+        #[arg(long)]
+        all: bool,
+        /// Confirm the changes.
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ServiceCommand {
+    /// Service status: definitions, event log, alarms, integrity, real-time.
+    Status,
+    /// Warning and alarm records of the current log segment.
+    Alarms {
+        /// Only records with a larger sequence number.
+        #[arg(long, default_value_t = 0)]
+        since: u64,
+        /// At most this many records (1..=256).
+        #[arg(long, default_value_t = av_cli::service::MAX_ALARMS)]
+        max: u32,
+    },
+    /// Run the self-protection checks now (administrator).
+    Check,
+    /// Allow exactly one service stop within the next minute (administrator).
+    AuthoriseStop {
+        /// Why (written into the service's log).
+        #[arg(long)]
+        reason: String,
+    },
+    /// Verify and install a signed update directory (administrator).
+    UpdateApply {
+        /// The update directory (`manifest.bin` + artefacts).
+        dir: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum TlogCommand {
+    /// Verify an event log directory with the installation key (offline; segments sealed by
+    /// the service after tampering are listed).
+    Verify {
+        /// The log directory (`<data-dir>/log`).
+        dir: PathBuf,
+        /// The installation key (default: `keys/install.key` next to the log directory).
+        #[arg(long)]
+        key: Option<PathBuf>,
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = Format::Human)]
+        format: Format,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum DriverModeArg {
+    /// No requests; everything is allowed.
+    Off,
+    /// Requests are answered and counted, never applied (default).
+    Audit,
+    /// Block verdicts fail the image mapping.
+    Enforce,
+}
+
+#[derive(Subcommand)]
+enum DriverCommand {
+    /// Print the driver's statistics. Requests that arrive meanwhile are answered `allow`.
+    Status {
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = Format::Human)]
+        format: Format,
+    },
+    /// Connect, set the mode and answer the driver's execution requests with the engine's
+    /// verdict (fail open on timeouts, errors and overload) until the driver disconnects or
+    /// `--for-secs` passes; exits 3 if anything was lost.
+    Listen {
+        /// Driver mode for this session.
+        #[arg(long, value_enum, default_value_t = DriverModeArg::Audit)]
+        mode: DriverModeArg,
+        /// Also block suspicious images (has an effect in enforce mode only).
+        #[arg(long)]
+        block_suspicious: bool,
+        /// Stop after this many seconds.
+        #[arg(long)]
+        for_secs: Option<u64>,
+        /// Scan threads.
+        #[arg(long, default_value_t = 4)]
+        workers: usize,
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = Format::Human)]
+        format: Format,
+        /// Extra YARA rule directory (repeatable).
+        #[arg(long = "rules")]
+        rule_dirs: Vec<PathBuf>,
+        /// Do not load the built-in rule pack.
+        #[arg(long)]
+        no_builtin_rules: bool,
+        /// SHA-256 hash database file (text, or AVHASHDB v2 of kind malicious).
+        #[arg(long)]
+        hashdb: Option<PathBuf>,
+        /// Clean-hash list (text, or AVHASHDB v2 of kind clean).
+        #[arg(long)]
+        clean_hashdb: Option<PathBuf>,
+        /// Extra signer list (TOML) merged into the bundled list.
+        #[arg(long)]
+        signers: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -390,8 +668,57 @@ fn main() -> ExitCode {
             }
             Err(e) => fail(&e),
         },
+        Command::Recover { command } => ExitCode::from(av_cli::recover::run(&mut out, command)),
+        Command::Boot { command } => ExitCode::from(av_cli::boot::run(&mut out, command)),
+        Command::Remote(command) => av_cli::remote::run(&mut out, command),
         Command::Quarantine { store, command } => {
             run_quarantine(&mut out, store.as_deref(), command)
+        }
+        Command::Service {
+            data_dir,
+            endpoint,
+            server,
+            format,
+            command,
+        } => {
+            let action = match command {
+                ServiceCommand::Status => service::Action::Status,
+                ServiceCommand::Alarms { since, max } => service::Action::Alarms { since, max },
+                ServiceCommand::Check => service::Action::Check,
+                ServiceCommand::AuthoriseStop { reason } => {
+                    service::Action::AuthoriseStop { reason }
+                }
+                ServiceCommand::UpdateApply { dir } => service::Action::UpdateApply { dir },
+            };
+            let target = match service::ServiceTarget::resolve(
+                data_dir.as_deref(),
+                endpoint.as_deref(),
+                server.as_deref(),
+            ) {
+                Ok(t) => t,
+                Err(e) => return fail(&e),
+            };
+            emit(
+                &mut out,
+                &service::run(&target, &action, matches!(format, Format::Jsonl)),
+            )
+        }
+        Command::Tlog {
+            command: TlogCommand::Verify { dir, key, format },
+        } => {
+            let key = key.unwrap_or_else(|| {
+                dir.parent()
+                    .unwrap_or_else(|| std::path::Path::new("."))
+                    .join("keys")
+                    .join("install.key")
+            });
+            match service::verify_log(&dir, &key) {
+                Ok(segments) => emit(
+                    &mut out,
+                    &service::render_verification(&segments, matches!(format, Format::Jsonl)),
+                ),
+                Err(e) => fail(&e),
+            }
         }
         Command::Watch {
             dirs,
@@ -493,6 +820,7 @@ fn main() -> ExitCode {
             for_secs,
         } => run_behave_command(&mut out, format, rules_dir, events, for_secs),
         Command::Amsi { command } => run_amsi_command(&mut out, command),
+        Command::Driver { command } => run_driver_command(&mut out, command),
         Command::Memscan {
             pid,
             all,
@@ -508,6 +836,7 @@ fn main() -> ExitCode {
             run_memscan_command(&mut out, &target, format, rule_dirs, no_builtin_rules)
         }
         Command::Hashdb { command } => run_hashdb_command(&mut out, command),
+        Command::Guard { command } => run_guard_command(&mut out, command),
         Command::IconHash { files, format } => run_icon_hash(&mut out, &files, format),
         Command::Rules {
             command: RulesCommand::Check { dir },
@@ -1134,6 +1463,132 @@ fn run_amsi_command(_out: &mut impl Write, _command: AmsiCommand) -> ExitCode {
     fail("the AMSI provider is Windows-only")
 }
 
+#[cfg(windows)]
+fn run_driver_command(out: &mut impl Write, command: DriverCommand) -> ExitCode {
+    use av_cli::driver::{DriverEvent, ListenOptions, run_listen};
+    use av_driver_client::client::read_stats;
+    use av_driver_client::windows::CommPort;
+    use av_driver_proto::{Mode, PORT_NAME};
+    use std::sync::Arc;
+
+    fn write_driver_line(out: &mut impl Write, format: Format, event: &DriverEvent) -> bool {
+        match format {
+            Format::Jsonl => writeln!(out, "{}", event.to_json()).is_ok(),
+            Format::Human => writeln!(out, "{}", event.to_human()).is_ok(),
+        }
+    }
+
+    let port = match CommPort::connect(PORT_NAME) {
+        Ok(p) => p,
+        Err(e) => {
+            return fail(&format!(
+                "cannot connect to the driver port {PORT_NAME}: {e}"
+            ));
+        }
+    };
+    match command {
+        DriverCommand::Status { format } => {
+            match read_stats(&port, std::time::Duration::from_secs(5)) {
+                Ok(reading) => {
+                    let ok = write_driver_line(out, format, &DriverEvent::Stats(reading.stats));
+                    if reading.answered > 0 || reading.undecodable > 0 {
+                        eprintln!(
+                            "answered {} request(s) with allow while waiting ({} reply                              failure(s)); {} undecodable message(s)",
+                            reading.answered, reading.reply_failures, reading.undecodable
+                        );
+                    }
+                    if ok && reading.reply_failures == 0 && reading.undecodable == 0 {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(3)
+                    }
+                }
+                Err(e) => fail(&e.to_string()),
+            }
+        }
+        DriverCommand::Listen {
+            mode,
+            block_suspicious,
+            for_secs,
+            workers,
+            format,
+            rule_dirs,
+            no_builtin_rules,
+            hashdb,
+            clean_hashdb,
+            signers,
+        } => {
+            let opts = EngineOptions {
+                builtin_rules: !no_builtin_rules,
+                rule_dirs,
+                hashdb,
+                clean_hashdb,
+                signers,
+                fuzzy_families: None,
+                icon_references: None,
+                limits: ScanLimits::default(),
+            };
+            let engine = match build_engine(&opts) {
+                Ok(e) => Arc::new(e),
+                Err(e) => return fail(&e),
+            };
+            let listen = ListenOptions {
+                mode: match mode {
+                    DriverModeArg::Off => Mode::Off,
+                    DriverModeArg::Audit => Mode::Audit,
+                    DriverModeArg::Enforce => Mode::Enforce,
+                },
+                block_suspicious,
+                duration: for_secs.map(std::time::Duration::from_secs),
+                workers,
+            };
+            let mut output_failures = 0u64;
+            let result = run_listen(Arc::new(port), engine, &listen, &mut |event| {
+                if !write_driver_line(out, format, event) {
+                    output_failures = output_failures.saturating_add(1);
+                }
+            });
+            match result {
+                Ok(summary) => {
+                    let m = &summary.metrics;
+                    eprintln!(
+                        "received {} | scanned replies {} | blocks sent {} | fallbacks: timeout {} \
+                         overloaded {} error {} | late results {} | reply failures {} | too late {} \
+                         | decode errors {} | dropped output {}{}",
+                        m.received,
+                        m.scan_replies,
+                        m.blocks_sent,
+                        m.fallback_timeout,
+                        m.fallback_overloaded,
+                        m.fallback_error,
+                        m.late_results,
+                        m.reply_failures,
+                        m.replies_too_late,
+                        m.decode_errors,
+                        summary.dropped_events,
+                        if summary.disconnected {
+                            " | driver disconnected"
+                        } else {
+                            ""
+                        }
+                    );
+                    if output_failures > 0 {
+                        ExitCode::from(3)
+                    } else {
+                        ExitCode::from(summary.exit_code())
+                    }
+                }
+                Err(e) => fail(&e),
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn run_driver_command(_out: &mut impl Write, _command: DriverCommand) -> ExitCode {
+    fail("the driver client is Windows-only (test-signing VM, docs/PHASE10_PLAN.md)")
+}
+
 /// `av-cli icon-hash`: one line (or JSON object) per file; exit code 3 when any file has no
 /// hash.
 fn run_icon_hash(out: &mut impl Write, files: &[PathBuf], format: Format) -> ExitCode {
@@ -1177,6 +1632,275 @@ fn run_icon_hash(out: &mut impl Write, files: &[PathBuf], format: Format) -> Exi
         ExitCode::from(3)
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+/// Writes one JSON line; `false` when it could not be written.
+fn json_line(out: &mut impl Write, value: &impl serde::Serialize) -> bool {
+    match serde_json::to_string(value) {
+        Ok(line) => writeln!(out, "{line}").and_then(|()| out.flush()).is_ok(),
+        Err(_) => false,
+    }
+}
+
+fn run_guard_command(out: &mut impl Write, command: GuardCommand) -> ExitCode {
+    use av_ransom::guard::GuardOptions;
+    match command {
+        GuardCommand::Run {
+            protect,
+            state,
+            suspend,
+            terminate,
+            quarantine_image,
+            rollback,
+            block_network,
+            canaries,
+            no_baseline,
+            for_secs,
+            quota_mb,
+        } => {
+            let engine = match build_engine(&EngineOptions::default()) {
+                Ok(e) => e,
+                Err(e) => return fail(&e),
+            };
+            let opts = av_cli::ransom::GuardRunOptions {
+                guard: GuardOptions {
+                    protect,
+                    state_dir: state,
+                    mode: av_core::ResponseMode {
+                        allow_suspend: suspend,
+                        allow_terminate: terminate,
+                        allow_quarantine: quarantine_image,
+                        allow_rollback: rollback,
+                    },
+                    block_network,
+                    canaries,
+                    baseline: !no_baseline,
+                    backup: av_ransom::backup::BackupConfig {
+                        max_total_bytes: quota_mb.saturating_mul(1024 * 1024),
+                        ..av_ransom::backup::BackupConfig::default()
+                    },
+                    ..GuardOptions::default()
+                },
+                duration: for_secs.map(std::time::Duration::from_secs),
+                poll: std::time::Duration::from_millis(250),
+            };
+            let fallback = std::sync::atomic::AtomicBool::new(false);
+            let stop = platform_stop_flag(&fallback);
+            let mut failures = 0u64;
+            let result = av_cli::ransom::run_guard(
+                &opts,
+                Box::new(av_cli::ransom::ScanJudge::new(engine)),
+                stop,
+                &mut |r| {
+                    if !json_line(out, r) {
+                        failures = failures.saturating_add(1);
+                    }
+                },
+            );
+            match result {
+                Ok(summary) => {
+                    let ok = json_line(
+                        out,
+                        &serde_json::json!({"record": "summary", "summary": summary}),
+                    );
+                    if failures > 0 || !ok {
+                        return ExitCode::from(3);
+                    }
+                    ExitCode::from(summary.exit_code())
+                }
+                Err(e) => fail(&e),
+            }
+        }
+        GuardCommand::Rollback {
+            state,
+            process,
+            members,
+            execute,
+        } => {
+            let subject = match av_cli::ransom::parse_process(&process) {
+                Ok(k) => k,
+                Err(e) => return fail(&e),
+            };
+            let members: Result<Vec<_>, _> = members
+                .iter()
+                .map(|m| av_cli::ransom::parse_process(m))
+                .collect();
+            let members = match members {
+                Ok(m) => m,
+                Err(e) => return fail(&e),
+            };
+            match av_ransom::guard::Guard::offline_rollback(
+                &state,
+                av_ransom::backup::BackupConfig::default(),
+                subject,
+                &members,
+                execute,
+            ) {
+                Ok((steps, results, bad)) => {
+                    let failed = results.iter().filter(|r| !r.ok).count();
+                    let ok = json_line(
+                        out,
+                        &serde_json::json!({
+                            "record": "rollback",
+                            "executed": execute,
+                            "plan": steps,
+                            "results": results,
+                            "journal_bad_lines": bad,
+                        }),
+                    );
+                    if !ok || failed > 0 || bad > 0 {
+                        ExitCode::from(3)
+                    } else {
+                        ExitCode::SUCCESS
+                    }
+                }
+                Err(e) => fail(&e),
+            }
+        }
+        GuardCommand::Persist {
+            command,
+            hosts,
+            startup,
+            tasks,
+            no_registry,
+        } => {
+            let roots = av_cli::ransom::persist_roots(hosts, startup, tasks, no_registry);
+            run_persist(out, command, &roots)
+        }
+    }
+}
+
+fn run_persist(
+    out: &mut impl Write,
+    command: PersistCommand,
+    roots: &av_ransom::persist::Roots,
+) -> ExitCode {
+    use av_ransom::persist;
+    let load = |p: &std::path::Path| -> Result<persist::Snapshot, String> {
+        av_cli::ransom::read_bounded(p, persist::MAX_SNAPSHOT_BYTES)
+            .and_then(|b| persist::parse_snapshot(&b))
+    };
+    match command {
+        PersistCommand::Baseline { out: file } => {
+            let snap = persist::collect(roots);
+            let bytes = match serde_json::to_vec(&snap) {
+                Ok(b) => b,
+                Err(e) => return fail(&e.to_string()),
+            };
+            if let Err(e) = av_cli::ransom::write_new(&file, &bytes) {
+                return fail(&e);
+            }
+            let ok = json_line(
+                out,
+                &serde_json::json!({
+                    "record": "persist_baseline",
+                    "items": snap.items.len(),
+                    "errors": snap.errors,
+                    "file": file.display().to_string(),
+                }),
+            );
+            if ok && snap.errors.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(3)
+            }
+        }
+        PersistCommand::Diff { baseline } => {
+            let base = match load(&baseline) {
+                Ok(b) => b,
+                Err(e) => return fail(&e),
+            };
+            let now = persist::collect(roots);
+            let changes = persist::diff(&base, &now);
+            let ok = json_line(
+                out,
+                &serde_json::json!({
+                    "record": "persist_diff",
+                    "changes": changes,
+                    "errors": now.errors,
+                    "limits": "changes made before the baseline and by kernel-mode code are not visible",
+                }),
+            );
+            if !ok {
+                ExitCode::from(3)
+            } else if changes.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        PersistCommand::Restore {
+            baseline,
+            store,
+            ids,
+            all,
+            yes,
+        } => {
+            if !yes {
+                return fail(
+                    "restoring persistence points changes the system: add --yes to confirm",
+                );
+            }
+            if ids.is_empty() && !all {
+                return fail("give --id ID (repeatable) or --all");
+            }
+            let base = match load(&baseline) {
+                Ok(b) => b,
+                Err(e) => return fail(&e),
+            };
+            let store = match av_cli::quarantine::open_store(Some(&store)) {
+                Ok(s) => s,
+                Err(e) => return fail(&e),
+            };
+            let changes = persist::diff(&base, &persist::collect(roots));
+            let mut failed = 0usize;
+            for id in &ids {
+                if !changes.iter().any(|c| &c.id == id) {
+                    failed = failed.saturating_add(1);
+                    let _ = json_line(
+                        out,
+                        &serde_json::json!({"record": "persist_restore", "id": id, "ok": false, "detail": "no such change"}),
+                    );
+                }
+            }
+            for c in changes.iter().filter(|c| all || ids.contains(&c.id)) {
+                let r = persist::restore(c, &store);
+                if r.is_err() {
+                    failed = failed.saturating_add(1);
+                }
+                let (ok, detail) = match r {
+                    Ok(d) => (true, d),
+                    Err(e) => (false, e),
+                };
+                let _ = json_line(
+                    out,
+                    &serde_json::json!({"record": "persist_restore", "id": c.id, "ok": ok, "detail": detail}),
+                );
+            }
+            if failed > 0 {
+                ExitCode::from(3)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+    }
+}
+/// Writes a client command's output (already escaped) and returns its exit code.
+fn emit(out: &mut impl Write, r: &service::Rendered) -> ExitCode {
+    let mut ok = true;
+    for line in &r.out {
+        ok &= writeln!(out, "{line}").is_ok();
+    }
+    ok &= out.flush().is_ok();
+    for line in &r.err {
+        eprintln!("{line}");
+    }
+    if ok {
+        ExitCode::from(r.exit)
+    } else {
+        eprintln!("error: cannot write the output");
+        ExitCode::from(service::EXIT_ERROR)
     }
 }
 

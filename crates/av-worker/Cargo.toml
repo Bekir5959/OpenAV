@@ -1,11 +1,27 @@
 [package]
 name = "av-worker"
-description = "Low-privilege parsing worker (AppContainer + job object)"
+description = "Low-privilege parsing worker (AppContainer + job object): file bytes in, verdict summary out"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[dependencies]
+av-core.workspace = true
+av-scan.workspace = true
+# The engine construction shared with `av-cli scan` (same rules, lists and models).
+av-cli = { path = "../av-cli" }
+# Reads the manifest of the definition set it is given.
+av-update = { path = "../av-update" }
+av-sandbox = { path = "../av-sandbox" }
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+av-testkit = { path = "../av-testkit" }
+tempfile = "3.27.0"
 
 [lints]
 workspace = true

@@ -286,6 +286,16 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 [[package]]
 name = "av-agent"
 version = "0.0.1"
+dependencies = [
+ "av-ipc",
+ "av-service",
+ "av-tlog",
+ "av-update",
+ "clap",
+ "ed25519-dalek",
+ "serde_json",
+ "tempfile",
+]
 
 [[package]]
 name = "av-amsi"
@@ -294,7 +304,7 @@ dependencies = [
  "aho-corasick",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "toml",
  "windows-sys 0.61.2",
 ]
@@ -311,24 +321,51 @@ dependencies = [
 ]
 
 [[package]]
+name = "av-boot"
+version = "0.0.1"
+dependencies = [
+ "av-core",
+ "av-testkit",
+ "crc32fast",
+ "getrandom 0.4.3",
+ "hmac 0.12.1",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
 name = "av-cli"
 version = "0.0.1"
 dependencies = [
  "av-amsi",
  "av-behavior",
+ "av-boot",
  "av-core",
+ "av-detonate",
  "av-device",
+ "av-driver-client",
+ "av-driver-proto",
  "av-fs",
+ "av-ipc",
+ "av-llm",
  "av-memscan",
  "av-quarantine",
+ "av-ransom",
+ "av-remote",
  "av-rt",
  "av-scan",
  "av-sig",
  "av-testkit",
+ "av-tlog",
  "clap",
  "serde",
  "serde_json",
  "tempfile",
+ "toml",
  "walkdir",
  "windows-sys 0.61.2",
 ]
@@ -342,6 +379,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "av-detonate"
+version = "0.0.1"
+dependencies = [
+ "av-core",
+ "av-remote",
+ "av-testkit",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+]
+
+[[package]]
 name = "av-device"
 version = "0.0.1"
 dependencies = [
@@ -351,6 +401,18 @@ dependencies = [
  "tempfile",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "av-driver-client"
+version = "0.0.1"
+dependencies = [
+ "av-driver-proto",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "av-driver-proto"
+version = "0.0.1"
 
 [[package]]
 name = "av-emu-proto"
@@ -385,10 +447,30 @@ dependencies = [
 [[package]]
 name = "av-ipc"
 version = "0.0.1"
+dependencies = [
+ "av-tlog",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "av-llm"
 version = "0.0.1"
+dependencies = [
+ "av-core",
+ "av-detonate",
+ "av-remote",
+ "av-testkit",
+ "getrandom 0.4.3",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+]
 
 [[package]]
 name = "av-memscan"
@@ -412,7 +494,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "zip",
 ]
 
@@ -436,6 +518,22 @@ dependencies = [
 [[package]]
 name = "av-ransom"
 version = "0.0.1"
+dependencies = [
+ "av-behavior",
+ "av-core",
+ "av-fs",
+ "av-quarantine",
+ "av-testkit",
+ "getrandom 0.4.3",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "toml",
+ "windows",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "av-rar-proto"
@@ -449,6 +547,19 @@ dependencies = [
  "serde_json",
  "tempfile",
  "unrar_sys",
+]
+
+[[package]]
+name = "av-remote"
+version = "0.0.1"
+dependencies = [
+ "av-testkit",
+ "getrandom 0.4.3",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -466,6 +577,11 @@ dependencies = [
 [[package]]
 name = "av-sandbox"
 version = "0.0.1"
+dependencies = [
+ "rustix 1.1.6",
+ "tempfile",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "av-scan"
@@ -486,7 +602,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sevenz-rust2",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tar",
  "tempfile",
  "tlsh2",
@@ -499,6 +615,29 @@ dependencies = [
 [[package]]
 name = "av-service"
 version = "0.0.1"
+dependencies = [
+ "av-cli",
+ "av-core",
+ "av-fs",
+ "av-ipc",
+ "av-quarantine",
+ "av-rt",
+ "av-sandbox",
+ "av-scan",
+ "av-testkit",
+ "av-tlog",
+ "av-update",
+ "av-worker",
+ "clap",
+ "ed25519-dalek",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "toml",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "av-sig"
@@ -522,13 +661,19 @@ dependencies = [
 name = "av-sim"
 version = "0.0.1"
 dependencies = [
+ "aes-gcm",
  "av-behavior",
  "av-core",
+ "av-fs",
  "av-memscan",
+ "av-quarantine",
+ "av-ransom",
  "av-scan",
  "av-testkit",
+ "getrandom 0.4.3",
  "rustix 1.1.6",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "windows-sys 0.61.2",
 ]
@@ -553,6 +698,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "av-tlog"
+version = "0.0.1"
+dependencies = [
+ "av-fs",
+ "getrandom 0.4.3",
+ "hmac 0.12.1",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "zeroize",
+]
+
+[[package]]
 name = "av-train"
 version = "0.0.1"
 dependencies = [
@@ -565,17 +724,42 @@ dependencies = [
  "perpetual",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "zip",
 ]
 
 [[package]]
 name = "av-update"
 version = "0.0.1"
+dependencies = [
+ "av-fs",
+ "av-tlog",
+ "clap",
+ "ed25519-dalek",
+ "getrandom 0.4.3",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "toml",
+ "zeroize",
+]
 
 [[package]]
 name = "av-worker"
 version = "0.0.1"
+dependencies = [
+ "av-cli",
+ "av-core",
+ "av-sandbox",
+ "av-scan",
+ "av-testkit",
+ "av-update",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+]
 
 [[package]]
 name = "base16ct"
@@ -1289,6 +1473,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "curve25519-dalek"
+version = "5.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.1",
+ "curve25519-dalek-derive",
+ "digest 0.11.3",
+ "fiat-crypto",
+ "rustc_version",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "curve25519-dalek-derive"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f46882e17999c6cc590af592290432be3bce0428cb0d5f8b6715e4dc7b383eb3"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "daachorse"
 version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1470,7 +1681,7 @@ dependencies = [
  "digest 0.11.3",
  "pkcs8",
  "rfc6979",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "signature",
  "zeroize",
 ]
@@ -1493,6 +1704,28 @@ dependencies = [
  "rfc6979",
  "signature",
  "spki 0.8.1",
+ "zeroize",
+]
+
+[[package]]
+name = "ed25519"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29fcf32e6c73d1079f83ab4d782de2d81620346a5f38c6237a86a22f8368980a"
+dependencies = [
+ "signature",
+]
+
+[[package]]
+name = "ed25519-dalek"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
+dependencies = [
+ "curve25519-dalek",
+ "ed25519",
+ "sha2 0.11.3",
+ "subtle",
  "zeroize",
 ]
 
@@ -2420,7 +2653,7 @@ version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ef1d73c59a56771343712b22ea5615092c612c16ba291c0979e3105dfeec4890"
 dependencies = [
- "sha2 0.11.2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -2742,7 +2975,7 @@ dependencies = [
  "elliptic-curve",
  "primefield",
  "primeorder",
- "sha2 0.11.2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -2756,7 +2989,7 @@ dependencies = [
  "fiat-crypto",
  "primefield",
  "primeorder",
- "sha2 0.11.2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -3372,7 +3605,7 @@ dependencies = [
  "pkcs1",
  "pkcs8",
  "rand_core 0.10.1",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "signature",
  "spki 0.8.1",
  "zeroize",
@@ -3698,7 +3931,7 @@ dependencies = [
  "js-sys",
  "lzma-rust2 0.26.0",
  "ppmd-rust",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "wasm-bindgen",
 ]
 
@@ -3737,9 +3970,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.2"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b0e5c7d67bc53f435386b2130fdc900488c5703770f6d8a4633060e34288a27"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
@@ -5017,7 +5250,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1 0.11.0",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "simd-adler32",
  "simd_cesu8",
  "smallvec",
