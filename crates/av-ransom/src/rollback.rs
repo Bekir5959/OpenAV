@@ -1,23 +1,42 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
-//! Rollback grouped by process tree, with the last-writer rule (Phase 8 WP D, P-VK-10, D-147).
+//! Rollback grouped by process tree, with the last-writer rule (Phase 8 WP D, P-VK-10, D-147,
+//! D-220).
 //!
 //! The **convicted set** is the convicted process, every process whose journaled ancestors
 //! contain it (its descendants, also those that already exited) and, for a family conviction,
-//! the family members. For each file the set touched (by identity), the journal gives the order
-//! of all activities on it:
+//! the family members. One incident is often split over several convictions (the family head,
+//! then a worker on its own): the sets of the **other convictions** known to the caller are
+//! attackers as well — their changes are never "someone else's newer work". For each file the
+//! set touched (by identity), the journal gives the order of all activities on it:
 //!
-//! * **created by the set** (a new file: ransom note, encrypted copy) → the current file is moved
-//!   into the store (reversible), if the set was its last writer;
-//! * **existing file changed by the set** → the newest backup version whose copy ended before the
-//!   set's first write ([`crate::backup::BackupCache::pre_write_version`]) is restored:
-//!   - if the set is the **last writer**, the attacker's current file is moved into the store and
-//!     the original content is written to the original path (create-new; if that path is taken
-//!     by now, next to it as `<name>.openav-restored`);
-//!   - if **anyone else wrote after the set**, nothing is overwritten: the pre-attack version is
-//!     written next to the current file (`<name>.openav-restored`) and the conflict is reported
-//!     (V-10: rollback can never destroy newer legitimate changes);
+//! * **created by an attacker** (a new file: ransom note, encrypted copy) → the current file is
+//!   moved into the store (reversible), unless someone else changed it afterwards;
+//! * **existing file changed by the set** → the newest backup version whose copy ended before
+//!   the first attacker's write ([`crate::backup::BackupCache::pre_write_version`]) is restored
+//!   to the **original path** (the old name of the first rename, else the name the backup copy
+//!   was taken under, else the path at the first change — never a name derived from the
+//!   attacker's):
+//!   - if the attackers are the **last writers**, their current file is moved into the store
+//!     and the original content is written to the original path (create-new; if that path is
+//!     taken by other content, next to it as `<name>.openav-restored.<ext>`);
+//!   - if **someone else changed the content after them**, nothing is moved or overwritten:
+//!     the newer file is kept where it is and the pre-attack version is written to the
+//!     original path when that is free, else next to it, and the conflict is reported (V-10:
+//!     rollback can never destroy newer legitimate changes);
 //! * no pre-attack version → reported as not restorable (never silently skipped).
+//!
+//! **A later change needs evidence.** A sensor event names a process and a file, not a change
+//! of content: a write is attributed to `System` when the cache manager flushes the attacker's
+//! data, to an unknown key when it is logged after the writer's exit record, and to the wrong
+//! file when a file object's address is reused. The journal therefore records, with every
+//! activity, the content sample the guard took through its own handle
+//! ([`crate::sample::ContentState`]). An activity of a process outside the convicted sets
+//! after the attackers' last change counts as newer work only when its sample **differs** from
+//! the sample at the attackers' last change (or no such sample exists to compare with); an
+//! activity without a sample of its own (the file was not there under that name) proves
+//! nothing. A file whose restore target already holds the pre-attack content is not written
+//! again, so a repeated or overlapping rollback leaves no duplicates.
 //!
 //! Every step is journaled; every file the rollback moves away is kept in the store, so the
 //! rollback itself can be undone.
@@ -30,11 +49,12 @@ use serde::Serialize;
 use crate::backup::BackupCache;
 use crate::detect::{FileIdentity, FileOp};
 use crate::journal::{Proc, Record};
+use crate::sample::ContentState;
 
 /// Suffix inserted before the extension of a file restored next to another one.
 pub const RESTORED_SUFFIX: &str = ".openav-restored";
 
-/// The processes whose changes are rolled back.
+/// The processes whose changes are rolled back (one conviction: a subject and its tree).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Convicted {
     /// The convicted subject.
@@ -74,8 +94,13 @@ pub enum Step {
         to: String,
         /// The attacker's current file to move into the store first (if it still exists).
         current: Option<String>,
+        /// Later events of processes outside the convicted sets that left the sampled content
+        /// as the attackers left it (or named a file that was not there): not newer work.
+        /// Reported with the step, never dropped silently.
+        unchanged_events: usize,
     },
-    /// Someone else changed the file after the attack: restore next to it, overwrite nothing.
+    /// Someone else changed the file after the attack: the newer file is kept, nothing is
+    /// overwritten.
     RestoreBeside {
         /// File identity.
         file: FileIdentity,
@@ -83,7 +108,8 @@ pub enum Step {
         version: String,
         /// Path of the current (newer) file, kept.
         current: String,
-        /// Where the pre-attack content goes.
+        /// The original path: the pre-attack content goes there when it is free, else next to
+        /// it (`<name>.openav-restored.<ext>`).
         to: String,
     },
     /// Move a file created by the convicted set into the store.
@@ -131,17 +157,42 @@ pub struct StepResult {
 #[derive(Debug, Clone)]
 struct Seen {
     time: u64,
-    convicted: bool,
+    /// By the convicted set that is rolled back.
+    own: bool,
+    /// By any convicted set (the one rolled back or another conviction).
+    attacker: bool,
     op: FileOp,
     path: String,
     from: Option<String>,
     pre_existing: bool,
+    state: Option<ContentState>,
+}
+
+impl Seen {
+    /// Whether the activity says where the file is: an attacker's event, an event that names
+    /// its path itself (create, rename, delete), or a write whose file the guard found under
+    /// that name. A write without a sample named a file that was not there (a stale name).
+    fn positional(&self) -> bool {
+        self.attacker || self.state.is_some() || self.op != FileOp::Modify
+    }
+}
+
+/// Entropy difference below which two samples are the same content (the value is recomputed
+/// from the same bytes; the margin only absorbs the JSON round trip of a journal read back).
+const SAME_ENTROPY: f64 = 1e-9;
+
+/// Whether two samples describe the same content.
+fn same_content(a: &ContentState, b: &ContentState) -> bool {
+    a.size == b.size
+        && a.magic == b.magic
+        && (f64::from(a.entropy) - f64::from(b.entropy)).abs() < SAME_ENTROPY
 }
 
 /// The rollback action that leaves a file handled for good: the original content back at its
 /// path, the attacker's version moved away. Restores beside a newer file and removals of
-/// created files are planned again (harmless: a removed file is gone, a beside-restore never
-/// overwrites), so a different incident on the same file is never hidden.
+/// created files are planned again (harmless: a removed file is gone, and a restore target that
+/// already holds the pre-attack content is not written again), so a different incident on the
+/// same file is never hidden.
 const DONE_ACTIONS: &[&str] = &["restored"];
 
 /// When each file was last handled by a completed rollback step, from the journal's rollback
@@ -167,15 +218,19 @@ pub fn rolled_back(records: &[Record]) -> BTreeMap<FileIdentity, u64> {
 
 /// Plans the rollback of `convicted` from the journal `records` and the versions in `cache`.
 ///
+/// `attackers` are the other convicted sets known to the caller (every conviction of the run):
+/// their activities are part of the incident, never a newer legitimate change, and the
+/// pre-attack version and original path are taken from the first attacker's change.
+///
 /// A file that a rollback already handled after the set's last change to it is left alone
 /// (`done`, merged with the rollback records in `records`): members of one incident convicted
 /// one after another — a family, a child convicted on its own — never restore the same file
-/// twice (a second restore would find the first one's result and keep it as a "newer" file). A
-/// later attack on a restored file has newer activities and is rolled back again.
+/// twice. A later attack on a restored file has newer activities and is rolled back again.
 #[must_use]
 pub fn plan(
     records: &[Record],
     convicted: &Convicted,
+    attackers: &[Convicted],
     cache: &BackupCache,
     done: &BTreeMap<FileIdentity, u64>,
 ) -> Vec<Step> {
@@ -195,49 +250,75 @@ pub fn plan(
             from,
             file,
             pre_existing,
+            state,
             ..
         } = r
         {
+            let own = convicted.contains(process, ancestors);
             by_file.entry(*file).or_default().push(Seen {
                 time: *time,
-                convicted: convicted.contains(process, ancestors),
+                own,
+                attacker: own || attackers.iter().any(|a| a.contains(process, ancestors)),
                 op: *op,
                 path: path.clone(),
                 from: from.clone(),
                 pre_existing: *pre_existing,
+                state: *state,
             });
         }
     }
     let mut steps = Vec::new();
     for (file, mut seen) in by_file {
         seen.sort_by_key(|s| s.time);
-        let Some(first) = seen.iter().find(|s| s.convicted).cloned() else {
+        let Some(last_own) = seen.iter().filter(|s| s.own).map(|s| s.time).max() else {
             continue;
         };
         // Both times are FILETIME on the system clock (ETW timestamps; the polling sensor and
         // the rollback stamp with the same clock). A rollback runs after the sensor delivered
         // events past the stop, so a handling time is strictly later than every change it
         // covered.
-        let last_convicted = seen.iter().filter(|s| s.convicted).map(|s| s.time).max();
-        if let (Some(handled), Some(changed)) = (done.get(&file), last_convicted)
-            && *handled > changed
-        {
+        if done.get(&file).is_some_and(|handled| *handled > last_own) {
             continue;
         }
-        let Some(last) = seen.last().cloned() else {
+        // The incident on this file: every attacker's change, from the first to the last.
+        let Some(first) = seen.iter().find(|s| s.attacker).cloned() else {
             continue;
         };
-        let current = (last.op != FileOp::Delete).then(|| last.path.clone());
-        let created_by_set = first.op == FileOp::Create && !first.pre_existing;
-        if created_by_set {
-            match (&current, last.convicted) {
-                (Some(path), true) => steps.push(Step::RemoveCreated {
+        let Some(last_attack) = seen.iter().rposition(|s| s.attacker) else {
+            continue;
+        };
+        let later = seen
+            .get(last_attack.saturating_add(1)..)
+            .unwrap_or_default();
+        // What the attackers left, as far as the guard sampled it.
+        let left = seen
+            .iter()
+            .take(last_attack.saturating_add(1))
+            .rev()
+            .filter(|s| s.attacker)
+            .find_map(|s| s.state);
+        // Newer work of someone else: a sampled content that is not what the attackers left.
+        let newer = later.iter().any(|s| match (&left, &s.state) {
+            (_, None) => false,
+            (None, Some(_)) => true,
+            (Some(l), Some(n)) => !same_content(l, n),
+        });
+        // Where the file is now.
+        let last = later
+            .iter()
+            .rev()
+            .find(|s| s.positional())
+            .or_else(|| seen.get(last_attack));
+        let current = last
+            .filter(|l| l.op != FileOp::Delete)
+            .map(|l| l.path.clone());
+        let created_by_attacker = first.op == FileOp::Create && !first.pre_existing;
+        if created_by_attacker {
+            match (current, newer) {
+                (Some(path), false) => steps.push(Step::RemoveCreated { file, path }),
+                (Some(path), true) => steps.push(Step::Skip {
                     file,
-                    path: path.clone(),
-                }),
-                (Some(path), false) => steps.push(Step::Skip {
-                    file,
-                    path: path.clone(),
+                    path,
                     reason: "created by the convicted process but changed by another process \
                              afterwards; kept"
                         .to_owned(),
@@ -247,9 +328,9 @@ pub fn plan(
             continue;
         }
         let version = cache.pre_write_version(&file, first.time);
-        // The original path: the old name of the set's first rename; for a rename whose old
-        // name the sensor did not report, the name the backup copy was taken under; else the
-        // path at the first change.
+        // The original path: the old name of the attackers' first rename; for a rename whose
+        // old name the sensor did not report, the name the backup copy was taken under; else
+        // the path at the first change.
         let original = match (first.op, first.from.as_deref(), version) {
             (FileOp::Rename, Some(from), _) if !from.is_empty() => from.to_owned(),
             (FileOp::Rename, _, Some(v)) => v.path.clone(),
@@ -264,28 +345,20 @@ pub fn plan(
             });
             continue;
         };
-        if last.convicted {
-            steps.push(Step::Restore {
+        match (newer, current) {
+            (true, Some(current)) => steps.push(Step::RestoreBeside {
+                file,
+                version: version.id.clone(),
+                current,
+                to: original,
+            }),
+            (newer, current) => steps.push(Step::Restore {
                 file,
                 version: version.id.clone(),
                 to: original,
                 current,
-            });
-        } else {
-            match current {
-                Some(cur) => steps.push(Step::RestoreBeside {
-                    file,
-                    version: version.id.clone(),
-                    to: beside(&cur),
-                    current: cur,
-                }),
-                None => steps.push(Step::Restore {
-                    file,
-                    version: version.id.clone(),
-                    to: original,
-                    current: None,
-                }),
-            }
+                unchanged_events: if newer { 0 } else { later.len() },
+            }),
         }
     }
     steps
@@ -306,19 +379,73 @@ pub fn beside(path: &str) -> String {
     p.with_file_name(new_name).to_string_lossy().into_owned()
 }
 
-/// A free name next to `path` (`beside`, then numbered variants).
-fn free_beside(path: &str) -> PathBuf {
-    let first = PathBuf::from(beside(path));
-    if std::fs::symlink_metadata(&first).is_err() {
-        return first;
-    }
-    for n in 2..1000u32 {
-        let cand = PathBuf::from(beside(&format!("{path}-{n}")));
-        if std::fs::symlink_metadata(&cand).is_err() {
-            return cand;
+/// Where a version goes.
+enum Place {
+    /// A free path: write the version there.
+    Free(PathBuf),
+    /// This path already holds the version's content: nothing to write.
+    Held(PathBuf),
+}
+
+impl Place {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Free(p) | Self::Held(p) => p,
         }
     }
-    first
+}
+
+/// SHA-256 (lower-case hex) of the regular file at `path`, read through a handle that follows
+/// no link; `None` when it cannot be read or is not `size` bytes long.
+fn sha256_of(path: &Path, size: u64) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let f = av_fs::open_file_no_follow(path, false).ok()?;
+    if f.file().metadata().ok()?.len() != size {
+        return None;
+    }
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut file = f.file();
+    let mut total: u64 = 0;
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        if total > size {
+            return None;
+        }
+        h.update(buf.get(..n)?);
+    }
+    Some(av_quarantine::format::hex_encode(&h.finalize()))
+}
+
+/// Where version `id` of `file` goes for the original path `to`: `to` itself, else
+/// `beside(to)`, else numbered variants — the first of them that is free or already holds the
+/// version's content (an earlier rollback step put it there).
+fn place(cache: &BackupCache, file: &FileIdentity, id: &str, to: &str) -> Place {
+    let wanted = cache
+        .versions(file)
+        .iter()
+        .find(|v| v.id == id)
+        .map(|v| (v.size, v.sha256.clone()));
+    let first = PathBuf::from(to);
+    let candidates = std::iter::once(first.clone())
+        .chain(std::iter::once(PathBuf::from(beside(to))))
+        .chain((2..1000u32).map(|n| PathBuf::from(beside(&format!("{to}-{n}")))));
+    for cand in candidates {
+        if std::fs::symlink_metadata(&cand).is_err() {
+            return Place::Free(cand);
+        }
+        if let Some((size, sha)) = &wanted
+            && sha256_of(&cand, *size).is_some_and(|h| h.eq_ignore_ascii_case(sha))
+        {
+            return Place::Held(cand);
+        }
+    }
+    Place::Free(first)
 }
 
 /// Carries out `steps`, journaling each one for `subject`. `now` gives FILETIME ticks.
@@ -332,12 +459,19 @@ pub fn execute(
     for step in steps {
         let (ok, detail, action, path) = match step {
             Step::Restore {
+                file,
                 version,
                 to,
                 current,
-                ..
+                unchanged_events,
             } => {
                 let mut notes = Vec::new();
+                if *unchanged_events > 0 {
+                    notes.push(format!(
+                        "{unchanged_events} later event(s) of other processes left the content \
+                         as the convicted process left it: not newer work"
+                    ));
+                }
                 let mut moved_ok = true;
                 if let Some(cur) = current
                     && std::fs::symlink_metadata(cur).is_ok()
@@ -360,52 +494,69 @@ pub fn execute(
                         }
                     }
                 }
-                let target = if std::fs::symlink_metadata(to).is_ok() {
-                    let alt = free_beside(to);
-                    notes.push(format!("{to} exists; restored next to it"));
-                    alt
+                // `restored` only when the attacker's version was moved away too; the
+                // journal's "handled" rule reads exactly this action.
+                let action = if moved_ok {
+                    "restored"
                 } else {
-                    PathBuf::from(to)
+                    "restored-incomplete"
                 };
-                match cache.restore_to(version, &target) {
-                    Ok(p) => {
-                        notes.push(format!("restored {} from {version}", p.display()));
-                        // `restored` only when the attacker's version was moved away too; the
-                        // journal's "handled" rule reads exactly this action.
-                        let action = if moved_ok {
-                            "restored"
-                        } else {
-                            "restored-incomplete"
-                        };
+                match place(cache, file, version, to) {
+                    Place::Held(p) => {
+                        notes.push(format!(
+                            "{} already holds the content of {version}",
+                            p.display()
+                        ));
                         (moved_ok, notes.join("; "), action, to.clone())
                     }
-                    Err(e) => {
-                        notes.push(format!("restore of {version} failed: {e}"));
-                        (false, notes.join("; "), "failed", to.clone())
+                    Place::Free(target) => {
+                        if target != Path::new(to) {
+                            notes.push(format!("{to} exists; restored next to it"));
+                        }
+                        match cache.restore_to(version, &target) {
+                            Ok(p) => {
+                                notes.push(format!("restored {} from {version}", p.display()));
+                                (moved_ok, notes.join("; "), action, to.clone())
+                            }
+                            Err(e) => {
+                                notes.push(format!("restore of {version} failed: {e}"));
+                                (false, notes.join("; "), "failed", to.clone())
+                            }
+                        }
                     }
                 }
             }
             Step::RestoreBeside {
+                file,
                 version,
                 current,
                 to,
-                ..
             } => {
-                let target = free_beside(current);
-                match cache.restore_to(version, &target) {
-                    Ok(p) => (
+                let kept = format!(
+                    "{current} was changed by another process after the attack and is kept"
+                );
+                let placed = place(cache, file, version, to);
+                let done = match &placed {
+                    Place::Held(_) => Ok(()),
+                    Place::Free(target) => cache.restore_to(version, target).map(|_| ()),
+                };
+                match done {
+                    Ok(()) => (
                         true,
                         format!(
-                            "{current} was changed by another process after the attack and is \
-                             kept; pre-attack version written to {}",
-                            p.display()
+                            "{kept}; pre-attack version {} {}",
+                            match placed {
+                                Place::Held(_) => "already at",
+                                Place::Free(_) => "written to",
+                            },
+                            placed.path().display()
                         ),
                         "restored-beside",
                         to.clone(),
                     ),
                     Err(e) => (
                         false,
-                        format!("restore of {version} failed: {e}"),
+                        format!("{kept}; restore of {version} failed: {e}"),
                         "failed",
                         to.clone(),
                     ),
@@ -480,6 +631,9 @@ mod tests {
         p
     }
 
+    /// One journal record as the guard writes it: with the content sample of the file found
+    /// under `path` at that moment (none for a delete or when no file is there — a write the
+    /// sensor delivers after the file was renamed away).
     #[allow(clippy::too_many_arguments)] // one journal record per call, all fields given
     fn act(
         t: u64,
@@ -501,7 +655,460 @@ mod tests {
             from: from.map(|f| f.to_string_lossy().into_owned()),
             file,
             pre_existing: pre,
+            state: (op != FileOp::Delete)
+                .then(|| std::fs::read(path).ok())
+                .flatten()
+                .map(|data| crate::sample::sample_bytes(&data)),
         }
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A work directory, an open cache and the first usable event time.
+    fn scene() -> (tempfile::TempDir, PathBuf, BackupCache, u64) {
+        let t = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(t.path()).unwrap();
+        let state = private_dir(&base, "state");
+        let work = base.join("test");
+        std::fs::create_dir(&work).unwrap();
+        let (cache, _) = BackupCache::open(&state, BackupConfig::default()).unwrap();
+        (t, work, cache, 1000 + CAPTURE_MARGIN + 10)
+    }
+
+    /// A pre-attack file with its baseline copy.
+    fn victim(
+        cache: &mut BackupCache,
+        work: &Path,
+        name: &str,
+        index: u128,
+    ) -> (PathBuf, FileIdentity) {
+        let p = work.join(name);
+        std::fs::write(&p, format!("original {name}")).unwrap();
+        let id = FileIdentity::Id { volume: 1, index };
+        cache.capture(&p, id, None, || 1000).unwrap();
+        (p, id)
+    }
+
+    fn locked(p: &Path) -> PathBuf {
+        PathBuf::from(format!("{}.avsimlocked", p.display()))
+    }
+
+    /// The children variant of the Windows acceptance run. Two workers of one launcher encrypt
+    /// disjoint files; the sensor delivers each write after the file was renamed away (no
+    /// sample), reports one rename without its old name, and afterwards attributes a write on
+    /// the renamed file to a process outside the family (`System` flushing the attacker's
+    /// data, a recycled file object, or the worker's own pid after its exit record: key with
+    /// start time 0). The content the guard samples at that event is still the attacker's, so
+    /// it is not newer work: every file goes back to its original path and name, nothing with
+    /// the attacker's extension or a `.openav-restored` name is left, and the members'
+    /// own rollbacks afterwards find nothing to do.
+    #[test]
+    fn an_unchanged_write_by_another_process_is_not_newer_work() {
+        let (_t, work, mut cache, t0) = scene();
+        let head = Proc {
+            pid: 4992,
+            start: 1,
+        };
+        let worker0 = Proc { pid: 528, start: 2 };
+        let worker1 = Proc {
+            pid: 7888,
+            start: 3,
+        };
+        let system = Proc { pid: 4, start: 9 };
+        let exited = Proc {
+            pid: 7888,
+            start: 0,
+        };
+        let mut rec = Vec::new();
+        let mut files = Vec::new();
+        for (i, (worker, other)) in [(worker0, system), (worker1, system), (worker1, exited)]
+            .into_iter()
+            .enumerate()
+        {
+            let n = u64::try_from(i).unwrap() * 100;
+            let (p, id) = victim(
+                &mut cache,
+                &work,
+                &format!("avsim-doc-00{i}.docx"),
+                i as u128,
+            );
+            std::fs::write(&p, format!("ciphertext {i} of the worker")).unwrap();
+            std::fs::rename(&p, locked(&p)).unwrap();
+            // The write arrives after the rename: no file under the old name, no sample.
+            rec.push(act(
+                t0 + n,
+                worker,
+                &[head],
+                FileOp::Modify,
+                &p,
+                None,
+                id,
+                true,
+            ));
+            // The first worker's rename is complete; the others lost their old name.
+            let from = (i == 0).then_some(p.as_path());
+            rec.push(act(
+                t0 + n + 1,
+                worker,
+                &[head],
+                FileOp::Rename,
+                &locked(&p),
+                from,
+                id,
+                true,
+            ));
+            if i > 0 {
+                rec.push(act(
+                    t0 + n + 50,
+                    other,
+                    &[],
+                    FileOp::Modify,
+                    &locked(&p),
+                    None,
+                    id,
+                    true,
+                ));
+            }
+            files.push((p, id));
+        }
+        assert!(
+            matches!(rec.last(), Some(Record::Activity { state: Some(_), process, .. }) if *process == exited),
+            "the foreign write carries the guard's sample"
+        );
+
+        let family = Convicted::new(head, [worker0, worker1]);
+        let steps = plan(&rec, &family, &[], &cache, &BTreeMap::new());
+        assert_eq!(steps.len(), 3, "{steps:#?}");
+        for (step, (p, _)) in steps.iter().zip(&files) {
+            assert!(
+                matches!(step, Step::Restore { to, current: Some(cur), .. }
+                    if Path::new(to) == p && Path::new(cur) == locked(p)),
+                "{step:#?}"
+            );
+        }
+        let results = execute(&steps, &mut cache, head, &|| t0 + 1000);
+        assert!(results.iter().all(|r| r.ok), "{results:#?}");
+        for (i, (p, _)) in files.iter().enumerate() {
+            assert_eq!(
+                std::fs::read_to_string(p).unwrap(),
+                format!("original avsim-doc-00{i}.docx")
+            );
+        }
+        assert_eq!(
+            names(&work),
+            [
+                "avsim-doc-000.docx",
+                "avsim-doc-001.docx",
+                "avsim-doc-002.docx"
+            ]
+        );
+
+        // Each worker convicted on its own afterwards (as on the runner): nothing left to do.
+        let mut all = rec.clone();
+        all.extend(cache.journal().read().unwrap().records);
+        for worker in [worker0, worker1] {
+            let again = plan(
+                &all,
+                &Convicted::new(worker, []),
+                std::slice::from_ref(&family),
+                &cache,
+                &BTreeMap::new(),
+            );
+            assert!(again.is_empty(), "{again:#?}");
+        }
+    }
+
+    /// The last-writer rule still holds for real work: an editor that changes the content of
+    /// a file after the attack keeps its version, whether the attacker renamed the file or
+    /// not. The pre-attack version then goes to the original path when that is free (never to
+    /// a name built from the attacker's extension), else next to it; a write without any
+    /// attacker sample to compare with also counts as newer. Planning and running the same
+    /// rollback again changes nothing (no numbered duplicates).
+    #[test]
+    fn newer_content_is_kept_and_the_original_gets_its_own_name() {
+        let (_t, work, mut cache, t0) = scene();
+        let attacker = Proc { pid: 70, start: 1 };
+        let editor = Proc { pid: 80, start: 2 };
+        let mut rec = Vec::new();
+        // Renamed by the attacker (old name not reported), then edited under the new name.
+        let (renamed, id_r) = victim(&mut cache, &work, "report.docx", 1);
+        std::fs::write(&renamed, b"\x8f ciphertext").unwrap();
+        std::fs::rename(&renamed, locked(&renamed)).unwrap();
+        rec.push(act(
+            t0,
+            attacker,
+            &[],
+            FileOp::Rename,
+            &locked(&renamed),
+            None,
+            id_r,
+            true,
+        ));
+        std::fs::write(locked(&renamed), b"the editor's newer work").unwrap();
+        rec.push(act(
+            t0 + 5,
+            editor,
+            &[],
+            FileOp::Modify,
+            &locked(&renamed),
+            None,
+            id_r,
+            true,
+        ));
+        // Encrypted in place, then edited in place.
+        let (in_place, id_p) = victim(&mut cache, &work, "notes.txt", 2);
+        std::fs::write(&in_place, b"\x8f ciphertext").unwrap();
+        rec.push(act(
+            t0 + 10,
+            attacker,
+            &[],
+            FileOp::Modify,
+            &in_place,
+            None,
+            id_p,
+            true,
+        ));
+        std::fs::write(&in_place, b"newer notes").unwrap();
+        rec.push(act(
+            t0 + 15,
+            editor,
+            &[],
+            FileOp::Modify,
+            &in_place,
+            None,
+            id_p,
+            true,
+        ));
+        // The attacker's write was never sampled (file locked at that moment): the editor's
+        // sampled write cannot be shown to be unchanged, so it counts as newer.
+        let (unsampled, id_u) = victim(&mut cache, &work, "plan.csv", 3);
+        let mut blind = act(
+            t0 + 20,
+            attacker,
+            &[],
+            FileOp::Modify,
+            &unsampled,
+            None,
+            id_u,
+            true,
+        );
+        if let Record::Activity { state, .. } = &mut blind {
+            *state = None;
+        }
+        rec.push(blind);
+        std::fs::write(&unsampled, b"edited plan").unwrap();
+        rec.push(act(
+            t0 + 25,
+            editor,
+            &[],
+            FileOp::Modify,
+            &unsampled,
+            None,
+            id_u,
+            true,
+        ));
+
+        let convicted = Convicted::new(attacker, []);
+        let expected = [
+            "notes.openav-restored.txt",
+            "notes.txt",
+            "plan.csv",
+            "plan.openav-restored.csv",
+            "report.docx",
+            "report.docx.avsimlocked",
+        ];
+        for round in 0..2 {
+            let steps = plan(&rec, &convicted, &[], &cache, &BTreeMap::new());
+            assert_eq!(steps.len(), 3, "{steps:#?}");
+            assert!(
+                steps
+                    .iter()
+                    .all(|s| matches!(s, Step::RestoreBeside { to, .. }
+                    if !to.contains(RESTORED_SUFFIX) && !to.contains("avsimlocked"))),
+                "{steps:#?}"
+            );
+            assert!(
+                steps
+                    .iter()
+                    .any(|s| matches!(s, Step::RestoreBeside { to, current, .. }
+                    if Path::new(to) == renamed && Path::new(current) == locked(&renamed))),
+                "{steps:#?}"
+            );
+            let results = execute(&steps, &mut cache, attacker, &|| t0 + 100 + round);
+            assert!(results.iter().all(|r| r.ok), "{results:#?}");
+            assert_eq!(names(&work), expected, "round {round}");
+        }
+        assert_eq!(std::fs::read(&renamed).unwrap(), b"original report.docx");
+        assert_eq!(
+            std::fs::read(locked(&renamed)).unwrap(),
+            b"the editor's newer work"
+        );
+        assert_eq!(std::fs::read(&in_place).unwrap(), b"newer notes");
+        assert_eq!(
+            std::fs::read(work.join("notes.openav-restored.txt")).unwrap(),
+            b"original notes.txt"
+        );
+        assert_eq!(std::fs::read(&unsampled).unwrap(), b"edited plan");
+        assert_eq!(
+            std::fs::read(work.join("plan.openav-restored.csv")).unwrap(),
+            b"original plan.csv"
+        );
+    }
+
+    /// One incident split over two convictions that are not each other's descendants (two
+    /// workers of a launcher that is not convicted): worker A encrypts a file, worker B
+    /// encrypts it again and renames it (old name not reported), or B renames first and A
+    /// writes under the attacker's name. Whichever worker is rolled back, the other one is an
+    /// attacker too: the file goes back to its original path once, the other worker's rollback
+    /// finds it handled. A rollback that does not know the other conviction yet keeps B's
+    /// version, restores the original name, and B's own rollback then only moves B's file
+    /// away (the original content is already there: no duplicate).
+    #[test]
+    fn an_incident_split_over_two_convictions_restores_the_original_name() {
+        let (_t, work, mut cache, t0) = scene();
+        let a = Proc { pid: 61, start: 1 };
+        let b = Proc { pid: 62, start: 2 };
+        let set_a = Convicted::new(a, []);
+        let set_b = Convicted::new(b, []);
+        let mut rec = Vec::new();
+        // A writes, then B writes other content and renames.
+        let (first, id1) = victim(&mut cache, &work, "one.docx", 1);
+        std::fs::write(&first, b"\x8f A's ciphertext").unwrap();
+        rec.push(act(t0, a, &[], FileOp::Modify, &first, None, id1, true));
+        std::fs::write(&first, b"\x8f\x90 B's longer ciphertext").unwrap();
+        std::fs::rename(&first, locked(&first)).unwrap();
+        rec.push(act(
+            t0 + 5,
+            b,
+            &[],
+            FileOp::Rename,
+            &locked(&first),
+            None,
+            id1,
+            true,
+        ));
+        // B renames first (old name not reported), then A writes under the attacker's name.
+        let (second, id2) = victim(&mut cache, &work, "two.docx", 2);
+        std::fs::rename(&second, locked(&second)).unwrap();
+        rec.push(act(
+            t0 + 10,
+            b,
+            &[],
+            FileOp::Rename,
+            &locked(&second),
+            None,
+            id2,
+            true,
+        ));
+        std::fs::write(locked(&second), b"\x8f A's ciphertext").unwrap();
+        rec.push(act(
+            t0 + 15,
+            a,
+            &[],
+            FileOp::Modify,
+            &locked(&second),
+            None,
+            id2,
+            true,
+        ));
+        // A writes; B (not known as convicted when A is rolled back) writes other content.
+        let (third, id3) = victim(&mut cache, &work, "three.docx", 3);
+        std::fs::write(&third, b"\x8f A's ciphertext").unwrap();
+        rec.push(act(
+            t0 + 20,
+            a,
+            &[],
+            FileOp::Modify,
+            &third,
+            None,
+            id3,
+            true,
+        ));
+        std::fs::write(&third, b"\x8f\x90 B's longer ciphertext").unwrap();
+        std::fs::rename(&third, locked(&third)).unwrap();
+        rec.push(act(
+            t0 + 25,
+            b,
+            &[],
+            FileOp::Rename,
+            &locked(&third),
+            Some(&third),
+            id3,
+            true,
+        ));
+
+        // A's rollback without knowing B: only the third file is looked at here.
+        let only_third: Vec<Record> = rec
+            .iter()
+            .filter(|r| matches!(r, Record::Activity { file, .. } if *file == id3))
+            .cloned()
+            .collect();
+        let steps = plan(&only_third, &set_a, &[], &cache, &BTreeMap::new());
+        assert!(
+            matches!(&steps[..], [Step::RestoreBeside { to, current, .. }]
+                if Path::new(to) == third && Path::new(current) == locked(&third)),
+            "{steps:#?}"
+        );
+        let results = execute(&steps, &mut cache, a, &|| t0 + 100);
+        assert!(results.iter().all(|r| r.ok), "{results:#?}");
+        assert_eq!(std::fs::read(&third).unwrap(), b"original three.docx");
+        assert!(
+            locked(&third).exists(),
+            "B's version is kept until B is rolled back"
+        );
+
+        // A's rollback knowing B's conviction: both other files go back to their names.
+        let journal = |cache: &mut BackupCache| {
+            let mut all = rec.clone();
+            all.extend(cache.journal().read().unwrap().records);
+            all
+        };
+        let all = journal(&mut cache);
+        let steps = plan(
+            &all,
+            &set_a,
+            std::slice::from_ref(&set_b),
+            &cache,
+            &BTreeMap::new(),
+        );
+        for (p, id) in [(&first, id1), (&second, id2), (&third, id3)] {
+            assert!(
+                steps.iter().any(
+                    |s| matches!(s, Step::Restore { file, to, current: Some(cur), .. }
+                    if *file == id && Path::new(to) == p && Path::new(cur) == locked(p))
+                ),
+                "{}: {steps:#?}",
+                p.display()
+            );
+        }
+        assert_eq!(steps.len(), 3, "{steps:#?}");
+        let results = execute(&steps, &mut cache, a, &|| t0 + 200);
+        assert!(results.iter().all(|r| r.ok), "{results:#?}");
+        assert!(
+            results.iter().any(|r| r.detail.contains("already holds")),
+            "the third file's content was already at its path: {results:#?}"
+        );
+        assert_eq!(names(&work), ["one.docx", "three.docx", "two.docx"]);
+        for p in [&first, &second, &third] {
+            assert!(std::fs::read_to_string(p).unwrap().starts_with("original"));
+        }
+        // B's rollback: every file was handled after B's last change.
+        let all = journal(&mut cache);
+        let again = plan(
+            &all,
+            &set_b,
+            std::slice::from_ref(&set_a),
+            &cache,
+            &BTreeMap::new(),
+        );
+        assert!(again.is_empty(), "{again:#?}");
     }
 
     /// V-10 acceptance in miniature: two children of the convicted launcher encrypt disjoint
@@ -630,7 +1237,7 @@ mod tests {
         ));
 
         let convicted = Convicted::new(launcher, []);
-        let steps = plan(&rec, &convicted, &cache, &BTreeMap::new());
+        let steps = plan(&rec, &convicted, &[], &cache, &BTreeMap::new());
         assert_eq!(steps.len(), 4, "{steps:#?}");
         let results = execute(&steps, &mut cache, launcher, &|| t0 + 100);
         assert!(results.iter().all(|r| r.ok), "{results:#?}");
@@ -703,7 +1310,7 @@ mod tests {
         let p = Proc { pid: 5, start: 6 };
         let t0 = 1000 + CAPTURE_MARGIN + 10;
         let rec = vec![act(t0, p, &[], FileOp::Rename, &locked, None, id, true)];
-        let steps = plan(&rec, &Convicted::new(p, []), &cache, &BTreeMap::new());
+        let steps = plan(&rec, &Convicted::new(p, []), &[], &cache, &BTreeMap::new());
         assert!(
             matches!(&steps[..], [Step::Restore { to, current: Some(cur), .. }]
                 if Path::new(to) == original && Path::new(cur) == locked),
@@ -782,7 +1389,7 @@ mod tests {
         ));
 
         let family = Convicted::new(launcher, [child_a, child_b]);
-        let steps = plan(&rec, &family, &cache, &BTreeMap::new());
+        let steps = plan(&rec, &family, &[], &cache, &BTreeMap::new());
         assert_eq!(steps.len(), 3, "{steps:#?}");
         let results = execute(&steps, &mut cache, launcher, &|| t0 + 100);
         assert!(results.iter().all(|r| r.ok), "{results:#?}");
@@ -797,6 +1404,7 @@ mod tests {
         let again = plan(
             &records,
             &Convicted::new(child_b, []),
+            &[],
             &cache,
             &BTreeMap::new(),
         );
@@ -804,7 +1412,7 @@ mod tests {
         // The same from the guard's in-memory map instead of the journal.
         let done: BTreeMap<FileIdentity, u64> =
             files.iter().map(|(_, id)| (*id, t0 + 100)).collect();
-        assert!(plan(&rec, &Convicted::new(child_a, []), &cache, &done).is_empty());
+        assert!(plan(&rec, &Convicted::new(child_a, []), &[], &cache, &done).is_empty());
         for (p, _) in &files {
             assert!(std::fs::read_to_string(p).unwrap().starts_with("original"));
         }
@@ -831,6 +1439,7 @@ mod tests {
         let steps = plan(
             &later,
             &Convicted::new(child_a, []),
+            &[],
             &cache,
             &BTreeMap::new(),
         );
@@ -857,7 +1466,7 @@ mod tests {
             FileIdentity::path("/x/y.txt"),
             true,
         )];
-        let steps = plan(&rec, &Convicted::new(p, []), &cache, &BTreeMap::new());
+        let steps = plan(&rec, &Convicted::new(p, []), &[], &cache, &BTreeMap::new());
         assert!(matches!(&steps[..], [Step::Skip { reason, .. }] if reason.contains("no backup")));
         // Compared as paths (component by component): the new name is joined with the
         // platform's separator, the directory is kept.

@@ -110,6 +110,12 @@ pub enum Record {
         file: FileIdentity,
         /// The file existed before the process first touched it.
         pre_existing: bool,
+        /// What the guard's own sample of the file said when it handled the event (absent for
+        /// a delete, or when the file could not be opened under `path` any more). The
+        /// rollback's last-writer rule compares these samples: an event alone never proves
+        /// that a process changed the content.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state: Option<ContentState>,
     },
     /// A backup version was evicted (quota) — never silent.
     Evict {
@@ -316,6 +322,7 @@ mod tests {
                 index: 4,
             },
             pre_existing: true,
+            state: Some(crate::sample::sample_bytes(b"sampled content")),
         }
     }
 

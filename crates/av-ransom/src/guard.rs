@@ -11,7 +11,7 @@
 //! 2. a file event of another process under a protected folder becomes an [`Activity`]: the
 //!    guard opens the file itself (no links followed) for its identity and a bounded content
 //!    sample, checks canaries and note patterns, takes a backup copy on first sight, and appends
-//!    the activity with the process's ancestors to the journal;
+//!    the activity with the process's ancestors and that content sample to the journal;
 //! 3. the ransom engine counts it; when the combined decision of a process (ransom + behaviour
 //!    signals) reaches `Malicious`, [`av_core::plan_response`] plans the response and the
 //!    opt-in [`ResponseMode`] limits it: suspend / terminate the process tree (each process
@@ -407,6 +407,10 @@ pub struct Guard {
     files: HashMap<FileIdentity, FileInfo>,
     by_path: HashMap<String, FileIdentity>,
     responded: BTreeSet<ProcessKey>,
+    /// The convicted set of every response so far: one incident is often split over several
+    /// convictions, and no convicted process is ever "someone else" to a rollback's
+    /// last-writer rule.
+    convicted: Vec<Convicted>,
     /// When each file was last handled by a completed rollback step (this run and earlier
     /// runs in the journal): one incident never restores a file twice.
     rolled_back: BTreeMap<FileIdentity, u64>,
@@ -561,6 +565,7 @@ impl Guard {
             files: HashMap::new(),
             by_path: HashMap::new(),
             responded: BTreeSet::new(),
+            convicted: Vec::new(),
             rolled_back: rollback::rolled_back(&parsed.records),
             suspicious: BTreeSet::new(),
             malicious: BTreeSet::new(),
@@ -703,9 +708,9 @@ impl Guard {
             });
             subjects.push(a.subject);
         }
-        if let Some(activity) = self.activity(ev) {
+        if let Some((activity, state)) = self.activity(ev) {
             self.summary.activities = self.summary.activities.saturating_add(1);
-            let rec = self.record_of(&activity);
+            let rec = self.record_of(&activity, state);
             if let Err(e) = self.cache.journal().append(&rec) {
                 out.push(GuardRecord::Warning {
                     message: format!("journal: {e}"),
@@ -751,7 +756,7 @@ impl Guard {
         decide(&signals, &self.policy)
     }
 
-    fn record_of(&self, a: &Activity) -> Record {
+    fn record_of(&self, a: &Activity, state: Option<ContentState>) -> Record {
         let tree = self.ransom.tree();
         let ancestors: Vec<Proc> = tree
             .ancestors(&a.process)
@@ -770,11 +775,14 @@ impl Guard {
             from: a.from.clone(),
             file: a.file,
             pre_existing: a.pre_existing,
+            state,
         }
     }
 
+    /// The activity of a file event in scope, with the content sample taken through the
+    /// guard's own handle (the journal keeps it: the rollback's last-writer rule needs it).
     #[allow(clippy::too_many_lines)]
-    fn activity(&mut self, ev: &Event) -> Option<Activity> {
+    fn activity(&mut self, ev: &Event) -> Option<(Activity, Option<ContentState>)> {
         let (op, path, from) = match &ev.kind {
             EventKind::FileCreate { path } => (FileOp::Create, self.native(path), None),
             EventKind::FileWrite { path } => (FileOp::Modify, self.native(path), None),
@@ -859,18 +867,21 @@ impl Guard {
                 .cache
                 .capture(Path::new(&path), file, after, filetime_now);
         }
-        Some(Activity {
-            time: ev.time,
-            process: ev.process,
-            op,
-            path,
-            from,
-            file,
-            pre_existing,
-            evidence,
-            canary,
-            note,
-        })
+        Some((
+            Activity {
+                time: ev.time,
+                process: ev.process,
+                op,
+                path,
+                from,
+                file,
+                pre_existing,
+                evidence,
+                canary,
+                note,
+            },
+            after,
+        ))
     }
 
     fn check(&mut self, subject: ProcessKey, out: &mut Vec<GuardRecord>) {
@@ -953,6 +964,10 @@ impl Guard {
                 targets.push(m);
             }
         }
+        self.convicted.push(Convicted::new(
+            subject.into(),
+            targets.iter().map(|t| Proc::from(*t)),
+        ));
         // Every target is checked, whatever the subject's state: stopped means each one is
         // suspended, already stopped or not running, and no stop failed.
         // Running processes that are not stopped: `blockers` can be watched until they exit
@@ -1245,8 +1260,14 @@ impl Guard {
             }
             let convicted =
                 Convicted::new(p.subject.into(), p.members.iter().map(|m| Proc::from(*m)));
-            let steps =
-                rollback::plan(&self.activities, &convicted, &self.cache, &self.rolled_back);
+            // Every conviction so far is an attacker to this plan, not only this tree.
+            let steps = rollback::plan(
+                &self.activities,
+                &convicted,
+                &self.convicted,
+                &self.cache,
+                &self.rolled_back,
+            );
             let results =
                 rollback::execute(&steps, &mut self.cache, p.subject.into(), &filetime_now);
             let handled_at = filetime_now();
@@ -1346,8 +1367,9 @@ impl Guard {
             BackupCache::open(state_dir, backup).map_err(|e| format!("state directory: {e}"))?;
         let convicted = Convicted::new(subject.into(), members.iter().map(|m| Proc::from(*m)));
         // The journal's own rollback records keep files handled earlier from being restored
-        // twice.
-        let steps = rollback::plan(&parsed.records, &convicted, &cache, &BTreeMap::new());
+        // twice. Offline the convicted set is exactly what the caller names (`--member`); no
+        // other conviction is known here.
+        let steps = rollback::plan(&parsed.records, &convicted, &[], &cache, &BTreeMap::new());
         let results = if execute {
             rollback::execute(&steps, &mut cache, subject.into(), &filetime_now)
         } else {
@@ -2127,6 +2149,140 @@ mod tests {
         assert!(ok("suspend") && ok("terminate"), "{second:#?}");
         assert!(!child.wait().unwrap().success(), "the child was terminated");
         assert_eq!(g.summary().responses, 2);
+    }
+
+    /// The children variant of the Windows acceptance run, through the guard itself: two
+    /// workers of one launcher encrypt and rename one file each. The sensor delivers each write
+    /// after the file was renamed away, reports the second worker's rename without its old
+    /// name, and then attributes a write on that renamed file to a process outside the tree.
+    /// The guard journals its own sample of the file with every activity; the foreign event
+    /// left the attacker's content as it was, so the rollback of the launcher's tree puts
+    /// both files back at their original paths, and the worker convicted on its own
+    /// afterwards changes nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tree_rollback_ignores_an_unchanged_write_by_another_process() {
+        let t = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(t.path()).unwrap();
+        let docs = base.join("docs");
+        std::fs::create_dir(&docs).unwrap();
+        let originals = [
+            (
+                docs.join("avsim-doc-000.docx"),
+                b"PK\x03\x04 first original".to_vec(),
+            ),
+            (
+                docs.join("avsim-doc-001.docx"),
+                b"PK\x03\x04 second original".to_vec(),
+            ),
+        ];
+        for (p, data) in &originals {
+            std::fs::write(p, data).unwrap();
+        }
+        let mode = ResponseMode {
+            allow_suspend: true,
+            allow_terminate: true,
+            allow_quarantine: false,
+            allow_rollback: true,
+        };
+        let mut g = test_guard(&base, mode);
+        // Events must be younger than the baseline copies (plus the capture margin).
+        std::thread::sleep(Duration::from_millis(400));
+        let t0 = filetime_now();
+        // Not running any more when the guard responds (the tree finished or was killed).
+        let key = |pid: u32, start_time: u64| ProcessKey { pid, start_time };
+        let launcher = key(999_990, t0 - 30);
+        let workers = [key(999_991, t0 - 20), key(999_992, t0 - 10)];
+        let system = key(4, 5);
+        g.on_event(&start_event(launcher, ProcessKey::NONE));
+        for w in workers {
+            g.on_event(&start_event(w, launcher));
+        }
+        let file_event = |time: u64, process: ProcessKey, kind: EventKind| Event {
+            time,
+            process,
+            thread_id: None,
+            kind,
+            source: av_behavior::EventSource::Synthetic,
+        };
+        let shown = |p: &Path| av_fs::display_path(p);
+        let locked = |p: &Path| PathBuf::from(format!("{}.avsimlocked", p.display()));
+        for (i, ((p, _), w)) in originals.iter().zip(workers).enumerate() {
+            let n = u64::try_from(i).unwrap() * 1000;
+            std::fs::write(p, vec![0xA5 ^ u8::try_from(i).unwrap(); 4096]).unwrap();
+            std::fs::rename(p, locked(p)).unwrap();
+            g.on_event(&file_event(
+                t0 + n,
+                w,
+                EventKind::FileWrite { path: shown(p) },
+            ));
+            g.on_event(&file_event(
+                t0 + n + 1,
+                w,
+                EventKind::FileRename {
+                    // The second rename comes without its old name.
+                    from: if i == 0 { shown(p) } else { String::new() },
+                    to: shown(&locked(p)),
+                },
+            ));
+        }
+        g.on_event(&file_event(
+            t0 + 5000,
+            system,
+            EventKind::FileWrite {
+                path: shown(&locked(&originals[1].0)),
+            },
+        ));
+        // The journal has the foreign write with a sample (the guard opened the file).
+        assert!(
+            g.activities.iter().any(|r| matches!(r,
+                Record::Activity { process, state: Some(_), .. } if ProcessKey::from(*process) == system)),
+            "{:#?}",
+            g.activities
+        );
+        let listing = |dir: &Path| {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        let rollbacks = |out: &[GuardRecord]| -> Vec<StepResult> {
+            out.iter()
+                .filter_map(|r| match r {
+                    GuardRecord::Rollback { steps, .. } => Some(steps.clone()),
+                    _ => None,
+                })
+                .flatten()
+                .collect()
+        };
+
+        let mut out = Vec::new();
+        g.convict(launcher, malicious(&g), &mut out);
+        g.advance(filetime_now() + 100 * WATERMARK_MARGIN);
+        out.extend(g.tick());
+        let steps = rollbacks(&out);
+        assert_eq!(steps.len(), 2, "{out:#?}");
+        assert!(
+            steps
+                .iter()
+                .all(|s| s.ok && matches!(s.step, rollback::Step::Restore { .. })),
+            "{steps:#?}"
+        );
+        assert_eq!(listing(&docs), ["avsim-doc-000.docx", "avsim-doc-001.docx"]);
+        for (p, data) in &originals {
+            assert_eq!(&std::fs::read(p).unwrap(), data);
+        }
+
+        // The second worker is convicted on its own afterwards: its files are handled.
+        let mut out = Vec::new();
+        g.convict(workers[1], malicious(&g), &mut out);
+        g.advance(filetime_now() + 100 * WATERMARK_MARGIN);
+        out.extend(g.tick());
+        assert!(rollbacks(&out).is_empty(), "{out:#?}");
+        assert_eq!(listing(&docs), ["avsim-doc-000.docx", "avsim-doc-001.docx"]);
+        assert_eq!(g.summary().rollback_failed, 0);
     }
 
     #[test]

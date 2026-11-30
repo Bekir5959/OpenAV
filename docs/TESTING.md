@@ -520,8 +520,15 @@ The target CPU baseline is x86-64-v1 (SSE2). Release binaries must also run on o
   protection is not; `rollback` tests for a rename without
   its old name and for overlapping convictions of one incident (family, then a child alone, and
   offline again: each file restored once, no `.openav-restored` duplicates, a later attack
-  rolled back again); `guard` test that a member convicted after an unstoppable head (unknown
-  creation time) still gets its own response and is suspended and terminated. The Windows ETW cases share one session name and run one at a time (a lock in
+  rolled back again), for the children variant of the Windows run (writes delivered after
+  the rename, a rename without its old name, then a write on the renamed file attributed to
+  `System` or to an unknown key: content unchanged, so every file returns to its original
+  path), for real newer work (kept; the pre-attack version at the original path or
+  `<name>.openav-restored.<ext>`, never a name with the attacker's extension; a second run adds
+  nothing) and for an incident split over two convictions that are not each other's
+  descendants; `guard` test that a member convicted after an unstoppable head (unknown
+  creation time) still gets its own response and is suspended and terminated, and (Linux) the
+  same children case through the guard's own events, journal samples and rollbacks. The Windows ETW cases share one session name and run one at a time (a lock in
   the test).
 - `av-cli`: `ransom::tests::guard_run_on_linux_is_passive_and_reports` (start record, canaries
   planted and removed, user file untouched).
