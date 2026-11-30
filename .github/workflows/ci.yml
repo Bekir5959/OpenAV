@@ -205,7 +205,8 @@ jobs:
           } finally {
             Remove-Item -Path "Cert:\CurrentUser\My\$($cert.Thumbprint)" -DeleteKey
           }
-          Get-FileHash -Algorithm SHA256 (Join-Path $pkg '*') | Format-Table -AutoSize | Out-String -Width 200
+          # Files only: the package also contains the vm\ folder, and Get-FileHash fails on a directory.
+          Get-ChildItem -File -Recurse $pkg | Get-FileHash -Algorithm SHA256 | Format-Table -AutoSize | Out-String -Width 200
       - name: PowerShell parse check of the VM scripts (parsed, never executed)
         shell: pwsh
         run: |

@@ -30,7 +30,8 @@ if ((Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) -or (Test-Pat
 
 # 1. State before the install (clean-check.ps1 compares against it).
 & (Join-Path $PSScriptRoot 'snapshot.ps1') -Out $Snapshot -IAmInTheTestVm
-Get-FileHash -Algorithm SHA256 (Join-Path $Package '*') | Format-Table -AutoSize | Out-String -Width 200 | Write-Output
+# Files only: the package also contains the vm\ folder, and Get-FileHash fails on a directory.
+Get-ChildItem -File -Recurse $Package | Get-FileHash -Algorithm SHA256 | Format-Table -AutoSize | Out-String -Width 200 | Write-Output
 
 # 2. Trust exactly this build's throw-away test certificate.
 foreach ($store in 'Root', 'TrustedPublisher') {
