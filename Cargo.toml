@@ -44,6 +44,16 @@ arithmetic_side_effects = "warn"
 undocumented_unsafe_blocks = "deny"
 mem_forget = "deny"
 
+# Debug builds (tests, CI) compile the YARA and capa regular expressions at start-up; the regex
+# automata builder is ~3x slower unoptimized (bundled capa rules: 1.0 s -> 0.4 s), which pushed
+# `av-cli watch` start-up past its sensor-ready window in the debug test build (CI run 32).
+# Release builds are unaffected (whole start-up 0.16 s).
+[profile.dev.package.regex-automata]
+opt-level = 3
+
+[profile.dev.package.regex-syntax]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

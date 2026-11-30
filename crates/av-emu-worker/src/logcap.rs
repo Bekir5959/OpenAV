@@ -11,8 +11,15 @@
 //! are re-checked on every version bump (D-105, D-107). If a format ever changes, a fact is lost
 //! but the final status stays honest: the worker reports [`av_emu_proto::Status::Exited`] only on
 //! positive evidence that the sample ended by itself.
+//!
+//! The facts are kept **per thread**: libmwemu runs an emulation synchronously on the calling
+//! thread and logs from it, so each emulation sees only its own diagnostics, also when several
+//! emulations run concurrently in one process (the library's tests; Windows CI run 32 showed a
+//! process-wide buffer handing one test's load-time notes to another). The worker program runs
+//! one emulation per process (D-107) either way.
 
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::cell::RefCell;
+use std::sync::OnceLock;
 
 use av_emu_proto::{Event, MAX_NAME, Unsupported, clip};
 
@@ -29,7 +36,9 @@ pub enum Captured {
     Instruction(String),
 }
 
-static CAPTURED: Mutex<Vec<Captured>> = Mutex::new(Vec::new());
+thread_local! {
+    static CAPTURED: RefCell<Vec<Captured>> = const { RefCell::new(Vec::new()) };
+}
 static INSTALLED: OnceLock<bool> = OnceLock::new();
 
 struct Capture;
@@ -45,10 +54,11 @@ impl log::Log for Capture {
         }
         let text = record.args().to_string();
         if let Some(captured) = parse(&text) {
-            let mut list = CAPTURED.lock().unwrap_or_else(PoisonError::into_inner);
-            if list.len() < MAX_CAPTURED && !list.contains(&captured) {
-                list.push(captured);
-            }
+            CAPTURED.with_borrow_mut(|list| {
+                if list.len() < MAX_CAPTURED && !list.contains(&captured) {
+                    list.push(captured);
+                }
+            });
         }
     }
 
@@ -70,29 +80,28 @@ pub fn install() -> bool {
     })
 }
 
-/// Clears the facts before an emulation.
+/// Clears this thread's facts before an emulation.
 pub fn reset() {
-    CAPTURED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clear();
+    CAPTURED.with_borrow_mut(Vec::clear);
 }
 
-/// Takes the facts captured since [`reset`].
+/// Takes the facts this thread captured since [`reset`].
 pub fn take() -> Vec<Captured> {
-    std::mem::take(&mut *CAPTURED.lock().unwrap_or_else(PoisonError::into_inner))
+    CAPTURED.with_borrow_mut(std::mem::take)
 }
 
-/// Takes the mnemonic of the last "Unimplemented instruction" diagnostic, if one is pending.
+/// Takes the mnemonic of this thread's last "Unimplemented instruction" diagnostic, if one is
+/// pending.
 pub fn take_instruction() -> Option<String> {
-    let mut list = CAPTURED.lock().unwrap_or_else(PoisonError::into_inner);
-    let at = list
-        .iter()
-        .rposition(|c| matches!(c, Captured::Instruction(_)))?;
-    match list.remove(at) {
-        Captured::Instruction(name) => Some(name),
-        Captured::Fact(_) => None,
-    }
+    CAPTURED.with_borrow_mut(|list| {
+        let at = list
+            .iter()
+            .rposition(|c| matches!(c, Captured::Instruction(_)))?;
+        match list.remove(at) {
+            Captured::Instruction(name) => Some(name),
+            Captured::Fact(_) => None,
+        }
+    })
 }
 
 fn hex(text: &str) -> Option<u64> {
