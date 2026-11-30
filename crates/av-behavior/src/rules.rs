@@ -564,6 +564,9 @@ pub struct Rule {
     pub window: u64,
     /// `at_least` only: matching events must share this field's value.
     pub group_by: Option<Field>,
+    /// `at_least` only: only events with **different** values of this field count (for example
+    /// `remote_ip`: connections to `count` distinct hosts). Events without the field never match.
+    pub distinct: Option<Field>,
     /// Conditions in file order.
     pub conditions: Vec<Condition>,
     /// Tied test scenarios.
@@ -706,6 +709,8 @@ struct RuleSpec {
     count: Option<i64>,
     #[serde(default)]
     group_by: Option<String>,
+    #[serde(default)]
+    distinct: Option<String>,
     #[serde(default)]
     window_secs: Option<i64>,
     condition: Vec<ConditionSpec>,
@@ -962,6 +967,26 @@ fn compile_rule(spec: RuleSpec) -> Result<Rule, String> {
             Some(f)
         }
     };
+    let distinct = match &spec.distinct {
+        None => None,
+        Some(d) => {
+            if !matches!(logic, Logic::AtLeast(_)) {
+                return Err("`distinct` is only valid with logic = \"at_least\"".to_owned());
+            }
+            let f = Field::from_name(d).ok_or_else(|| format!("unknown `distinct` field {d:?}"))?;
+            if group_by == Some(f) {
+                return Err("`distinct` and `group_by` must name different fields".to_owned());
+            }
+            if let Some(c) = conditions.iter().find(|c| !f.valid_for(c.event)) {
+                return Err(format!(
+                    "`distinct` field {d:?} does not exist for condition {:?} ({})",
+                    c.name,
+                    c.event.name()
+                ));
+            }
+            Some(f)
+        }
+    };
 
     // Allow-list (score reduction only).
     if spec.allow.len() > MAX_LIST {
@@ -1005,6 +1030,7 @@ fn compile_rule(spec: RuleSpec) -> Result<Rule, String> {
         logic,
         window,
         group_by,
+        distinct,
         conditions,
         tests: spec.tests,
         allow,
@@ -1193,6 +1219,28 @@ reason = "known admin tool"
         let big = " ".repeat(MAX_RULE_FILE_BYTES + 1);
         assert!(parse_rules_bytes(big.as_bytes(), "<t>").is_err());
         assert!(parse_rules_bytes(&[0xff, 0xfe], "<t>").is_err());
+    }
+
+    #[test]
+    fn distinct_is_validated() {
+        let base = GOOD.replace(
+            "score = 50",
+            "score = 50\nlogic = \"at_least\"\ncount = 3\nwindow_secs = 10",
+        );
+        let ok = base.replace("count = 3", "count = 3\ndistinct = \"command_line\"");
+        let rules = parse(&ok).unwrap();
+        assert_eq!(rules[0].distinct, Some(Field::CommandLine));
+        for bad in [
+            base.replace("count = 3", "count = 3\ndistinct = \"nope\""),
+            base.replace("count = 3", "count = 3\ndistinct = \"remote_ip\""),
+            base.replace(
+                "count = 3",
+                "count = 3\ndistinct = \"image\"\ngroup_by = \"image\"",
+            ),
+            GOOD.replace("score = 50", "score = 50\ndistinct = \"image\""),
+        ] {
+            assert!(parse(&bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

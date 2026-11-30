@@ -155,9 +155,10 @@ enum PartialState {
         first: u64,
         matched: Vec<MatchedEvent>,
     },
-    /// Times of matching events (at most `n`) and the most recent matched events.
+    /// Times of matching events (at most `n`; with `distinct`, one per distinct value, the
+    /// latest time each) and the most recent matched events.
     AtLeast {
-        times: VecDeque<u64>,
+        times: VecDeque<(u64, String)>,
         recent: VecDeque<MatchedEvent>,
         total: u64,
     },
@@ -193,6 +194,9 @@ impl FieldCache<'_> {
             .as_deref()
     }
 }
+
+/// Condition indices, `group_by` value and `distinct` value of one subject's matches.
+type Matches = (Vec<usize>, String, String);
 
 /// The behaviour engine. See the module documentation.
 #[derive(Debug)]
@@ -257,6 +261,13 @@ impl Engine {
         decide(&signals, &self.cfg.policy)
     }
 
+    /// The behaviour signals of `process` within the score window (one per rule), for callers
+    /// that combine them with other sources (the ransomware guard, D-149).
+    #[must_use]
+    pub fn signals(&self, process: &ProcessKey) -> Vec<Signal> {
+        self.window_signals(process)
+    }
+
     fn window_signals(&self, process: &ProcessKey) -> Vec<Signal> {
         let since = self
             .last_time
@@ -304,13 +315,9 @@ impl Engine {
     }
 
     /// Conditions of rule `r` matched by `event`, grouped by subject; the value is the list of
-    /// condition indices and the `group_by` value.
-    fn match_rule(
-        &mut self,
-        r: usize,
-        event: &Event,
-    ) -> BTreeMap<ProcessKey, (Vec<usize>, String)> {
-        let mut out: BTreeMap<ProcessKey, (Vec<usize>, String)> = BTreeMap::new();
+    /// condition indices, the `group_by` value and the `distinct` value (empty without one).
+    fn match_rule(&mut self, r: usize, event: &Event) -> BTreeMap<ProcessKey, Matches> {
+        let mut out: BTreeMap<ProcessKey, Matches> = BTreeMap::new();
         let Some(rule) = self.rules.rules().get(r) else {
             return out;
         };
@@ -320,6 +327,13 @@ impl Engine {
             values: BTreeMap::new(),
         };
         let group = match rule.group_by {
+            Some(f) => match cache.get(f) {
+                Some(v) => v.to_owned(),
+                None => return out,
+            },
+            None => String::new(),
+        };
+        let distinct = match rule.distinct {
             Some(f) => match cache.get(f) {
                 Some(v) => v.to_owned(),
                 None => return out,
@@ -366,7 +380,7 @@ impl Engine {
             }
             for s in subjects {
                 out.entry(s)
-                    .or_insert_with(|| (Vec::new(), group.clone()))
+                    .or_insert_with(|| (Vec::new(), group.clone(), distinct.clone()))
                     .0
                     .push(ci);
             }
@@ -381,7 +395,7 @@ impl Engine {
         &mut self,
         r: usize,
         subject: ProcessKey,
-        (conds, group): &(Vec<usize>, String),
+        (conds, group, distinct): &Matches,
         event: &Event,
         now: u64,
     ) -> Option<Alert> {
@@ -489,14 +503,18 @@ impl Engine {
                         Logic::AtLeast(n),
                     ) => {
                         let n = usize::try_from(n).unwrap_or(usize::MAX);
-                        while times.front().is_some_and(|t| *t < since) {
+                        while times.front().is_some_and(|(t, _)| *t < since) {
                             times.pop_front();
                         }
                         if times.is_empty() {
                             recent.clear();
                             *total = 0;
                         }
-                        times.push_back(now);
+                        if rule.distinct.is_some() {
+                            // A repeated value refreshes its time instead of counting again.
+                            times.retain(|(_, v)| v != distinct);
+                        }
+                        times.push_back((now, distinct.clone()));
                         while times.len() > n {
                             times.pop_front();
                         }
@@ -782,6 +800,47 @@ mod tests {
         assert_eq!(a[0].matched.len(), 3);
         // State is reset after an alert.
         assert!(run(&mut e, &[write(3 * S, 1, r"C:\data\6.a")]).is_empty());
+    }
+
+    #[test]
+    fn at_least_distinct_counts_different_values_only() {
+        use std::net::SocketAddr;
+        let toml = rule(
+            "B-4",
+            "logic = \"at_least\"\ncount = 3\nwindow_secs = 10\ndistinct = \"remote_ip\"",
+            &cond("c", "network_connect", "match.remote_port = \"445\""),
+        );
+        let conn = |t: u64, ip: &str| {
+            ev(
+                t,
+                k(1),
+                EventKind::NetworkConnect {
+                    transport: crate::event::Transport::Tcp,
+                    local: "10.0.0.1:50000".parse::<SocketAddr>().unwrap(),
+                    remote: format!("{ip}:445").parse::<SocketAddr>().unwrap(),
+                },
+            )
+        };
+        let mut e = engine(&toml);
+        // Ten connections to one host: never three distinct hosts.
+        let same: Vec<Event> = (0..10).map(|i| conn(S + i, "10.0.0.9")).collect();
+        assert!(run(&mut e, &same).is_empty());
+        assert!(run(&mut e, &[conn(2 * S, "10.0.0.8")]).is_empty());
+        let a = run(&mut e, &[conn(3 * S, "10.0.0.7")]);
+        assert_eq!(a.len(), 1, "three distinct hosts");
+        // Distinct values outside the window do not count.
+        let mut e = engine(&toml);
+        assert!(
+            run(
+                &mut e,
+                &[
+                    conn(S, "10.0.0.1"),
+                    conn(2 * S, "10.0.0.2"),
+                    conn(20 * S, "10.0.0.3")
+                ]
+            )
+            .is_empty()
+        );
     }
 
     #[test]

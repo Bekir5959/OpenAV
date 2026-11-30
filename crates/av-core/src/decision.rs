@@ -86,6 +86,11 @@ impl Default for Policy {
                 // Capability rules (D-114): only `Info` signals in Phase 6.5 WP D; the cap
                 // keeps any later scored capability below `Suspicious` on its own.
                 (SignalSource::Capability, 20),
+                // Ransomware indicators (D-138): same shape as `Behavior`. Each indicator scores
+                // at most 70 (`av-ransom` pins this), so one alone is `Suspicious`; two
+                // independent indicators (e.g. a distinct-file burst and content evidence) reach
+                // `Malicious`, even against the maximum benign reduction.
+                (SignalSource::Ransom, 130),
             ],
         }
     }
@@ -293,6 +298,50 @@ mod tests {
             decide(&plain, &Policy::default()),
             decide(&with, &Policy::default())
         );
+    }
+
+    /// D-138: one ransom indicator (≤ 70) never convicts; two independent ones do; three still
+    /// do against the maximum benign reduction (trust is applied by `plan_response`, not here);
+    /// a flood of indicators is capped.
+    #[test]
+    fn ransom_source_needs_two_indicators() {
+        let p = Policy::default();
+        let one = [sig_src(SignalSource::Ransom, 70, "RANSOM-CANARY")];
+        assert_eq!(decide(&one, &p).verdict, Verdict::Suspicious);
+        let two = [
+            sig_src(SignalSource::Ransom, 50, "RANSOM-FILE-BURST"),
+            sig_src(SignalSource::Ransom, 60, "RANSOM-CONTENT"),
+        ];
+        let d = decide(&two, &p);
+        assert_eq!(d.verdict, Verdict::Malicious, "{d:?}");
+        let three_and_trust = [
+            sig_src(SignalSource::Ransom, 50, "RANSOM-FILE-BURST"),
+            sig_src(SignalSource::Ransom, 60, "RANSOM-CONTENT"),
+            sig_src(SignalSource::Ransom, 50, "RANSOM-NOTE"),
+            sig_full(
+                SignalSource::Signature,
+                Direction::Benign,
+                100,
+                -30,
+                "SIG-VALID-MICROSOFT",
+            ),
+        ];
+        let d = decide(&three_and_trust, &p);
+        assert_eq!((d.verdict, d.score), (Verdict::Malicious, 100), "{d:?}");
+        let flood: Vec<Signal> = (0..20)
+            .map(|i| sig_src(SignalSource::Ransom, 70, &format!("RANSOM-{i}")))
+            .collect();
+        assert_eq!(decide(&flood, &p).score, 130);
+        assert!(!p.decisive_sources.contains(&SignalSource::Ransom));
+        // A Malicious-direction ransom signal is still not decisive.
+        let m = [sig_full(
+            SignalSource::Ransom,
+            Direction::Malicious,
+            100,
+            70,
+            "RANSOM-CANARY",
+        )];
+        assert_eq!(decide(&m, &p).verdict, Verdict::Suspicious);
     }
 
     #[test]

@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
+# autorun.inf written at the root of a volume: the classic removable-media spreading trick
+# (T1091, P-4). Removability is not visible in the event, so every volume root counts.
+[[rule]]
+id = "B-0009"
+name = "autorun.inf written at a volume root"
+description = "A process created or wrote autorun.inf in the root directory of a volume (drive letter or unmapped volume device)."
+attack = ["T1091"]
+false_positives = [
+    "Media authoring and installer tools that prepare bootable or autorun USB sticks and discs.",
+]
+severity = "medium"
+score = 50
+
+[[rule.condition]]
+name = "autorun_inf_created"
+event = "file_create"
+match.path = { glob = ['?:\autorun.inf', '\device\harddiskvolume?\autorun.inf', '\device\harddiskvolume??\autorun.inf', '\device\harddiskvolume???\autorun.inf'] }
+
+[[rule.condition]]
+name = "autorun_inf_written"
+event = "file_write"
+match.path = { glob = ['?:\autorun.inf', '\device\harddiskvolume?\autorun.inf', '\device\harddiskvolume??\autorun.inf', '\device\harddiskvolume???\autorun.inf'] }
+
+[rule.tests]
+positive = ["autorun-inf-drive-root", "autorun-inf-unmapped-volume-root"]
+negative = ["autorun-inf-in-folder", "other-file-volume-root"]

@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
+# Creating a service, scheduled task or process on another host with built-in tools (PsExec-style
+# lateral movement: T1021.002, T1569.002, T1053.005, T1047; P-5).
+[[rule]]
+id = "B-0011"
+name = "Remote service, task or process creation"
+description = "sc.exe create, schtasks /create or wmic process call create aimed at a remote host."
+attack = ["T1021.002", "T1569.002", "T1053.005", "T1047"]
+false_positives = [
+    "Administrators and deployment tools managing other machines.",
+]
+severity = "high"
+score = 60
+
+[[rule.condition]]
+name = "sc_remote_create"
+event = "process_start"
+match.image_name = "sc.exe"
+match.command_line = { contains_all = ['\\', 'create'] }
+
+[[rule.condition]]
+name = "schtasks_remote_create"
+event = "process_start"
+match.image_name = "schtasks.exe"
+match.command_line = { contains_all = ['/create', '/s '] }
+
+[[rule.condition]]
+name = "wmic_remote_process_create"
+event = "process_start"
+match.image_name = "wmic.exe"
+match.command_line = { contains_all = ['/node:', 'process', 'call', 'create'] }
+
+[rule.tests]
+positive = ["sc-remote-create", "schtasks-remote-create", "wmic-remote-process-create"]
+negative = ["sc-local-create", "schtasks-remote-query", "wmic-remote-process-list"]

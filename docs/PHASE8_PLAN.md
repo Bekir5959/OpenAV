@@ -69,6 +69,21 @@ where it no longer fits. Findings so far:
 | E | **Recovery assistant** (P-2): Volume Shadow Copy listing/restore, NTFS undelete of originals deleted after encryption (only unallocated, not overwritten), offline family identification (notes, extensions, markers), pointers to free decryptors (terms checked first); never promises decryption | `av-ransom`, `av-cli` |
 | F | **Boot-record protection, user mode** (P-3): baseline and protected backup of MBR/GPT headers, VBRs and EFI System Partition boot files; restore on raw-disk write detection (opt-in); ESP scan; Secure Boot / dbx state report | `av-ransom` or a new `av-boot`, `av-cli` |
 
+**Status of WP 0 and WP A–D (2026-11-30).** WP 0 is implemented (D-134, D-135; P-VK-3 (b)/(c)
+stay open, D-136). WP A+B (detection, backup cache, journal; D-137..D-143) and WP C+D (response
+policy, process response, WFP block, tree rollback, persistence baseline, the guard pipeline and
+`av-cli guard run|rollback|persist`; D-144..D-149) are implemented. The phase acceptance is met on
+Linux: `simulators/av-sim/tests/ransom_acceptance.rs` (detect → suspend + terminate → image copy
+quarantined → byte-identical rollback, sentinel next to the test directory unchanged; also the
+slow / Base64 / random-extension / application-data variant), `remediation_acceptance.rs`
+(persistence points restored item by item, created and modified files rolled back) and
+`crates/av-ransom/tests/negative_workloads.rs` (nine legitimate workloads, none `Malicious`). The
+real ETW path (single process and two children, `remediation-sim --system`, the WFP session) is the
+blocking Windows CI step "Ransomware guard acceptance (ETW)"; its first run is outstanding, so the
+phase counts as done only after it is green. Deviations: the mapped-share / SMB cases are not
+exercised (D-149, T-184); the backup is a baseline + capture on first sight, the race is measured
+(D-142). WP E and WP F are delivered separately (D-150..D-159).
+
 Phase 8 runs in the foreground CLI (`av-cli guard`); the volume-wide always-on sensor belongs to the
 Phase 9 service (D-41). A real pre-write hook needs the Phase 10 driver; until then the backup is
 taken on the first observed write (USN/ETW) of an unknown process, which is documented as a gap.

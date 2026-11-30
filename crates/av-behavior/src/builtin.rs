@@ -32,6 +32,30 @@ pub const BUILTIN_RULE_FILES: &[(&str, &str)] = &[
         "builtin/B-0006_lolbin_download.toml",
         include_str!("../../../rules/behavior/B-0006_lolbin_download.toml"),
     ),
+    (
+        "builtin/B-0007_raw_disk_write.toml",
+        include_str!("../../../rules/behavior/B-0007_raw_disk_write.toml"),
+    ),
+    (
+        "builtin/B-0008_kernel_driver_service_user_path.toml",
+        include_str!("../../../rules/behavior/B-0008_kernel_driver_service_user_path.toml"),
+    ),
+    (
+        "builtin/B-0009_autorun_inf_volume_root.toml",
+        include_str!("../../../rules/behavior/B-0009_autorun_inf_volume_root.toml"),
+    ),
+    (
+        "builtin/B-0010_remote_admin_port_fanout.toml",
+        include_str!("../../../rules/behavior/B-0010_remote_admin_port_fanout.toml"),
+    ),
+    (
+        "builtin/B-0011_remote_service_or_task_creation.toml",
+        include_str!("../../../rules/behavior/B-0011_remote_service_or_task_creation.toml"),
+    ),
+    (
+        "builtin/B-0012_executable_to_hidden_share.toml",
+        include_str!("../../../rules/behavior/B-0012_executable_to_hidden_share.toml"),
+    ),
 ];
 
 /// Parses and validates the built-in pack.
@@ -66,6 +90,6 @@ mod tests {
         assert_eq!(embedded, on_disk, "update BUILTIN_RULE_FILES");
         let set = builtin_rules().unwrap();
         assert_eq!(set.len(), RuleSet::load_dir(&dir).unwrap().len());
-        assert_eq!(set.len(), 6);
+        assert_eq!(set.len(), 12);
     }
 }

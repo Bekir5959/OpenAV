@@ -108,6 +108,44 @@ impl Stream {
         self
     }
 
+    fn reg_set_data(&mut self, pid: u32, key: &str, value: &str, data: &str) -> &mut Self {
+        let p = self.key(pid);
+        self.push(
+            p,
+            EventKind::RegistrySetValue {
+                key: key.into(),
+                value: value.into(),
+                data_preview: Some(data.into()),
+            },
+        );
+        self
+    }
+
+    fn write(&mut self, pid: u32, path: &str) -> &mut Self {
+        let p = self.key(pid);
+        self.push(p, EventKind::FileWrite { path: path.into() });
+        self
+    }
+
+    fn create(&mut self, pid: u32, path: &str) -> &mut Self {
+        let p = self.key(pid);
+        self.push(p, EventKind::FileCreate { path: path.into() });
+        self
+    }
+
+    fn connect(&mut self, pid: u32, remote: &str) -> &mut Self {
+        let p = self.key(pid);
+        self.push(
+            p,
+            EventKind::NetworkConnect {
+                transport: av_behavior::Transport::Tcp,
+                local: "10.1.1.5:51000".parse().unwrap(),
+                remote: remote.parse().unwrap(),
+            },
+        );
+        self
+    }
+
     fn office(&mut self) -> &mut Self {
         self.start(
             600,
@@ -320,6 +358,208 @@ fn scenarios() -> BTreeMap<&'static str, Vec<Event>> {
             "bitsadmin /list /allusers",
         );
     });
+    // B-0007
+    add("raw-disk-write-nt-name", &|s| {
+        s.start(650, 500, r"C:\Users\u\Downloads\wiper.exe", "wiper.exe")
+            .write(650, r"\Device\Harddisk1\DR1");
+    });
+    add("raw-disk-write-win32-name", &|s| {
+        s.start(650, 500, r"C:\Users\u\Downloads\wiper.exe", "wiper.exe")
+            .write(650, r"\\.\PhysicalDrive0");
+    });
+    add("volume-file-write", &|s| {
+        s.start(650, 500, r"C:\Tools\editor.exe", "editor.exe")
+            .write(650, r"\Device\HarddiskVolume12\Users\u\dr1.txt")
+            .write(650, r"\Device\HarddiskVolume3\data\DR1")
+            .write(650, r"C:\data\physicaldrive1.txt");
+    });
+    add("raw-disk-read-only", &|s| {
+        // Reading a raw disk leaves no write event; the tool only writes its own log file.
+        s.start(
+            650,
+            500,
+            r"C:\Tools\diskinfo.exe",
+            r"diskinfo.exe \\.\PhysicalDrive0",
+        )
+        .write(650, r"C:\Tools\diskinfo.log");
+    });
+    // B-0008
+    let svc = r"\REGISTRY\MACHINE\SYSTEM\ControlSet001\Services\EvilDrv";
+    add("driver-service-user-path", &|s| {
+        s.start(
+            660,
+            500,
+            r"C:\Users\u\AppData\Local\Temp\loader.exe",
+            "loader.exe",
+        )
+        .reg_set_data(660, svc, "Type", "1")
+        .reg_set_data(
+            660,
+            svc,
+            "ImagePath",
+            r"\??\C:\Users\u\AppData\Local\Temp\evil.sys",
+        );
+    });
+    add("driver-service-user-hive", &|s| {
+        let k = r"\REGISTRY\USER\S-1-5-21-1-2-3-1001\System\CurrentControlSet\Services\EvilDrv";
+        s.start(660, 500, r"C:\ProgramData\x\loader.exe", "loader.exe")
+            .reg_set_data(660, k, "ImagePath", r"\??\C:\ProgramData\x\evil.sys")
+            .reg_set_data(660, k, "Type", "1");
+    });
+    add("user-mode-service-user-path", &|s| {
+        s.start(660, 500, r"C:\Users\u\Downloads\setup.exe", "setup.exe")
+            .reg_set_data(660, svc, "Type", "16")
+            .reg_set_data(
+                660,
+                svc,
+                "ImagePath",
+                r"C:\Users\u\AppData\Local\App\svc.exe",
+            );
+    });
+    add("driver-service-system32-drivers", &|s| {
+        s.start(660, 500, r"C:\Windows\System32\drvinst.exe", "drvinst.exe")
+            .reg_set_data(660, svc, "Type", "1")
+            .reg_set_data(
+                660,
+                svc,
+                "ImagePath",
+                r"\SystemRoot\System32\drivers\vendor.sys",
+            );
+    });
+    // B-0009
+    add("autorun-inf-drive-root", &|s| {
+        s.start(670, 500, r"C:\Users\u\AppData\Roaming\w.exe", "w.exe")
+            .create(670, r"E:\autorun.inf")
+            .write(670, r"E:\autorun.inf");
+    });
+    add("autorun-inf-unmapped-volume-root", &|s| {
+        s.start(670, 500, r"C:\Users\u\AppData\Roaming\w.exe", "w.exe")
+            .write(670, r"\Device\HarddiskVolume17\AUTORUN.INF");
+    });
+    add("autorun-inf-in-folder", &|s| {
+        s.start(670, 500, r"C:\Tools\builder.exe", "builder.exe")
+            .create(670, r"E:\installer\autorun.inf")
+            .write(670, r"\Device\HarddiskVolume17\cd\autorun.inf");
+    });
+    add("other-file-volume-root", &|s| {
+        s.start(670, 500, r"C:\Tools\builder.exe", "builder.exe")
+            .create(670, r"E:\readme.txt")
+            .write(670, r"E:\autorun.txt");
+    });
+    // B-0010
+    add("smb-fanout-many-hosts", &|s| {
+        s.start(
+            680,
+            500,
+            r"C:\Users\u\AppData\Local\Temp\worm.exe",
+            "worm.exe",
+        );
+        for i in 1..=12 {
+            s.connect(680, &format!("10.1.1.{i}:445"));
+        }
+    });
+    add("smb-many-connections-one-host", &|s| {
+        s.start(680, 500, r"C:\Windows\explorer.exe", "explorer.exe");
+        for _ in 0..30 {
+            s.connect(680, "10.1.1.2:445");
+        }
+    });
+    add("https-fanout-many-hosts", &|s| {
+        s.start(
+            680,
+            500,
+            r"C:\Program Files\Browser\browser.exe",
+            "browser.exe",
+        );
+        for i in 1..=30 {
+            s.connect(680, &format!("198.51.100.{i}:443"));
+        }
+    });
+    add("smb-fanout-too-slow", &|s| {
+        s.start(680, 500, r"C:\Tools\inventory.exe", "inventory.exe");
+        for i in 1..=12 {
+            s.connect(680, &format!("10.1.1.{i}:135"));
+            s.t += 10 * SEC;
+        }
+    });
+    // B-0011
+    add("sc-remote-create", &|s| {
+        s.start(
+            690,
+            500,
+            &format!(r"{sys}sc.exe"),
+            r#"sc.exe \\fileserver create upd binPath= "C:\Windows\Temp\u.exe""#,
+        );
+    });
+    add("schtasks-remote-create", &|s| {
+        s.start(
+            690,
+            500,
+            &format!(r"{sys}schtasks.exe"),
+            r"schtasks /Create /S 10.1.1.20 /TN upd /TR C:\Windows\Temp\u.exe /SC ONCE /ST 00:00",
+        );
+    });
+    add("wmic-remote-process-create", &|s| {
+        s.start(
+            690,
+            500,
+            &format!(r"{sys}wbem\WMIC.exe"),
+            r#"wmic /node:10.1.1.20 process call create "C:\Windows\Temp\u.exe""#,
+        );
+    });
+    add("sc-local-create", &|s| {
+        s.start(
+            690,
+            500,
+            &format!(r"{sys}sc.exe"),
+            r#"sc.exe create vendorsvc binPath= "C:\Program Files\Vendor\svc.exe""#,
+        );
+    });
+    add("schtasks-remote-query", &|s| {
+        s.start(
+            690,
+            500,
+            &format!(r"{sys}schtasks.exe"),
+            "schtasks /Query /S 10.1.1.20 /FO LIST",
+        );
+    });
+    add("wmic-remote-process-list", &|s| {
+        s.start(
+            690,
+            500,
+            &format!(r"{sys}wbem\WMIC.exe"),
+            "wmic /node:10.1.1.20 process list brief",
+        );
+    });
+    // B-0012
+    add("exe-to-admin-share-unc", &|s| {
+        s.start(
+            700,
+            500,
+            r"C:\Users\u\AppData\Local\Temp\mover.exe",
+            "mover.exe",
+        )
+        .create(700, r"\\10.1.1.20\ADMIN$\psexesvc.exe");
+    });
+    add("exe-to-hidden-share-mup", &|s| {
+        s.start(
+            700,
+            500,
+            r"C:\Users\u\AppData\Local\Temp\mover.exe",
+            "mover.exe",
+        )
+        .write(700, r"\Device\Mup\10.1.1.20\C$\Windows\Temp\payload.dll");
+    });
+    add("exe-to-normal-share", &|s| {
+        s.start(700, 500, r"C:\Windows\explorer.exe", "explorer.exe")
+            .create(700, r"\\fileserver\installers\setup.exe")
+            .write(700, r"\Device\Mup\fileserver\public\tool.exe");
+    });
+    add("document-to-admin-share", &|s| {
+        s.start(700, 500, r"C:\Windows\explorer.exe", "explorer.exe")
+            .create(700, r"\\10.1.1.20\C$\Users\u\report.docx")
+            .write(700, r"\Device\Mup\10.1.1.20\ADMIN$\Temp\notes.txt");
+    });
     m
 }
 
@@ -339,12 +579,15 @@ fn run(rules: &RuleSet, events: &[Event]) -> BTreeSet<String> {
 }
 
 #[test]
-fn rule_pack_has_the_six_rules() {
+fn rule_pack_has_the_twelve_rules() {
     let rules = RuleSet::load_dir(&pack_dir()).unwrap();
     let ids: Vec<&str> = rules.rules().iter().map(|r| r.id.as_str()).collect();
     assert_eq!(
         ids,
-        ["B-0001", "B-0002", "B-0003", "B-0004", "B-0005", "B-0006"]
+        [
+            "B-0001", "B-0002", "B-0003", "B-0004", "B-0005", "B-0006", "B-0007", "B-0008",
+            "B-0009", "B-0010", "B-0011", "B-0012"
+        ]
     );
 }
 
@@ -398,6 +641,20 @@ fn negative_scenarios_raise_nothing_at_all() {
         "rename-burst-same-extension",
         "certutil-hashfile",
         "bitsadmin-list",
+        "volume-file-write",
+        "raw-disk-read-only",
+        "user-mode-service-user-path",
+        "driver-service-system32-drivers",
+        "autorun-inf-in-folder",
+        "other-file-volume-root",
+        "smb-many-connections-one-host",
+        "https-fanout-many-hosts",
+        "smb-fanout-too-slow",
+        "sc-local-create",
+        "schtasks-remote-query",
+        "wmic-remote-process-list",
+        "exe-to-normal-share",
+        "document-to-admin-share",
     ] {
         let hit = run(&rules, &scenarios[name]);
         assert!(hit.is_empty(), "{name} raised {hit:?}");

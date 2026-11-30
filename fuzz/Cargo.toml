@@ -34,6 +34,9 @@ av-ml = { path = "../crates/av-ml" }
 # The training pipeline's JSONL reader and stage-1 sampler (Phase 7 WP B, D-126); pulls the
 # development-only trainer `perpetual` into this (nightly) workspace.
 av-train = { path = "../crates/av-train" }
+# Ransomware protection (Phase 8): note patterns, content sampling, the remediation journal,
+# persistence snapshots.
+av-ransom = { path = "../crates/av-ransom" }
 # Already in the lock file (through av-scan); icon_decode compresses PNG IDAT data.
 flate2 = "1.1.11"
 
@@ -257,6 +260,27 @@ bench = false
 [[bin]]
 name = "train_jsonl"
 path = "fuzz_targets/train_jsonl.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ransom_note"
+path = "fuzz_targets/ransom_note.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ransom_journal"
+path = "fuzz_targets/ransom_journal.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "persist_snapshot"
+path = "fuzz_targets/persist_snapshot.rs"
 test = false
 doc = false
 bench = false

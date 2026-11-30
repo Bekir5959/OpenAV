@@ -321,6 +321,7 @@ dependencies = [
  "av-fs",
  "av-memscan",
  "av-quarantine",
+ "av-ransom",
  "av-rt",
  "av-scan",
  "av-sig",
@@ -436,6 +437,20 @@ dependencies = [
 [[package]]
 name = "av-ransom"
 version = "0.0.1"
+dependencies = [
+ "av-behavior",
+ "av-core",
+ "av-fs",
+ "av-quarantine",
+ "getrandom 0.4.3",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "windows",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "av-rar-proto"
@@ -522,13 +537,19 @@ dependencies = [
 name = "av-sim"
 version = "0.0.1"
 dependencies = [
+ "aes-gcm",
  "av-behavior",
  "av-core",
+ "av-fs",
  "av-memscan",
+ "av-quarantine",
+ "av-ransom",
  "av-scan",
  "av-testkit",
+ "getrandom 0.4.3",
  "rustix 1.1.6",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "windows-sys 0.61.2",
 ]

@@ -45,6 +45,9 @@ pub enum AuditAction {
     Restore,
     /// [`crate::Store::purge`].
     Purge,
+    /// [`crate::Store::copy_in`]: an encrypted copy was stored and the original left in place
+    /// (the ransomware backup cache, D-142).
+    Copy,
 }
 
 /// How the operation ended.

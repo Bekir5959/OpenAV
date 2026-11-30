@@ -626,14 +626,14 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `winapi-i686-pc-windows-gnu` | 0.4.0 | MIT/Apache-2.0 | product / build | https://github.com/retep998/winapi-rs |
 | `winapi-util` | 0.1.11 | Unlicense OR MIT | product / build | https://github.com/BurntSushi/winapi-util |
 | `winapi-x86_64-pc-windows-gnu` | 0.4.0 | MIT/Apache-2.0 | product / build | https://github.com/retep998/winapi-rs |
-| `windows` | 0.62.2 | MIT OR Apache-2.0 | training tool only (`av-train`, never shipped) | https://github.com/microsoft/windows-rs |
-| `windows-collections` | 0.3.2 | MIT OR Apache-2.0 | training tool only (`av-train`, never shipped) | https://github.com/microsoft/windows-rs |
+| `windows` | 0.62.2 | MIT OR Apache-2.0 | product / build (Windows only: `av-ransom` WMI queries, D-148) and training tool (`av-train`) | https://github.com/microsoft/windows-rs |
+| `windows-collections` | 0.3.2 | MIT OR Apache-2.0 | product / build (Windows only: `av-ransom` WMI queries, D-148) and training tool (`av-train`) | https://github.com/microsoft/windows-rs |
 | `windows-core` | 0.62.2 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
-| `windows-future` | 0.3.2 | MIT OR Apache-2.0 | training tool only (`av-train`, never shipped) | https://github.com/microsoft/windows-rs |
+| `windows-future` | 0.3.2 | MIT OR Apache-2.0 | product / build (Windows only: `av-ransom` WMI queries, D-148) and training tool (`av-train`) | https://github.com/microsoft/windows-rs |
 | `windows-implement` | 0.60.2 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
 | `windows-interface` | 0.59.3 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
 | `windows-link` | 0.2.1 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
-| `windows-numerics` | 0.3.1 | MIT OR Apache-2.0 | training tool only (`av-train`, never shipped) | https://github.com/microsoft/windows-rs |
+| `windows-numerics` | 0.3.1 | MIT OR Apache-2.0 | product / build (Windows only: `av-ransom` WMI queries, D-148) and training tool (`av-train`) | https://github.com/microsoft/windows-rs |
 | `windows-result` | 0.4.1 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
 | `windows-strings` | 0.5.1 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
 | `windows-sys` | 0.52.0 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |

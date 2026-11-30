@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
+# A write straight to a physical disk device bypasses every file system: MBR / partition-table
+# tampering, bootkit installation or a disk wiper (T1561.002, T1542.003). Detect only (P-VK-2).
+[[rule]]
+id = "B-0007"
+name = "Raw write to a physical disk device"
+description = "A process wrote directly to a physical disk device (Device HarddiskN DRN or PhysicalDriveN), not to a file on a volume."
+attack = ["T1561.002", "T1542.003"]
+false_positives = [
+    "Disk imaging, partitioning and USB-writer tools; hypervisors with raw-disk pass-through; boot repair tools.",
+]
+severity = "high"
+score = 60
+
+[[rule.condition]]
+name = "write_to_physical_disk"
+event = "file_write"
+# '?' (exactly one character) instead of '*': a '*' would also span the path separators of
+# ordinary files on an unmapped volume device.
+match.path = { glob = [
+    '\device\harddisk?\dr?',
+    '\device\harddisk?\dr??',
+    '\device\harddisk??\dr?',
+    '\device\harddisk??\dr??',
+    'physicaldrive?',
+    'physicaldrive??',
+] }
+
+[rule.tests]
+positive = ["raw-disk-write-nt-name", "raw-disk-write-win32-name"]
+negative = ["volume-file-write", "raw-disk-read-only"]
