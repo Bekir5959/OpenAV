@@ -520,7 +520,8 @@ decodes replies and control messages with the driver's own entry points (`decode
 - `av-cli` (`driver` module tests, Linux): `run_listen` with the real engine over the mock driver
   blocks an EICAR file (built at run time), allows a clean file, fails open on a missing file,
   sets the mode first and ends with the driver's statistics; a disconnect ends the session with
-  exit code 3; statistics render in the driver's counter order. `av-cli driver …` exits with an
+  exit code 3; statistics render in the driver's counter order; request paths map to openable Win32 paths
+  (NT `\Device\…` and `\??\` names, Win32 paths unchanged) on every platform. `av-cli driver …` exits with an
   error outside Windows.
 - VM acceptance (PHASE10_PLAN §6, maintainer): the real port, `STATUS_TIMEOUT`, the
   transferred-length reading, the `fltlib` status form and the deadlock test are verified there.

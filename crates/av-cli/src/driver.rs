@@ -229,19 +229,35 @@ impl DriverEvent {
     }
 }
 
-/// Maps the requested NT path to a path this process can open.
+/// Maps a path from a request to a Win32 path this process can open on Windows.
+///
+/// The driver sends NT names (`\Device\HarddiskVolumeN\...`, the opened name), which the
+/// Win32 namespace reaches through the `GLOBALROOT` link; `\??\` names map to the verbatim
+/// `\\?\` prefix. A path that is already a Win32 path (drive letter, UNC or verbatim prefix —
+/// e.g. from the mock driver in tests) is used unchanged. The name is never normalised.
+#[must_use]
+pub fn win32_path_for(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("\\??\\") {
+        format!("\\\\?\\{rest}")
+    } else if path.starts_with('\\') && !path.starts_with("\\\\") {
+        // A single leading backslash: an NT object path such as `\Device\...`.
+        format!("\\\\?\\GLOBALROOT{path}")
+    } else {
+        path.to_owned()
+    }
+}
+
+/// Maps the requested path to a path this process can open.
 #[cfg(windows)]
-fn local_path(nt_path: &str) -> PathBuf {
-    // `\Device\HarddiskVolumeN\...` is reachable through the GLOBALROOT link of the Win32
-    // namespace; the verbatim prefix keeps the name exactly as the driver sent it.
-    PathBuf::from(format!("\\\\?\\GLOBALROOT{nt_path}"))
+fn local_path(path: &str) -> PathBuf {
+    PathBuf::from(win32_path_for(path))
 }
 
 /// Maps the requested path to a path this process can open (outside Windows the mock driver
 /// sends ordinary paths).
 #[cfg(not(windows))]
-fn local_path(nt_path: &str) -> PathBuf {
-    PathBuf::from(nt_path)
+fn local_path(path: &str) -> PathBuf {
+    PathBuf::from(path)
 }
 
 /// The engine as the driver's [`ScanService`].
@@ -539,6 +555,10 @@ mod tests {
         let replies = port.replies();
         assert_eq!(replies.len(), 3);
         assert!(replies.iter().all(|r| r.in_time));
+        // Every outcome comes from a finished scan except the missing file (error fallback):
+        // no timeout fallback, and the scan events name the cause if a scan failed.
+        assert_eq!(summary.metrics.fallback_timeout, 0, "events: {events:?}");
+        assert_eq!(summary.metrics.fallback_overloaded, 0, "events: {events:?}");
         let verdict = |id| {
             replies
                 .iter()
@@ -606,6 +626,25 @@ mod tests {
         assert!(summary.disconnected);
         assert_eq!(summary.exit_code(), 3);
         assert_eq!(summary.stats, None);
+    }
+
+    #[test]
+    fn request_paths_map_to_openable_win32_paths() {
+        assert_eq!(
+            win32_path_for("\\Device\\HarddiskVolume2\\Windows\\a.exe"),
+            "\\\\?\\GLOBALROOT\\Device\\HarddiskVolume2\\Windows\\a.exe"
+        );
+        assert_eq!(win32_path_for("\\??\\C:\\x\\a.exe"), "\\\\?\\C:\\x\\a.exe");
+        // Win32 paths (as the mock driver sends in tests) stay unchanged.
+        for unchanged in [
+            "C:\\Users\\t\\eicar.com",
+            "\\\\?\\C:\\x",
+            "\\\\server\\share\\a.exe",
+            "/tmp/a",
+            "",
+        ] {
+            assert_eq!(win32_path_for(unchanged), unchanged);
+        }
     }
 
     #[test]
