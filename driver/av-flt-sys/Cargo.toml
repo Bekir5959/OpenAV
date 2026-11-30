@@ -9,6 +9,13 @@ publish.workspace = true
 # The WDK's fltMgr.lib, ntoskrnl.lib, hal.lib (see build.rs).
 links = "openav-wdk"
 
+[features]
+# The link attributes `wdk-build` generates (`Config::bindgen_library_link_raw_lines`) are gated by
+# `cfg(not(any(test, feature = "suppress-wdk-linking")))`; wdk-sys declares the same feature. It
+# leaves out the WDK import libraries, for builds that only type-check the bindings. Never enabled
+# for the driver image.
+suppress-wdk-linking = []
+
 [build-dependencies]
 bindgen.workspace = true
 wdk-build.workspace = true

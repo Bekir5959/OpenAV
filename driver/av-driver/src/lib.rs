@@ -10,13 +10,17 @@
 //! signature; every pointer the kernel hands in is checked for null before use; every buffer is
 //! used only within the length passed alongside it; every `NTSTATUS` is checked. Nothing unwinds
 //! (`panic = "abort"`, [`rt`]). No heap: the driver keeps its state in fixed statics.
-#![no_std]
+// `cargo clippy --all-targets` also checks this crate as a test crate, which links `std` and its
+// panic handler; the kernel runtime (no_std, own panic handler, linker stubs) is for the driver
+// image only, as in windows-drivers-rs' `wdk-panic`.
+#![cfg_attr(not(test), no_std)]
 
 mod exec;
 mod filter;
 mod pool;
 mod port;
 mod protect;
+#[cfg(not(test))]
 mod rt;
 mod state;
 mod usercopy;
