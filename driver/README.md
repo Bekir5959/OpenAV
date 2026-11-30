@@ -22,7 +22,7 @@ reference build:
 
 ```sh
 cd driver
-cargo fmt --all --check
+cargo fmt --check -p av-flt-sys -p av-driver -p av-driver-logic   # not --all: it follows the path dependency into the main workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test -p av-driver-logic
 cargo build -p av-driver --release      # target/release/av_driver.dll -> openav.sys

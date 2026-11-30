@@ -135,6 +135,13 @@ jobs:
     env:
       LIBCLANG_PATH: C:\Program Files\LLVM\bin
     steps:
+      # The runner's git converts to CRLF on checkout (core.autocrlf=true), which rustfmt's
+      # default newline style reports on every file. Check out exactly the committed LF bytes,
+      # so the fmt check below sees what the Linux fmt check sees and the package hashes are
+      # reproducible. Runs before checkout, so not in driver/ (it does not exist yet).
+      - name: Keep the committed line endings
+        working-directory: ${{ github.workspace }}
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -147,7 +154,10 @@ jobs:
           Write-Output "KitsRoot10 = $root"
           Get-ChildItem -Recurse -Filter fltKernel.h (Join-Path $root 'Include') | Select-Object -ExpandProperty FullName
           if (-not (Get-ChildItem -Recurse -Filter fltMgr.lib (Join-Path $root 'Lib'))) { throw 'WDK fltMgr.lib not found' }
-      - run: cargo fmt --all --check
+      # Only the driver workspace's own crates: `--all` would follow the path dependency
+      # ../crates/av-driver-proto into the whole main workspace, which the Linux job checks.
+      # Nothing else formats driver/, so the check stays here.
+      - run: cargo fmt --check -p av-flt-sys -p av-driver -p av-driver-logic
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test -p av-driver-logic --locked
       - run: cargo build -p av-driver --release --locked
