@@ -237,6 +237,27 @@ pub struct ScanOutcome {
     pub stopped_by: Option<LimitHit>,
 }
 
+/// What one MFT record holds right now ([`NtfsVolume::inspect`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordView {
+    /// A deleted file with a name and data (what [`NtfsVolume::scan`] lists).
+    Deleted(DeletedFile),
+    /// The record is in use (by the original file or, after reuse, by another one).
+    InUse {
+        /// Current sequence number.
+        sequence: u16,
+        /// Current best name, if the record carries one.
+        name: Option<String>,
+    },
+    /// Not in use but not a deleted file with data (directory, extension record, no name).
+    Other {
+        /// Current sequence number.
+        sequence: u16,
+    },
+    /// Never used (all zeros).
+    Empty,
+}
+
 /// Result of an extraction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Extracted {
@@ -532,7 +553,11 @@ impl<R: ReadAt> NtfsVolume<R> {
     }
 
     /// Assesses the data of a deleted base record.
-    fn assess_data(&mut self, data: &Attribute<'_>) -> Result<(u64, RecoveryState), UndeleteError> {
+    fn assess_data(
+        &mut self,
+        data: &Attribute<'_>,
+        budget: &Budget,
+    ) -> Result<(u64, RecoveryState), UndeleteError> {
         if data.flags & ATTR_FLAG_COMPRESSED != 0 {
             return Ok((
                 0,
@@ -568,6 +593,8 @@ impl<R: ReadAt> NtfsVolume<R> {
                 let mut reused = 0_u64;
                 let mut total = 0_u64;
                 for run in runs {
+                    // A run can cover millions of clusters: the deadline is checked per run.
+                    budget.check_deadline()?;
                     if covered >= needed {
                         break;
                     }
@@ -668,7 +695,7 @@ impl<R: ReadAt> NtfsVolume<R> {
             return Ok(None);
         };
         let (size, state) = match unnamed_data(&attrs) {
-            Some(d) => self.assess_data(d)?,
+            Some(d) => self.assess_data(d, budget)?,
             None if attrs.iter().any(|a| a.type_code == ATTR_ATTRIBUTE_LIST) => (
                 0,
                 unsupported("data lives in extension records (attribute list)"),
@@ -690,6 +717,45 @@ impl<R: ReadAt> NtfsVolume<R> {
             modified: filetime_to_unix(name.modified).map(av_quarantine::format::rfc3339_utc),
             state,
         }))
+    }
+
+    /// Reports what record `record` holds now, without scanning the volume: used to follow
+    /// one known file (its record number taken from its handle before deletion) instead of
+    /// searching all of `$MFT`, so a busy volume has no minutes-long window to reuse it.
+    ///
+    /// # Errors
+    /// Out-of-range records, damaged (torn) records, I/O errors.
+    pub fn inspect(
+        &mut self,
+        record: u64,
+        limits: &UndeleteLimits,
+    ) -> Result<RecordView, UndeleteError> {
+        let mut rec = self.read_record_raw(record)?;
+        if rec.get(0..4) == Some([0_u8; 4].as_slice()) {
+            return Ok(RecordView::Empty);
+        }
+        apply_fixup(&mut rec)?;
+        let hdr = parse_record_header(&rec)?;
+        if hdr.in_use() {
+            // A damaged in-use record is an error, not "in use without a name"; `None` is kept
+            // for records that parse but carry no `$FILE_NAME` (extension records).
+            let attrs = parse_attributes(&rec, &hdr)?;
+            let name = best_name(&attrs).map(|n| n.name);
+            return Ok(RecordView::InUse {
+                sequence: hdr.sequence,
+                name,
+            });
+        }
+        let mut budget = limits.budget();
+        let mut cache = HashMap::new();
+        Ok(
+            match self.describe(record, &rec, &hdr, &mut cache, &mut budget, None)? {
+                Some(f) => RecordView::Deleted(f),
+                None => RecordView::Other {
+                    sequence: hdr.sequence,
+                },
+            },
+        )
     }
 
     /// Lists deleted files matching `filter`. Damaged records are counted and skipped; a limit

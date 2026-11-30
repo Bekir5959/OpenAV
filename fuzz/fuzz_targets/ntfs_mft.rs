@@ -5,7 +5,7 @@
 //!
 //! The input is used twice: as a single FILE record for the pure parsers (fixup, header,
 //! attributes, data runs, `$FILE_NAME`, `$ATTRIBUTE_LIST`) and as a whole volume image for the
-//! scan and extraction (with small limits). Invariants: a scan never lists more than
+//! scan, single-record inspection and extraction (with small limits). Invariants: a scan never lists more than
 //! `max_listed` files; extraction never writes more than `max_extract` bytes.
 #![no_main]
 
@@ -16,7 +16,7 @@ use av_ransom::recovery::ntfs::{
     AttrValue, apply_fixup, decode_runs, parse_attribute_list, parse_attributes,
     parse_boot_sector, parse_file_name, parse_record_header,
 };
-use av_ransom::recovery::undelete::{Filter, NtfsVolume, UndeleteLimits};
+use av_ransom::recovery::undelete::{Filter, NtfsVolume, RecordView, UndeleteLimits};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
@@ -54,6 +54,18 @@ fuzz_target!(|data: &[u8]| {
         max_extract: 64 * 1024,
     };
     if let Ok(mut vol) = NtfsVolume::open(Cursor::new(data.to_vec())) {
+        // Single-record inspection: metadata records, the first user records and one record
+        // number taken from the input.
+        let derived = data
+            .get(..8)
+            .and_then(|b| b.try_into().ok())
+            .map_or(0, u64::from_le_bytes)
+            % vol.record_count().max(1);
+        for n in [0, 5, 6, 16, 17, 18, derived] {
+            if let Ok(RecordView::Deleted(f)) = vol.inspect(n, &limits) {
+                assert_eq!(f.record, n);
+            }
+        }
         if let Ok(out) = vol.scan(&Filter::default(), &limits) {
             assert!(out.files.len() <= limits.max_listed);
             for f in out.files {

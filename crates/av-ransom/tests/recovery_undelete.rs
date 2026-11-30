@@ -14,7 +14,7 @@
 use std::io::Cursor;
 
 use av_ransom::recovery::undelete::{
-    Filter, NtfsVolume, RecoveryState, UndeleteError, UndeleteLimits,
+    Filter, NtfsVolume, RecordView, RecoveryState, UndeleteError, UndeleteLimits,
 };
 use av_testkit::ntfs::{FileSpec, ImageBuilder, RECORD};
 
@@ -66,6 +66,8 @@ fn fixture(split: bool) -> Fixture {
     comp.compressed = true;
     b.add(comp);
     b.add(FileSpec::file("live.txt", 5, &content(100, 6)));
+    // Record 24: a deleted directory (not a file: never listed, `RecordView::Other`).
+    b.add(FileSpec::dir("OldFolder", docs).deleted());
     let (img, placed) = b.build();
     Fixture {
         img,
@@ -287,4 +289,50 @@ fn rejects_non_ntfs_and_broken_metadata() {
     ));
     // Truncated image: reads past the end are I/O errors, not panics.
     assert!(NtfsVolume::open(Cursor::new(f.img[..8192].to_vec())).is_err());
+}
+
+#[test]
+fn inspect_reports_each_record_state() {
+    let f = fixture(false);
+    let mut vol = open(&f.img);
+    assert_eq!(vol.boot().volume_serial, 0x1122_3344_5566_7788);
+    let lim = UndeleteLimits::default();
+    match vol.inspect(f.deleted_doc.0, &lim).unwrap() {
+        RecordView::Deleted(d) => {
+            assert_eq!(d.name, "report.docx");
+            assert_eq!(d.sequence, f.deleted_doc.1);
+            assert_eq!(d.state, RecoveryState::ClustersFree);
+        }
+        other => panic!("{other:?}"),
+    }
+    // live.txt (record 23), the Documents directory (16), an unused record (60).
+    assert_eq!(
+        vol.inspect(23, &lim).unwrap(),
+        RecordView::InUse {
+            sequence: 3,
+            name: Some("live.txt".into())
+        }
+    );
+    assert_eq!(
+        vol.inspect(16, &lim).unwrap(),
+        RecordView::InUse {
+            sequence: 3,
+            name: Some("Documents".into())
+        }
+    );
+    assert_eq!(vol.inspect(60, &lim).unwrap(), RecordView::Empty);
+    assert_eq!(
+        vol.inspect(24, &lim).unwrap(),
+        RecordView::Other { sequence: 3 }
+    );
+    // A torn record (sector tail no longer equals the update sequence number) is an error, not
+    // a guessed state.
+    let mut torn = f.img.clone();
+    torn[4 * 4096 + 23 * RECORD + 510] ^= 0xFF;
+    let mut vol2 = open(&torn);
+    assert!(matches!(
+        vol2.inspect(23, &lim),
+        Err(UndeleteError::Ntfs(_))
+    ));
+    assert!(vol.inspect(1_000_000, &lim).is_err(), "beyond $MFT");
 }

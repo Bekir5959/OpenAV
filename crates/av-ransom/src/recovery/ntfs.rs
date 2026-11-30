@@ -107,6 +107,9 @@ pub struct BootSector {
     pub mft_mirror_lcn: u64,
     /// Bytes per FILE record (512 ..= [`MAX_RECORD_SIZE`], a power of two).
     pub record_size: u32,
+    /// Volume serial number (offset 0x48; Windows reports it in `FILE_ID_INFO`, its low 32 bits
+    /// in `BY_HANDLE_FILE_INFORMATION`).
+    pub volume_serial: u64,
 }
 
 impl BootSector {
@@ -184,6 +187,7 @@ pub fn parse_boot_sector(b: &[u8]) -> Result<BootSector, NtfsError> {
         mft_lcn,
         mft_mirror_lcn,
         record_size,
+        volume_serial: le_u64(b, 0x48).ok_or(bad("truncated"))?,
     };
     if total_sectors == 0 || mft_lcn >= bs.total_clusters() {
         return Err(bad("$MFT lies outside the volume"));

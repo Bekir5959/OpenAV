@@ -168,12 +168,16 @@ pub fn plan(records: &[Record], convicted: &Convicted, cache: &BackupCache) -> V
             }
             continue;
         }
-        // The original path: the old name of the set's first rename, else the path then.
-        let original = match (first.op, &first.from) {
-            (FileOp::Rename, Some(from)) if !from.is_empty() => from.clone(),
+        let version = cache.pre_write_version(&file, first.time);
+        // The original path: the old name of the set's first rename; for a rename whose old
+        // name the sensor did not report, the name the backup copy was taken under; else the
+        // path at the first change.
+        let original = match (first.op, first.from.as_deref(), version) {
+            (FileOp::Rename, Some(from), _) if !from.is_empty() => from.to_owned(),
+            (FileOp::Rename, _, Some(v)) => v.path.clone(),
             _ => first.path.clone(),
         };
-        let Some(version) = cache.pre_write_version(&file, first.time) else {
+        let Some(version) = version else {
             steps.push(Step::Skip {
                 path: original,
                 reason: "no backup version taken before the convicted process changed it"
@@ -582,6 +586,41 @@ mod tests {
             })
             .count();
         assert_eq!(quarantined, 3);
+    }
+
+    /// A rename whose old name the sensor did not report (`from` missing): the file goes back
+    /// under the name its backup copy was taken under, not under the attacker's name.
+    #[test]
+    fn rename_without_old_name_restores_under_the_backup_name() {
+        let t = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(t.path()).unwrap();
+        let state = private_dir(&base, "state");
+        let work = base.join("work");
+        std::fs::create_dir(&work).unwrap();
+        let (mut cache, _) = BackupCache::open(&state, BackupConfig::default()).unwrap();
+        let original = work.join("report.docx");
+        std::fs::write(&original, b"original report").unwrap();
+        let id = FileIdentity::Id {
+            volume: 1,
+            index: 7,
+        };
+        cache.capture(&original, id, None, || 1000).unwrap();
+        let locked = work.join("report.docx.locked");
+        std::fs::write(&original, b"\x8f ciphertext").unwrap();
+        std::fs::rename(&original, &locked).unwrap();
+        let p = Proc { pid: 5, start: 6 };
+        let t0 = 1000 + CAPTURE_MARGIN + 10;
+        let rec = vec![act(t0, p, &[], FileOp::Rename, &locked, None, id, true)];
+        let steps = plan(&rec, &Convicted::new(p, []), &cache);
+        assert!(
+            matches!(&steps[..], [Step::Restore { to, current: Some(cur), .. }]
+                if Path::new(to) == original && Path::new(cur) == locked),
+            "{steps:#?}"
+        );
+        let results = execute(&steps, &mut cache, p, &|| t0 + 100);
+        assert!(results.iter().all(|r| r.ok), "{results:#?}");
+        assert_eq!(std::fs::read(&original).unwrap(), b"original report");
+        assert!(!locked.exists());
     }
 
     #[test]

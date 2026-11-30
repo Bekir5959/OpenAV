@@ -21,7 +21,7 @@ toml.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # Linux development backend of the response: SIGSTOP / SIGCONT / SIGKILL through a pidfd.
-rustix = { version = "1.1.6", features = ["process"] }
+rustix = { version = "1.1.6", features = ["event", "process"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [

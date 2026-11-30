@@ -282,6 +282,7 @@ impl ImageBuilder {
         bs[0x38..0x40].copy_from_slice(&2_u64.to_le_bytes());
         bs[0x40] = (-10_i8).cast_unsigned(); // 2^10 = 1024-byte records
         bs[0x44] = 1;
+        bs[0x48..0x50].copy_from_slice(&0x1122_3344_5566_7788_u64.to_le_bytes()); // volume serial
         bs[510] = 0x55;
         bs[511] = 0xAA;
         for c in 0..FIRST_DATA_LCN {

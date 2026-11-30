@@ -495,10 +495,31 @@ The target CPU baseline is x86-64-v1 (SSE2). Release binaries must also run on o
   Linux with the polling development sensor (the test attributes the changes to the simulator it
   started): detect → suspend + terminate → image copy quarantined → `ransom-sim --verify`
   (byte-identical) with a sentinel next to the test directory unchanged; the slow / Base64 /
-  random-extension / application-data variant; the remediation flow (persistence items restored
-  one by one, created files removed, modified files restored). The Windows variants (live ETW, two
-  children, `remediation-sim --system`) and the WFP test run in the blocking CI step "Ransomware
-  guard acceptance (ETW)".
+  random-extension / application-data variant; a run that **finished before detection** (nothing
+  to stop: the response records `not-running` / `already-stopped`, every action ok, and the
+  rollback still restores every file); the remediation flow (persistence items restored one by
+  one, created files removed, modified files restored). Every variant asserts that the rollback
+  was not forced by the `max_drain` deadline. The Windows variants (live ETW at 100 ms per file:
+  single process with 200 and two children with 400 prepared files, so the tree is alive at
+  detection; finished before detection; `remediation-sim --system`) and the WFP test run in the
+  blocking CI step "Ransomware guard acceptance (ETW)".
+- Response and rollback timing (D-220): `process` tests for running, exited (zombie / exited but
+  still referenced) and reaped instances on Linux and, not elevated, on Windows (`AlreadyGone` for
+  suspend/terminate, "exited" from inspect, resume an error, another creation time refused);
+  `guard` tests: the rollback waits for an ordered event past the stop, a `Lost` notice never
+  releases it, the deadline forces it with a warning, and an exited subject's live child is still
+  suspended and terminated before the rollback is planned, a rollback blocked by a process
+  that could not be stopped runs only after that process has exited (also through `respond`,
+  with the deferral warning), and a tree process whose exit cannot be observed refuses the
+  rollback with the offline `PID:START` command, suspended members never block a deferral and
+  processes the tree starts meanwhile get the allowed stop, a late process whose exit cannot be
+  observed refuses the deferred rollback, and the subject's name protection needs an innocent
+  parent (unknown, placeholder or protected); `process` tests that protected names count
+  only for the exact system paths (not `C:\Windows\Temp\svchost.exe` and look-alikes) and
+  that name protection is optional for the guard (ignored for the convicted tree) while OS
+  protection is not; `rollback` test for a rename without
+  its old name. The Windows ETW cases share one session name and run one at a time (a lock in
+  the test).
 - `av-cli`: `ransom::tests::guard_run_on_linux_is_passive_and_reports` (start record, canaries
   planted and removed, user file untouched).
 - Fuzz targets: `ransom_note` (note patterns, name hint, magic, sampling), `ransom_journal`,
@@ -516,7 +537,9 @@ The target CPU baseline is x86-64-v1 (SSE2). Release binaries must also run on o
   extension record, `$Bitmap`, live and deleted records): deleted files are listed with their
   rebuilt path, size, time and the right state (clusters free, resident, partly reused 1/3,
   unsupported for compression); live files and directories are not; extraction is
-  byte-identical with the right SHA-256; a trimmed file is flagged all-zero; reused,
+  byte-identical with the right SHA-256; `inspect` reports a deleted file, a live file, a live and a
+  deleted directory and an empty record, refuses a torn record and one beyond `$MFT`; the volume
+  serial is read from the boot sector; a trimmed file is flagged all-zero; reused,
   unsupported, live and re-sequenced records and files over the size limit are refused with
   nothing written; name/extension filters, the listing cap and the record budget; a torn record
   is counted as damaged; non-NTFS input, a broken `$MFT` record and a truncated image are errors.
@@ -537,10 +560,20 @@ The target CPU baseline is x86-64-v1 (SSE2). Release binaries must also run on o
   `crates/av-cli/tests/recover_windows.rs`, `#[ignore]` locally):** creates a client-accessible
   shadow copy of `C:`, overwrites a test file, lists the snapshot through WMI, copies the file
   out through the GLOBALROOT path and gets the pre-change bytes, refuses a second copy over the
-  output, and deletes the snapshot; writes and deletes a 96 KiB file, flushes the volume and runs
-  the undelete scan on `\\.\C:` raw: the file is found with its size and either extracts
-  byte-identically, is flagged all-zero (trimmed), or is reported reused with extraction
-  refused — never other bytes presented as the original.
+  output, and deletes the snapshot. Undelete (up to five fresh 96 KiB files): the temp
+  directory must be on `C:`; the file's NTFS reference comes from its handle (`av_fs::file_id`),
+  its volume serial must equal the boot sector's, and — race-free, before the deletion — the
+  record read raw (`NtfsVolume::inspect`) must be the live file with its own name and sequence.
+  After deletion and a volume flush the record must hold the deleted file with its name and
+  size, which then extracts byte-identically, is flagged all-zero (trimmed), or is reported
+  partly reused with extraction refused (a `NotDeleted` from extraction must show a reuse: in
+  use under another name, or freed again with another sequence). A record already reused by
+  another file (in use, another name and sequence) or reused and freed again (another deleted
+  name, or another kind of record) is recorded and the next attempt starts; if no attempt reaches the deleted record
+  the test fails. The name-filtered scan of `C:` must complete without a limit and must list the
+  file if its record still holds it after the scan. (The first CI run followed the file by a
+  volume-wide scan; the record was reused during those minutes, so the test now follows the
+  record itself; changes recorded in the decision log.)
 - Fuzz targets `ntfs_mft` (single records and whole images, small limits) and
   `ransom_families` (database text + name + marker matching).
 

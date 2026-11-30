@@ -18,7 +18,9 @@
 use std::path::Path;
 use std::process::Command;
 
-use av_ransom::recovery::undelete::{Filter, NtfsVolume, RecoveryState, UndeleteLimits};
+use av_ransom::recovery::undelete::{
+    Filter, NtfsVolume, RecordView, RecoveryState, UndeleteError, UndeleteLimits,
+};
 use av_ransom::recovery::volume::FileVolume;
 use av_ransom::recovery::vss;
 
@@ -130,17 +132,9 @@ fn shadow_copy_round_trip() {
     );
 }
 
-#[test]
-#[ignore = "Windows CI only: reads \\\\.\\C: raw (elevated administrator)"]
-fn undelete_on_the_system_volume_is_honest() {
-    let dir = tempfile::tempdir().unwrap();
-    let name = format!("openav-undelete-{}.bin", std::process::id());
-    let path = dir.path().join(&name);
-    let original = random_bytes(96 * 1024, 3);
-    std::fs::write(&path, &original).unwrap();
-    std::fs::remove_file(&path).unwrap();
-    // Flush the volume so the on-disk $MFT shows the deletion (FlushFileBuffers on the volume
-    // handle; nothing is written by the test itself).
+/// FlushFileBuffers on the volume handle, so the on-disk `$MFT` matches what the file system
+/// did (nothing is written by the test itself).
+fn flush_c() {
     std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -148,47 +142,201 @@ fn undelete_on_the_system_volume_is_honest() {
         .unwrap()
         .sync_all()
         .unwrap();
+}
 
-    let dev = FileVolume::open_device(Path::new(r"\\.\C:")).unwrap();
-    let mut vol = NtfsVolume::open(dev).unwrap();
-    assert!(vol.record_count() > 1000);
-    let filter = Filter {
-        name_contains: Some(name.clone()),
-        ..Filter::default()
-    };
+fn open_c() -> NtfsVolume<FileVolume> {
+    NtfsVolume::open(FileVolume::open_device(Path::new(r"\\.\C:")).unwrap()).unwrap()
+}
+
+/// Deleted files tried before the test gives up on reaching the `Deleted` outcome.
+const ATTEMPTS: u64 = 5;
+
+#[test]
+#[ignore = "Windows CI only: reads \\\\.\\C: raw (elevated administrator)"]
+fn undelete_on_the_system_volume_is_honest() {
+    let dir = tempfile::tempdir().unwrap();
+    // The temp directory must be on C:, the volume that is read raw.
+    let canon = std::fs::canonicalize(dir.path()).unwrap();
+    let canon = canon.to_string_lossy().to_ascii_uppercase();
+    assert!(
+        canon.starts_with(r"\\?\C:\") || canon.starts_with(r"C:\"),
+        "temp dir not on C:: {canon}"
+    );
     let limits = UndeleteLimits::default();
-    let scan = vol.scan(&filter, &limits).unwrap();
-    assert_eq!(scan.stopped_by, None);
-    let found = scan
-        .files
-        .iter()
-        .find(|f| f.name == name)
-        .unwrap_or_else(|| panic!("deleted test file not found: {scan:?}"));
-    assert_eq!(found.size, original.len() as u64);
-    let mut out = Vec::new();
-    match &found.state {
-        RecoveryState::ClustersFree | RecoveryState::Resident => {
-            let x = vol
-                .extract(found.record, found.sequence, &mut out, &limits)
+    let mut outcomes = Vec::new();
+    for attempt in 0..ATTEMPTS {
+        let name = format!("openav-undelete-{}-{attempt}.bin", std::process::id());
+        let path = dir.path().join(&name);
+        let original = random_bytes(96 * 1024, 3 + attempt);
+        std::fs::write(&path, &original).unwrap();
+        // The file's NTFS file reference: MFT record (low 48 bits) and sequence (high 16).
+        let id = {
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
                 .unwrap();
-            // Either the original bytes, or an honest "all zero" (trimmed) — never other bytes
-            // presented as the original.
-            assert!(
-                out == original || x.all_zero,
-                "extracted bytes differ and are not flagged"
-            );
-            println!(
-                "undelete on C:: state {:?}, all_zero {}",
-                found.state, x.all_zero
-            );
+            f.sync_all().unwrap();
+            av_fs::file_id(&f).unwrap()
+        };
+        let reference = id.index as u64;
+        let record = reference & 0x0000_FFFF_FFFF_FFFF;
+        let live_sequence = (reference >> 48) as u16;
+        flush_c();
+        let mut vol = open_c();
+        // The file is on the volume that is read (FILE_ID_INFO carries the 64-bit NTFS serial,
+        // the fallback its low 32 bits).
+        let serial = vol.boot().volume_serial;
+        assert!(
+            id.volume == serial || id.volume == serial & 0xFFFF_FFFF,
+            "file volume {:#x} is not C: ({serial:#x})",
+            id.volume
+        );
+        assert!(
+            record >= 16 && record < vol.record_count(),
+            "record {record}"
+        );
+        // Positive, race-free evidence before the deletion: the reader maps this record number
+        // to the live file with its own name and sequence on the real $MFT.
+        assert_eq!(
+            vol.inspect(record, &limits).unwrap(),
+            RecordView::InUse {
+                sequence: live_sequence,
+                name: Some(name.clone())
+            },
+            "record {record} as read raw before the deletion"
+        );
+        drop(vol);
+
+        std::fs::remove_file(&path).unwrap();
+        flush_c();
+        let mut vol = open_c();
+        let mut out = Vec::new();
+        match vol.inspect(record, &limits).unwrap() {
+            RecordView::Deleted(found) if found.name == name => {
+                assert_eq!(found.record, record);
+                assert_eq!(found.size, original.len() as u64);
+                match &found.state {
+                    RecoveryState::ClustersFree | RecoveryState::Resident => {
+                        match vol.extract(found.record, found.sequence, &mut out, &limits) {
+                            Ok(x) => {
+                                // Either the original bytes, or an honest "all zero" (trimmed)
+                                // — never other bytes presented as the original.
+                                assert!(
+                                    out == original || x.all_zero,
+                                    "extracted bytes differ and are not flagged"
+                                );
+                                println!(
+                                    "undelete on C:: record {record}, state {:?}, all_zero {}",
+                                    found.state, x.all_zero
+                                );
+                            }
+                            Err(UndeleteError::NotDeleted) => {
+                                // Honest only if the record was really reused in between. NTFS
+                                // bumps the sequence when it frees a record, so a file reusing
+                                // it keeps `found.sequence`: an in-use record counts as reuse by
+                                // its other name; a freed-again record by its other sequence.
+                                let now = vol.inspect(record, &limits).unwrap();
+                                let reused = match &now {
+                                    RecordView::InUse { name: n, .. } => {
+                                        n.as_deref() != Some(name.as_str())
+                                    }
+                                    RecordView::Deleted(f) => f.sequence != found.sequence,
+                                    RecordView::Other { sequence } => *sequence != found.sequence,
+                                    RecordView::Empty => false,
+                                };
+                                assert!(
+                                    reused,
+                                    "extract said NotDeleted but the record shows no reuse: {now:?}"
+                                );
+                                assert!(out.is_empty(), "nothing written");
+                                println!(
+                                    "undelete on C:: record {record} reused between inspection and extraction: {now:?}"
+                                );
+                            }
+                            Err(e) => panic!("unexpected extraction error: {e}"),
+                        }
+                    }
+                    RecoveryState::PartlyReused { .. } => {
+                        assert!(matches!(
+                            vol.extract(found.record, found.sequence, &mut out, &limits),
+                            Err(UndeleteError::NotRecoverable(_))
+                        ));
+                        assert!(out.is_empty(), "nothing written");
+                        println!(
+                            "undelete on C:: clusters already reused (reported, extraction refused)"
+                        );
+                    }
+                    RecoveryState::Unsupported { reason } => {
+                        panic!("unexpected unsupported state: {reason}")
+                    }
+                }
+                // The volume-wide scan completes on the real system volume, and lists the file
+                // if its record still holds it after the scan (re-checked: race-free).
+                let scan = vol
+                    .scan(
+                        &Filter {
+                            name_contains: Some(name.clone()),
+                            ..Filter::default()
+                        },
+                        &limits,
+                    )
+                    .unwrap();
+                assert_eq!(scan.stopped_by, None);
+                assert!(scan.records_examined > 1000);
+                let mut listing = "record reused during scan, listing not checked";
+                if matches!(vol.inspect(record, &limits).unwrap(), RecordView::Deleted(ref f) if f.sequence == found.sequence)
+                {
+                    let listed = scan
+                        .files
+                        .iter()
+                        .find(|f| f.record == record)
+                        .unwrap_or_else(|| {
+                            panic!("record {record} still deleted but not listed: {scan:?}")
+                        });
+                    assert_eq!(listed.name, name);
+                    assert_eq!(listed.size, original.len() as u64);
+                    listing = "listing verified";
+                }
+                println!(
+                    "scan of C:: {} records, {} damaged, {} listed (attempt {attempt}): {listing}",
+                    scan.records_examined,
+                    scan.records_damaged,
+                    scan.files.len()
+                );
+                return;
+            }
+            RecordView::InUse {
+                name: now,
+                sequence,
+            } => {
+                // The deletion reached the disk (flushed), so an in-use record must be a reuse
+                // by another file: NTFS bumps the sequence when it frees a record.
+                assert_ne!(
+                    now.as_deref(),
+                    Some(name.as_str()),
+                    "the deleted file's record is still in use after a volume flush"
+                );
+                assert_ne!(
+                    sequence, live_sequence,
+                    "record {record} in use with the deleted file's sequence"
+                );
+                outcomes.push(format!(
+                    "attempt {attempt}: record {record} reused by {now:?} (sequence {sequence})"
+                ));
+            }
+            // Reused by another file and freed again (temp-file churn): not our file any more.
+            RecordView::Deleted(other) => outcomes.push(format!(
+                "attempt {attempt}: record {record} reused and freed again by {:?}",
+                other.name
+            )),
+            RecordView::Other { sequence } => outcomes.push(format!(
+                "attempt {attempt}: record {record} reused and freed again (sequence {sequence})"
+            )),
+            RecordView::Empty => {
+                panic!("record {record} held the file before the deletion but reads as never used")
+            }
         }
-        RecoveryState::PartlyReused { .. } => {
-            assert!(
-                vol.extract(found.record, found.sequence, &mut out, &limits)
-                    .is_err()
-            );
-            println!("undelete on C:: clusters already reused (reported, extraction refused)");
-        }
-        RecoveryState::Unsupported { reason } => panic!("unexpected unsupported state: {reason}"),
     }
+    panic!("no attempt reached a deleted record (every record reused at once): {outcomes:?}");
 }

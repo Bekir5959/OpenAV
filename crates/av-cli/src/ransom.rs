@@ -141,14 +141,14 @@ fn run_sensor(
     while !stop.load(Ordering::SeqCst) && opts.duration.is_none_or(|d| start.elapsed() < d) {
         std::thread::sleep(opts.poll);
         // No attribution on this development sensor: machine-wide indicators only.
-        for ev in poller.poll(
-            av_behavior::ProcessKey::NONE,
-            av_ransom::guard::filetime_now(),
-        ) {
+        // A complete scan: everything up to its start time is delivered.
+        let t = av_ransom::guard::filetime_now();
+        for ev in poller.poll(av_behavior::ProcessKey::NONE, t) {
             for r in guard.on_event(&ev) {
                 on_record(&r);
             }
         }
+        guard.advance(t);
         for r in guard.tick() {
             on_record(&r);
         }

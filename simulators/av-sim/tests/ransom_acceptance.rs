@@ -131,12 +131,13 @@ fn start_guard(l: &Layout, devices: DeviceMap) -> Guard {
 }
 
 /// Drives the guard with `next` (events since the last call, attributed to the simulator until
-/// the rollback ran) until a rollback record arrived and the simulator has exited.
+/// the rollback ran, and the time up to which a polling sensor has delivered everything) until a
+/// rollback record arrived and the simulator has exited.
 fn drive(
     mut guard: Guard,
     child: &mut Child,
     sim_key: ProcessKey,
-    next: &mut dyn FnMut(ProcessKey) -> Vec<Event>,
+    next: &mut dyn FnMut(ProcessKey) -> (Vec<Event>, Option<u64>),
 ) -> Vec<GuardRecord> {
     let mut records = Vec::new();
     let t0 = Instant::now();
@@ -150,8 +151,12 @@ fn drive(
             sim_key
         };
         let before = records.len();
-        for ev in next(attr) {
+        let (events, delivered) = next(attr);
+        for ev in events {
             records.extend(guard.on_event(&ev));
+        }
+        if let Some(t) = delivered {
+            guard.advance(t);
         }
         records.extend(guard.tick());
         if records.len() > before {
@@ -179,13 +184,36 @@ fn drive(
     records
 }
 
+/// What a case must show about the response.
+#[derive(Debug, Clone, Copy)]
+enum Expect {
+    /// The tree was running at detection: suspended and terminated (and, when `quarantine`,
+    /// its image copy quarantined); it never finished.
+    Stopped { quarantine: bool },
+    /// The tree had finished before detection: nothing to stop, which the response records
+    /// honestly (`not-running` / `already-stopped`, every action ok, no suspend); the
+    /// simulator ended on its own.
+    Finished,
+}
+
+/// Waits (bounded) until the simulator has finished on its own, keeping its handle.
+fn wait_until_finished(child: &mut Child) {
+    let t0 = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        assert!(t0.elapsed() < DEADLINE, "the simulator did not finish");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// The acceptance assertions shared by every case.
-fn assert_accepted(
-    l: &Layout,
-    records: &[GuardRecord],
-    child: &mut Child,
-    expect_quarantine: bool,
-) {
+fn assert_accepted(l: &Layout, records: &[GuardRecord], child: &mut Child, expect: Expect) {
+    // The rollback waited for the sensor to deliver every event up to the stop (it was never
+    // forced by the deadline).
+    let forced: Vec<_> = records
+        .iter()
+        .filter(|r| matches!(r, GuardRecord::Warning { message } if message.contains("before the sensor delivered")))
+        .collect();
+    assert!(forced.is_empty(), "{forced:?}");
     let response = records
         .iter()
         .find_map(|r| match r {
@@ -207,19 +235,35 @@ fn assert_accepted(
     );
     assert_eq!(taken.stop, StopAction::Terminate);
     let ok = |a: &str| actions.iter().any(|x| x.action == a && x.ok);
-    assert!(ok("suspend") && ok("terminate"), "{actions:?}");
-    if expect_quarantine {
-        assert!(
-            ok("quarantine-image"),
-            "the simulator copy is quarantined: {actions:?}"
-        );
-        assert!(!l.sim.exists(), "the image left its folder for the store");
-    }
     let status = child.wait().unwrap();
-    assert!(
-        !status.success(),
-        "the simulator was stopped before finishing"
-    );
+    match expect {
+        Expect::Stopped { quarantine } => {
+            assert!(ok("suspend") && ok("terminate"), "{actions:?}");
+            if quarantine {
+                assert!(
+                    ok("quarantine-image"),
+                    "the simulator copy is quarantined: {actions:?}"
+                );
+                assert!(!l.sim.exists(), "the image left its folder for the store");
+            }
+            assert!(
+                !status.success(),
+                "the simulator was stopped before finishing"
+            );
+        }
+        Expect::Finished => {
+            assert!(actions.iter().all(|a| a.ok), "{actions:?}");
+            assert!(
+                !actions.iter().any(|a| a.action == "suspend"),
+                "{actions:?}"
+            );
+            assert!(
+                ok("not-running") || ok("already-stopped"),
+                "the finished tree is recorded as stopped: {actions:?}"
+            );
+            assert!(status.success(), "the simulator finished on its own");
+        }
+    }
     let steps: Vec<_> = records
         .iter()
         .filter_map(|r| match r {
@@ -259,7 +303,7 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
 }
 
 #[cfg(unix)]
-fn linux_case(prepare: &[&str], run: &[&str]) {
+fn linux_case(prepare: &[&str], run: &[&str], expect: Expect) {
     let l = layout();
     let mut args = vec!["--prepare"];
     args.extend_from_slice(prepare);
@@ -271,16 +315,33 @@ fn linux_case(prepare: &[&str], run: &[&str]) {
     let (mut child, pid, _out) = start_sim(&l, run);
     let key = av_ransom::process::key_of(pid).unwrap();
     child.stdin.take().unwrap().write_all(b"go\n").unwrap();
+    if matches!(expect, Expect::Finished) {
+        wait_until_finished(&mut child);
+    }
     let records = drive(guard, &mut child, key, &mut |attr| {
-        poller.poll(attr, av_ransom::guard::filetime_now())
+        // A complete scan: everything up to its start time is delivered.
+        let t = av_ransom::guard::filetime_now();
+        (poller.poll(attr, t), Some(t))
     });
-    assert_accepted(&l, &records, &mut child, true);
+    assert_accepted(&l, &records, &mut child, expect);
 }
 
 #[cfg(unix)]
 #[test]
 fn ransom_sim_is_detected_stopped_and_rolled_back() {
-    linux_case(&[], &["--pace-ms", "100"]);
+    linux_case(
+        &[],
+        &["--pace-ms", "100"],
+        Expect::Stopped { quarantine: true },
+    );
+}
+
+/// The whole run is over before the sensor delivers anything: nothing to stop, every file is
+/// still rolled back byte-identically.
+#[cfg(unix)]
+#[test]
+fn ransom_sim_that_finished_before_detection_is_rolled_back() {
+    linux_case(&[], &["--pace-ms", "10"], Expect::Finished);
 }
 
 /// V-7/V-8: slow (one file per second, no burst ever), Base64-armoured output, random
@@ -298,11 +359,21 @@ fn slow_armoured_random_extension_appdata_variant_is_caught() {
             "--limit",
             "12",
         ],
+        Expect::Stopped { quarantine: true },
     );
 }
 
+/// The ETW cases share one session name; the test harness runs tests in parallel, and a new
+/// session stops an existing one of the same name. One case at a time.
 #[cfg(windows)]
-fn windows_case(run: &[&str], expect_quarantine: bool) {
+static ETW_SESSION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(windows)]
+fn windows_case(prepare: &[&str], run: &[&str], expect: Expect) {
+    // A panic in another case poisons the lock; the session is still free to use.
+    let _session = ETW_SESSION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
 
@@ -310,7 +381,9 @@ fn windows_case(run: &[&str], expect_quarantine: bool) {
     use av_behavior::win::{device_map, run_etw_sensor};
 
     let l = layout();
-    sim_ok(Path::new(SIM), &l.test, &["--prepare"]).unwrap();
+    let mut args = vec!["--prepare"];
+    args.extend_from_slice(prepare);
+    sim_ok(Path::new(SIM), &l.test, &args).unwrap();
     let stop = AtomicBool::new(false);
     let (tx, rx) = mpsc::channel::<Event>();
     let cfg = EtwConfig {
@@ -334,13 +407,17 @@ fn windows_case(run: &[&str], expect_quarantine: bool) {
         std::thread::sleep(Duration::from_millis(500));
         let (mut child, _pid, _out) = start_sim(&l, run);
         child.stdin.take().unwrap().write_all(b"go\n").unwrap();
+        if matches!(expect, Expect::Finished) {
+            // The events wait in the channel; the guard sees them only after the end.
+            wait_until_finished(&mut child);
+        }
         let records = drive(guard, &mut child, ProcessKey::NONE, &mut |_| {
-            rx.try_iter().collect()
+            (rx.try_iter().collect(), None)
         });
         stop.store(true, Ordering::SeqCst);
         let stats = sensor.join().unwrap();
         eprintln!("sensor: {stats:?}");
-        assert_accepted(&l, &records, &mut child, expect_quarantine);
+        assert_accepted(&l, &records, &mut child, expect);
     });
 }
 
@@ -348,7 +425,13 @@ fn windows_case(run: &[&str], expect_quarantine: bool) {
 #[test]
 #[ignore = "needs an elevated administrator and the live ETW sensor; run by the dedicated CI step"]
 fn ransom_sim_is_detected_stopped_and_rolled_back_with_etw() {
-    windows_case(&["--pace-ms", "100"], true);
+    // 200 files at 100 ms keep the simulator running past the ETW delivery delay (holdback
+    // 3 s + flush), so it is stopped mid-run.
+    windows_case(
+        &["--files", "200"],
+        &["--pace-ms", "100"],
+        Expect::Stopped { quarantine: true },
+    );
 }
 
 #[cfg(windows)]
@@ -356,6 +439,18 @@ fn ransom_sim_is_detected_stopped_and_rolled_back_with_etw() {
 #[ignore = "needs an elevated administrator and the live ETW sensor; run by the dedicated CI step"]
 fn ransom_sim_children_are_stopped_and_rolled_back_with_etw() {
     // A child convicted alone leaves its sibling running the same image, so the image
-    // quarantine may be refused (file in use); stopping and the rollback are required.
-    windows_case(&["--pace-ms", "100", "--children", "2"], false);
+    // quarantine may be refused (file in use); stopping and the rollback are required. 400
+    // files (200 per child at 100 ms each) keep the tree alive past the ETW delivery delay.
+    windows_case(
+        &["--files", "400"],
+        &["--pace-ms", "100", "--children", "2"],
+        Expect::Stopped { quarantine: false },
+    );
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "needs an elevated administrator and the live ETW sensor; run by the dedicated CI step"]
+fn ransom_sim_that_finished_before_detection_is_rolled_back_with_etw() {
+    windows_case(&[], &["--pace-ms", "100"], Expect::Finished);
 }
