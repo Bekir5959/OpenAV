@@ -110,7 +110,9 @@ version. The local `av-tray` UI should show the same line in its "About" view.
 | `av-service` | bin | service, orchestration, watchdog interface | win | `windows-service`, `tokio` |
 | `av-agent` | bin | user-session agent: HID/keystroke timing, clipboard monitoring | win | `windows-sys` |
 | `av-cli` | bin + lib | **Implemented:** `scan` (human / JSON Lines report schema 2, thread pool, no symlink/junction following, ADS records on Windows; `--hashdb`, `--clean-hashdb`, `--signers`, `--fuzzy-families`, `--icon-references`; RAR through `av-rar-worker` next to the executable), `quarantine`, `watch` (real-time via `av-rt`; inotify on Linux, `ReadDirectoryChangesW` + optional device arrival on Windows; no-follow opens; final `watch_summary` with pipeline metrics), `behave` (live ETW behaviour alerts, Windows), `amsi register / unregister / status` (Windows), `memscan` (`--pid` / `--all`), `rules check`, `hashdb build / verify / info / bench / synth` (hash DB v2 tooling and the 10 M acceptance benchmark, D-73, D-74), `icon-hash` (pHash of a PE's main icon for building reference sets, D-78), `version`; exit codes 0/1/2/3 | pure (+ `windows-sys` for the benchmark's working set) | `clap`, `walkdir`, `serde_json`, `av-scan`, `av-behavior`, `av-memscan`, `av-amsi`, `av-rt`, `av-device`, `av-quarantine`, `av-fs`, `windows-sys` |
-| `av-llm` | lib | (Phase 11, optional) structured report → LLM; single vote, only in the "more suspicious" direction | pure | — |
+| `av-remote` | lib | **Implemented (Phase 11 WP A, D-180..D-183):** endpoint validation (https; plain http only for loopback or an explicit opt-in), `HttpTransport` with a bounded first-party HTTP/1.1 client (`plain`) and a WinHTTP/SChannel backend (`winhttp`, Windows), multipart bodies, secrets from env/file, consent scopes and the append-only SHA-256 hash-chained analysis log (`log`) | pure + win | `windows-sys`, `sha2`, `getrandom`, `serde_json` |
+| `av-detonate` | lib | **Implemented (Phase 11 WP B, D-184, D-185):** CAPE REST client (hash lookup first, upload with consent, polling with backoff and a deadline), bounded lenient report subset (`report`), `Detonation` signals (cap 60, never decisive or benign); CAPE itself (GPL-3.0) stays a separate service | pure | `av-remote` |
+| `av-llm` | lib | **Implemented (Phase 11 WP C, D-186..D-188):** minimised evidence summary, nonce-fenced prompt, Claude Messages API and OpenAI-compatible providers (no tools), strict vote parser; one `Llm` signal (cap 25, never decisive, never benign) — the vote can only raise suspicion | pure | `av-remote`, `av-detonate` |
 | `av-testkit` | lib (dev-dependency only) | EICAR generator (assembled at run time), in-memory zip/7z/tar/gzip/RAR5-stored builders, the locator of the built RAR worker (`rar_worker_program`, D-83) and synthetic (cryptographically meaningless) Authenticode images for chosen signer certificates (`authenticode`, D-65) for tests; never shipped; never depends on `av-sig` | pure | `zip`, `sevenz-rust2`, `tar`, `flate2`, `authenticode`, `object`, `cms`, `der`, `x509-cert`, `spki`, `const-oid`, `sha1`/`sha2` 0.10 |
 
 > Added to the list in `docs/PROJECT_BRIEF.md` §3 (approved): `av-train` (replacing the Python `training/` directory), `av-sandbox`, `av-fs`, `av-ipc`, `av-agent`. Rationale: security-critical primitives are gathered in a single, tested place.
@@ -178,13 +180,30 @@ live sensor.
 
 - Every `Signal` carries a **direction** (`Malicious`/`Suspicious`/`Benign`/`Info`), an integer **confidence** 0–100 and an integer **score**. Implemented in `av_core::decide`; its rustdoc is the normative description.
 - Decisive signals: a `Malicious` signal with confidence ≥ `Policy::decisive_confidence` (90) from a source in `Policy::decisive_sources` → `Malicious` (report only in passive mode). The default decisive sources are `Hash` (SHA-256 blocklist), `Yara` and `SignerList` (only the exact, file-binding signer block-list hit `SIG-SIGNER-BLOCKLIST`, D-64); every other source only adds points.
-- Otherwise: same-`id` signals count once, harmful scores are capped per source (`Pe` 35, `Name` 35, `FileType` 20, `Archive` 45, `Signature` 60, `Limits` 30, `Ml` 60, `Behavior` 130 (D-46), `Memory` 35 (D-51), `Fuzzy` 40 (D-75); uncapped: the decisive sources), benign reduction is capped at 30, thresholds are 40 (`Suspicious`) and 100 (`Malicious`).
+- Otherwise: same-`id` signals count once, harmful scores are capped per source (`Pe` 35, `Name` 35, `FileType` 20, `Archive` 45, `Signature` 60, `Limits` 30, `Ml` 60, `Behavior` 130 (D-46), `Memory` 35 (D-51), `Fuzzy` 40 (D-75), `Detonation` 60 (D-185), `Llm` 25 (D-188); uncapped: the decisive sources), benign reduction is capped at 30, thresholds are 40 (`Suspicious`) and 100 (`Malicious`).
 - Scan completeness is reported separately as `ScanStatus` (D-21); a container's verdict is the worst verdict of its children.
 - "Good" signals (valid Microsoft catalog signature, do-not-touch list) lower the score, but **a "clean" vote from ML or the LLM can never** cancel another layer's suspicion signal on its own.
 - Do-not-touch list (Windows components, catalog-signed Microsoft files): `Suspicious` + human approval instead of `Block`.
 - All thresholds live in the configuration; the calibration report is kept under `docs/`.
 
 ---
+
+### 5.1 Remote analysis (Phase 11)
+
+```text
+av-cli analyze FILE ──► engine scan (static signals)
+     │ --detonate        ▼
+     ├──► av-detonate ──► CAPE (separate service, REST): hash lookup → upload → poll → report
+     │                     └─► Detonation signals (cap 60)
+     └──► av-llm: evidence summary (no bytes, no paths) → fenced prompt → provider → strict vote
+                           └─► one Llm signal (cap 25)
+all steps ──► av-remote::log (consent, lookup, submission, report, request, vote, failures; hash chain)
+combined verdict = decide(static + detonation + LLM signals), worst child verdict still wins
+```
+
+Nothing is sent without a configuration and a consent recorded for the exact endpoint
+(`docs/PRIVACY.md`). HTTPS uses WinHTTP on Windows; development builds on Linux support plain
+HTTP to loopback (or an opted-in lab host) only.
 
 ## 6. ML pipeline (entirely Rust)
 

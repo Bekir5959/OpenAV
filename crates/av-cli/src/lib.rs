@@ -28,6 +28,7 @@ pub mod fuzzy;
 pub mod hashdb;
 pub mod memscan;
 pub mod quarantine;
+pub mod remote;
 pub mod volume;
 pub mod watch;
 

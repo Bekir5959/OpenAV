@@ -36,6 +36,11 @@ av-ml = { path = "../crates/av-ml" }
 av-train = { path = "../crates/av-train" }
 # Already in the lock file (through av-scan); icon_decode compresses PNG IDAT data.
 flate2 = "1.1.11"
+# Phase 11 remote-analysis plumbing (D-180..D-183).
+av-remote = { path = "../crates/av-remote" }
+# Phase 11 CAPE client (D-184) and LLM analyst (D-187, D-188).
+av-detonate = { path = "../crates/av-detonate" }
+av-llm = { path = "../crates/av-llm" }
 
 # Standalone workspace so the root workspace does not try to include this crate.
 [workspace]
@@ -257,6 +262,41 @@ bench = false
 [[bin]]
 name = "train_jsonl"
 path = "fuzz_targets/train_jsonl.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_response_parse"
+path = "fuzz_targets/http_response_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "analysis_log_verify"
+path = "fuzz_targets/analysis_log_verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cape_report_parse"
+path = "fuzz_targets/cape_report_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cape_api_parse"
+path = "fuzz_targets/cape_api_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "llm_response_parse"
+path = "fuzz_targets/llm_response_parse.rs"
 test = false
 doc = false
 bench = false

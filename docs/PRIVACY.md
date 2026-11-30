@@ -6,8 +6,11 @@ the software as it is today, not a legal compliance claim.
 
 ## What the software does with your data
 
-- **Nothing leaves the device.** The scanner has no telemetry, no cloud lookup, no sample upload,
-  no crash reporting, no update check and no network code at all (Phase 1–2).
+- **Nothing leaves the device by default.** The scanner has no telemetry, no cloud lookup, no
+  crash reporting and no update check. `av-cli scan`, `watch`, `behave`, `memscan`, `amsi` and
+  `quarantine` contain no network code. The only network code is in the opt-in Phase 11 commands
+  (`detonate`, `analyze`), described below; they send nothing without a configuration file and a
+  recorded consent.
 - Scan reports and quarantine audit logs are written **only** where you tell the CLI to write them
   (stdout) or into the local quarantine store. They contain file paths (which may include your user
   name), hashes and detection reasons — never file contents.
@@ -22,6 +25,33 @@ the software as it is today, not a legal compliance claim.
 - Detection logic is explainable: every verdict records the signals and reasons that produced it.
 - The scanner runs in passive mode by default: it detects and reports; it never deletes or
   quarantines a file unless you explicitly ask it to.
+
+## Opt-in remote analysis (Phase 11: sandbox detonation and the LLM analyst)
+
+The commands `av-cli detonate` and `av-cli analyze` can send data to servers **you** configure
+(D-180..D-189). They are off by default and follow the rules below.
+
+| | Sandbox hash lookup | Sandbox upload | LLM analyst |
+|---|---|---|---|
+| Consent scope | `cape-lookup` | `cape-upload` (implies the lookup) | `llm` |
+| Data sent | the file's SHA-256 | the complete file content, under the neutral name `sample.<ext>` (no path, no original name) | a minimised evidence summary: SHA-256, size, file type, the scanner's verdict, score and signals (id, source, direction, score, ATT&CK ids, reason with the scanned path, file name and stem replaced by `<file>`), and if a sandbox report exists its malscore, families, signature names, ATT&CK ids, network indicators, sample commands and counts. **Never** file bytes, container member paths or byte offsets. At most 32 KiB |
+| Purpose | find an existing analysis | run the file in the sandbox and get its behaviour report | one additional, capped vote |
+| Destination | the CAPE server in `[cape] endpoint` (yours or your organisation's) | same | the provider in `[llm] endpoint`: a local OpenAI-compatible server on loopback (nothing leaves the machine) or a remote API (e.g. the Claude API; that provider's terms, retention and location apply — check them before granting consent, KVKK Art. 9 for servers outside Turkey) |
+| Retention on our side | the local analysis log | the local analysis log | the local analysis log (it contains the exact evidence sent) |
+
+- **Consent** is recorded in the hash-chained analysis log (`[log] path`), per scope **and exact
+  endpoint**, together with the version and SHA-256 of the notice text you were shown
+  (`av-cli consent --config CFG grant <scope>` prints the notice and records nothing without
+  `--accept`; `revoke` withdraws it; `status` shows it). `--consent-once` records a consent for a
+  single run. Without consent nothing is sent and the refusal is logged.
+- **Hash first:** detonation always asks for an existing report by SHA-256 before it uploads, and
+  `--lookup-only` never uploads.
+- **Transparency:** the exact evidence sent to the LLM is printed and stored in the log;
+  `av-cli analyze --dry-run` shows it without sending anything.
+- **Secrets** (sandbox token, API key) are read from an environment variable or a file you name,
+  never written in the configuration, never logged.
+- **Effect:** a sandbox report or an LLM vote can only add capped suspicion; neither can clear a
+  finding of another layer or convict a file on its own.
 
 ## If this ever changes
 

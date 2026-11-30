@@ -317,10 +317,13 @@ dependencies = [
  "av-amsi",
  "av-behavior",
  "av-core",
+ "av-detonate",
  "av-device",
  "av-fs",
+ "av-llm",
  "av-memscan",
  "av-quarantine",
+ "av-remote",
  "av-rt",
  "av-scan",
  "av-sig",
@@ -329,6 +332,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "toml",
  "walkdir",
  "windows-sys 0.61.2",
 ]
@@ -339,6 +343,19 @@ version = "0.0.1"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "av-detonate"
+version = "0.0.1"
+dependencies = [
+ "av-core",
+ "av-remote",
+ "av-testkit",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
 ]
 
 [[package]]
@@ -389,6 +406,17 @@ version = "0.0.1"
 [[package]]
 name = "av-llm"
 version = "0.0.1"
+dependencies = [
+ "av-core",
+ "av-detonate",
+ "av-remote",
+ "av-testkit",
+ "getrandom 0.4.3",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+]
 
 [[package]]
 name = "av-memscan"
@@ -449,6 +477,19 @@ dependencies = [
  "serde_json",
  "tempfile",
  "unrar_sys",
+]
+
+[[package]]
+name = "av-remote"
+version = "0.0.1"
+dependencies = [
+ "av-testkit",
+ "getrandom 0.4.3",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

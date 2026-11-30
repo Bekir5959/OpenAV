@@ -465,3 +465,49 @@ The target CPU baseline is x86-64-v1 (SSE2). Release binaries must also run on o
   report 0 Malicious / 0 Suspicious with the model on.
 - Latency: `cargo run -p av-scan --release --example ml_latency -- <FILE|DIR>...` (extraction,
   vectorization and evaluation per file, median of 5 runs; median/p95/max over the files).
+
+## 20. Remote analysis: sandbox detonation and the LLM analyst (Phase 11, D-180..D-189)
+
+No test talks to a real sandbox or model: `av_testkit::mock_http::MockServer` is a loopback
+HTTP/1.1 server that records every request; the only sample is the EICAR test file.
+
+- `av-remote` unit tests: endpoint rules (loopback-only plain HTTP, user info, query, fragment,
+  control characters, odd paths and ports refused), the response parser (Content-Length, chunked,
+  interim 1xx, EOF bodies, every cap, ambiguous framing refused), request validation (header
+  injection, reserved headers, redacted secrets), multipart encoding, secrets, the analysis log
+  (append/reopen/verify, concurrent writers, edits/removals/reordering/unterminated/unknown fields
+  detected, a damaged log is never extended, oversized payloads replaced) and consent (grant,
+  revoke, implied scopes, other endpoints, logged refusals, `once` not persistent).
+- `crates/av-remote/tests/transport.rs`: `system_transport()` (WinHTTP on the Windows runner, the
+  plain client elsewhere) and the plain client against the mock server — request shape, no
+  redirects followed, body limit, timeout, refused connection, malformed framing.
+- `av-detonate`: bounded lenient helpers, the report subset (old and new CAPE shapes, odd types,
+  caps on 1,000-entry lists, depth limit in kept fields, iterative skipping of deep unknown
+  fields, error objects, oversize, non-objects), API answers, signal mapping and its policy
+  properties; `tests/cape.rs` against a mock CAPE: no consent → zero requests and a logged
+  refusal (also for another endpoint and after revocation); lookup miss → upload (neutral name,
+  EICAR content, token header) → backoff polling (fake clock) → report → logged records in order;
+  reuse of an existing report without upload; lookup-only miss; consent-once; and every failure
+  logged (deadline → `timeout`, `failed_analysis`, HTTP 500, malformed/error/oversized report,
+  unreachable server).
+- `av-llm`: evidence redaction (path, file name, stem, container paths never sent; `<`/`>`
+  escaped; size bound), prompt fencing with fresh nonces, envelope parsing (refusal, truncation,
+  tool use, oversize), strict vote parsing (prose, two objects, extra keys, wrong types, ranges,
+  malformed ATT&CK ids rejected) and the policy properties (alone never `Suspicious`, never
+  decisive even if forged, never lowers a verdict or score, raises by at most 25 — over a grid of
+  base signal sets, verdicts and confidences); `tests/analyst.rs` against mock providers: request
+  shape (headers, model, effort, structured output, fallbacks, no tools, no path/file bytes), the
+  exact evidence and the vote in the log, OpenAI-compatible provider on loopback, and every
+  non-vote logged (refusal, injection text, extra keys, HTTP 529, timeout).
+- `av-core`: `detonation_is_capped_below_malicious_and_never_decisive`,
+  `llm_vote_is_capped_below_suspicious_and_never_decisive`.
+- **Acceptance** `crates/av-cli/tests/phase11_acceptance.rs` (real binary, mock CAPE + mock
+  Claude API): consent without `--accept` records nothing; `analyze --detonate` on EICAR gives the
+  detonation, the vote, the evidence (no file name) and a `malicious` combined verdict; the log
+  holds consent, lookup, submission, report, request and vote records in a valid chain,
+  `analysis-log verify` agrees, tampering is detected, secrets are absent; a deadline and a refusal
+  are logged as `detonation_failure`/`timeout` and `llm_failure`; without consent nothing reaches
+  either server and both refusals are logged; `--dry-run` sends nothing; bad configurations
+  (insecure remote http, user info, unknown keys, a key in the file) are refused.
+- Fuzz targets: `http_response_parse`, `analysis_log_verify`, `cape_report_parse`,
+  `cape_api_parse`, `llm_response_parse` (60 s each locally without findings).

@@ -312,6 +312,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "av-detonate"
+version = "0.0.1"
+dependencies = [
+ "av-core",
+ "av-remote",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "av-device"
 version = "0.0.1"
 dependencies = [
@@ -353,19 +364,35 @@ dependencies = [
  "av-amsi",
  "av-behavior",
  "av-core",
+ "av-detonate",
  "av-device",
  "av-emu-proto",
  "av-emu-worker",
+ "av-llm",
  "av-memscan",
  "av-ml",
  "av-quarantine",
  "av-rar-proto",
+ "av-remote",
  "av-scan",
  "av-sig",
  "av-train",
  "flate2",
  "libfuzzer-sys",
  "serde_json",
+]
+
+[[package]]
+name = "av-llm"
+version = "0.0.1"
+dependencies = [
+ "av-core",
+ "av-detonate",
+ "av-remote",
+ "getrandom 0.4.3",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -408,6 +435,17 @@ dependencies = [
 [[package]]
 name = "av-rar-proto"
 version = "0.0.1"
+
+[[package]]
+name = "av-remote"
+version = "0.0.1"
+dependencies = [
+ "getrandom 0.4.3",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "av-scan"

@@ -21,6 +21,10 @@
 //! av-cli hashdb synth --count N [--seed S] --out FILE.txt   (synthetic test digests)
 //! av-cli icon-hash [--format human|jsonl] <FILE>...   (main icon pHash, for reference sets)
 //! av-cli version
+//! av-cli consent --config CFG grant <cape-lookup|cape-upload|llm> [--accept] | revoke <SCOPE> | status
+//! av-cli detonate --config CFG <FILE> [--lookup-only] [--consent-once] [--format human|jsonl]
+//! av-cli analyze --config CFG <FILE> [--detonate] [--lookup-only] [--consent-once] [--dry-run] …
+//! av-cli analysis-log verify (--config CFG | --log FILE) [--format human|jsonl]
 //! ```
 //!
 //! Exit codes: 0 clean, 1 suspicious found, 2 malicious found, 3 errors, incomplete scans or
@@ -218,6 +222,9 @@ enum Command {
     },
     /// Print version, rule and limit information.
     Version,
+    /// Phase 11: consent, detonate, analyze, analysis-log (opt-in; `av_cli::remote`).
+    #[command(flatten)]
+    Remote(av_cli::remote::RemoteCommand),
 }
 
 #[derive(Subcommand)]
@@ -390,6 +397,7 @@ fn main() -> ExitCode {
             }
             Err(e) => fail(&e),
         },
+        Command::Remote(command) => av_cli::remote::run(&mut out, command),
         Command::Quarantine { store, command } => {
             run_quarantine(&mut out, store.as_deref(), command)
         }

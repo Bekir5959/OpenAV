@@ -1,11 +1,24 @@
 [package]
 name = "av-llm"
-description = "(Optional, Phase 11) LLM analysis of structured behavior reports"
+description = "(Optional, Phase 11) LLM analyst: minimised evidence summary, injection-resistant prompt, strict vote parsing; a single capped vote that can only raise suspicion"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[dependencies]
+av-core.workspace = true
+av-remote = { path = "../av-remote" }
+av-detonate = { path = "../av-detonate" }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+getrandom = "0.4.3"
+
+[dev-dependencies]
+av-testkit = { path = "../av-testkit" }
+tempfile = "3.27.0"
 
 [lints]
 workspace = true

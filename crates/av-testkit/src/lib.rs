@@ -11,6 +11,8 @@
 //!   tests; they are only ever emulated (D-109).
 //! - [`icons`] draws synthetic icons (no third-party icon files, ever), encodes them as DIB and
 //!   PNG `RT_ICON` data and builds PEs with a `.rsrc` section (H-8, D-76..D-78).
+//! - [`mock_http`] is a loopback HTTP/1.1 server that records requests: the mock CAPE and LLM
+//!   servers of the Phase 11 tests (D-180).
 //!
 //! Panics are allowed (test code): failures surface immediately via `expect`.
 
@@ -25,6 +27,7 @@
 pub mod authenticode;
 pub mod emu;
 pub mod icons;
+pub mod mock_http;
 
 use std::io::{Cursor, Write};
 

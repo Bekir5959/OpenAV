@@ -22,6 +22,11 @@ av-device = { path = "../av-device" }
 av-behavior = { path = "../av-behavior" }
 av-amsi = { path = "../av-amsi" }
 av-memscan = { path = "../av-memscan" }
+# Phase 11: consent, transports and the analysis log; CAPE client; LLM analyst (D-180..D-189).
+av-remote = { path = "../av-remote" }
+av-detonate = { path = "../av-detonate" }
+av-llm = { path = "../av-llm" }
+toml.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 clap = { version = "4.5", features = ["derive"] }
