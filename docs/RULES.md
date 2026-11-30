@@ -373,26 +373,41 @@ added = "2026-11-29"                  # optional, YYYY-MM-DD
 - Limits: 1 MiB per file, 4,096 entries per set and across all loaded sets, 256 characters per
   text field, unique ids; unknown keys are errors.
 
-## 8. Emulation signals (`EMU-*`, no rule file)
+## 8. Emulation signals (`EMU-*`, `VIRUS-SELF-DECRYPT`, no rule file)
 
-Phase 6.5 WP C (H-14), decision D-110. The engine's emulation stage has no rule file: it turns
-the facts of the separate emulator worker (`av-emu-worker`, D-107) into signals of source
-`emulation` (policy cap 10, never decisive) and scans every memory dump as a child object
-`<emu-dump:0xADDR>` with the full pipeline (hash database, YARA, PE analysis, carving); a dump is
-never emulated again. The stage runs only for a whole PE/MZ object that the allow-only early exit
-did not stop, that carries a packing indication of the PE analysis (`PE-PACKER-SECTION`,
-`PE-HIGH-ENTROPY-CODE`, `PE-WX-SECTION` or `PE-ENTRY-OUTSIDE`) and whose reputation is
-`unknown`, at most `EmulationConfig::max_per_scan` (default 4) times per scanned file.
+Phase 6.5 WP C (H-14) and WP E (H-13), decisions D-110, D-117, D-118. The engine's emulation
+stage has no rule file: it turns the facts of the separate emulator worker (`av-emu-worker`,
+D-107) into signals of source `emulation` (policy cap 40, never decisive, so never `Malicious`
+on its own) and scans every memory dump as a child object `<emu-dump:0xADDR>` with the full
+pipeline (hash database, YARA, PE analysis, carving); a dump is never emulated again. The stage
+runs only for a whole PE/MZ object that the allow-only early exit did not stop and whose
+reputation is `unknown`, at most `EmulationConfig::max_per_scan` (default 4) emulations per
+scanned file:
+
+- **File-infector candidates** (WP E, `av_scan::pe::infector`): a PE whose host does not look
+  packed (no packer section name, host code section entropy not above 7.2, a non-empty import
+  table) and whose last section is reached from the entry point (an earlier section is a code
+  section) or from a `call rel32` / `jmp rel32` found by a bounded linear-sweep disassembly
+  (`iced-x86`, ≤ 16 MiB) of the host code section is emulated from each such address (at most 4,
+  in the order found, the entry point first) with the tight `EmulationConfig::infector_limits`
+  (5,000,000 instructions, 2,000 ms), until one run self-decrypts. These runs replace the
+  entry-point run below.
+- **Otherwise**, once from the entry point when the PE analysis found a packing indication
+  (`PE-PACKER-SECTION`, `PE-HIGH-ENTROPY-CODE`, `PE-WX-SECTION` or `PE-ENTRY-OUTSIDE`).
 
 | ID | Direction / confidence / score | Meaning |
 |---|---|---|
 | `EMU-WX-EXEC` | Info / 100 / 0, T1027.002, T1140 | Emulated execution reached memory the sample had written itself (write → execute). Every unpacker does this, UPX included, and only objects the PE analysis already flagged as packed are emulated, so it adds no points (D-112): it explains the `<emu-dump:0x…>` children, whose scan decides. |
-| `EMU-UNPACKED-CLEAN` | Info / 100 / 0 | At least one dump exists, none was cut by the dump budgets, and every dump scanned Clean and complete. The PE packer indicators (`PE-PACKER-SECTION`, `PE-HIGH-ENTROPY-CODE`, `PE-FEW-IMPORTS`, `PE-WX-SECTION`, `PE-ENTRY-OUTSIDE`) then count at most 10 points together; they stay in the report with their direction and say so in their reason. Signals of other sources are never lowered, and a Malicious or Suspicious dump is not clean. |
+| `EMU-UNPACKED-CLEAN` | Info / 100 / 0 | At least one dump exists, none was cut by the dump budgets, and every dump scanned Clean and complete. The PE packer indicators (`PE-PACKER-SECTION`, `PE-HIGH-ENTROPY-CODE`, `PE-FEW-IMPORTS`, `PE-WX-SECTION`, `PE-ENTRY-OUTSIDE`) then count at most 10 points together; they stay in the report with their direction and say so in their reason. Signals of other sources (and `VIRUS-SELF-DECRYPT`) are never lowered, and a Malicious or Suspicious dump is not clean. |
+| `VIRUS-SELF-DECRYPT` | Suspicious / 80 / 40, T1554, T1027.013, T1140 | A run from a file-infector candidate executed memory it had written itself: appended code decrypted and ran a body (H-13, D-118). Suspicious on its own (the source cap is 40), never Malicious; the reason names the hook (`entry point 0x… in the last section ".x"` or `call rel32 at 0x… in ".text" into the last section ".x" at 0x…`) and the first executed address. The decrypted body is an `<emu-dump:0x…>` child: a signature there convicts the file through the child. Legitimate protectors that meet every condition are Suspicious at most. Emitted at most once per object; the run that emits it ends the candidate search. |
 
 A detection inside a dump keeps the ID and source of the layer that made it (for example
 `EICAR_TEST_FILE` on `x.exe / <emu-dump:0x140001080>`); the PE's verdict is the worst of its own
-decision and its children's, as for every container. `VIRUS-SELF-DECRYPT` (H-13) is not emitted
-by this stage: it needs the infector candidate finder of WP E and is specified there.
+decision and its children's, as for every container. Every candidate that should be emulated but
+is not (cap, deadline, no PE emulation on this host, worker missing, budget, unsupported, a
+candidate search cut at its bounds) makes the object `Partial`; reasons of candidate runs start
+with `infector candidate 0x…:`. The System32 calibration prints the file-infector candidates of
+every top-level PE and must stay 0 Malicious / 0 Suspicious.
 
 ## 9. Capability rules (`rules/capa/`, `CAPA-*`)
 

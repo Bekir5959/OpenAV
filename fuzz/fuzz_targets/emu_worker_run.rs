@@ -5,8 +5,10 @@
 //!
 //! Also runs the import-name extraction of the private DLL closure (D-113) on the sample.
 //!
-//! Byte 0 selects the sample kind (raw code or "image"), the architecture hint and the
-//! instruction budget; the rest is the sample. Checks: no panic escapes `emulate` (libmwemu's
+//! Byte 0 selects the sample kind (raw code or "image"), the architecture hint, the
+//! instruction budget and whether a start address follows (bit 7: the next two bytes, little
+//! endian, are the start RVA or code offset of Phase 6.5 WP E, D-117; an offset is reduced
+//! into the code); the rest is the sample. Checks: no panic escapes `emulate` (libmwemu's
 //! own panics are contained and reported as `Failed`), the run ends within its budgets
 //! (instructions, trace entries, dumps and dump bytes, the protocol's event cap; the wall clock
 //! is bounded by libFuzzer's `-timeout`), every fact encodes as a valid protocol frame, the
@@ -28,8 +30,16 @@ fuzz_target!(
         std::panic::set_hook(Box::new(|_| {}));
     },
     |data: &[u8]| {
-        let Some((&selector, sample)) = data.split_first() else {
+        let Some((&selector, rest)) = data.split_first() else {
             return;
+        };
+        let (start, sample) = if selector & 0x80 != 0 {
+            let Some((head, sample)) = rest.split_first_chunk::<2>() else {
+                return;
+            };
+            (Some(u32::from(u16::from_le_bytes(*head))), sample)
+        } else {
+            (None, rest)
         };
         if sample.is_empty() {
             return;
@@ -44,8 +54,14 @@ fuzz_target!(
             1 => Arch::X86,
             _ => Arch::X64,
         };
+        let start = match (kind, start) {
+            (SampleKind::Code, Some(offset)) => {
+                Some(offset % u32::try_from(sample.len()).unwrap_or(u32::MAX))
+            }
+            (_, start) => start,
+        };
         let limits = Limits {
-            max_instructions: 256 + u64::from(selector >> 3) * 256,
+            max_instructions: 256 + u64::from(selector >> 3 & 0x0f) * 256,
             max_wall_ms: 2_000,
             max_memory: 32 << 20,
             max_dumps: 2,
@@ -61,9 +77,17 @@ fuzz_target!(
             assert!(!name.contains(['/', '\\', ':']) && !name.contains(".."));
         }
 
-        let out = av_emu_worker::emulate(sample, kind, arch, &limits);
+        let out = av_emu_worker::emulate_from(sample, kind, arch, &limits, start);
 
         assert!(out.done.instructions <= limits.max_instructions, "{:?}", out.done);
+        // A start RVA outside the image's sections is refused before anything runs.
+        if let (SampleKind::Image, Some(rva)) = (kind, start)
+            && av_emu_worker::pe_machine(sample).is_some()
+            && av_emu_worker::image_start(sample, rva).is_err()
+        {
+            assert_eq!(out.done.instructions, 0, "{:?}", out.done);
+            assert!(out.dumps.is_empty());
+        }
         assert!(out.events.len() <= MAX_EVENTS as usize);
         assert!(out.trace.len() <= limits.max_trace as usize);
         assert!(out.dumps.len() <= limits.max_dumps as usize);

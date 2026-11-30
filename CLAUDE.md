@@ -21,7 +21,7 @@ Licence: **AGPL-3.0-or-later** with an AGPL v3 §7 additional permission (`LICEN
 | `docs/DECISIONS.md` | **Authoritative decision log** — wins over everything else below |
 | `docs/PROJECT_BRIEF.md` | Original project brief: goals, attack surface, roadmap (phases 0–12) |
 | `docs/ARCHITECTURE.md` | Process model, crates, data flows, language map |
-| `docs/THREAT_MODEL.md` | Threat model (T-01…T-156, proposals T-HD-*); update it for every new module |
+| `docs/THREAT_MODEL.md` | Threat model (T-01…T-160, proposals T-HD-*); update it for every new module |
 | `docs/COVERAGE.md` | MITRE ATT&CK coverage map; update when detections change |
 | `docs/RESEARCH.md` | Crate and platform research with sources |
 | `docs/TESTING.md`, `docs/RULES.md` | Test strategy, rule-writing guide |
@@ -71,7 +71,11 @@ D-105..D-109) are implemented; WP C (engine stage `Emulation`, `<emu-dump:0x…>
 (real worker, UPX case) is still to run; WP D (capability rules: capa-rules vendored under
 `rules/capa/`, the bounded matcher `av-scan::capa`, engine stage `Capabilities`, `Info` signals
 `CAPA-*`, D-114..D-116) is implemented, its System32 calibration on Windows CI is still to run;
-WP E follows.
+WP E (file-infector candidates: `av-scan::pe::infector` with an `iced-x86` linear sweep, the
+protocol's start address, candidate runs, `VIRUS-SELF-DECRYPT` with the `Emulation` cap at 40,
+fuzz target `infector_candidates`, D-117..D-119) is implemented, its real-worker acceptance on
+Windows CI is still to run. All Phase 6.5 work packages are implemented; the phase is done once
+the Windows CI acceptance of WP C, D and E passes.
 Next: finish Phase 6.5, then Phase 7 (`docs/PHASE7_PLAN.md`)
 and Phase 8; the next independent audit follows Phase 8 (D-95). Maintainer protection goals are in
 `docs/PLAN_ADDENDUM_PROTECTION.md` (D-100, D-101).
@@ -110,7 +114,7 @@ paths, never re-resolved paths.
 | Crate | Kind | Responsibility |
 |---|---|---|
 | `av-core` | lib | Signal, Verdict, `decide` (per-source caps, dedup by (source,id), decisive sources), `Budget`/`BudgetReader`, `ScanStatus`, `Reputation` |
-| `av-scan` | lib | Hash DB (text + `AVHASHDB` v2), YARA-X, file type, bounded archive walk (zip/7z/tar/gz; rar through the `av-rar-worker` process, `EngineConfig::rar_worker`), PE analysis, overlay/slack/certificate carving and padding removal, identical objects scanned once, TLSH family list, icon pHash, cost-ordered stages with allow-only early exit, name tricks; `emu` client of the separate emulator worker (`emu::emulate`) and the emulation stage (`EngineConfig::emulation`, dumps as `<emu-dump:0x…>` children, D-110); `capa` capability rules (vendored capa-rules, `EngineConfig::capabilities`, `CAPA-*` Info signals, D-114) |
+| `av-scan` | lib | Hash DB (text + `AVHASHDB` v2), YARA-X, file type, bounded archive walk (zip/7z/tar/gz; rar through the `av-rar-worker` process, `EngineConfig::rar_worker`), PE analysis, overlay/slack/certificate carving and padding removal, identical objects scanned once, TLSH family list, icon pHash, cost-ordered stages with allow-only early exit, name tricks; `emu` client of the separate emulator worker (`emu::emulate`) and the emulation stage (`EngineConfig::emulation`, dumps as `<emu-dump:0x…>` children, D-110); `capa` capability rules (vendored capa-rules, `EngineConfig::capabilities`, `CAPA-*` Info signals, D-114); `pe::infector` file-infector candidates emulated from their address (`VIRUS-SELF-DECRYPT`, D-117..D-119) |
 | `av-sig` | lib | Authenticode: WinVerifyTrust + catalog (Windows), pure-Rust digest check, signer thumbprints and signer lists (`rules/signers/`) |
 | `av-ml` / `av-train` | lib / bin | EMBER-style features, native tree evaluator / Rust training pipeline |
 | `av-behavior` | lib | ETW consumer, process tree, ATT&CK-tagged rules, scoring |
@@ -123,7 +127,7 @@ paths, never re-resolved paths.
 | `av-update` | lib | Ed25519-signed updates with anti-rollback |
 | `av-worker` / `av-sandbox` | bin / lib | Low-privilege parsing worker and its launcher |
 | `av-rar-proto` | lib (MIT OR Apache-2.0) | RAR worker pipe protocol: bounded frames, archive in, entries out (std only) |
-| `av-emu-proto` | lib (MIT OR Apache-2.0) | Emulator worker pipe protocol: bounded frames, sample in, facts out (events, API trace, dumps, final status; std only, D-102); checked by the licence-boundary test |
+| `av-emu-proto` | lib (MIT OR Apache-2.0) | Emulator worker pipe protocol: bounded frames, sample in (optional start address, D-117), facts out (events, API trace, dumps, final status; std only, D-102); checked by the licence-boundary test |
 | `av-emu-worker` | bin + lib | Separate emulator program: libmwemu (`=1.0.2`) behind `av-emu-proto`, one emulation per process, stdio isolated, no network/host files, raw code everywhere and PE images on Windows with the host's own DLLs, W→X/self-modification/exception/unsupported facts, bounded dumps and API trace (D-105..D-109); `EngineConfig::emu_worker` |
 | `av-rar-worker` | bin + lib (MIT OR Apache-2.0) | Separate RAR program: UnRAR (`unrar_sys`) + D-19/D-35 wrapper, own budget; no AGPL dependency (licence-boundary test); own fuzz workspace `crates/av-rar-worker/fuzz` |
 | `av-fs` | lib | Safe file primitives (`OBJ_DONT_REPARSE`, file IDs, POSIX delete) |

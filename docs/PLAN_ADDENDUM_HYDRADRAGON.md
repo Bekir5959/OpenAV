@@ -177,7 +177,7 @@ emulation output. Phase order is unchanged; 6.5 is inserted between existing pha
 
 ### H-13 File-infector (virus) detection
 - **Idea:** entry point in the last section, or EPO (a host `call/jmp rel32` redirected there); emulating from that point self-decrypts and runs → virus; scan the decrypted body.
-- **Status:** 🟡 (`PE-ENTRY-OUTSIDE` covers entry in writable/non-code sections only).
+- **Status:** 🟡 — implemented in Phase 6.5 WP E (D-117..D-119): `av-scan::pe::infector` candidates (entry point in the last section, host `call`/`jmp rel32` into it, unpacked-looking host, `Unknown` reputation), emulation from the candidate, `VIRUS-SELF-DECRYPT` (Suspicious, 40) and the decrypted body scanned as an `<emu-dump:0x…>` child; the acceptance uses in-memory testkit hosts instead of an executable simulator; Windows CI acceptance still to run.
 - **Proposal:** static candidate finder (`iced-x86`: entry in last section; scan host code for rel32 branches into the last/added section) → emulate from candidates with tight budgets → `VIRUS-SELF-DECRYPT` (Suspicious, high confidence) + rescan of the decrypted body. Default response stays quarantine (disinfection = item 27).
 - **Phase/crate:** 6.5 · `av-emu`, `av-scan::pe`.
 - **Deps/licence:** `iced-x86` MIT (verified).

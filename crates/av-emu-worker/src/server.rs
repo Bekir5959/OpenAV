@@ -14,7 +14,7 @@ use av_emu_proto::{
     read_message, write_message,
 };
 
-use crate::emulator::{Outcome, emulate};
+use crate::emulator::{Outcome, emulate_from};
 
 /// Version string sent in `HelloAck` (worker and emulator versions).
 pub const WORKER_VERSION: &str = concat!(
@@ -100,7 +100,13 @@ pub fn serve<R: Read, W: Write>(mut input: R, output: W) -> Result<(), ServeErro
     if sample.len() != want {
         return Err(ServeError::Unexpected("less sample data than announced"));
     }
-    let outcome = emulate(&sample, request.kind, request.arch, &request.limits);
+    let outcome = emulate_from(
+        &sample,
+        request.kind,
+        request.arch,
+        &request.limits,
+        request.start_rva,
+    );
     drop(sample);
     send_outcome(&mut output, &outcome)?;
     output.flush()?;

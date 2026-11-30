@@ -33,7 +33,7 @@
 //! |---|---|
 //! | client → worker | [`ToWorker::Hello`] |
 //! | worker → client | [`FromWorker::HelloAck`] |
-//! | client → worker | [`ToWorker::Request`] (kind, architecture hint, limits, sample length), [`ToWorker::Data`]… (exactly the sample length), [`ToWorker::End`] |
+//! | client → worker | [`ToWorker::Request`] (kind, architecture hint, limits, sample length, optional start address), [`ToWorker::Data`]… (exactly the sample length), [`ToWorker::End`] |
 //! | worker → client | any number of [`FromWorker::Event`] (at most [`MAX_EVENTS`]) and [`FromWorker::ApiCall`] (at most the trace limit); per dump [`FromWorker::DumpStart`] then [`FromWorker::DumpData`]… summing to exactly the announced length, with no other frame in between |
 //! | worker → client | [`FromWorker::Done`], then the worker exits |
 //!
@@ -52,8 +52,9 @@ use std::io::{self, Read, Write};
 
 /// Frame magic.
 pub const MAGIC: [u8; 4] = *b"AVE1";
-/// Protocol version exchanged in `Hello` / `HelloAck`.
-pub const VERSION: u32 = 1;
+/// Protocol version exchanged in `Hello` / `HelloAck`. Version 2 added
+/// [`Request::start_rva`] (Phase 6.5 WP E, D-117; version 1 was never released).
+pub const VERSION: u32 = 2;
 /// Frame header length: magic, type, payload length.
 pub const HEADER_LEN: usize = 9;
 /// Largest payload of one frame (1 MiB).
@@ -328,6 +329,30 @@ pub struct Request {
     pub limits: Limits,
     /// Exact length of the sample that follows in `Data` frames (1..=[`MAX_SAMPLE`]).
     pub sample_len: u64,
+    /// Where the emulation starts (Phase 6.5 WP E): `None` is the image's entry point, or the
+    /// first byte of raw code. For [`SampleKind::Image`] an RVA, which the worker validates
+    /// against the mapped image and its section table; for [`SampleKind::Code`] an offset into
+    /// the code, below `sample_len` (checked here). On the wire: a `u8` flag (0 or 1) and, for
+    /// 1, the `u32` value.
+    pub start_rva: Option<u32>,
+}
+
+impl Request {
+    /// The first field outside its range, if any.
+    fn invalid(&self) -> Option<&'static str> {
+        if let Some(what) = self.limits.invalid() {
+            return Some(what);
+        }
+        if !(1..=MAX_SAMPLE).contains(&self.sample_len) {
+            return Some("sample length");
+        }
+        match (self.kind, self.start_rva) {
+            (SampleKind::Code, Some(offset)) if u64::from(offset) >= self.sample_len => {
+                Some("start offset")
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Frames from the client to the worker.
@@ -580,11 +605,8 @@ impl Message for ToWorker {
                 ty::HELLO
             }
             Self::Request(request) => {
-                if let Some(what) = request.limits.invalid() {
+                if let Some(what) = request.invalid() {
                     return Err(ProtoError::TooLarge(what));
-                }
-                if !(1..=MAX_SAMPLE).contains(&request.sample_len) {
-                    return Err(ProtoError::TooLarge("sample length"));
                 }
                 e.u8(request.kind.code());
                 e.u8(request.arch.code());
@@ -596,6 +618,13 @@ impl Message for ToWorker {
                 e.u64(l.max_dump_bytes);
                 e.u32(l.max_trace);
                 e.u64(request.sample_len);
+                match request.start_rva {
+                    None => e.u8(0),
+                    Some(rva) => {
+                        e.u8(1);
+                        e.u32(rva);
+                    }
+                }
                 ty::REQUEST
             }
             Self::Data(data) => {
@@ -624,12 +653,20 @@ impl Message for ToWorker {
                         max_trace: d.u32()?,
                     },
                     sample_len: d.u64()?,
+                    start_rva: match d.u8()? {
+                        0 => None,
+                        1 => Some(d.u32()?),
+                        _ => return Err(ProtoError::Malformed("unknown start address flag")),
+                    },
                 };
                 if request.limits.invalid().is_some() {
                     return Err(ProtoError::Malformed("a limit outside its range"));
                 }
                 if !(1..=MAX_SAMPLE).contains(&request.sample_len) {
                     return Err(ProtoError::Malformed("sample length outside its range"));
+                }
+                if request.invalid().is_some() {
+                    return Err(ProtoError::Malformed("start offset outside the code"));
                 }
                 Self::Request(request)
             }
@@ -929,6 +966,14 @@ mod tests {
                     arch,
                     limits: limits(),
                     sample_len: 68,
+                    start_rva: None,
+                }));
+                out.push(ToWorker::Request(Request {
+                    kind,
+                    arch,
+                    limits: limits(),
+                    sample_len: 68,
+                    start_rva: Some(67),
                 }));
             }
         }
@@ -937,6 +982,7 @@ mod tests {
             arch: Arch::Auto,
             limits: max_limits(),
             sample_len: MAX_SAMPLE,
+            start_rva: Some(u32::MAX),
         }));
         out.push(ToWorker::Request(Request {
             kind: SampleKind::Code,
@@ -950,6 +996,7 @@ mod tests {
                 max_trace: 0,
             },
             sample_len: 1,
+            start_rva: Some(0),
         }));
         out
     }
@@ -1230,11 +1277,13 @@ mod tests {
             arch: Arch::Auto,
             limits: limits(),
             sample_len: 10,
+            start_rva: None,
         };
         let good = payload_of(&ToWorker::Request(request));
         // kind, arch, then instructions @2, wall @10, memory @18, dumps @26 (u32),
-        // dump bytes @30, trace @38 (u32), sample length @42.
-        assert_eq!(good.len(), 50);
+        // dump bytes @30, trace @38 (u32), sample length @42, start flag @50 (and the
+        // start address @51 when the flag is 1).
+        assert_eq!(good.len(), 51);
         let patch = |at: usize, bytes: &[u8]| {
             let mut p = good.clone();
             p[at..at + bytes.len()].copy_from_slice(bytes);
@@ -1265,7 +1314,46 @@ mod tests {
             &patch(38, &(MAX_TRACE + 1).to_le_bytes()),
             "trace above the cap",
         );
-        rejects_to_worker(ty::REQUEST, &good[..49], "short");
+        rejects_to_worker(ty::REQUEST, &good[..50], "short");
+        rejects_to_worker(ty::REQUEST, &patch(50, &[2]), "unknown start flag");
+        let mut flag_without_value = good.clone();
+        flag_without_value[50] = 1;
+        rejects_to_worker(
+            ty::REQUEST,
+            &flag_without_value,
+            "start flag without its value",
+        );
+        let with_start = payload_of(&ToWorker::Request(Request {
+            start_rva: Some(0x3040),
+            ..request
+        }));
+        assert_eq!(with_start.len(), 55);
+        assert_eq!(with_start[50..], [1, 0x40, 0x30, 0, 0]);
+        rejects_to_worker(ty::REQUEST, &with_start[..54], "short start address");
+        let mut zero_flag_with_value = with_start.clone();
+        zero_flag_with_value[50] = 0;
+        rejects_to_worker(
+            ty::REQUEST,
+            &zero_flag_with_value,
+            "flag 0 followed by a value",
+        );
+        // Raw code: the start offset must lie inside the sample.
+        let code = |offset: u32| {
+            let mut p = payload_of(&ToWorker::Request(Request {
+                kind: SampleKind::Code,
+                start_rva: Some(0),
+                ..request
+            }));
+            p[51..55].copy_from_slice(&offset.to_le_bytes());
+            p
+        };
+        assert!(ToWorker::decode(ty::REQUEST, &code(9)).is_ok());
+        rejects_to_worker(
+            ty::REQUEST,
+            &code(10),
+            "start offset at the end of the code",
+        );
+        rejects_to_worker(ty::REQUEST, &code(u32::MAX), "start offset beyond the code");
         let mut trailing = good.clone();
         trailing.push(0);
         rejects_to_worker(ty::REQUEST, &trailing, "trailing byte");
@@ -1281,6 +1369,7 @@ mod tests {
             arch: Arch::X86,
             limits: limits(),
             sample_len: 1,
+            start_rva: None,
         };
         let bad = |f: &dyn Fn(&mut Request)| {
             let mut r = base;
@@ -1298,6 +1387,8 @@ mod tests {
         bad(&|r| r.limits.max_dumps = MAX_DUMPS + 1);
         bad(&|r| r.limits.max_dump_bytes = MAX_DUMP_BYTES + 1);
         bad(&|r| r.limits.max_trace = MAX_TRACE + 1);
+        bad(&|r| r.start_rva = Some(1));
+        bad(&|r| r.start_rva = Some(u32::MAX));
         assert!(ToWorker::Data(Vec::new()).encode().is_err());
         assert!(ToWorker::Data(vec![0; MAX_DATA + 1]).encode().is_err());
         assert!(FromWorker::DumpData(Vec::new()).encode().is_err());

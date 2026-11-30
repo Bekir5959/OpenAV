@@ -79,6 +79,7 @@ fn parent() {
                 max_trace: 16,
             },
             sample_len: u64::try_from(sample.len()).unwrap(),
+            start_rva: None,
         })
         .encode()
         .unwrap(),

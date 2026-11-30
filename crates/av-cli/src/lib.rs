@@ -1581,8 +1581,9 @@ mod tests {
     /// False-positive calibration (Phase 1 acceptance, D-22): scans the directory in
     /// `AV_FP_CORPUS` (e.g. `C:\Windows\System32`) with the full engine and requires 0 Malicious
     /// and every Suspicious SHA-256 to be listed in `tests/fp_allowlist.txt`. Prints a histogram
-    /// of signal IDs and how many files were emulated (D-110; the worker program of the same
-    /// profile must be built). Fails (does not skip) when the variable or directory is missing.
+    /// of signal IDs, how many files were emulated (D-110; the worker program of the same
+    /// profile must be built) and the file-infector candidates (D-117). Fails (does not skip)
+    /// when the variable or directory is missing.
     #[test]
     #[ignore = "needs AV_FP_CORPUS (run on Windows against System32)"]
     fn fp_corpus_calibration() {
@@ -1640,7 +1641,31 @@ mod tests {
         // signals and dump verdicts of its tree, for the review of each run.
         let mut emulated = Vec::new();
         let mut emulations = 0u64;
+        // D-117: the file-infector candidates of every top-level PE (structural: entry point in
+        // the last section or a host rel32 branch into it, unpacked-looking host; emulated only
+        // with `Unknown` reputation), for the review of each run.
+        let mut infector = Vec::new();
         let summary = run_scan(&engine, &collected, 4, &mut |r| {
+            if let Some(rep) = &r.report
+                && rep.file_type == av_scan::filetype::FileType::Pe
+                && let Ok(bytes) = std::fs::read(&r.path)
+            {
+                let scan = av_scan::pe::infector::find_candidates(&bytes, &mut || true);
+                if !scan.candidates.is_empty() || scan.incomplete.is_some() {
+                    let found: Vec<String> =
+                        scan.candidates.iter().map(|c| scan.describe(c)).collect();
+                    infector.push(format!(
+                        "{} ({}; {:?}): {}{}",
+                        r.path,
+                        rep.reputation.as_str(),
+                        rep.verdict,
+                        found.join("; "),
+                        scan.incomplete
+                            .map(|why| format!(" [{why}]"))
+                            .unwrap_or_default()
+                    ));
+                }
+            }
             if let Some(text) = reputation_text(r) {
                 *reputation.entry(text).or_default() += 1;
             }
@@ -1651,7 +1676,9 @@ mod tests {
                     emulations += started;
                     let mut facts = Vec::new();
                     rep.walk(&mut |path, n| {
-                        for s in n.signals.iter().filter(|s| s.id.starts_with("EMU-")) {
+                        for s in n.signals.iter().filter(|s| {
+                            s.id.starts_with("EMU-") || s.id == av_scan::emu::VIRUS_SELF_DECRYPT_ID
+                        }) {
                             facts.push(format!("{} {}", s.id, path.join(" / ")));
                         }
                         if n.name.starts_with("<emu-dump:") {
@@ -1759,6 +1786,10 @@ mod tests {
             engine.config().emulation.map(|c| c.max_per_scan)
         );
         for line in &emulated {
+            println!("  {line}");
+        }
+        println!("file-infector candidates ({} files):", infector.len());
+        for line in &infector {
             println!("  {line}");
         }
         // D-114: the most frequent capability matches (all `Info`, 0 points) and how many

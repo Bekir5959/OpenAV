@@ -37,7 +37,8 @@ mod tests;
 
 pub use emulator::{
     CHECK_EVERY, DEFAULT_CODE_ARCH, LOOP_WINDOW, MAX_ALLOC, MAX_FAULTS, Outcome, SEED,
-    WORKER_MAX_DUMP, WORKER_MAX_MEMORY, configure, emulate, exception_code, pe_machine,
+    WORKER_MAX_DUMP, WORKER_MAX_MEMORY, configure, emulate, emulate_from, exception_code,
+    image_start, pe_machine,
 };
 pub use host::{REQUIRED_DLLS, system_dll_folder};
 pub use server::{ServeError, WORKER_VERSION, send_outcome, serve};

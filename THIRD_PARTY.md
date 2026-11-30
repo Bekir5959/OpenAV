@@ -81,7 +81,7 @@ Licence notes that cargo-deny cannot see, and exceptions it was told about:
   `deny.toml` and `.cargo/audit.toml`, guarded by `crates/av-emu-worker/tests/libmwemu_guard.rs`),
   and **`chrono`** as a normal dependency (RUSTSEC-2026-0543, informational; the existing audit
   ignore now also covers a linked crate, flagged in D-106 (d)). Further notable crates through it:
-  `iced-x86` (MIT, the x86 decoder), `goblin` 0.9 (MIT), `gdbstub` (MIT OR Apache-2.0, unused
+  `iced-x86` (MIT, the x86 decoder; also used directly by `av-scan`, D-117), `goblin` 0.9 (MIT), `gdbstub` (MIT OR Apache-2.0, unused
   debugger stub), `minidump` (MIT), `yaxpeax-arm` (0BSD). The Windows DLLs libmwemu needs are
   never bundled (section 5). All exceptions are re-evaluated on every libmwemu version bump (exact
   pin `=1.0.2`). The `webpki-roots` licence statement, quoted from its `README.md` (links
@@ -339,7 +339,7 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `hybrid-array` | 0.4.15 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/hybrid-array |
 | `iana-time-zone` | 0.1.65 | MIT OR Apache-2.0 | product / build | https://github.com/strawlab/iana-time-zone |
 | `iana-time-zone-haiku` | 0.1.2 | MIT OR Apache-2.0 | product / build | https://github.com/strawlab/iana-time-zone |
-| `iced-x86` | 1.22.0 | MIT | product / build | https://github.com/icedland/iced |
+| `iced-x86` | 1.22.0 | MIT | product / build | https://github.com/icedland/iced — the x86 decoder of libmwemu (`av-emu-worker`), and since Phase 6.5 WP E a direct dependency of `av-scan` with only the `std` and `decoder` features: the bounded linear sweep of the file-infector candidate finder (`av-scan::pe::infector`, D-117) |
 | `icu_collections` | 2.4.0 | Unicode-3.0 | product / build | https://github.com/unicode-org/icu4x |
 | `icu_locale_core` | 2.4.0 | Unicode-3.0 | product / build | https://github.com/unicode-org/icu4x |
 | `icu_normalizer` | 2.4.0 | Unicode-3.0 | product / build | https://github.com/unicode-org/icu4x |

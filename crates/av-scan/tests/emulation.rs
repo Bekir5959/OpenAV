@@ -24,10 +24,11 @@ use std::io;
 use std::sync::Arc;
 
 use av_core::{Direction, ScanLimits, ScanStatus, SignalSource, Verdict};
-use av_emu_proto::{Budget as EmuBudget, Event};
+use av_emu_proto::{Budget as EmuBudget, Event, Request};
 use av_scan::archive::WorkerConnection;
 use av_scan::emu::{
     EMU_UNPACKED_CLEAN_ID, EMU_WX_EXEC_ID, EmuWorker, EmuWorkerLauncher, UNPACKED_CLEAN_PACKER_CAP,
+    VIRUS_SELF_DECRYPT_ID,
 };
 use av_scan::engine::{
     AllowSource, EMULATION_PLATFORM_REASON, EmulationConfig, Engine, EngineConfig, ObjectReport,
@@ -38,7 +39,8 @@ use av_scan::pe;
 use av_scan::yara::RuleSet;
 use av_testkit as tk;
 use av_testkit::authenticode::{self as testpe, Bits, SECTION_OFFSET};
-use fake_emu::{Facts, fake_worker, launched};
+use av_testkit::emu::{HostTail, INFECTED_DECODER_RVA, INFECTED_PAYLOAD_RVA, Infection};
+use fake_emu::{Facts, fake_worker, fake_worker_to, launched};
 
 /// Where the fake worker says the payload ran.
 const DUMP_AT: u64 = 0x1_4000_1080;
@@ -481,6 +483,326 @@ fn identical_packed_members_are_emulated_once() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Phase 6.5 WP E: file infectors (D-117, D-118)
+// ---------------------------------------------------------------------------------------------
+
+/// Where the fake worker says an infected host's decrypted body ran (x64 image base).
+const BODY_AT: u64 = 0x1_4000_0000 + INFECTED_PAYLOAD_RVA as u64;
+
+/// A fake infector run: emulated from the decoder, the body decrypts to EICAR and runs;
+/// emulated from anywhere else (the entry point included), nothing happens.
+fn decrypts_from_the_decoder(request: &Request, _sample: &[u8]) -> Facts {
+    if request.start_rva == Some(INFECTED_DECODER_RVA) {
+        Facts::unpacked(BODY_AT, &tk::eicar())
+    } else {
+        Facts::default()
+    }
+}
+
+fn clean_body_from_the_decoder(request: &Request, _sample: &[u8]) -> Facts {
+    if request.start_rva == Some(INFECTED_DECODER_RVA) {
+        Facts::unpacked(BODY_AT, b"a decrypted body without any signature")
+    } else {
+        Facts::default()
+    }
+}
+
+/// Write → execute and an EICAR dump from the entry point only (`start_rva` absent).
+fn decrypts_from_the_entry_point_only(request: &Request, _sample: &[u8]) -> Facts {
+    if request.start_rva.is_none() {
+        Facts::unpacked(DUMP_AT, &tk::eicar())
+    } else {
+        Facts::default()
+    }
+}
+
+fn hosts() -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    for bits in [Bits::Pe64, Bits::Pe32] {
+        for infection in [Infection::EntryPoint, Infection::Epo] {
+            out.push((
+                format!("{bits:?} {infection:?}"),
+                tk::emu::infected_host(bits, infection),
+            ));
+        }
+    }
+    out
+}
+
+fn found_eicar(r: &ObjectReport) -> Vec<String> {
+    let mut found = Vec::new();
+    r.walk(&mut |path, n| {
+        if n.signals.iter().any(|s| s.id == "EICAR_TEST_FILE") {
+            found.push(path.join(" / "));
+        }
+    });
+    found
+}
+
+/// WP E acceptance through the fake worker (every host): each infected host (entry point in
+/// the last section; EPO through the redirected host call; PE32 and PE32+) is emulated once,
+/// from the decoder, with the tight infector limits; `VIRUS-SELF-DECRYPT` (Suspicious, 40,
+/// source `Emulation`) is on the PE and the decrypted EICAR body is the detected child.
+#[test]
+fn infected_hosts_self_decrypt_and_are_detected() {
+    for (what, host) in hosts() {
+        let (worker, count) = fake_worker_to(decrypts_from_the_decoder);
+        let e = engine(worker, 4);
+        let r = scan(&e, "host.exe", &host);
+        assert_eq!(launched(&count), 1, "{what}");
+        assert_eq!(r.stats.as_ref().unwrap().emulations, 1, "{what}");
+        assert_eq!(r.verdict, Verdict::Malicious, "{what}: {r:#?}");
+        assert!(r.status.is_complete(), "{what}: {:?}", r.status);
+        let virus = r
+            .signals
+            .iter()
+            .find(|s| s.id == VIRUS_SELF_DECRYPT_ID)
+            .unwrap_or_else(|| panic!("{what}: {:?}", r.signals));
+        assert_eq!(
+            (
+                virus.source,
+                virus.direction,
+                virus.score,
+                virus.confidence.get()
+            ),
+            (SignalSource::Emulation, Direction::Suspicious, 40, 80),
+            "{what}"
+        );
+        assert_eq!(virus.attack, ["T1554", "T1027.013", "T1140"], "{what}");
+        let hook = if what.ends_with("EntryPoint") {
+            "entry point 0x3040 in the last section \".tail\"".to_owned()
+        } else {
+            let from = if what.starts_with("Pe64") {
+                0x1004
+            } else {
+                0x1000
+            };
+            format!(
+                "call rel32 at 0x{from:X} in \".text\" into the last section \".tail\" at 0x3040"
+            )
+        };
+        assert!(virus.reason.contains(&hook), "{what}: {}", virus.reason);
+        assert!(
+            virus.reason.contains(&format!("first at 0x{BODY_AT:X}")),
+            "{}",
+            virus.reason
+        );
+        // The candidate run is not the packer path: no `EMU-WX-EXEC`.
+        assert!(
+            !ids(&r).contains(&EMU_WX_EXEC_ID),
+            "{what}: {:?}",
+            r.signals
+        );
+        assert_eq!(
+            found_eicar(&r),
+            [format!("host.exe / <emu-dump:0x{BODY_AT:X}>")],
+            "{what}"
+        );
+        // The PE's own decision is Suspicious (the self-decryption plus the W+X section); the
+        // conviction comes from the child.
+        assert!((40..100).contains(&r.score), "{what}: {}", r.score);
+    }
+}
+
+/// A decrypted body without a signature leaves the infected file Suspicious through
+/// `VIRUS-SELF-DECRYPT` alone; `EMU-UNPACKED-CLEAN` caps only the packer indicators (here the
+/// W+X section, 20 → 10), never the self-decryption.
+#[test]
+fn self_decryption_with_a_clean_body_is_suspicious() {
+    for infection in [Infection::EntryPoint, Infection::Epo] {
+        let (worker, count) = fake_worker_to(clean_body_from_the_decoder);
+        let e = engine(worker, 4);
+        let r = scan(
+            &e,
+            "host.exe",
+            &tk::emu::infected_host(Bits::Pe64, infection),
+        );
+        assert_eq!(launched(&count), 1);
+        assert_eq!(r.verdict, Verdict::Suspicious, "{infection:?}: {r:#?}");
+        assert!(ids(&r).contains(&EMU_UNPACKED_CLEAN_ID), "{:?}", r.signals);
+        let virus = r
+            .signals
+            .iter()
+            .find(|s| s.id == VIRUS_SELF_DECRYPT_ID)
+            .unwrap();
+        assert_eq!(virus.score, 40);
+        assert!(!virus.reason.contains("counted"), "{}", virus.reason);
+        assert_eq!(packer_points(&r), i32::from(UNPACKED_CLEAN_PACKER_CAP));
+        assert_eq!(r.score, 40 + i32::from(UNPACKED_CLEAN_PACKER_CAP));
+        assert_eq!(r.children.len(), 1);
+        assert_eq!(r.children[0].verdict, Verdict::Clean);
+    }
+}
+
+/// A candidate whose emulation does not write and execute is no evidence: the infected-looking
+/// host keeps its static verdict (Clean, the W+X section's 20 points) and no child.
+#[test]
+fn candidates_that_do_not_self_decrypt_are_not_evidence() {
+    for (what, host) in hosts() {
+        let (worker, count) = fake_worker_to(decrypts_from_the_entry_point_only);
+        let r = scan(&engine(worker, 4), "host.exe", &host);
+        assert_eq!(launched(&count), 1, "{what}");
+        assert!(!has_emu_signal(&r), "{what}: {:?}", r.signals);
+        assert!(!ids(&r).contains(&VIRUS_SELF_DECRYPT_ID));
+        assert!(r.children.is_empty(), "{what}");
+        assert_eq!((r.verdict, r.score), (Verdict::Clean, 20), "{what}");
+        assert!(r.status.is_complete(), "{what}: {:?}", r.status);
+    }
+}
+
+/// Candidates run in the order found until one self-decrypts: the entry point first, then the
+/// EPO target; the first self-decrypting run ends the search.
+#[test]
+fn candidates_run_in_order_until_one_self_decrypts() {
+    // Entry point in the last section (0x3040) and the host call redirected to 0x3080.
+    let mut host = tk::emu::infected_host(Bits::Pe64, Infection::EntryPoint);
+    let call = 0x400 + 4;
+    assert_eq!(host[call], 0xe8);
+    let rel = 0x3080_i32 - (0x1004 + 5);
+    host[call + 1..call + 5].copy_from_slice(&rel.to_le_bytes());
+    fn from_0x3080(request: &Request, _sample: &[u8]) -> Facts {
+        if request.start_rva == Some(0x3080) {
+            Facts::unpacked(BODY_AT, &tk::eicar())
+        } else {
+            Facts::default()
+        }
+    }
+    let (worker, count) = fake_worker_to(from_0x3080);
+    let r = scan(&engine(worker, 4), "host.exe", &host);
+    assert_eq!(launched(&count), 2);
+    assert_eq!(r.stats.as_ref().unwrap().emulations, 2);
+    let virus: Vec<_> = r
+        .signals
+        .iter()
+        .filter(|s| s.id == VIRUS_SELF_DECRYPT_ID)
+        .collect();
+    assert_eq!(virus.len(), 1);
+    assert!(
+        virus[0].reason.contains("call rel32 at 0x1004"),
+        "{}",
+        virus[0].reason
+    );
+    assert_eq!(r.verdict, Verdict::Malicious);
+    // The entry point self-decrypts: the EPO candidate is not emulated any more.
+    let (worker, count) = fake_worker_to(decrypts_from_the_decoder);
+    let r = scan(&engine(worker, 4), "host.exe", &host);
+    assert_eq!(launched(&count), 1);
+    assert!(ids(&r).contains(&VIRUS_SELF_DECRYPT_ID));
+    // With a cap of 1 the second candidate is `Partial` with the reason.
+    let (worker, count) = fake_worker_to(from_0x3080);
+    let r = scan(&engine(worker, 1), "host.exe", &host);
+    assert_eq!(launched(&count), 1);
+    assert_eq!(
+        r.status,
+        ScanStatus::partial(
+            "infector candidate 0x3080: emulation not run: limit of 1 emulations per scan reached"
+        )
+    );
+    assert!(!ids(&r).contains(&VIRUS_SELF_DECRYPT_ID));
+}
+
+/// Infector candidates count against the per-file cap like every emulation.
+#[test]
+fn infector_runs_count_against_the_per_scan_cap() {
+    let members: Vec<(String, Vec<u8>)> = (0..5_u8)
+        .map(|i| {
+            let mut host = tk::emu::infected_host(Bits::Pe64, Infection::Epo);
+            // Distinct members: a byte of the host's int3 padding.
+            host[0x400 + 0x100] = 0xc3 ^ i;
+            (format!("m{i}.exe"), host)
+        })
+        .collect();
+    let refs: Vec<(&str, &[u8])> = members
+        .iter()
+        .map(|(n, d)| (n.as_str(), d.as_slice()))
+        .collect();
+    let (worker, count) = fake_worker_to(decrypts_from_the_decoder);
+    let r = scan(&engine(worker, 4), "five.zip", &tk::zip(&refs));
+    assert_eq!(launched(&count), 4);
+    let capped: Vec<&ObjectReport> = r
+        .children
+        .iter()
+        .filter(|c| {
+            c.status.reasons().iter().any(|why| {
+                why == "infector candidate 0x3040: emulation not run: limit of 4 emulations per \
+                        scan reached"
+            })
+        })
+        .collect();
+    assert_eq!(capped.len(), 1, "{:#?}", r.children);
+    assert!(!ids(capped[0]).contains(&VIRUS_SELF_DECRYPT_ID));
+    let detected = r
+        .children
+        .iter()
+        .filter(|c| ids(c).contains(&VIRUS_SELF_DECRYPT_ID))
+        .count();
+    assert_eq!(detected, 4);
+}
+
+/// Negative (WP E refresh): a packed file takes the WP C entry-point path (no start address)
+/// and never gets `VIRUS-SELF-DECRYPT`, even when it writes and executes.
+#[test]
+fn packed_files_are_not_infector_candidates() {
+    let (worker, count) = fake_worker_to(decrypts_from_the_entry_point_only);
+    let r = scan(&engine(worker, 4), "x.exe", &packed_pe(0));
+    assert_eq!(launched(&count), 1);
+    assert!(ids(&r).contains(&EMU_WX_EXEC_ID), "{:?}", r.signals);
+    assert!(!ids(&r).contains(&VIRUS_SELF_DECRYPT_ID));
+    assert_eq!(r.verdict, Verdict::Malicious);
+    // A UPX-named last section makes even the infected host's shape a packer's: the packer path.
+    let mut host = tk::emu::infected_host(Bits::Pe64, Infection::Epo);
+    let last_header = 0x80 + 4 + 20 + 240 + 2 * 40;
+    host[last_header..last_header + 8].copy_from_slice(b"UPX1\0\0\0\0");
+    let (worker, count) = fake_worker_to(decrypts_from_the_decoder);
+    let r = scan(&engine(worker, 4), "x.exe", &host);
+    assert_eq!(launched(&count), 1);
+    assert!(!has_emu_signal(&r), "{:?}", r.signals);
+    assert!(r.children.is_empty());
+}
+
+/// Negative (WP E refresh): plain hosts whose last section is `.rsrc` or `.reloc` and that
+/// nothing branches into are neither candidates nor packed: nothing is emulated.
+#[test]
+fn plain_hosts_with_a_data_tail_are_not_emulated() {
+    for bits in [Bits::Pe64, Bits::Pe32] {
+        for tail in [HostTail::Resources, HostTail::Relocations] {
+            let (worker, count) = fake_worker_to(decrypts_from_the_decoder);
+            let r = scan(
+                &engine(worker, 4),
+                "plain.exe",
+                &tk::emu::host_pe(bits, tail),
+            );
+            assert_eq!(launched(&count), 0, "{bits:?} {tail:?}");
+            assert!(!has_emu_signal(&r), "{bits:?} {tail:?}: {:?}", r.signals);
+            assert_eq!(
+                (r.verdict, r.score),
+                (Verdict::Clean, 0),
+                "{bits:?} {tail:?}"
+            );
+            assert!(r.status.is_complete(), "{:?}", r.status);
+        }
+    }
+}
+
+/// Negative (WP E refresh): a `Known` infected-looking file (clean-hash list) is not emulated.
+#[test]
+fn known_files_are_not_infector_candidates() {
+    let host = tk::emu::infected_host(Bits::Pe64, Infection::Epo);
+    let mut clean = HashDb::new();
+    clean.insert(sha256(&host), "known");
+    let (worker, count) = fake_worker_to(decrypts_from_the_decoder);
+    let r = scan(
+        &engine(worker, 4).with_clean_hashdb(clean),
+        "host.exe",
+        &host,
+    );
+    assert_eq!(launched(&count), 0);
+    assert!(!has_emu_signal(&r));
+    assert!(!ids(&r).contains(&VIRUS_SELF_DECRYPT_ID));
+    assert!(r.status.is_complete(), "{:?}", r.status);
+}
+
+// ---------------------------------------------------------------------------------------------
 // The real worker program
 // ---------------------------------------------------------------------------------------------
 
@@ -492,6 +814,8 @@ fn real_engine() -> Engine {
     let mut emulation = EmulationConfig::default();
     emulation.limits.max_wall_ms = 60_000;
     emulation.limits.max_memory = 1 << 30;
+    emulation.infector_limits.max_wall_ms = 60_000;
+    emulation.infector_limits.max_memory = 1 << 30;
     let config = EngineConfig {
         emu_worker: EmuWorker::Program(tk::emu::emu_worker_program()),
         emulation: Some(emulation),
@@ -532,8 +856,34 @@ fn real_worker_detects_eicar_in_the_dump() {
     }
 }
 
-/// Off Windows the real worker program cannot emulate PE images: the packed PE is `Partial`
-/// with the platform reason (no worker is started), documented in docs/TESTING.md.
+/// WP E acceptance (Windows, the real worker with the host's DLLs): every infected host (entry
+/// point in the last section, EPO; PE32+ and PE32) is emulated from its decoder, decrypts the
+/// EICAR string into its own section and runs it: `VIRUS-SELF-DECRYPT` and the detection at
+/// `host.exe / <emu-dump:0x…>` make it Malicious.
+#[cfg(windows)]
+#[test]
+fn real_worker_detects_infected_hosts() {
+    let e = real_engine();
+    for (what, host) in hosts() {
+        let r = scan(&e, "host.exe", &host);
+        assert_eq!(r.verdict, Verdict::Malicious, "{what}: {r:#?}");
+        assert!(
+            ids(&r).contains(&VIRUS_SELF_DECRYPT_ID),
+            "{what}: {:?}",
+            r.signals
+        );
+        let found = found_eicar(&r);
+        assert_eq!(found.len(), 1, "{what}: {found:?}");
+        assert!(
+            found[0].starts_with("host.exe / <emu-dump:0x") && found[0].ends_with('>'),
+            "{what}: {found:?}"
+        );
+    }
+}
+
+/// Off Windows the real worker program cannot emulate PE images: the packed PE and the infected
+/// hosts are `Partial` with the platform reason (no worker is started), documented in
+/// docs/TESTING.md.
 #[cfg(not(windows))]
 #[test]
 fn real_worker_program_off_windows_is_partial_with_the_platform_reason() {
@@ -543,6 +893,16 @@ fn real_worker_program_off_windows_is_partial_with_the_platform_reason() {
     assert!(!has_emu_signal(&r));
     assert_eq!(r.stats.as_ref().unwrap().emulations, 0);
     assert_eq!(r.verdict, Verdict::Clean);
+    for (what, host) in hosts() {
+        let r = scan(&e, "host.exe", &host);
+        assert_eq!(
+            r.status,
+            ScanStatus::partial(EMULATION_PLATFORM_REASON),
+            "{what}"
+        );
+        assert!(!has_emu_signal(&r), "{what}");
+        assert_eq!(r.stats.as_ref().unwrap().emulations, 0, "{what}");
+    }
 }
 
 /// WP C acceptance, UPX case: an own test program (`examples/upx_target.rs`, built from repo

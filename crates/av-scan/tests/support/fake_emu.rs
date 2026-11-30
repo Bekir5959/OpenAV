@@ -14,8 +14,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 
 use av_emu_proto::{
-    ApiCall, Done, DumpStart, Event, FromWorker, MAX_DATA, ToWorker, VERSION, read_message,
-    write_message,
+    ApiCall, Done, DumpStart, Event, FromWorker, MAX_DATA, Request, ToWorker, VERSION,
+    read_message, write_message,
 };
 use av_scan::archive::{WorkerConnection, WorkerControl};
 use av_scan::emu::{EmuStatus, EmuWorker, EmuWorkerLauncher};
@@ -51,15 +51,42 @@ impl Facts {
 /// Computes the facts for one sample.
 pub type Respond = fn(&[u8]) -> Facts;
 
+/// Computes the facts for one request (start address, limits) and sample (Phase 6.5 WP E).
+pub type RespondTo = fn(&Request, &[u8]) -> Facts;
+
+#[derive(Debug, Clone, Copy)]
+enum Responder {
+    Sample(Respond),
+    Request(RespondTo),
+}
+
+impl Responder {
+    fn facts(self, request: &Request, sample: &[u8]) -> Facts {
+        match self {
+            Self::Sample(f) => f(sample),
+            Self::Request(f) => f(request, sample),
+        }
+    }
+}
+
 /// The launcher: counts its launches.
 #[derive(Debug)]
 pub struct Fake {
-    respond: Respond,
+    respond: Responder,
     launches: Arc<AtomicUsize>,
 }
 
 /// A fake worker answering with `respond`, and its launch counter.
 pub fn fake_worker(respond: Respond) -> (EmuWorker, Arc<AtomicUsize>) {
+    fake(Responder::Sample(respond))
+}
+
+/// A fake worker answering with `respond`, which also sees the request, and its launch counter.
+pub fn fake_worker_to(respond: RespondTo) -> (EmuWorker, Arc<AtomicUsize>) {
+    fake(Responder::Request(respond))
+}
+
+fn fake(respond: Responder) -> (EmuWorker, Arc<AtomicUsize>) {
     let launches = Arc::new(AtomicUsize::new(0));
     let fake = Fake {
         respond,
@@ -109,7 +136,7 @@ impl WorkerControl for Control {
     }
 }
 
-fn serve(input: PipeReader, mut output: PipeWriter, respond: Respond) {
+fn serve(input: PipeReader, mut output: PipeWriter, respond: Responder) {
     let mut input = BufReader::new(input);
     let mut recv = || read_message::<ToWorker, _>(&mut input).ok();
     let Some(ToWorker::Hello { .. }) = recv() else {
@@ -133,7 +160,7 @@ fn serve(input: PipeReader, mut output: PipeWriter, respond: Respond) {
             _ => return,
         }
     }
-    let facts = respond(&sample);
+    let facts = respond.facts(&request, &sample);
     for event in facts.events {
         send(FromWorker::Event(event));
     }

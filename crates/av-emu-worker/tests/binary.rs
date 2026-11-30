@@ -48,7 +48,26 @@ fn limits() -> EmuLimits {
 }
 
 fn run(sample: &[u8], kind: SampleKind, arch: Arch, limits: EmuLimits) -> EmuOutcome {
-    emulate(&worker(), sample, &EmuRequest { kind, arch, limits })
+    run_from(sample, kind, arch, limits, None)
+}
+
+fn run_from(
+    sample: &[u8],
+    kind: SampleKind,
+    arch: Arch,
+    limits: EmuLimits,
+    start_rva: Option<u32>,
+) -> EmuOutcome {
+    emulate(
+        &worker(),
+        sample,
+        &EmuRequest {
+            kind,
+            arch,
+            limits,
+            start_rva,
+        },
+    )
 }
 
 fn reasons(out: &EmuOutcome) -> Vec<String> {
@@ -88,6 +107,31 @@ fn acceptance_x64_stub_through_the_worker() {
 #[test]
 fn acceptance_x86_stub_through_the_worker() {
     assert_acceptance(StubArch::X86, Arch::X86);
+}
+
+/// Phase 6.5 WP E (D-117): the start address travels through the client and the program. The
+/// infected testkit host's last section, run as raw code from the decoder's offset, decrypts
+/// EICAR and runs it; from its first byte (zeros: `add [rax], al` on an unmapped address) it
+/// faults without writing anything.
+#[test]
+fn start_offset_through_the_worker() {
+    use av_testkit::authenticode::Bits;
+    use av_testkit::emu::{HOST_LAST_RVA, INFECTED_DECODER_RVA, Infection, infected_host};
+    let host = infected_host(Bits::Pe64, Infection::Epo);
+    let tail = &host[0x800..0xa00];
+    let offset = INFECTED_DECODER_RVA - HOST_LAST_RVA;
+    let out = run_from(tail, SampleKind::Code, Arch::X64, limits(), Some(offset));
+    assert_eq!(out.write_execute().count(), 1, "{out:?}");
+    assert_eq!(out.dumps.len(), 1, "{out:?}");
+    assert_eq!(out.dumps[0].data, av_testkit::eicar());
+    let from_start = run_from(tail, SampleKind::Code, Arch::X64, limits(), None);
+    assert_eq!(from_start.write_execute().count(), 0, "{from_start:?}");
+    assert!(from_start.dumps.is_empty());
+    assert_eq!(
+        from_start.final_status,
+        Some(EmuStatus::Faulted),
+        "{from_start:?}"
+    );
 }
 
 #[test]

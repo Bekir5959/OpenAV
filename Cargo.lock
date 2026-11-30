@@ -460,6 +460,7 @@ dependencies = [
  "av-testkit",
  "flate2",
  "goblin 0.10.7",
+ "iced-x86",
  "regex",
  "saphyr-parser",
  "serde",

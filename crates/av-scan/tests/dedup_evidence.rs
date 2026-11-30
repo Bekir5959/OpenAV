@@ -849,6 +849,10 @@ fn varied_dumps(sample: &[u8]) -> fake_emu::Facts {
 #[test]
 fn dedup_on_and_off_agree_with_emulation() {
     let (p0, p1, p2) = (packed_pe(0), packed_pe(1), packed_pe(2));
+    let infected_entry =
+        tk::emu::infected_host(tk::authenticode::Bits::Pe64, tk::emu::Infection::EntryPoint);
+    let infected_epo =
+        tk::emu::infected_host(tk::authenticode::Bits::Pe32, tk::emu::Infection::Epo);
     let inner = tk::zip(&[("p0.exe", &p0), ("p2.exe", &p2)]);
     let six: Vec<(String, Vec<u8>)> = (0..6)
         .map(|i| (format!("m{i}.exe"), packed_pe(i % 3)))
@@ -871,6 +875,17 @@ fn dedup_on_and_off_agree_with_emulation() {
             ]),
         ),
         ("six.zip", tk::zip(&six_refs)),
+        // Phase 6.5 WP E: file-infector candidates (entry point and EPO), duplicated, next to a
+        // packed member; their dumps also hold a zip with the host itself.
+        (
+            "infected.zip",
+            tk::zip(&[
+                ("e.exe", &infected_entry),
+                ("f.exe", &infected_entry),
+                ("g.exe", &infected_epo),
+                ("p.exe", &p1),
+            ]),
+        ),
     ];
     let mut emulated = 0;
     for depth in [1, 2, 3, 8] {
@@ -892,7 +907,8 @@ fn dedup_on_and_off_agree_with_emulation() {
                     on.walk(&mut |path, n| {
                         if path.iter().any(|p| p.starts_with("<emu-dump:")) {
                             assert!(
-                                n.signals.iter().all(|s| !s.id.starts_with("EMU-")),
+                                n.signals.iter().all(|s| !s.id.starts_with("EMU-")
+                                    && s.id != av_scan::emu::VIRUS_SELF_DECRYPT_ID),
                                 "{path:?}"
                             );
                         }

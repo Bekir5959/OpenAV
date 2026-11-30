@@ -77,10 +77,12 @@ impl Default for Policy {
                 // Fuzzy hashing (D-75): a TLSH near match (40) reaches `Suspicious` alone by
                 // design, never `Malicious`; the source is not decisive.
                 (SignalSource::Fuzzy, 40),
-                // Emulation (D-110, D-112): never `Suspicious` alone. Its current signals are
-                // Info (`EMU-WX-EXEC`, `EMU-UNPACKED-CLEAN`); the cap bounds any later scored
-                // emulation fact (WP E) to a corroborating vote.
-                (SignalSource::Emulation, 10),
+                // Emulation (D-110, D-112, D-118): `Suspicious` at most, never `Malicious`, not
+                // decisive. `EMU-WX-EXEC` and `EMU-UNPACKED-CLEAN` are Info; the only scored
+                // fact, `VIRUS-SELF-DECRYPT` (40, Phase 6.5 WP E: a file-infector candidate
+                // decrypted and ran a body), reaches `Suspicious` alone; a signature in the
+                // decrypted body convicts through its `<emu-dump:…>` child.
+                (SignalSource::Emulation, 40),
                 // Capability rules (D-114): only `Info` signals in Phase 6.5 WP D; the cap
                 // keeps any later scored capability below `Suspicious` on its own.
                 (SignalSource::Capability, 20),
@@ -617,15 +619,23 @@ mod tests {
         assert_eq!((m.verdict, m.score), (Verdict::Suspicious, 40));
     }
 
-    /// D-110, D-112: scored emulation facts (none today; WP E) are capped at 10, never decisive, never
-    /// `Suspicious` alone, and below the threshold next to the PE source's cap (35) only when
-    /// the packer indicators were capped by `EMU-UNPACKED-CLEAN`.
+    /// D-110, D-112, D-118: scored emulation facts are capped at 40 (raised from 10 for
+    /// `VIRUS-SELF-DECRYPT`, Phase 6.5 WP E): never decisive, never `Malicious` however many
+    /// fire, `Suspicious` at the cap; a fact below the threshold stays `Clean` alone and
+    /// corroborates the PE source's cap (35).
     #[test]
     fn emulation_is_capped_and_never_decisive() {
         let p = Policy::default();
+        assert!(!p.decisive_sources.contains(&SignalSource::Emulation));
         let wx = sig_src(SignalSource::Emulation, 10, "EMU-WX-EXEC");
         let alone = decide(std::slice::from_ref(&wx), &p);
         assert_eq!((alone.verdict, alone.score), (Verdict::Clean, 10));
+        let virus = sig_src(SignalSource::Emulation, 40, "VIRUS-SELF-DECRYPT");
+        let virus_alone = decide(std::slice::from_ref(&virus), &p);
+        assert_eq!(
+            (virus_alone.verdict, virus_alone.score),
+            (Verdict::Suspicious, 40)
+        );
         let flood = decide(
             &[
                 wx.clone(),
@@ -640,7 +650,7 @@ mod tests {
             ],
             &p,
         );
-        assert_eq!((flood.verdict, flood.score), (Verdict::Clean, 10));
+        assert_eq!((flood.verdict, flood.score), (Verdict::Suspicious, 40));
         let info = Signal::new(
             SignalSource::Emulation,
             Direction::Info,
@@ -650,9 +660,12 @@ mod tests {
             "test",
         );
         assert_eq!(decide(&[info], &p).score, 0);
-        // PE heuristics at their cap plus emulation reach `Suspicious` (corroboration).
+        // PE heuristics at their cap plus emulation reach `Suspicious` (corroboration), and
+        // both sources at their caps stay below `Malicious` (35 + 40 = 75).
         let pe = sig_src(SignalSource::Pe, 35, "PE-PACKER-SECTION");
-        assert_eq!(decide(&[pe, wx], &p).verdict, Verdict::Suspicious);
+        assert_eq!(decide(&[pe.clone(), wx], &p).verdict, Verdict::Suspicious);
+        let both = decide(&[pe, virus], &p);
+        assert_eq!((both.verdict, both.score), (Verdict::Suspicious, 75));
     }
 
     /// D-114: capability signals are `Info` (0 points) in WP D; any later scored capability is

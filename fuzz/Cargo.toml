@@ -227,3 +227,10 @@ path = "fuzz_targets/capa_match.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "infector_candidates"
+path = "fuzz_targets/infector_candidates.rs"
+test = false
+doc = false
+bench = false

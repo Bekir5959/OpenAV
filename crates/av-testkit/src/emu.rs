@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
-//! Synthetic write → execute stubs for the emulator tests (Phase 6.5, D-109).
+//! Synthetic write → execute stubs for the emulator tests (Phase 6.5, D-109) and "infected"
+//! host PEs for the file-infector tests (Phase 6.5 WP E, [`host_pe`]).
 //!
 //! A stub is hand-assembled, position-independent machine code that XOR-decodes the EICAR test
 //! string (assembled at run time by [`crate::eicar`], stored only XOR-encoded, never in one
@@ -124,6 +125,239 @@ pub fn write_execute_pe(bits: Bits) -> Vec<u8> {
     let section = lfanew + 24 + opt_size;
     pe[section + 36..section + 40].copy_from_slice(&0xe000_0020_u32.to_le_bytes());
     pe
+}
+
+// ---------------------------------------------------------------------------------------------
+// "Infected" hosts (Phase 6.5 WP E, D-117..D-119)
+// ---------------------------------------------------------------------------------------------
+
+/// RVA of the host's code section `.text`.
+pub const HOST_TEXT_RVA: u32 = 0x1000;
+/// RVA of the host's own function that its entry code calls (`xor eax, eax; ret`).
+pub const HOST_FUNCTION_RVA: u32 = 0x1020;
+/// RVA of the host's last section (the infection, or `.rsrc` / `.reloc` in a clean host).
+pub const HOST_LAST_RVA: u32 = 0x3000;
+/// RVA of the decoder in the infected last section: the entry point of
+/// [`Infection::EntryPoint`], the redirected call target of [`Infection::Epo`].
+pub const INFECTED_DECODER_RVA: u32 = HOST_LAST_RVA + 0x40;
+/// RVA at which the decoder writes the EICAR string and then executes it.
+pub const INFECTED_PAYLOAD_RVA: u32 = INFECTED_DECODER_RVA + STUB_TARGET as u32;
+
+const HOST_HEADERS: usize = 0x400;
+const HOST_TEXT_RAW: usize = 0x400;
+const HOST_RDATA_RVA: u32 = 0x2000;
+const HOST_RDATA_RAW: usize = 0x600;
+const HOST_LAST_RAW: usize = 0x800;
+const HOST_SECTION_LEN: usize = 0x200;
+const HOST_PE_OFFSET: usize = 0x80;
+
+/// How the infection of [`infected_host`] is reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Infection {
+    /// The entry point is moved into the added last section.
+    EntryPoint,
+    /// Entry-point obscuring: the host entry stays, the host's `call rel32` to its own function
+    /// is redirected into the last section.
+    Epo,
+}
+
+/// The last section of a [`host_pe`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostTail {
+    /// An added, readable, writable and executable section holding the write → execute
+    /// decoder of [`write_execute_stub`] at [`INFECTED_DECODER_RVA`], reached as given.
+    Infected(Infection),
+    /// A `.rsrc` data section (nothing branches into it).
+    Resources,
+    /// A discardable `.reloc` data section (nothing branches into it).
+    Relocations,
+}
+
+fn host_put16(buf: &mut [u8], at: usize, v: u16) {
+    buf[at..at + 2].copy_from_slice(&v.to_le_bytes());
+}
+
+fn host_put32(buf: &mut [u8], at: usize, v: u32) {
+    buf[at..at + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+/// The host's entry code and function at [`HOST_TEXT_RVA`]: `call` its function (to `call_to`),
+/// then `ExitProcess(0)` through the import address table, then the function itself
+/// (`xor eax, eax; ret`). The rest of the section is `int3` padding.
+fn host_code(bits: Bits, call_to: u32, iat: u32) -> Vec<u8> {
+    let rva = |offset: usize| HOST_TEXT_RVA + u32::try_from(offset).unwrap();
+    let rel = |next: u32, to: u32| (i64::from(to) - i64::from(next)) as i32;
+    let mut c = Vec::new();
+    match bits {
+        Bits::Pe64 => {
+            c.extend_from_slice(&[0x48, 0x83, 0xec, 0x28]); // sub rsp, 0x28
+            c.push(0xe8); // call host function (rel32)
+            c.extend_from_slice(&rel(rva(c.len() + 4), call_to).to_le_bytes());
+            c.extend_from_slice(&[0x31, 0xc9]); // xor ecx, ecx
+            c.extend_from_slice(&[0xff, 0x15]); // call [rip + IAT]
+            c.extend_from_slice(&rel(rva(c.len() + 4), iat).to_le_bytes());
+            c.push(0xcc); // int3
+        }
+        Bits::Pe32 => {
+            c.push(0xe8); // call host function (rel32)
+            c.extend_from_slice(&rel(rva(c.len() + 4), call_to).to_le_bytes());
+            c.extend_from_slice(&[0x6a, 0x00]); // push 0
+            c.extend_from_slice(&[0xff, 0x15]); // call [IAT] (absolute; relocations stripped)
+            c.extend_from_slice(&(0x0040_0000 + iat).to_le_bytes());
+            c.push(0xcc); // int3
+        }
+    }
+    let function = usize::try_from(HOST_FUNCTION_RVA - HOST_TEXT_RVA).unwrap();
+    assert!(c.len() <= function);
+    c.resize(function, 0xcc);
+    c.extend_from_slice(&[0x31, 0xc0, 0xc3]); // xor eax, eax; ret
+    c.resize(HOST_SECTION_LEN, 0xcc);
+    c
+}
+
+/// A small, plain PE "host" for the file-infector tests (Phase 6.5 WP E): a `.text` code section
+/// whose entry code calls its own function and imports `kernel32.dll!ExitProcess` (a real import
+/// table in `.rdata`), and a last section as `tail` says. Image base `0x400000` (PE32) or
+/// `0x140000000` (PE32+), relocations stripped, sections at [`HOST_TEXT_RVA`], `0x2000` and
+/// [`HOST_LAST_RVA`]. Harmless test data: only ever parsed or **emulated**, never executed on
+/// the host; the infected variant only decodes the EICAR test string in its own memory.
+#[must_use]
+pub fn host_pe(bits: Bits, tail: HostTail) -> Vec<u8> {
+    let mut pe = vec![0_u8; HOST_LAST_RAW + HOST_SECTION_LEN];
+    pe[0..2].copy_from_slice(b"MZ");
+    host_put32(&mut pe, 0x3c, HOST_PE_OFFSET as u32);
+    pe[HOST_PE_OFFSET..HOST_PE_OFFSET + 4].copy_from_slice(b"PE\0\0");
+    let coff = HOST_PE_OFFSET + 4;
+    let (machine, opt_size, characteristics, magic, thunk) = match bits {
+        Bits::Pe32 => (0x014c_u16, 224_u16, 0x0103_u16, 0x010b_u16, 4_usize),
+        Bits::Pe64 => (0x8664, 240, 0x0023, 0x020b, 8),
+    };
+    host_put16(&mut pe, coff, machine);
+    host_put16(&mut pe, coff + 2, 3); // NumberOfSections
+    host_put16(&mut pe, coff + 16, opt_size);
+    host_put16(&mut pe, coff + 18, characteristics);
+    let opt = coff + 20;
+    host_put16(&mut pe, opt, magic);
+    host_put32(&mut pe, opt + 4, HOST_SECTION_LEN as u32); // SizeOfCode
+    let entry = match tail {
+        HostTail::Infected(Infection::EntryPoint) => INFECTED_DECODER_RVA,
+        _ => HOST_TEXT_RVA,
+    };
+    host_put32(&mut pe, opt + 16, entry); // AddressOfEntryPoint
+    host_put32(&mut pe, opt + 20, HOST_TEXT_RVA); // BaseOfCode
+    match bits {
+        Bits::Pe32 => host_put32(&mut pe, opt + 28, 0x0040_0000),
+        Bits::Pe64 => pe[opt + 24..opt + 32].copy_from_slice(&0x1_4000_0000_u64.to_le_bytes()),
+    }
+    host_put32(&mut pe, opt + 32, 0x1000); // SectionAlignment
+    host_put32(&mut pe, opt + 36, 0x200); // FileAlignment
+    host_put16(&mut pe, opt + 40, 6); // MajorOperatingSystemVersion
+    host_put16(&mut pe, opt + 48, 6); // MajorSubsystemVersion
+    host_put32(&mut pe, opt + 56, HOST_LAST_RVA + 0x1000); // SizeOfImage
+    host_put32(&mut pe, opt + 60, HOST_HEADERS as u32); // SizeOfHeaders
+    host_put16(&mut pe, opt + 68, 3); // Subsystem: console
+    let (stack, dirs) = match bits {
+        Bits::Pe32 => (opt + 72, opt + 96),
+        Bits::Pe64 => (opt + 72, opt + 112),
+    };
+    // Stack and heap reserve/commit (1 MiB / 4 KiB each).
+    match bits {
+        Bits::Pe32 => {
+            for (i, v) in [0x0010_0000_u32, 0x1000, 0x0010_0000, 0x1000]
+                .into_iter()
+                .enumerate()
+            {
+                host_put32(&mut pe, stack + 4 * i, v);
+            }
+        }
+        Bits::Pe64 => {
+            for (i, v) in [0x0010_0000_u64, 0x1000, 0x0010_0000, 0x1000]
+                .into_iter()
+                .enumerate()
+            {
+                pe[stack + 8 * i..stack + 8 * i + 8].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+    host_put32(&mut pe, dirs - 4, 16); // NumberOfRvaAndSizes
+    // Import table in `.rdata`: one descriptor (kernel32.dll), its lookup and address tables
+    // (one name thunk each), the hint/name entry and the DLL name.
+    let ilt = HOST_RDATA_RVA + 0x40;
+    let iat = HOST_RDATA_RVA + 0x60;
+    let hint_name = HOST_RDATA_RVA + 0x80;
+    let dll_name = HOST_RDATA_RVA + 0xa0;
+    host_put32(&mut pe, dirs + 8, HOST_RDATA_RVA); // import directory
+    host_put32(&mut pe, dirs + 12, 40);
+    host_put32(&mut pe, dirs + 12 * 8, iat); // IAT directory
+    host_put32(
+        &mut pe,
+        dirs + 12 * 8 + 4,
+        u32::try_from(2 * thunk).unwrap(),
+    );
+    let raw = |rva: u32| HOST_RDATA_RAW + usize::try_from(rva - HOST_RDATA_RVA).unwrap();
+    let descriptor = raw(HOST_RDATA_RVA);
+    host_put32(&mut pe, descriptor, ilt); // OriginalFirstThunk
+    host_put32(&mut pe, descriptor + 12, dll_name); // Name
+    host_put32(&mut pe, descriptor + 16, iat); // FirstThunk
+    host_put32(&mut pe, raw(ilt), hint_name);
+    host_put32(&mut pe, raw(iat), hint_name);
+    let name_at = raw(hint_name) + 2;
+    pe[name_at..name_at + 12].copy_from_slice(b"ExitProcess\0");
+    let dll_at = raw(dll_name);
+    pe[dll_at..dll_at + 13].copy_from_slice(b"kernel32.dll\0");
+    // Section headers.
+    let call_to = match tail {
+        HostTail::Infected(Infection::Epo) => INFECTED_DECODER_RVA,
+        _ => HOST_FUNCTION_RVA,
+    };
+    let (last_name, last_flags): (&[u8], u32) = match tail {
+        // code | execute | read | write
+        HostTail::Infected(_) => (b".tail", 0xe000_0020),
+        // initialized data | read
+        HostTail::Resources => (b".rsrc", 0x4000_0040),
+        // initialized data | discardable | read
+        HostTail::Relocations => (b".reloc", 0x4200_0040),
+    };
+    let sections: [(&[u8], u32, usize, u32); 3] = [
+        (b".text", HOST_TEXT_RVA, HOST_TEXT_RAW, 0x6000_0020),
+        (b".rdata", HOST_RDATA_RVA, HOST_RDATA_RAW, 0x4000_0040),
+        (last_name, HOST_LAST_RVA, HOST_LAST_RAW, last_flags),
+    ];
+    let mut header = opt + usize::from(opt_size);
+    for (name, rva, raw_at, flags) in sections {
+        pe[header..header + name.len()].copy_from_slice(name);
+        host_put32(&mut pe, header + 8, HOST_SECTION_LEN as u32); // VirtualSize
+        host_put32(&mut pe, header + 12, rva);
+        host_put32(&mut pe, header + 16, HOST_SECTION_LEN as u32); // SizeOfRawData
+        host_put32(&mut pe, header + 20, raw_at as u32);
+        host_put32(&mut pe, header + 36, flags);
+        header += 40;
+    }
+    assert!(header <= HOST_HEADERS);
+    pe[HOST_TEXT_RAW..HOST_TEXT_RAW + HOST_SECTION_LEN]
+        .copy_from_slice(&host_code(bits, call_to, iat));
+    match tail {
+        HostTail::Infected(_) => {
+            let arch = match bits {
+                Bits::Pe32 => StubArch::X86,
+                Bits::Pe64 => StubArch::X64,
+            };
+            let at = HOST_LAST_RAW + usize::try_from(INFECTED_DECODER_RVA - HOST_LAST_RVA).unwrap();
+            pe[at..at + STUB_LEN].copy_from_slice(&write_execute_stub(arch));
+        }
+        HostTail::Resources | HostTail::Relocations => {
+            for (i, b) in pe[HOST_LAST_RAW..].iter_mut().enumerate() {
+                *b = (i % 7) as u8;
+            }
+        }
+    }
+    pe
+}
+
+/// A [`host_pe`] infected as `infection` says.
+#[must_use]
+pub fn infected_host(bits: Bits, infection: Infection) -> Vec<u8> {
+    host_pe(bits, HostTail::Infected(infection))
 }
 
 /// An endless loop of 128 `inc eax` and a `jmp` back to the start (the same bytes in 32- and

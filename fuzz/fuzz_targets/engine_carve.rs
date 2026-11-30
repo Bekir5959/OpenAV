@@ -41,6 +41,11 @@
 //! nothing at or below an `<emu-dump:…>` object carries an emulation signal (dumps are never
 //! emulated again); the D-62 comparison above includes the dumps.
 //!
+//! Phase 6.5 WP E (D-117, D-118): the raw-input shape can form file-infector candidates; their
+//! runs count against the same `MAX_EMULATIONS`, `VIRUS-SELF-DECRYPT` is Suspicious with 40
+//! points wherever it appears, the `Emulation` source never adds more than its cap of 40 to an
+//! object, and nothing at or below a dump carries it.
+//!
 //! Phase 6.5 WP D (D-114): the capability stage is on with the vendored capa-rules; the fake
 //! worker also reports an API trace whose names are picked by the overlay bytes from the APIs
 //! the rules use, so static and dynamic matches take part in the D-62 comparison. Every
@@ -55,7 +60,7 @@ use std::time::Duration;
 
 use av_core::{
     Direction, MAX_EVIDENCE_PER_OBJECT, MAX_EVIDENCE_PER_SIGNAL, ReputationBasis, ScanLimits,
-    Verdict,
+    SignalSource, Verdict,
 };
 use av_emu_proto::{
     ApiCall, Done, DumpStart, Event, FromWorker, MAX_DATA, Status, ToWorker, VERSION, read_message,
@@ -64,7 +69,7 @@ use av_emu_proto::{
 use av_scan::archive::{WorkerConnection, WorkerControl};
 use av_scan::capa::CapaRules;
 use av_scan::carve::{CarveKind, CarveLimits};
-use av_scan::emu::{EmuWorker, EmuWorkerLauncher};
+use av_scan::emu::{EmuWorker, EmuWorkerLauncher, VIRUS_SELF_DECRYPT_ID};
 use av_scan::engine::{
     AllowSource, DUPLICATE_NAME_BYTES, DUPLICATE_PATH_NAMES, DedupLimits, EmulationConfig, Engine,
     EngineConfig, ObjectReport, Origin, Stage,
@@ -448,17 +453,30 @@ fuzz_target!(|data: &[u8]| {
     compare(&on, &on, &off, &mut vec![on.name.clone()]);
 });
 
-/// The emulation stage's guarantees (D-110): bounded per scan, never below a dump.
+/// The emulation stage's guarantees (D-110, D-118): bounded per scan, never below a dump,
+/// `VIRUS-SELF-DECRYPT` Suspicious with 40 points, the source capped at 40.
 fn check_emulation(report: &ObjectReport) {
     let started = report.stats.as_ref().map_or(0, |s| s.emulations);
     assert!(started <= u64::from(MAX_EMULATIONS), "{started} emulations");
     report.walk(&mut |path, n| {
         if path.iter().any(|p| p.starts_with("<emu-dump:")) {
             assert!(
-                n.signals.iter().all(|s| !s.id.starts_with("EMU-")),
+                n.signals
+                    .iter()
+                    .all(|s| s.source != SignalSource::Emulation),
                 "emulation below a dump: {path:?}"
             );
         }
+        let mut emulation_points = 0i32;
+        for s in n.signals.iter().filter(|s| s.source == SignalSource::Emulation) {
+            if s.id == VIRUS_SELF_DECRYPT_ID {
+                assert_eq!((s.direction, s.score), (Direction::Suspicious, 40));
+            } else {
+                assert_eq!((s.direction, s.score), (Direction::Info, 0), "{}", s.id);
+            }
+            emulation_points += s.score;
+        }
+        assert!(emulation_points <= 40, "{path:?}: {emulation_points}");
     });
 }
 

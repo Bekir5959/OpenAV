@@ -45,6 +45,10 @@ tlsh2 = { version = "1.1.0", features = ["diff"] }
 toml.workspace = true
 # PE
 goblin = { version = "0.10.7", default-features = false, features = ["std", "pe32", "pe64", "elf32", "elf64", "endian_fd"] }
+# File-infector candidates (Phase 6.5 WP E, D-117): bounded linear-sweep disassembly of the host
+# code section for `call`/`jmp rel32` into the last section. MIT; already in the tree through
+# libmwemu (av-emu-worker); only the decoder is enabled here.
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder"] }
 # Capability rules (Phase 6.5 WP D, D-114, D-116): the YAML event parser under the bounded rule
 # loader of `av_scan::capa` (pure Rust, MIT OR Apache-2.0; not `serde_yaml`), and the
 # linear-time regex engine for capa's regex features (already in the tree through yara-x).

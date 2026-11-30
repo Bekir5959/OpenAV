@@ -4,7 +4,8 @@
 //! D-103).
 //!
 //! 1. `av_emu_proto` frame decoding in both directions: never panics, and every frame that
-//!    decodes re-encodes to exactly the same bytes (one encoding per message).
+//!    decodes re-encodes to exactly the same bytes (one encoding per message), including the
+//!    optional start address of a `Request` (Phase 6.5 WP E, D-117).
 //! 2. `av_scan::emu::emulate` with a replayed "worker" whose output is the input (byte 0
 //!    selects: raw bytes; a valid `HelloAck` followed by raw bytes; or a `HelloAck` followed by
 //!    frames generated from the input), i.e. a hostile worker: never panics, terminates, never
@@ -185,6 +186,8 @@ fuzz_target!(|data: &[u8]| {
         kind: SampleKind::Code,
         arch: Arch::X86,
         limits,
+        // Phase 6.5 WP E: the optional start address (an offset inside the two-byte sample).
+        start_rva: (mode & 0x40 != 0).then_some(u32::from(mode & 1)),
     };
     let worker = EmuWorker::Launcher(Arc::new(Replay(output)));
     let outcome = emulate(&worker, b"\x90\xc3", &request);

@@ -199,6 +199,7 @@ fn request() -> EmuRequest {
         kind: SampleKind::Code,
         arch: Arch::X64,
         limits: limits(),
+        start_rva: None,
     }
 }
 
@@ -333,7 +334,7 @@ fn failed_handshakes_are_unavailable() {
     });
     assert!(has_reason(
         &wrong_version,
-        "protocol version 2 is not supported"
+        &format!("protocol version {} is not supported", VERSION + 1)
     ));
     let garbage = run(|w| {
         let _ = w.recv();
@@ -420,6 +421,39 @@ fn a_large_sample_travels_in_chunks() {
     );
     assert!(outcome.is_complete(), "{outcome:?}");
     assert_eq!(outcome.dumps[0].data, sample);
+}
+
+/// Phase 6.5 WP E (D-117): the start address travels in the request; an offset outside raw
+/// code is refused before any worker is started.
+#[test]
+fn the_start_address_reaches_the_worker() {
+    let mut req = request();
+    req.start_rva = Some(2);
+    let outcome = emulate(
+        &EmuWorker::Launcher(Arc::new(Scripted(|w| {
+            assert!(w.accept());
+            let (request, _) = w.received.clone().unwrap();
+            w.send(FromWorker::ApiCall(ApiCall {
+                caller: u64::from(request.start_rva.unwrap_or(u32::MAX)),
+                name: "start".to_owned(),
+            }));
+            w.done(EmuStatus::Exited, 1);
+        }))),
+        b"\x90\x90\xc3",
+        &req,
+    );
+    assert!(outcome.is_complete(), "{outcome:?}");
+    assert_eq!(outcome.trace[0].caller, 2);
+    req.start_rva = Some(3);
+    let refused = emulate(
+        &EmuWorker::Launcher(Arc::new(Refusing)),
+        b"\x90\x90\xc3",
+        &req,
+    );
+    assert_eq!(
+        reasons(&refused),
+        ["emulation unavailable: invalid request: field out of range: start offset".to_owned()]
+    );
 }
 
 #[test]

@@ -43,7 +43,12 @@
 //! [`resources`] is the bounded resource walker that finds the main icon for the icon pHash
 //! check (H-8, D-76; [`crate::icon`] emits `PE-ICON-MASQUERADE` with this module's `PE-`
 //! prefix); goblin's own resource parsing stays disabled.
+//!
+//! [`infector`] finds file-infector candidates (H-13, Phase 6.5 WP E, D-117): an entry point in the
+//! last section or a host `call`/`jmp rel32` into it, in an image whose host code does not look
+//! packed; the engine emulates from those addresses.
 
+pub mod infector;
 pub mod resources;
 
 use std::ops::Range;

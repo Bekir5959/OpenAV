@@ -24,6 +24,12 @@
 //! - **Panics** (libmwemu has many `unwrap`s) are contained with `catch_unwind`: the outcome is
 //!   `Failed` with the panic message, and the facts collected before stay.
 //!
+//! - **Start address** (Phase 6.5 WP E, D-117): by default the image's entry point or the first
+//!   byte of raw code. A request's `start_rva` moves the start after the normal load (DLL
+//!   closure, relocations, TLS callbacks unchanged): for raw code an offset into the code, for an
+//!   image an RVA that must lie inside a section and the image ([`image_start`]) and be mapped;
+//!   otherwise the outcome is `Unsupported` (format) and nothing runs.
+//!
 //! `Exited` is reported only on positive evidence that the sample ended by itself: raw code
 //! returned to the sentinel, or an image called a process/thread exit API and libmwemu stopped.
 
@@ -167,9 +173,22 @@ pub fn configure(cfg: &mut Config, limits: &Limits) {
     cfg.exit_position = 0;
 }
 
-/// Emulates `sample` within `limits`. Never panics on sample behaviour.
+/// Emulates `sample` within `limits` from its normal start. Never panics on sample behaviour.
 #[must_use]
 pub fn emulate(sample: &[u8], kind: SampleKind, arch: Arch, limits: &Limits) -> Outcome {
+    emulate_from(sample, kind, arch, limits, None)
+}
+
+/// Emulates `sample` within `limits`, starting at `start` (see the module documentation;
+/// `None` is the normal start). Never panics on sample behaviour.
+#[must_use]
+pub fn emulate_from(
+    sample: &[u8],
+    kind: SampleKind,
+    arch: Arch,
+    limits: &Limits,
+    start: Option<u32>,
+) -> Outcome {
     let started = Instant::now();
     let eff = Effective::new(limits);
     let collector = Rc::new(RefCell::new(Collector::new(
@@ -183,7 +202,9 @@ pub fn emulate(sample: &[u8], kind: SampleKind, arch: Arch, limits: &Limits) -> 
     // Everything that touches libmwemu runs inside `catch_unwind`.
     let executed = Rc::new(Cell::new(0_u64));
     let run = catch_unwind(AssertUnwindSafe(|| {
-        run(sample, kind, arch, &eff, started, &collector, &executed)
+        run(
+            sample, kind, arch, start, &eff, started, &collector, &executed,
+        )
     }));
     let (status, instructions, detail) = match run {
         Ok(result) => result,
@@ -285,6 +306,64 @@ pub fn pe_machine(data: &[u8]) -> Option<u16> {
     }
     let machine = data.get(at.checked_add(4)?..at.checked_add(6)?)?;
     Some(u16::from_le_bytes(machine.try_into().ok()?))
+}
+
+/// Checks a requested start RVA of a PE image against its headers: it must lie below
+/// `SizeOfImage` and inside the mapped range of a section (`VirtualAddress` up to
+/// `VirtualAddress + VirtualSize`, or the raw size when the virtual size is 0). `Err` names why
+/// not. The caller also checks that the address is mapped after the load.
+///
+/// # Errors
+/// When the image does not parse or the RVA is outside the image or every section.
+pub fn image_start(sample: &[u8], rva: u32) -> Result<(), String> {
+    let mut opts = goblin::pe::options::ParseOptions::default();
+    opts.parse_attribute_certificates = false;
+    opts.parse_resources = false;
+    opts.parse_imports = false;
+    opts.parse_tls_data = false;
+    opts.parse_mode = goblin::options::ParseMode::Permissive;
+    let parsed = catch_unwind(AssertUnwindSafe(|| {
+        goblin::pe::PE::parse_with_opts(sample, &opts).map(|pe| {
+            let size_of_image = pe
+                .header
+                .optional_header
+                .map(|o| o.windows_fields.size_of_image);
+            let sections: Vec<(u32, u32)> = pe
+                .sections
+                .iter()
+                .map(|s| {
+                    let size = if s.virtual_size == 0 {
+                        s.size_of_raw_data
+                    } else {
+                        s.virtual_size
+                    };
+                    (s.virtual_address, size)
+                })
+                .collect();
+            (size_of_image, sections)
+        })
+    }));
+    let (size_of_image, sections) = match parsed {
+        Ok(Ok(parsed)) => parsed,
+        Ok(Err(e)) => return Err(format!("the image does not parse: {e}")),
+        Err(_) => return Err("the image does not parse (the PE parser panicked)".to_owned()),
+    };
+    let Some(size_of_image) = size_of_image else {
+        return Err("the image has no optional header".to_owned());
+    };
+    if rva >= size_of_image {
+        return Err(format!(
+            "start RVA 0x{rva:x} is beyond the image (size 0x{size_of_image:x})"
+        ));
+    }
+    let inside = sections.iter().any(|&(va, size)| {
+        rva >= va && u64::from(rva) < u64::from(va).saturating_add(u64::from(size))
+    });
+    if inside {
+        Ok(())
+    } else {
+        Err(format!("start RVA 0x{rva:x} is outside every section"))
+    }
 }
 
 fn new_emu(arch: Arch, eff: &Effective) -> Emu {
@@ -451,10 +530,12 @@ fn dump(emu: &Emu, collector: &RefCell<Collector>, pc: u64, start: u64, end: u64
     collector.borrow_mut().dump(from, bytes);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     sample: &[u8],
     kind: SampleKind,
     arch: Arch,
+    start: Option<u32>,
     eff: &Effective,
     started: Instant,
     collector: &Rc<RefCell<Collector>>,
@@ -464,6 +545,11 @@ fn run(
         Ok(target) => target,
         Err((what, name)) => return unsupported(collector, what, &name),
     };
+    if let (Target::Image(_), Some(rva)) = (&target, start)
+        && let Err(why) = image_start(sample, rva)
+    {
+        return unsupported(collector, Unsupported::Format, &why);
+    }
     let watch = Watch {
         collector: Rc::clone(collector),
         executed: Rc::clone(executed),
@@ -477,6 +563,19 @@ fn run(
             if let Err(e) = emu.load_code_bytes(sample) {
                 return unsupported(collector, Unsupported::Format, &e.message);
             }
+            if let Some(offset) = start {
+                // The protocol keeps the offset below the sample length; checked again here.
+                if usize::try_from(offset).is_ok_and(|o| o < sample.len()) {
+                    let at = emu.pc().saturating_add(u64::from(offset));
+                    emu.set_pc(at);
+                } else {
+                    return unsupported(
+                        collector,
+                        Unsupported::Format,
+                        &format!("start offset 0x{offset:x} is outside the code"),
+                    );
+                }
+            }
             let Some(sentinel) = return_sentinel(&mut emu) else {
                 return (
                     Status::Failed,
@@ -487,7 +586,22 @@ fn run(
             (emu, Some(sentinel), None)
         }
         Target::Image(arch) => match load_image(sample, arch, eff, started, &watch) {
-            Ok((emu, file)) => (emu, None, Some(file)),
+            Ok((mut emu, file)) => {
+                if let Some(rva) = start {
+                    // After the normal load: the image base is known and the TLS callbacks
+                    // have run; the start must be mapped memory of the image.
+                    let at = emu.base.saturating_add(u64::from(rva));
+                    if emu.maps.get_mem_by_addr(at).is_none() {
+                        return unsupported(
+                            collector,
+                            Unsupported::Format,
+                            &format!("start RVA 0x{rva:x} is not mapped"),
+                        );
+                    }
+                    emu.set_pc(at);
+                }
+                (emu, None, Some(file))
+            }
             Err(result) => return result,
         },
     };

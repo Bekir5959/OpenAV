@@ -87,6 +87,40 @@ pub const EMU_UNPACKED_CLEAN_ID: &str = "EMU-UNPACKED-CLEAN";
 /// [`EMU_UNPACKED_CLEAN_ID`] applies.
 pub const UNPACKED_CLEAN_PACKER_CAP: u16 = 10;
 
+/// File-infector self-decryption (Phase 6.5 WP E, H-13, D-118): the emulation started at a
+/// file-infector candidate ([`crate::pe::infector`]: the entry point in the last section of an
+/// unpacked-looking host, or a host `call`/`jmp rel32` into it) executed memory it had written
+/// itself, i.e. the appended code decrypted and ran a body. Source `Emulation`, **Suspicious**,
+/// confidence [`VIRUS_SELF_DECRYPT_CONFIDENCE`], [`VIRUS_SELF_DECRYPT_SCORE`] points (the
+/// `Emulation` cap of 40 makes it Suspicious alone, never Malicious; the source is not
+/// decisive). The decrypted body is a `<emu-dump:0x…>` child: a signature there convicts the
+/// file through the child.
+pub const VIRUS_SELF_DECRYPT_ID: &str = "VIRUS-SELF-DECRYPT";
+/// Points of [`VIRUS_SELF_DECRYPT_ID`] (the `Suspicious` threshold).
+pub const VIRUS_SELF_DECRYPT_SCORE: u16 = 40;
+/// Confidence of [`VIRUS_SELF_DECRYPT_ID`] (high: both the structural hook and the run-time
+/// write → execute must hold).
+pub const VIRUS_SELF_DECRYPT_CONFIDENCE: u8 = 80;
+
+/// `VIRUS-SELF-DECRYPT` for the candidate described by `hook` (from
+/// [`crate::pe::infector::InfectorScan::describe`]) whose emulation executed `regions`
+/// self-written regions, the first one at `first`.
+#[must_use]
+pub fn virus_self_decrypt_signal(hook: &str, regions: usize, first: u64) -> av_core::Signal {
+    av_core::Signal::suspicious(
+        av_core::SignalSource::Emulation,
+        VIRUS_SELF_DECRYPT_CONFIDENCE,
+        VIRUS_SELF_DECRYPT_SCORE,
+        VIRUS_SELF_DECRYPT_ID,
+        format!(
+            "emulated from a file-infector candidate ({hook}), the code executed {regions} \
+             memory region(s) it had written itself (first at 0x{first:X}): appended code that \
+             decrypts and runs a body"
+        ),
+    )
+    .with_attack(["T1554", "T1027.013", "T1140"])
+}
+
 /// `EMU-WX-EXEC` for `regions` write → execute regions, the first one executed at `first`.
 #[must_use]
 pub fn wx_exec_signal(regions: usize, first: u64) -> av_core::Signal {
@@ -221,6 +255,10 @@ pub struct EmuRequest {
     pub arch: Arch,
     /// The limits (enforced by the worker and re-checked here).
     pub limits: EmuLimits,
+    /// Where the emulation starts (Phase 6.5 WP E, D-117): `None` is the image's entry point
+    /// (or the first byte of raw code); otherwise an RVA inside the image (an offset into raw
+    /// code), validated by the worker.
+    pub start_rva: Option<u32>,
 }
 
 /// One memory dump received from the worker.
@@ -348,6 +386,7 @@ pub fn emulate(worker: &EmuWorker, sample: &[u8], request: &EmuRequest) -> EmuOu
         arch: request.arch,
         limits: request.limits,
         sample_len,
+        start_rva: request.start_rva,
     };
     if let Err(e) = ToWorker::Request(wire).encode() {
         out.partial(format!("emulation unavailable: invalid request: {e}"));

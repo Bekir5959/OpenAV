@@ -31,7 +31,19 @@
 > stage `Capabilities` (skippable by the H-1 gate) with `Info` signals `CAPA-*` of the new source
 > `Capability` (cap 20), fuzz targets `capa_rules_parse` and `capa_match`; its Linux tests pass
 > (the trace acceptance through the fake worker), the System32 calibration runs on the Windows CI
-> runner (still to be run). WP E has not started. The JSON frame
+> runner (still to be run). WP E is implemented (D-117..D-119): the protocol's optional start
+> address (`Request::start_rva`, protocol version 2) validated by the worker against the image
+> and its sections, the file-infector candidate finder `av-scan::pe::infector` (entry point in
+> the last section or a host `call`/`jmp rel32` into it found by a bounded `iced-x86` linear
+> sweep, unpacked-looking host, `Unknown` reputation; ≤ 4 candidates, ≤ 16 MiB of code), candidate
+> runs with `EmulationConfig::infector_limits` (5,000,000 instructions, 2,000 ms) under the
+> per-file cap, `VIRUS-SELF-DECRYPT` (Suspicious, 40; the `Emulation` cap rises to 40), the
+> testkit "infected" hosts (entry point and EPO, PE32 and PE32+) instead of an executable
+> simulator, and the fuzz target `infector_candidates`; its Linux tests pass with the fake worker
+> and the real worker on raw code, the real-worker acceptance on PE hosts and the System32
+> calibration (which now prints the infector candidates) run on the Windows CI runner (still to
+> be run). With WP E all work packages of Phase 6.5 are implemented; the phase is done only when
+> the Windows CI acceptance of WP C, D and E passes. The JSON frame
 > encoding of WP A is dropped (D-102 (e)).
 
 ## 1. Engines (D-98, supersedes the engine part of D-97)
@@ -185,6 +197,12 @@ capa 10.0.0 source for the matching semantics):
   matches.
 
 ### WP E refresh (2026-11-29, before implementation)
+
+> **Implemented** (D-117..D-119); deviations and details: the candidate runs replace the WP C
+> entry-point run for a candidate object (the entry-point candidate is that run, an EPO candidate
+> runs the same appended code) and stop at the first run that self-decrypts; `EMU-WX-EXEC` stays
+> the packer path's signal; a candidate search cut by its bounds or the deadline makes the object
+> `Partial`; the protocol checks a raw-code start offset against the sample length itself.
 
 Checked against the code after WP C/D and D-113 (the worker's DLL closure): the emulation request
 (`av-emu-proto` `Request { kind, arch, limits, sample_len }`) has no start address, the WP C gate

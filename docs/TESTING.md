@@ -305,3 +305,58 @@ The target CPU baseline is x86-64-v1 (SSE2). Release binaries must also run on o
   `skipped_stages_are_serialized_only_when_present`), `emulation.rs`
   (`allow_listed_objects_are_not_emulated`), `av-cli` `schema_2_reports_skipped_stages` and
   `rules_check_covers_yara_and_behavior` (the repository rule tree now has `capa/`).
+
+## 15. File-infector candidates (Phase 6.5 WP E, D-117..D-119)
+
+- Fixtures: `av_testkit::emu::host_pe` builds, in memory, a plain three-section host (`.text`
+  whose entry code calls its own function and `kernel32.dll!ExitProcess` through a real import
+  table in `.rdata`) with a last section that is an RWX `.tail` holding the testkit XOR decoder
+  (it writes the EICAR string into its own section and jumps there) or a `.rsrc` / `.reloc` data
+  section; `infected_host` reaches the decoder through the entry point (`Infection::EntryPoint`)
+  or through the host's redirected `call rel32` (`Infection::Epo`), PE32 and PE32+. The plan's
+  executable "infector simulator" is replaced by this builder: nothing is executed on the host
+  and no PE files are written.
+- `crates/av-scan/src/pe/infector.rs` (unit tests): the entry-point and EPO candidates with
+  their descriptions; `.rsrc`/`.reloc` tails, single-section images, non-PEs and truncated images
+  have none; packed-looking hosts (a packer section name, high-entropy host code, no imports)
+  have none; distinct candidates, at most 4 (the rest reported); `jmp rel32` counts; targets
+  outside the last section do not; the deadline stops the sweep (reported, a prefix found) and
+  the sweep is cut at 16 MiB (reported).
+- `crates/av-scan/tests/emulation.rs` with the fake worker (now also `fake_worker_to`, which sees
+  the request): every infected host is emulated once, from the decoder (`start_rva`), and is
+  Malicious with `VIRUS-SELF-DECRYPT` (Suspicious, 80, 40, T1554/T1027.013/T1140, the hook in the
+  reason) and the EICAR detection at `host.exe / <emu-dump:0x…>`; a clean decrypted body leaves
+  it Suspicious (40 + the W+X section capped to 10 by `EMU-UNPACKED-CLEAN`, never the virus
+  signal); a candidate without write → execute is no evidence (Clean, 20); candidates run in
+  order until one self-decrypts, a cap of 1 makes the second `Partial` ("infector candidate
+  0x3080: emulation not run: …"); infector runs count against the per-file cap (five members,
+  four emulated); negatives: a packed file takes the entry-point path (`EMU-WX-EXEC`, no
+  `VIRUS-SELF-DECRYPT`), a UPX-named last section is a packer's shape, `.rsrc`/`.reloc` tails are
+  not emulated at all, a `Known` infected host is not emulated.
+- **Real worker, Windows only** (`#[cfg(windows)]`, normal test step):
+  `real_worker_detects_infected_hosts` (all four hosts Malicious with `VIRUS-SELF-DECRYPT` and the EICAR dump child);
+  `av-emu-worker` `infected_hosts_run_from_the_decoder` (each host from the decoder and from its
+  entry point). Off Windows the hosts are `Partial` with the platform reason
+  (`real_worker_program_off_windows_is_partial_with_the_platform_reason`).
+- Real worker on every host (raw code): `av-emu-worker` `raw_code_starts_at_the_requested_offset`,
+  `infected_host_tail_decrypts_from_the_decoder`, `image_start_addresses_are_validated` (an RVA
+  outside every section or the image is `Unsupported` before anything runs) and, through the
+  program and client, `tests/binary.rs` `start_offset_through_the_worker`; the client test
+  `the_start_address_reaches_the_worker`; the protocol tests cover the start field's encoding
+  (flag 0/1, value, raw-code offset below the sample length).
+- Dedup: `dedup_on_and_off_agree_with_emulation` also scans a zip of infected hosts (duplicated)
+  next to a packed member. Fuzz targets: `infector_candidates` (raw input and a template host
+  with fuzzed code and entry point; bounds, determinism, deadline prefix), `emu_proto_decode` (the
+  client sends a start offset), `emu_worker_run` (a fuzzed start address; an invalid image RVA
+  runs nothing), `engine_carve` (`VIRUS-SELF-DECRYPT` is 40 points, the `Emulation` source never
+  exceeds 40 per object, nothing below a dump).
+- `av-core`: `emulation_is_capped_and_never_decisive` (cap 40). The System32 calibration prints
+  the file-infector candidates of every top-level PE (reputation, verdict, hooks) and must stay at
+  0 Malicious / 0 Suspicious.
+- Changed exact expectations (intentional, documented in D-119): `av-core`
+  `emulation_is_capped_and_never_decisive` (the flood of emulation signals is now Suspicious 40
+  instead of Clean 10, the cap having been raised by the refresh; new exact assertions for the
+  virus signal alone and next to the PE cap); `av-emu-proto` `hostile_client_payloads_are_rejected`
+  (the `Request` payload is 51 bytes, not 50, and "short" cuts at 50: the start flag is part of
+  the payload); `av-scan` `emu::tests::failed_handshakes_are_unavailable` (the expected text
+  names `VERSION + 1` instead of the literal 2, which is now the current version).

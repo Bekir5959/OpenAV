@@ -19,7 +19,7 @@ use av_testkit::emu::{STUB_LEN, STUB_TARGET, StubArch, endless_loop, returns, wr
 
 use crate::logcap::{Captured, parse};
 use crate::tracker::{Collector, MAX_INTERVALS, Written};
-use crate::{configure, emulate};
+use crate::{configure, emulate, emulate_from, image_start};
 
 fn limits() -> Limits {
     Limits {
@@ -250,6 +250,113 @@ fn x64_stub_is_written_then_executed_and_dumped() {
     assert_stub(StubArch::X64, Arch::X64);
 }
 
+fn wx_count(out: &crate::Outcome) -> usize {
+    out.events
+        .iter()
+        .filter(|e| matches!(e, Event::WriteExecute { .. }))
+        .count()
+}
+
+/// Phase 6.5 WP E (D-117): raw code starts at the requested offset. A stub behind 16 bytes of
+/// `ud2` faults from the first byte and decodes EICAR from its own start; an offset outside
+/// the code is refused without running anything.
+#[test]
+fn raw_code_starts_at_the_requested_offset() {
+    for (arch, hint) in [(StubArch::X64, Arch::X64), (StubArch::X86, Arch::X86)] {
+        let mut code = [0x0f, 0x0b].repeat(8);
+        code.extend_from_slice(&write_execute_stub(arch));
+        let from_start = emulate(&code, SampleKind::Code, hint, &limits());
+        assert_eq!(from_start.done.status, Status::Faulted, "{arch:?}");
+        assert_eq!(wx_count(&from_start), 0);
+        assert!(from_start.dumps.is_empty());
+        let from_stub = emulate_from(&code, SampleKind::Code, hint, &limits(), Some(16));
+        assert_eq!(wx_count(&from_stub), 1, "{arch:?}: {from_stub:?}");
+        assert_eq!(from_stub.dumps.len(), 1);
+        assert_eq!(from_stub.dumps[0].data, av_testkit::eicar(), "{arch:?}");
+        let refused = emulate_from(
+            &code,
+            SampleKind::Code,
+            hint,
+            &limits(),
+            Some(u32::try_from(code.len()).unwrap()),
+        );
+        assert_eq!(refused.done.status, Status::Unsupported);
+        assert_eq!(refused.done.instructions, 0);
+        assert!(matches!(
+            refused.events.as_slice(),
+            [Event::Unsupported {
+                what: Unsupported::Format,
+                name,
+                ..
+            }] if name == "start offset 0x110 is outside the code"
+        ));
+    }
+}
+
+/// Phase 6.5 WP E: the infected testkit host's added code (its last section, run as raw code
+/// from the decoder's offset) decrypts EICAR into its own section and runs it, on every host.
+#[test]
+fn infected_host_tail_decrypts_from_the_decoder() {
+    use av_testkit::authenticode::Bits;
+    use av_testkit::emu::{HOST_LAST_RVA, INFECTED_DECODER_RVA, Infection, infected_host};
+    for (bits, arch) in [(Bits::Pe64, Arch::X64), (Bits::Pe32, Arch::X86)] {
+        for infection in [Infection::EntryPoint, Infection::Epo] {
+            let host = infected_host(bits, infection);
+            // The last section: file offset 0x800, 0x200 bytes.
+            let tail = &host[0x800..0xa00];
+            let offset = INFECTED_DECODER_RVA - HOST_LAST_RVA;
+            let out = emulate_from(tail, SampleKind::Code, arch, &limits(), Some(offset));
+            assert_eq!(wx_count(&out), 1, "{bits:?} {infection:?}: {out:?}");
+            assert_eq!(
+                out.dumps[0].data,
+                av_testkit::eicar(),
+                "{bits:?} {infection:?}"
+            );
+        }
+    }
+}
+
+/// Phase 6.5 WP E: a start RVA must lie inside a section and the image.
+#[test]
+fn image_start_addresses_are_validated() {
+    use av_testkit::authenticode::Bits;
+    use av_testkit::emu::{INFECTED_DECODER_RVA, Infection, infected_host};
+    let host = infected_host(Bits::Pe64, Infection::Epo);
+    assert_eq!(image_start(&host, INFECTED_DECODER_RVA), Ok(()));
+    assert_eq!(image_start(&host, 0x1000), Ok(()));
+    assert_eq!(image_start(&host, 0x31ff), Ok(()));
+    assert_eq!(
+        image_start(&host, 0x3200),
+        Err("start RVA 0x3200 is outside every section".to_owned())
+    );
+    assert_eq!(
+        image_start(&host, 0x10),
+        Err("start RVA 0x10 is outside every section".to_owned())
+    );
+    assert_eq!(
+        image_start(&host, 0x4000),
+        Err("start RVA 0x4000 is beyond the image (size 0x4000)".to_owned())
+    );
+    assert!(image_start(b"MZ not a PE", 0x1000).is_err());
+    // Refused before anything is loaded (on every host): `Unsupported` with the reason.
+    let out = emulate_from(
+        &host,
+        SampleKind::Image,
+        Arch::Auto,
+        &limits(),
+        Some(0x3200),
+    );
+    assert_eq!(out.done.status, Status::Unsupported);
+    assert!(matches!(
+        out.events.as_slice(),
+        [Event::Unsupported {
+            what: Unsupported::Format,
+            name,
+            ..
+        }] if name == "start RVA 0x3200 is outside every section"
+    ));
+}
+
 #[test]
 fn x86_stub_is_written_then_executed_and_dumped() {
     assert_stub(StubArch::X86, Arch::X86);
@@ -406,6 +513,35 @@ fn pe_images_run_with_the_host_dlls() {
             out.dumps.iter().any(|d| d.data == av_testkit::eicar()),
             "{bits:?}: {out:?}"
         );
+    }
+}
+
+/// Windows, Phase 6.5 WP E: the infected testkit hosts, loaded with the host's DLLs and started
+/// at the decoder (the entry point or the EPO call target), decrypt EICAR and run it; the EPO
+/// host started at its entry point reaches the decoder through its redirected call.
+#[cfg(windows)]
+#[test]
+fn infected_hosts_run_from_the_decoder() {
+    use av_testkit::authenticode::Bits;
+    use av_testkit::emu::{INFECTED_DECODER_RVA, Infection, infected_host};
+    for bits in [Bits::Pe64, Bits::Pe32] {
+        for infection in [Infection::EntryPoint, Infection::Epo] {
+            let host = infected_host(bits, infection);
+            let mut l = limits();
+            l.max_memory = crate::WORKER_MAX_MEMORY;
+            for start in [Some(INFECTED_DECODER_RVA), None] {
+                let out = emulate_from(&host, SampleKind::Image, Arch::Auto, &l, start);
+                assert_eq!(
+                    wx_count(&out),
+                    1,
+                    "{bits:?} {infection:?} {start:?}: {out:?}"
+                );
+                assert!(
+                    out.dumps.iter().any(|d| d.data == av_testkit::eicar()),
+                    "{bits:?} {infection:?} {start:?}: {out:?}"
+                );
+            }
+        }
     }
 }
 
