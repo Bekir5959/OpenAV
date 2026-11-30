@@ -7,7 +7,17 @@
 > worker gives `Partial` ("emulation unavailable"), never Clean. Passive: emulation only produces
 > signals and dumps for scanning; it never executes anything on the host.
 >
-> **Status (2026-11-29):** WP A is implemented (`av-emu-proto`, D-102; fuzz target
+> **Status (2026-11-30): Phase 6.5 is done.** Windows CI acceptance: WP B run 29 (PE emulation
+> with the host DLLs, stdio isolation), WP C run 31 (real-worker EICAR dump, UPX case:
+> `EMU-UNPACKED-CLEAN`, packer points capped; System32 0/0 with 0 files emulated), WP D run 33
+> (pinned rule counts on the Windows checkout; System32 0/0 with 29 distinct `CAPA-*` matches,
+> 1,587 in total — e.g. anti-VM and analysis-tool strings in clean OS files, which confirms the
+> Info-only policy of D-114), WP E run 34 (real-worker infected hosts; System32 0/0 with no infector candidate — four very large
+> binaries only report the 16 MiB disassembly cut). Open items:
+> two very large System32 binaries hit the capa string limit (`Partial`); libmwemu stops at some
+> APIs (e.g. `RtlFlsGetValue2`), which keeps such runs `Partial` (D-111 (b)). Details per WP:
+>
+> WP A is implemented (`av-emu-proto`, D-102; fuzz target
 > `emu_proto_decode`). WP B is implemented: part 1, the scanner-side client `av-scan::emu`
 > (launch, watchdog, double enforcement, never-silent `Partial`; D-103); part 2, the
 > `av-emu-worker` program with libmwemu `=1.0.2` (admitted by D-105 with two documented
@@ -15,23 +25,23 @@
 > images on Windows with the host DLLs, W→X tracking with dumps, budgets, the D-105 (b) guard test,
 > the testkit write→execute stubs, `EngineConfig::emu_worker` (D-107..D-109) and the
 > `emu_worker_run` fuzz target. Its acceptance (testkit stub → W→X event + EICAR dump through the
-> real worker and client) passes on Linux; the Windows PE tests (x64 and x86 with the host DLLs, through the worker
-> process) and the stdio isolation test pass on the Windows CI runner (run 29).
+> real worker and client) passes on Linux; the Windows PE tests (x64 and x86 with the host DLLs,
+> through the worker process) and the stdio isolation test pass on the Windows CI runner (run 29;
+> the DLL closure of D-113 since run 31).
 > WP C is implemented (D-110..D-112): the engine stage `Emulation` (gated on whole PE/MZ objects
 > with a packing indication and `Unknown` reputation, ≤ 4 per file, skipped by the H-1 gate),
 > `<emu-dump:0x…>` children scanned by the full pipeline and never emulated again,
 > `SignalSource::Emulation` (cap 10), `EMU-WX-EXEC` (Info), `EMU-UNPACKED-CLEAN`, `Partial` for every
 > candidate that cannot be emulated, dedup and fuzz coverage; its Linux tests pass with a fake
-> worker, the real-worker acceptance and the UPX case run on the Windows CI runner (still to be
-> run). `VIRUS-SELF-DECRYPT` moves to WP E (D-111 (d)). WP D is implemented (D-114..D-116):
+> worker, the real-worker acceptance and the UPX case pass on the Windows CI runner (run 31). `VIRUS-SELF-DECRYPT` moves to WP E (D-111 (d)). WP D is implemented (D-114..D-116):
 > capa-rules vendored unmodified at commit `ffd03fc` under `rules/capa/` (663 rules), the bounded
 > matcher `av-scan::capa` (own YAML tree over `saphyr-parser` events, capa 10.0.0 semantics, an
 > exactness analysis: 273 rules matched — file scope 118, call 80, span of calls 75 — and 390
 > listed with their first reason, pinned by a test and printed by `av-cli rules check`), the engine
 > stage `Capabilities` (skippable by the H-1 gate) with `Info` signals `CAPA-*` of the new source
 > `Capability` (cap 20), fuzz targets `capa_rules_parse` and `capa_match`; its Linux tests pass
-> (the trace acceptance through the fake worker), the System32 calibration runs on the Windows CI
-> runner (still to be run). WP E is implemented (D-117..D-119): the protocol's optional start
+> (the trace acceptance through the fake worker), the System32 calibration passes on the Windows CI
+> runner (run 33). WP E is implemented (D-117..D-119): the protocol's optional start
 > address (`Request::start_rva`, protocol version 2) validated by the worker against the image
 > and its sections, the file-infector candidate finder `av-scan::pe::infector` (entry point in
 > the last section or a host `call`/`jmp rel32` into it found by a bounded `iced-x86` linear
@@ -41,9 +51,7 @@
 > testkit "infected" hosts (entry point and EPO, PE32 and PE32+) instead of an executable
 > simulator, and the fuzz target `infector_candidates`; its Linux tests pass with the fake worker
 > and the real worker on raw code, the real-worker acceptance on PE hosts and the System32
-> calibration (which now prints the infector candidates) run on the Windows CI runner (still to
-> be run). With WP E all work packages of Phase 6.5 are implemented; the phase is done only when
-> the Windows CI acceptance of WP C, D and E passes. The JSON frame
+> calibration (which now prints the infector candidates) pass on the Windows CI runner (run 34). The JSON frame
 > encoding of WP A is dropped (D-102 (e)).
 
 ## 1. Engines (D-98, supersedes the engine part of D-97)

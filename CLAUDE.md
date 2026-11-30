@@ -32,7 +32,7 @@ Licence: **AGPL-3.0-or-later** with an AGPL v3 §7 additional permission (`LICEN
 | `docs/STANDARDS.md` | International standards alignment ("aligned, not certified") and claims we must never make |
 | `docs/CRYPTO_POLICY.md`, `docs/PRIVACY.md` | Approved algorithms and key management; privacy/transparency statement |
 
-**Status (2026-11-29):** Phase 1 (static CLI scanner) is implemented: `av-cli scan` with hash DB,
+**Status (2026-11-30):** Phase 1 (static CLI scanner) is implemented: `av-cli scan` with hash DB,
 YARA-X, file type, archives (zip/7z/tar/gz/rar), PE analysis, name tricks, Authenticode and a
 per-object JSON report; its System32 false-positive acceptance is met on the Windows CI runner
 (21,527 files, 0 Malicious, 0 Suspicious, D-45). CI runs on GitHub-hosted runners
@@ -64,19 +64,13 @@ findings are fixed (D-88..D-94) and Windows CI is green (run 27; report
 `docs/audits/2026-11-29-phase1_5.md`). Since D-63 the project is licensed AGPL-3.0-or-later (with the `LICENSE-EXCEPTION`
 §7 permission); UnRAR lives only in the separate permissive program `av-rar-worker` (D-80..D-83,
 `docs/RAR_WORKER_PLAN.md`), whose Windows CI runs are green. The VIRUSKOV addendum is accepted (D-71).
-Phase 6.5 (emulation, `docs/PHASE6_5_PLAN.md`, D-98/D-99) is in progress: WP A (`av-emu-proto`,
-D-102) and WP B (scanner client `av-scan::emu`, D-103; the libmwemu worker `av-emu-worker`,
-D-105..D-109) are implemented; WP C (engine stage `Emulation`, `<emu-dump:0x…>` children,
-`EMU-WX-EXEC` / `EMU-UNPACKED-CLEAN`, D-110..D-112) is implemented, its Windows CI acceptance
-(real worker, UPX case) is still to run; WP D (capability rules: capa-rules vendored under
-`rules/capa/`, the bounded matcher `av-scan::capa`, engine stage `Capabilities`, `Info` signals
-`CAPA-*`, D-114..D-116) is implemented, its System32 calibration on Windows CI is still to run;
-WP E (file-infector candidates: `av-scan::pe::infector` with an `iced-x86` linear sweep, the
-protocol's start address, candidate runs, `VIRUS-SELF-DECRYPT` with the `Emulation` cap at 40,
-fuzz target `infector_candidates`, D-117..D-119) is implemented, its real-worker acceptance on
-Windows CI is still to run. All Phase 6.5 work packages are implemented; the phase is done once
-the Windows CI acceptance of WP C, D and E passes.
-Next: finish Phase 6.5, then Phase 7 (`docs/PHASE7_PLAN.md`)
+Phase 6.5 (emulation, `docs/PHASE6_5_PLAN.md`, D-98/D-99) is **done**: the protocol `av-emu-proto`
+(D-102, version 2 with a start address, D-117), the client `av-scan::emu` (D-103), the libmwemu
+worker `av-emu-worker` (D-105..D-109, private DLL closure D-113), the engine stage `Emulation`
+with `<emu-dump:0x…>` children (D-110..D-112), capability rules `av-scan::capa` over vendored
+capa-rules with Info signals `CAPA-*` (D-114..D-116) and file-infector candidates with
+`VIRUS-SELF-DECRYPT` (D-117..D-119); Windows CI acceptance runs 29, 31, 33 and 34.
+Next: Phase 7 (`docs/PHASE7_PLAN.md`)
 and Phase 8; the next independent audit follows Phase 8 (D-95). Maintainer protection goals are in
 `docs/PLAN_ADDENDUM_PROTECTION.md` (D-100, D-101).
 
