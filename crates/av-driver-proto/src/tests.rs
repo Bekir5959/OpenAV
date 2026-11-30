@@ -14,8 +14,8 @@ fn request(path: &[u16]) -> ExecRequest<'_> {
         request_id: 7,
         pid: 4242,
         process_create_time: 133_000_000_000_000_000,
-        file_id: 0x0001_0000_0000_1234,
-        volume_serial: 0x9abc_def0,
+        volume_serial: 0x1234_5678_9abc_def0,
+        file_id: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
         flags: ExecFlags::IMAGE.union(ExecFlags::REMOVABLE),
         path: WidePath::Units(path),
     }
@@ -72,14 +72,18 @@ fn exec_request_layout_is_fixed() {
     assert_eq!(&body[0..8], &7u64.to_le_bytes());
     assert_eq!(&body[8..16], &4242u64.to_le_bytes());
     assert_eq!(&body[16..24], &133_000_000_000_000_000u64.to_le_bytes());
-    assert_eq!(&body[24..32], &0x0001_0000_0000_1234u64.to_le_bytes());
-    assert_eq!(&body[32..36], &0x9abc_def0u32.to_le_bytes());
-    assert_eq!(&body[36..38], &5u16.to_le_bytes());
+    assert_eq!(&body[24..32], &0x1234_5678_9abc_def0u64.to_le_bytes());
     assert_eq!(
-        &body[38..40],
+        &body[32..48],
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    );
+    assert_eq!(&body[48..50], &5u16.to_le_bytes());
+    assert_eq!(
+        &body[50..52],
         &u16::try_from(path.len()).unwrap().to_le_bytes()
     );
-    assert_eq!(&body[40..42], &u16::from(b'\\').to_le_bytes());
+    assert_eq!(&body[52..56], &[0; 4]);
+    assert_eq!(&body[56..58], &u16::from(b'\\').to_le_bytes());
 
     let Message::ExecRequest(back) = Message::decode_from_driver(&buf).unwrap() else {
         panic!("not a request");
@@ -96,7 +100,8 @@ fn fixed_lengths() {
     assert_eq!(EXEC_VERDICT_LEN, 32);
     assert_eq!(STATS_LEN, 104);
     assert_eq!(MAX_CONTROL_LEN, 24);
-    assert_eq!(MAX_EXEC_REQUEST_LEN, 2104);
+    assert_eq!(MAX_EXEC_REQUEST_LEN, 2120);
+    assert_eq!(EXEC_REQUEST_FIXED_LEN, 56);
     assert_eq!(USER_VERDICT_REPLY_LEN, 48);
     let verdict = ExecVerdict {
         request_id: u64::MAX,
@@ -226,28 +231,30 @@ fn exec_request_field_errors() {
     assert_eq!(patch(body + 16, &0u64.to_le_bytes()), Ok(()));
     // Unknown flag bits, both or neither of IMAGE/DATA, a cut-path flag on a short path.
     assert_eq!(
-        patch(body + 36, &0x10u16.to_le_bytes()),
+        patch(body + 48, &0x10u16.to_le_bytes()),
         Err(Error::BadFlags)
     );
-    assert_eq!(patch(body + 36, &3u16.to_le_bytes()), Err(Error::BadFlags));
-    assert_eq!(patch(body + 36, &4u16.to_le_bytes()), Err(Error::BadFlags));
-    assert_eq!(patch(body + 36, &9u16.to_le_bytes()), Err(Error::BadFlags));
-    assert_eq!(patch(body + 36, &2u16.to_le_bytes()), Ok(()));
+    assert_eq!(patch(body + 48, &3u16.to_le_bytes()), Err(Error::BadFlags));
+    assert_eq!(patch(body + 48, &4u16.to_le_bytes()), Err(Error::BadFlags));
+    assert_eq!(patch(body + 48, &9u16.to_le_bytes()), Err(Error::BadFlags));
+    assert_eq!(patch(body + 48, &2u16.to_le_bytes()), Ok(()));
     // Unit count not matching the body length, above the cap; a NUL unit.
-    assert_eq!(patch(body + 38, &2u16.to_le_bytes()), Err(Error::BadLength));
-    assert_eq!(patch(body + 38, &0u16.to_le_bytes()), Err(Error::BadLength));
+    assert_eq!(patch(body + 50, &2u16.to_le_bytes()), Err(Error::BadLength));
+    assert_eq!(patch(body + 50, &0u16.to_le_bytes()), Err(Error::BadLength));
     assert_eq!(
         patch(
-            body + 38,
+            body + 50,
             &u16::try_from(MAX_PATH_UNITS + 1).unwrap().to_le_bytes()
         ),
         Err(Error::PathTooLong)
     );
-    assert_eq!(patch(body + 40, &[0, 0]), Err(Error::PathHasNul));
+    assert_eq!(patch(body + 56, &[0, 0]), Err(Error::PathHasNul));
+    // Reserved bytes after the unit count.
+    assert_eq!(patch(body + 52, &[0, 0, 1, 0]), Err(Error::ReservedNotZero));
     // Body shorter than the fixed part.
     let mut short = base.clone();
-    short[8..12].copy_from_slice(&39u32.to_le_bytes());
-    short.truncate(HEADER_LEN + 39);
+    short[8..12].copy_from_slice(&55u32.to_le_bytes());
+    short.truncate(HEADER_LEN + 55);
     assert_eq!(Message::decode(&short), Err(Error::BadLength));
 }
 
@@ -415,8 +422,13 @@ fn random_message<'a>(rng: &mut Rng, path: &'a mut Vec<u16>) -> Message<'a> {
                 request_id: rng.next(),
                 pid,
                 process_create_time: rng.next(),
-                file_id: rng.next(),
-                volume_serial: u32::try_from(rng.below(u64::from(u32::MAX))).unwrap(),
+                volume_serial: rng.next(),
+                file_id: {
+                    let mut id = [0u8; 16];
+                    id[..8].copy_from_slice(&rng.next().to_le_bytes());
+                    id[8..].copy_from_slice(&rng.next().to_le_bytes());
+                    id
+                },
                 flags,
                 path: WidePath::Units(path),
             })
@@ -507,7 +519,7 @@ fn property_random_bodies() {
     let mut accepted = 0u32;
     for _ in 0..50_000 {
         // Usually a length some kind accepts (a request with a path of 0..=3 units).
-        let lengths = [0, 8, 16, 40, 42, 44, 46, 88];
+        let lengths = [0, 8, 16, 56, 58, 60, 62, 88];
         let body_len = if rng.below(4) == 0 {
             usize::try_from(rng.below(128)).unwrap()
         } else {

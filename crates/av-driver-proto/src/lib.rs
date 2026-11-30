@@ -29,7 +29,7 @@
 //!
 //! | Kind | Message | Direction | Port call | Length |
 //! |---|---|---|---|---|
-//! | `0x0101` | [`ExecRequest`] | driver → service | `FltSendMessage` with a reply buffer of [`EXEC_VERDICT_LEN`] | 56 + 2 × path units, at most [`MAX_EXEC_REQUEST_LEN`] |
+//! | `0x0101` | [`ExecRequest`] | driver → service | `FltSendMessage` with a reply buffer of [`EXEC_VERDICT_LEN`] | 72 + 2 × path units, at most [`MAX_EXEC_REQUEST_LEN`] |
 //! | `0x0102` | [`Stats`] | driver → service | `FltSendMessage` **without** reply (answer to [`Control::QueryStats`]) | [`STATS_LEN`] |
 //! | `0x0201` | [`ExecVerdict`] | service → driver | `FilterReplyMessage` (after `FILTER_REPLY_HEADER`) | [`EXEC_VERDICT_LEN`] |
 //! | `0x0301` | [`Control::SetMode`] | service → driver | `FilterSendMessage`, no output buffer | 24 |
@@ -75,7 +75,7 @@ pub const PORT_NAME_UTF16: [u16; 11] = ascii_to_utf16(PORT_NAME);
 /// exactly this length and [`ExecFlags::PATH_TRUNCATED`] is set; never cut silently.
 pub const MAX_PATH_UNITS: usize = 1024;
 /// Fixed part of an [`ExecRequest`] body (the path follows).
-pub const EXEC_REQUEST_FIXED_LEN: usize = 40;
+pub const EXEC_REQUEST_FIXED_LEN: usize = 56;
 /// Longest [`ExecRequest`] (the longest path).
 pub const MAX_EXEC_REQUEST_LEN: usize = HEADER_LEN + EXEC_REQUEST_FIXED_LEN + 2 * MAX_PATH_UNITS;
 /// Length of an [`ExecVerdict`]: the driver's `FltSendMessage` reply buffer length.
@@ -357,10 +357,11 @@ pub struct ExecRequest<'a> {
     /// Creation time of the requestor (`PsGetProcessCreateTimeQuadPart`, 100 ns since 1601);
     /// zero when unavailable. With the PID it guards against PID reuse.
     pub process_create_time: u64,
-    /// File ID (`FileInternalInformation` index number).
-    pub file_id: u64,
-    /// Serial number of the file's volume.
-    pub volume_serial: u32,
+    /// Serial number of the file's volume (`FILE_ID_INFORMATION::VolumeSerialNumber`).
+    pub volume_serial: u64,
+    /// 128-bit file ID (`FILE_ID_INFORMATION::FileId`, from `FileIdInformation`; NTFS puts
+    /// its 64-bit file reference in the low 8 bytes, ReFS uses all 16).
+    pub file_id: [u8; 16],
     /// Exactly one of [`ExecFlags::IMAGE`] and [`ExecFlags::DATA`], plus details.
     pub flags: ExecFlags,
     /// NT path of the file (the opened name), possibly cut (see the flags).
@@ -521,10 +522,11 @@ impl<'a> Message<'a> {
                 w.u64(r.request_id)?;
                 w.u64(r.pid)?;
                 w.u64(r.process_create_time)?;
-                w.u64(r.file_id)?;
-                w.u32(r.volume_serial)?;
+                w.u64(r.volume_serial)?;
+                w.bytes(&r.file_id)?;
                 w.u16(r.flags.bits())?;
                 w.u16(units)?;
+                w.u32(0)?;
                 for unit in r.path.units() {
                     w.u16(unit)?;
                 }
@@ -617,10 +619,11 @@ impl<'a> Message<'a> {
                 let request_id = r.u64()?;
                 let pid = r.u64()?;
                 let process_create_time = r.u64()?;
-                let file_id = r.u64()?;
-                let volume_serial = r.u32()?;
+                let volume_serial = r.u64()?;
+                let file_id = r.array::<16>()?;
                 let flags = ExecFlags::from_bits(r.u16()?)?;
                 let units = usize::from(r.u16()?);
+                r.zero32()?;
                 if units > MAX_PATH_UNITS {
                     return Err(Error::PathTooLong);
                 }
@@ -634,8 +637,8 @@ impl<'a> Message<'a> {
                     request_id,
                     pid,
                     process_create_time,
-                    file_id,
                     volume_serial,
+                    file_id,
                     flags,
                     path: WidePath::Le(r.bytes(path_bytes)?),
                 })

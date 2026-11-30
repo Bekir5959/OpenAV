@@ -4,7 +4,8 @@
 //! `IRP_MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION`.
 //!
 //! For an image section or an executable data section requested from user mode by a process other
-//! than the client, the driver builds an `ExecRequest` (requestor, file identity, opened NT name),
+//! than the client, the driver builds an `ExecRequest` (requestor, `FileIdInformation` identity,
+//! opened NT name),
 //! sends it to the client with `FltSendMessage` and a 3 s timeout, and validates the reply. Only a
 //! `Block` verdict in `Enforce` mode fails the mapping (`STATUS_ACCESS_DENIED`); every failure
 //! allows and is counted. The post-operation of this IRP is never registered (name queries are not
@@ -20,16 +21,16 @@ use av_driver_proto::{
     EXEC_VERDICT_LEN, ExecFlags, ExecRequest, MAX_EXEC_REQUEST_LEN, WidePath, encode_exec_request,
 };
 use av_flt_sys::{
-    _FILE_FS_VOLUME_INFORMATION, _FILE_INFORMATION_CLASS, _FILE_INTERNAL_INFORMATION,
-    _FLT_PREOP_CALLBACK_STATUS, _FLT_VOLUME_PROPERTIES, _FS_FILTER_SECTION_SYNC_TYPE, _FSINFOCLASS,
-    _IO_STATUS_BLOCK, _IO_STATUS_BLOCK__bindgen_ty_1, _LARGE_INTEGER, FILE_REMOVABLE_MEDIA,
-    FLT_FILE_NAME_OPENED, FLT_FILE_NAME_QUERY_ALWAYS_ALLOW_CACHE_LOOKUP, FLT_PREOP_CALLBACK_STATUS,
+    _FILE_ID_INFORMATION, _FILE_INFORMATION_CLASS, _FLT_PREOP_CALLBACK_STATUS,
+    _FLT_VOLUME_PROPERTIES, _FS_FILTER_SECTION_SYNC_TYPE, _IO_STATUS_BLOCK,
+    _IO_STATUS_BLOCK__bindgen_ty_1, _LARGE_INTEGER, FILE_REMOVABLE_MEDIA, FLT_FILE_NAME_OPENED,
+    FLT_FILE_NAME_QUERY_ALWAYS_ALLOW_CACHE_LOOKUP, FLT_PREOP_CALLBACK_STATUS,
     FltGetFileNameInformation, FltGetRequestorProcess, FltGetRequestorProcessId,
-    FltGetVolumeProperties, FltQueryInformationFile, FltQueryVolumeInformation,
-    FltReleaseFileNameInformation, FltSendMessage, NTSTATUS, OPENAV_KERNEL_MODE,
-    OPENAV_POOL_FLAG_PAGED, OPENAV_STATUS_ACCESS_DENIED, OPENAV_STATUS_BUFFER_OVERFLOW,
-    OPENAV_STATUS_PORT_DISCONNECTED, OPENAV_STATUS_TIMEOUT, PCFLT_RELATED_OBJECTS,
-    PFLT_CALLBACK_DATA, PFLT_FILE_NAME_INFORMATION, PVOID, PsGetProcessCreateTimeQuadPart,
+    FltGetVolumeProperties, FltQueryInformationFile, FltReleaseFileNameInformation, FltSendMessage,
+    NTSTATUS, OPENAV_KERNEL_MODE, OPENAV_POOL_FLAG_PAGED, OPENAV_STATUS_ACCESS_DENIED,
+    OPENAV_STATUS_BUFFER_OVERFLOW, OPENAV_STATUS_PORT_DISCONNECTED, OPENAV_STATUS_TIMEOUT,
+    PCFLT_RELATED_OBJECTS, PFLT_CALLBACK_DATA, PFLT_FILE_NAME_INFORMATION, PVOID,
+    PsGetProcessCreateTimeQuadPart,
 };
 
 use crate::filter::nt_success;
@@ -155,13 +156,14 @@ fn ask(
     if is_removable(objects) {
         flags = flags.union(ExecFlags::REMOVABLE);
     }
+    let (volume_serial, file_id) = file_identity(objects);
     let request_id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
     let request = ExecRequest {
         request_id,
         pid,
         process_create_time: requestor_create_time(data),
-        file_id: file_id(objects),
-        volume_serial: volume_serial(objects),
+        volume_serial,
+        file_id,
         flags,
         path: WidePath::Units(path),
     };
@@ -274,15 +276,17 @@ fn requestor_create_time(data: PFLT_CALLBACK_DATA) -> u64 {
     u64::try_from(time).unwrap_or(0)
 }
 
-/// The file's index number (`FileInternalInformation`), 0 when the query fails.
-fn file_id(objects: &av_flt_sys::_FLT_RELATED_OBJECTS) -> u64 {
+/// The file's identity (`FileIdInformation`): the volume serial number and the 128-bit file ID
+/// (exact on NTFS and ReFS). `(0, [0; 16])` when the query fails — the request is still sent,
+/// the service then relies on the name.
+fn file_identity(objects: &av_flt_sys::_FLT_RELATED_OBJECTS) -> (u64, [u8; 16]) {
     if objects.Instance.is_null() || objects.FileObject.is_null() {
-        return 0;
+        return (0, [0; 16]);
     }
-    let mut info = _FILE_INTERNAL_INFORMATION::default();
+    let mut info = _FILE_ID_INFORMATION::default();
     let mut returned: u32 = 0;
-    #[allow(clippy::cast_possible_truncation)] // 8 bytes
-    let size = core::mem::size_of::<_FILE_INTERNAL_INFORMATION>() as u32;
+    #[allow(clippy::cast_possible_truncation)] // 24 bytes
+    let size = core::mem::size_of::<_FILE_ID_INFORMATION>() as u32;
     // SAFETY: instance and file object of this operation (non-null, checked); `info` is a valid
     // buffer of `size` bytes; `returned` is a valid out pointer.
     let status = unsafe {
@@ -291,43 +295,14 @@ fn file_id(objects: &av_flt_sys::_FLT_RELATED_OBJECTS) -> u64 {
             objects.FileObject,
             (&raw mut info).cast(),
             size,
-            _FILE_INFORMATION_CLASS::FileInternalInformation,
+            _FILE_INFORMATION_CLASS::FileIdInformation,
             &mut returned,
         )
     };
-    if !nt_success(status) {
-        return 0;
-    }
-    // SAFETY: QuadPart is the 64-bit view of the LARGE_INTEGER the query filled in.
-    let id = unsafe { info.IndexNumber.QuadPart };
-    id.cast_unsigned()
-}
-
-/// The volume serial number, 0 when the query fails. The label does not fit the fixed buffer;
-/// `STATUS_BUFFER_OVERFLOW` still fills the fixed part, which holds the serial.
-fn volume_serial(objects: &av_flt_sys::_FLT_RELATED_OBJECTS) -> u32 {
-    if objects.Instance.is_null() {
-        return 0;
-    }
-    let mut info = _FILE_FS_VOLUME_INFORMATION::default();
-    let mut iosb = _IO_STATUS_BLOCK::default();
-    #[allow(clippy::cast_possible_truncation)] // a few dozen bytes
-    let size = core::mem::size_of::<_FILE_FS_VOLUME_INFORMATION>() as u32;
-    // SAFETY: the operation's instance (non-null, checked); `info`/`iosb` are valid buffers of
-    // their sizes.
-    let status = unsafe {
-        FltQueryVolumeInformation(
-            objects.Instance,
-            &mut iosb,
-            (&raw mut info).cast(),
-            size,
-            _FSINFOCLASS::FileFsVolumeInformation,
-        )
-    };
-    if nt_success(status) || status == OPENAV_STATUS_BUFFER_OVERFLOW {
-        info.VolumeSerialNumber
+    if nt_success(status) && returned as usize == core::mem::size_of::<_FILE_ID_INFORMATION>() {
+        (info.VolumeSerialNumber, info.FileId.Identifier)
     } else {
-        0
+        (0, [0; 16])
     }
 }
 
