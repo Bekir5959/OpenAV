@@ -66,6 +66,8 @@ impl Convicted {
 pub enum Step {
     /// Move the attacker's current file away (if any) and restore the original content.
     Restore {
+        /// File identity (the journal key).
+        file: FileIdentity,
         /// Backup version.
         version: String,
         /// Where the original content goes.
@@ -75,6 +77,8 @@ pub enum Step {
     },
     /// Someone else changed the file after the attack: restore next to it, overwrite nothing.
     RestoreBeside {
+        /// File identity.
+        file: FileIdentity,
         /// Backup version.
         version: String,
         /// Path of the current (newer) file, kept.
@@ -84,16 +88,33 @@ pub enum Step {
     },
     /// Move a file created by the convicted set into the store.
     RemoveCreated {
+        /// File identity.
+        file: FileIdentity,
         /// Path of the created file.
         path: String,
     },
     /// Nothing can be done for this file.
     Skip {
+        /// File identity.
+        file: FileIdentity,
         /// Path concerned.
         path: String,
         /// Why.
         reason: String,
     },
+}
+
+impl Step {
+    /// The file the step concerns.
+    #[must_use]
+    pub fn file(&self) -> FileIdentity {
+        match self {
+            Self::Restore { file, .. }
+            | Self::RestoreBeside { file, .. }
+            | Self::RemoveCreated { file, .. }
+            | Self::Skip { file, .. } => *file,
+        }
+    }
 }
 
 /// What happened to one step.
@@ -117,9 +138,52 @@ struct Seen {
     pre_existing: bool,
 }
 
-/// Plans the rollback of `convicted` from the journal `records` and the versions in `cache`.
+/// The rollback action that leaves a file handled for good: the original content back at its
+/// path, the attacker's version moved away. Restores beside a newer file and removals of
+/// created files are planned again (harmless: a removed file is gone, a beside-restore never
+/// overwrites), so a different incident on the same file is never hidden.
+const DONE_ACTIONS: &[&str] = &["restored"];
+
+/// When each file was last handled by a completed rollback step, from the journal's rollback
+/// records.
 #[must_use]
-pub fn plan(records: &[Record], convicted: &Convicted, cache: &BackupCache) -> Vec<Step> {
+pub fn rolled_back(records: &[Record]) -> BTreeMap<FileIdentity, u64> {
+    let mut done = BTreeMap::new();
+    for r in records {
+        if let Record::Rollback {
+            time,
+            action,
+            file: Some(file),
+            ..
+        } = r
+            && DONE_ACTIONS.contains(&action.as_str())
+        {
+            let t = done.entry(*file).or_insert(0u64);
+            *t = (*t).max(*time);
+        }
+    }
+    done
+}
+
+/// Plans the rollback of `convicted` from the journal `records` and the versions in `cache`.
+///
+/// A file that a rollback already handled after the set's last change to it is left alone
+/// (`done`, merged with the rollback records in `records`): members of one incident convicted
+/// one after another — a family, a child convicted on its own — never restore the same file
+/// twice (a second restore would find the first one's result and keep it as a "newer" file). A
+/// later attack on a restored file has newer activities and is rolled back again.
+#[must_use]
+pub fn plan(
+    records: &[Record],
+    convicted: &Convicted,
+    cache: &BackupCache,
+    done: &BTreeMap<FileIdentity, u64>,
+) -> Vec<Step> {
+    let mut done = done.clone();
+    for (file, t) in rolled_back(records) {
+        let e = done.entry(file).or_insert(0);
+        *e = (*e).max(t);
+    }
     let mut by_file: BTreeMap<FileIdentity, Vec<Seen>> = BTreeMap::new();
     for r in records {
         if let Record::Activity {
@@ -150,6 +214,16 @@ pub fn plan(records: &[Record], convicted: &Convicted, cache: &BackupCache) -> V
         let Some(first) = seen.iter().find(|s| s.convicted).cloned() else {
             continue;
         };
+        // Both times are FILETIME on the system clock (ETW timestamps; the polling sensor and
+        // the rollback stamp with the same clock). A rollback runs after the sensor delivered
+        // events past the stop, so a handling time is strictly later than every change it
+        // covered.
+        let last_convicted = seen.iter().filter(|s| s.convicted).map(|s| s.time).max();
+        if let (Some(handled), Some(changed)) = (done.get(&file), last_convicted)
+            && *handled > changed
+        {
+            continue;
+        }
         let Some(last) = seen.last().cloned() else {
             continue;
         };
@@ -157,8 +231,12 @@ pub fn plan(records: &[Record], convicted: &Convicted, cache: &BackupCache) -> V
         let created_by_set = first.op == FileOp::Create && !first.pre_existing;
         if created_by_set {
             match (&current, last.convicted) {
-                (Some(path), true) => steps.push(Step::RemoveCreated { path: path.clone() }),
+                (Some(path), true) => steps.push(Step::RemoveCreated {
+                    file,
+                    path: path.clone(),
+                }),
                 (Some(path), false) => steps.push(Step::Skip {
+                    file,
                     path: path.clone(),
                     reason: "created by the convicted process but changed by another process \
                              afterwards; kept"
@@ -179,6 +257,7 @@ pub fn plan(records: &[Record], convicted: &Convicted, cache: &BackupCache) -> V
         };
         let Some(version) = version else {
             steps.push(Step::Skip {
+                file,
                 path: original,
                 reason: "no backup version taken before the convicted process changed it"
                     .to_owned(),
@@ -187,6 +266,7 @@ pub fn plan(records: &[Record], convicted: &Convicted, cache: &BackupCache) -> V
         };
         if last.convicted {
             steps.push(Step::Restore {
+                file,
                 version: version.id.clone(),
                 to: original,
                 current,
@@ -194,11 +274,13 @@ pub fn plan(records: &[Record], convicted: &Convicted, cache: &BackupCache) -> V
         } else {
             match current {
                 Some(cur) => steps.push(Step::RestoreBeside {
+                    file,
                     version: version.id.clone(),
                     to: beside(&cur),
                     current: cur,
                 }),
                 None => steps.push(Step::Restore {
+                    file,
                     version: version.id.clone(),
                     to: original,
                     current: None,
@@ -253,6 +335,7 @@ pub fn execute(
                 version,
                 to,
                 current,
+                ..
             } => {
                 let mut notes = Vec::new();
                 let mut moved_ok = true;
@@ -287,7 +370,14 @@ pub fn execute(
                 match cache.restore_to(version, &target) {
                     Ok(p) => {
                         notes.push(format!("restored {} from {version}", p.display()));
-                        (moved_ok, notes.join("; "), "restored", to.clone())
+                        // `restored` only when the attacker's version was moved away too; the
+                        // journal's "handled" rule reads exactly this action.
+                        let action = if moved_ok {
+                            "restored"
+                        } else {
+                            "restored-incomplete"
+                        };
+                        (moved_ok, notes.join("; "), action, to.clone())
                     }
                     Err(e) => {
                         notes.push(format!("restore of {version} failed: {e}"));
@@ -299,6 +389,7 @@ pub fn execute(
                 version,
                 current,
                 to,
+                ..
             } => {
                 let target = free_beside(current);
                 match cache.restore_to(version, &target) {
@@ -320,7 +411,7 @@ pub fn execute(
                     ),
                 }
             }
-            Step::RemoveCreated { path } => {
+            Step::RemoveCreated { path, .. } => {
                 if std::fs::symlink_metadata(path).is_err() {
                     (
                         true,
@@ -352,7 +443,7 @@ pub fn execute(
                     }
                 }
             }
-            Step::Skip { path, reason } => (false, reason.clone(), "skipped", path.clone()),
+            Step::Skip { path, reason, .. } => (false, reason.clone(), "skipped", path.clone()),
         };
         let _ = cache.journal().append(&Record::Rollback {
             time: now(),
@@ -360,6 +451,7 @@ pub fn execute(
             action: action.to_owned(),
             path,
             detail: detail.clone(),
+            file: Some(step.file()),
         });
         results.push(StepResult {
             step: step.clone(),
@@ -538,7 +630,7 @@ mod tests {
         ));
 
         let convicted = Convicted::new(launcher, []);
-        let steps = plan(&rec, &convicted, &cache);
+        let steps = plan(&rec, &convicted, &cache, &BTreeMap::new());
         assert_eq!(steps.len(), 4, "{steps:#?}");
         let results = execute(&steps, &mut cache, launcher, &|| t0 + 100);
         assert!(results.iter().all(|r| r.ok), "{results:#?}");
@@ -611,7 +703,7 @@ mod tests {
         let p = Proc { pid: 5, start: 6 };
         let t0 = 1000 + CAPTURE_MARGIN + 10;
         let rec = vec![act(t0, p, &[], FileOp::Rename, &locked, None, id, true)];
-        let steps = plan(&rec, &Convicted::new(p, []), &cache);
+        let steps = plan(&rec, &Convicted::new(p, []), &cache, &BTreeMap::new());
         assert!(
             matches!(&steps[..], [Step::Restore { to, current: Some(cur), .. }]
                 if Path::new(to) == original && Path::new(cur) == locked),
@@ -621,6 +713,131 @@ mod tests {
         assert!(results.iter().all(|r| r.ok), "{results:#?}");
         assert_eq!(std::fs::read(&original).unwrap(), b"original report");
         assert!(!locked.exists());
+    }
+
+    /// One incident, several convictions: the family (launcher + two children) is rolled back,
+    /// then one child is convicted on its own (or the offline rollback runs again). The second
+    /// plan finds every file already handled after the children's last change and does
+    /// nothing: no file is restored twice and no `.openav-restored` duplicate appears. A later
+    /// attack on a restored file is rolled back again.
+    #[test]
+    fn overlapping_convictions_restore_each_file_once() {
+        let t = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(t.path()).unwrap();
+        let state = private_dir(&base, "state");
+        let work = base.join("work");
+        std::fs::create_dir(&work).unwrap();
+        let (mut cache, _) = BackupCache::open(&state, BackupConfig::default()).unwrap();
+        let launcher = Proc { pid: 300, start: 1 };
+        let child_a = Proc { pid: 301, start: 2 };
+        let child_b = Proc { pid: 302, start: 3 };
+        let t0 = 1000 + CAPTURE_MARGIN + 10;
+        let locked = |p: &Path| PathBuf::from(format!("{}.locked", p.display()));
+        let mut rec = Vec::new();
+        let mut files = Vec::new();
+        for (i, child) in [(0u128, child_a), (1u128, child_b), (2u128, child_a)] {
+            let p = work.join(format!("doc{i}.docx"));
+            std::fs::write(&p, format!("original {i}")).unwrap();
+            let id = FileIdentity::Id {
+                volume: 1,
+                index: i,
+            };
+            cache.capture(&p, id, None, || 1000).unwrap();
+            std::fs::write(&p, b"\x8f ciphertext").unwrap();
+            std::fs::rename(&p, locked(&p)).unwrap();
+            let tm = t0 + u64::try_from(i).unwrap() * 10;
+            rec.push(act(
+                tm,
+                child,
+                &[launcher],
+                FileOp::Modify,
+                &p,
+                None,
+                id,
+                true,
+            ));
+            rec.push(act(
+                tm + 1,
+                child,
+                &[launcher],
+                FileOp::Rename,
+                &locked(&p),
+                Some(&p),
+                id,
+                true,
+            ));
+            files.push((p, id));
+        }
+        // Both children also touched doc2 (the same file).
+        let (p2, id2) = files[2].clone();
+        rec.push(act(
+            t0 + 25,
+            child_b,
+            &[launcher],
+            FileOp::Modify,
+            &locked(&p2),
+            None,
+            id2,
+            true,
+        ));
+
+        let family = Convicted::new(launcher, [child_a, child_b]);
+        let steps = plan(&rec, &family, &cache, &BTreeMap::new());
+        assert_eq!(steps.len(), 3, "{steps:#?}");
+        let results = execute(&steps, &mut cache, launcher, &|| t0 + 100);
+        assert!(results.iter().all(|r| r.ok), "{results:#?}");
+
+        // The child convicted on its own afterwards: the journal's rollback records say every
+        // one of its files was handled after its last change.
+        let records = {
+            let mut all = rec.clone();
+            all.extend(cache.journal().read().unwrap().records);
+            all
+        };
+        let again = plan(
+            &records,
+            &Convicted::new(child_b, []),
+            &cache,
+            &BTreeMap::new(),
+        );
+        assert!(again.is_empty(), "{again:#?}");
+        // The same from the guard's in-memory map instead of the journal.
+        let done: BTreeMap<FileIdentity, u64> =
+            files.iter().map(|(_, id)| (*id, t0 + 100)).collect();
+        assert!(plan(&rec, &Convicted::new(child_a, []), &cache, &done).is_empty());
+        for (p, _) in &files {
+            assert!(std::fs::read_to_string(p).unwrap().starts_with("original"));
+        }
+        let duplicates: Vec<_> = std::fs::read_dir(&work)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(RESTORED_SUFFIX))
+            .collect();
+        assert!(duplicates.is_empty(), "{duplicates:?}");
+
+        // A new attack on doc0 after the rollback is rolled back again.
+        let (p0, id0) = files[0].clone();
+        let mut later = records;
+        later.push(act(
+            t0 + 500,
+            child_a,
+            &[launcher],
+            FileOp::Modify,
+            &p0,
+            None,
+            id0,
+            true,
+        ));
+        let steps = plan(
+            &later,
+            &Convicted::new(child_a, []),
+            &cache,
+            &BTreeMap::new(),
+        );
+        assert!(
+            steps.iter().any(|s| s.file() == id0),
+            "a newer attack is not hidden by the earlier rollback: {steps:#?}"
+        );
     }
 
     #[test]
@@ -640,7 +857,7 @@ mod tests {
             FileIdentity::path("/x/y.txt"),
             true,
         )];
-        let steps = plan(&rec, &Convicted::new(p, []), &cache);
+        let steps = plan(&rec, &Convicted::new(p, []), &cache, &BTreeMap::new());
         assert!(matches!(&steps[..], [Step::Skip { reason, .. }] if reason.contains("no backup")));
         // Compared as paths (component by component): the new name is joined with the
         // platform's separator, the directory is kept.

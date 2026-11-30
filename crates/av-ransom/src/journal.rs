@@ -132,6 +132,9 @@ pub enum Record {
         path: String,
         /// Details (item ids, reasons).
         detail: String,
+        /// The file the step concerned (absent in journals written before it was recorded).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file: Option<FileIdentity>,
     },
 }
 
@@ -359,6 +362,7 @@ mod tests {
             action: "skipped".to_owned(),
             path: "p".repeat(MAX_LINE),
             detail: String::new(),
+            file: None,
         };
         let t = tempfile::tempdir().unwrap();
         let mut j = Journal::new(av_fs::open_dir_no_follow(t.path()).unwrap());

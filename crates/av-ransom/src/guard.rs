@@ -407,6 +407,9 @@ pub struct Guard {
     files: HashMap<FileIdentity, FileInfo>,
     by_path: HashMap<String, FileIdentity>,
     responded: BTreeSet<ProcessKey>,
+    /// When each file was last handled by a completed rollback step (this run and earlier
+    /// runs in the journal): one incident never restores a file twice.
+    rolled_back: BTreeMap<FileIdentity, u64>,
     suspicious: BTreeSet<ProcessKey>,
     malicious: BTreeSet<ProcessKey>,
     pending: Vec<Pending>,
@@ -558,6 +561,7 @@ impl Guard {
             files: HashMap::new(),
             by_path: HashMap::new(),
             responded: BTreeSet::new(),
+            rolled_back: rollback::rolled_back(&parsed.records),
             suspicious: BTreeSet::new(),
             malicious: BTreeSet::new(),
             pending: Vec::new(),
@@ -880,15 +884,21 @@ impl Guard {
                     self.summary.suspicious = self.summary.suspicious.saturating_add(1);
                 }
             }
-            Verdict::Malicious => {
-                if self.malicious.insert(subject) {
-                    self.summary.malicious = self.summary.malicious.saturating_add(1);
-                }
-                if self.responded.insert(subject) {
-                    self.respond(subject, d, out);
-                }
-            }
+            Verdict::Malicious => self.convict(subject, d, out),
             Verdict::Clean => {}
+        }
+    }
+
+    /// A `Malicious` decision for `subject`: counted, and answered once with its own response.
+    /// A member of an earlier response's tree still gets its own response — that response may
+    /// have been softened, refused or unable to stop it, and its image may differ; files an
+    /// earlier rollback already handled are not planned again (rollback::plan).
+    fn convict(&mut self, subject: ProcessKey, d: Decision, out: &mut Vec<GuardRecord>) {
+        if self.malicious.insert(subject) {
+            self.summary.malicious = self.summary.malicious.saturating_add(1);
+        }
+        if self.responded.insert(subject) {
+            self.respond(subject, d, out);
         }
     }
 
@@ -1235,9 +1245,19 @@ impl Guard {
             }
             let convicted =
                 Convicted::new(p.subject.into(), p.members.iter().map(|m| Proc::from(*m)));
-            let steps = rollback::plan(&self.activities, &convicted, &self.cache);
+            let steps =
+                rollback::plan(&self.activities, &convicted, &self.cache, &self.rolled_back);
             let results =
                 rollback::execute(&steps, &mut self.cache, p.subject.into(), &filetime_now);
+            let handled_at = filetime_now();
+            // The same rule as for the journal's records (rollback::rolled_back): only a
+            // complete restore at the original path counts as handled.
+            for r in results
+                .iter()
+                .filter(|r| r.ok && matches!(r.step, rollback::Step::Restore { .. }))
+            {
+                self.rolled_back.insert(r.step.file(), handled_at);
+            }
             for r in &results {
                 if r.ok {
                     self.summary.restored = self.summary.restored.saturating_add(1);
@@ -1325,7 +1345,9 @@ impl Guard {
         let (mut cache, parsed) =
             BackupCache::open(state_dir, backup).map_err(|e| format!("state directory: {e}"))?;
         let convicted = Convicted::new(subject.into(), members.iter().map(|m| Proc::from(*m)));
-        let steps = rollback::plan(&parsed.records, &convicted, &cache);
+        // The journal's own rollback records keep files handled earlier from being restored
+        // twice.
+        let steps = rollback::plan(&parsed.records, &convicted, &cache, &BTreeMap::new());
         let results = if execute {
             rollback::execute(&steps, &mut cache, subject.into(), &filetime_now)
         } else {
@@ -2061,6 +2083,50 @@ mod tests {
         );
         launcher.kill().unwrap();
         launcher.wait().unwrap();
+    }
+
+    /// The tree's head is convicted first but cannot be touched (unknown creation time: a
+    /// process older than the guard), so its response stops nothing; the child convicted later
+    /// still gets its own response and is suspended and terminated.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_member_convicted_after_an_unstoppable_head_is_stopped() {
+        let t = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(t.path()).unwrap();
+        let mode = ResponseMode {
+            allow_suspend: true,
+            allow_terminate: true,
+            allow_quarantine: false,
+            allow_rollback: true,
+        };
+        let mut g = test_guard(&base, mode);
+        let head = ProcessKey {
+            pid: 999_997,
+            start_time: 0,
+        };
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let c = process::key_of(child.id()).unwrap();
+        g.on_event(&start_event(head, ProcessKey::NONE));
+        g.on_event(&start_event(c, head));
+        let mut out = Vec::new();
+        g.convict(head, malicious(&g), &mut out);
+        let first = response_actions(&out);
+        assert!(!first.iter().any(|a| a.action == "suspend"), "{first:#?}");
+        assert_ne!(state_of(c.pid), 'T', "the head's response stopped nothing");
+        let mut out = Vec::new();
+        g.convict(c, malicious(&g), &mut out);
+        let second = response_actions(&out);
+        let ok = |a: &str| {
+            second
+                .iter()
+                .any(|x| x.target == c && x.action == a && x.ok)
+        };
+        assert!(ok("suspend") && ok("terminate"), "{second:#?}");
+        assert!(!child.wait().unwrap().success(), "the child was terminated");
+        assert_eq!(g.summary().responses, 2);
     }
 
     #[test]
