@@ -1,11 +1,45 @@
 [package]
 name = "av-train"
-description = "ML training pipeline: reads EMBER2024 JSONL, vectorizes, trains GBDT models, calibrates, reports metrics and produces signed models"
+description = "ML training pipeline (development tool): streams EMBER2024 JSONL, vectorizes, trains GBDT models, exports them into the av-ml model format and reports metrics"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "av-train"
+path = "src/main.rs"
+
+[dependencies]
+# The single feature extractor/vectorizer and the model format + evaluator (H-17, D-124).
+av-ml = { path = "../av-ml" }
+serde.workspace = true
+# `float_roundtrip`: EMBER2024 lines carry Python `repr` floats (D-121).
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
+# Gradient-boosted trees, pure Rust, Apache-2.0 (D-125). Exact pin: the exporter reads the
+# trainer's tree structures (`Tree::nodes`, `Node`) and its split semantics, which are not a
+# stable API. Its crate root carries `#![feature(array_ptr_get)]` (unused); `.cargo/config.toml`
+# sets `RUSTC_BOOTSTRAP=perpetual` so the pinned stable toolchain accepts it for this crate only.
+perpetual = { version = "=2.5.0", default-features = false }
+# Reads the EMBER2024 zip archives as streams (already in the tree through av-scan).
+zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2"] }
+# Selects flate2's default pure-Rust backend (miniz_oxide) for zip's deflate (as in av-scan).
+flate2 = "1.1.11"
+# Deterministic sampling keys (already in the tree).
+sha2 = "0.11.2"
+# Progress output of the trainer's `log` messages (already in the tree through perpetual).
+log = "0.4.29"
+# Command line (already in the tree through av-cli).
+clap = { version = "4.5", features = ["derive"] }
+
+[dev-dependencies]
+av-core.workspace = true
+# PE images for the monotone-feature test (test-only crate).
+av-testkit = { path = "../av-testkit" }
 
 [lints]
 workspace = true

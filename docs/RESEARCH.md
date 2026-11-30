@@ -11,7 +11,7 @@
 | Authenticode | `windows` (WinVerifyTrust, CryptCATAdmin*) + `authenticode` 0.6.0 | `picky` (RC for years) | The final verdict is the OS API; pure Rust is for metadata only. |
 | Win32 | `windows` 0.62.2 / `windows-sys` 0.61.2 | — | ⚠ No release on crates.io since October 2025, repository tags have changed [?] → check in Phase 0. |
 | ETW | `ferrisetw` 1.2.0 (vendored/fork) | a thin consumer with `windows-sys`; `one_collect` (MS) | Last release June 2024, semi-maintained. System-logger mode support [?]. |
-| ML training | `perpetual` 2.5.0 (primary), `forust-ml` 0.8.1 (cross-check) | `lightgbm3` (C++ FFI) — a candidate as a training-only side component (memory-efficient u8 binning) | Pure Rust, monotonic constraints, early stopping, missing values, serde. No large-scale benchmark [?]; f64 input → memory. The version must be pinned (the 3.0.0-rc history is odd). |
+| ML training | `perpetual` 2.5.0 (primary; adopted in Phase 7 WP B, D-125 — see the note below the table), `forust-ml` 0.8.1 (cross-check, dropped in the Phase 7 refresh) | `lightgbm3` (C++ FFI) — a candidate as a training-only side component (memory-efficient u8 binning) | Pure Rust, monotonic constraints, early stopping, missing values, serde. No large-scale benchmark [?]; f64 input → memory. The version must be pinned (the 3.0.0-rc history is odd). |
 | ML inference | Our own flat-array tree evaluator | `tract-onnx`, `bosk`, `ort` ✗ | ~200 lines, dependency-free, fuzzable; ort is a perpetual RC + C++ DLL. |
 | Signature/hash | `ed25519-dalek` 3.0.0 (`verify_strict`), `sha2` 0.11.2, `blake3` 1.8.8 | `tough` 0.24 (TUF) | Initially our own minimal scheme (monotonic version + expiry + freeze protection); TUF to be evaluated later. |
 | Archives | `zip` 9.9, `sevenz-rust2` 0.27, `lzma-rust2` 0.26, `flate2` 1.1 (miniz_oxide), `tar` 0.4, `cab` 0.6, `cfb` 0.16, `msi` 0.11, `lnk` 0.6, `hadris-iso` | RAR: `unrar` (C++, approved); CHM: no pure Rust | None of them is assumed to be fuzz-hardened. `unrar` only inside the worker, with extraction budgets (see DECISIONS). CHM in v1 is "unscanned → suspicious". `onenote_parser` MPL-2.0 was accepted. |
@@ -25,6 +25,21 @@
 | Driver | `wdk`/`wdk-sys` 0.5 + our own bindgen for `fltKernel.h` | `fsfilter-rs` (stale) | windows-drivers-rs has **no filter manager bindings**. High risk, Phase 10 / test VM only. |
 | UI | Tauri 2.12 (tray-icon) | Tauri 3 alpha ✗ | The UI runs with user privileges; the WebView is never in SYSTEM. |
 | Supply chain | `cargo-deny` 0.22, `cargo-audit` 0.23, `cargo-vet` 0.10, `cargo-auditable` 0.7, `cargo-fuzz` 0.13, `cargo-xwin` 0.24 | — | cargo-fuzz is fragile on Windows → fuzzing in Linux CI. |
+
+**perpetual 2.5.0 in practice (Phase 7 WP B, D-125).** Every release since 1.9 declares
+`#![feature(array_ptr_get)]` (unused) and pins nightly upstream, so stable rustc rejects it
+(E0554); `RUSTC_BOOTSTRAP=perpetual` (crate-scoped) builds it on stable 1.97/1.95. Its trees are
+public (`Tree::nodes` with `split_value: f64`, `weight_value: f32`, `missing_node`), so they export
+exactly; prediction is `base_score` + Σ `weight_value as f64` with `x < split_value` → left, NaN →
+missing branch. Input is a dense column-major `f64` matrix only (the plan's u8 binning would have
+needed a custom data path). With fewer than 10^(−budget)·1000 rows per column it samples columns
+per tree (budget 0.5: below 316 rows per column, minimum 40 columns), and boosting stops as soon
+as one tree cannot split — on small or wide data it stops after a few trees (seen on synthetic
+data with 1,500 rows × 2,568 columns). Trees grow leaf-wise up to a node allocation computed from
+the memory limit (≤ 10,000), giving deep trees (depth 57 at 125 nodes). It also stops when the
+training loss does not improve for 3 rounds. Training is deterministic for fixed rows, seed and
+thread count only while the memory limit binds: the arena is also capped by the free memory
+`sysinfo` reports at start, so a run on a busier machine may allow fewer nodes per tree.
 
 ## 2. Platform realities
 
@@ -61,6 +76,14 @@
   (bit-exact on 10^7 inputs each). Upstream quirks kept for parity: the export count column is
   always 128, the last data directory is skipped, `email_addr` uses the MAC-address regex, the
   `base64string` regex has an unescaped `+`. All 6,315 challenge lines vectorize bit-exactly.
+- Findings while training (Phase 7 WP B, 2026-11-30; D-126, `docs/ML_REPORT.md`): the per-type
+  archives list every sample twice (lines *i* and *i* + n/2 of each weekly file; in the test
+  archives 13 samples appear more often); the copies differ only in the capa-derived `caps`, `mbc`
+  and `ttps` fields, so the vector is identical. Distinct samples: Win32 1,560,000 train
+  (15,000 benign + 15,000 malicious per week, 52 weeks) and 359,994 test (12 weeks); Win64
+  520,000 train (5,000 + 5,000 per week) and 119,993 test — the 2.08 M training samples of the
+  plan, not the 4.16 M lines. Every line has a 0/1 label. The challenge set has no repeats
+  (4,039 of its 6,315 lines are Win32/Win64).
 
 ## 4. Adversarial robustness
 

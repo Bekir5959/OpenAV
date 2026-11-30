@@ -194,6 +194,7 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `anstyle-query` | 1.1.5 | MIT OR Apache-2.0 | product / build | https://github.com/rust-cli/anstyle.git |
 | `anstyle-wincon` | 3.0.11 | MIT OR Apache-2.0 | product / build | https://github.com/rust-cli/anstyle.git |
 | `anyhow` | 1.0.105 | MIT OR Apache-2.0 | product / build | https://github.com/dtolnay/anyhow |
+| `approx` | 0.5.1 | Apache-2.0 | training tool only (`av-train`, never shipped) | https://github.com/brendanzab/approx |
 | `arbitrary` | 1.5.0 | MIT OR Apache-2.0 | product / build | https://github.com/rust-fuzz/arbitrary/ |
 | `arraydeque` | 0.5.1 | MIT/Apache-2.0 | product / build | https://github.com/andylokandy/arraydeque — through `saphyr-parser` (D-116) |
 | `arc-swap` | 1.9.5 | MIT OR Apache-2.0 | product / build | https://github.com/vorner/arc-swap |
@@ -229,6 +230,7 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `cc` | 1.12.0 | MIT OR Apache-2.0 | product / build | https://github.com/rust-lang/cc-rs |
 | `cfg-if` | 1.0.5 | MIT OR Apache-2.0 | product / build | https://github.com/rust-lang/cfg-if |
 | `cfg_aliases` | 0.2.2 | MIT | product / build | https://github.com/katharostech/cfg_aliases |
+| `chacha20` | 0.10.2 | MIT OR Apache-2.0 | training tool only (`av-train`, never shipped) | https://github.com/RustCrypto/stream-ciphers |
 | `chrono` | 0.4.45 | MIT OR Apache-2.0 | product / build | https://github.com/chronotope/chrono |
 | `cipher` | 0.4.4 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/traits |
 | `cipher` | 0.5.2 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/traits |
@@ -413,6 +415,7 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `nohash-hasher` | 0.2.0 | Apache-2.0 OR MIT | product / build | https://github.com/paritytech/nohash-hasher |
 | `nom` | 7.1.3 | MIT | product / build | https://github.com/Geal/nom |
 | `nom` | 8.0.0 | MIT | product / build | https://github.com/rust-bakery/nom |
+| `ntapi` | 0.4.3 | Apache-2.0 OR MIT | training tool only (`av-train`, never shipped) | https://github.com/MSxDOS/ntapi |
 | `num-bigint` | 0.4.8 | MIT OR Apache-2.0 | product / build | https://github.com/rust-num/num-bigint |
 | `num-conv` | 0.2.2 | MIT OR Apache-2.0 | product / build | https://github.com/jhpratt/num-conv |
 | `num-derive` | 0.4.2 | MIT OR Apache-2.0 | product / build | https://github.com/rust-num/num-derive |
@@ -420,7 +423,9 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `num-integer` | 0.1.47 | MIT OR Apache-2.0 | product / build | https://github.com/rust-num/num-integer |
 | `num-traits` | 0.2.19 | MIT OR Apache-2.0 | product / build | https://github.com/rust-num/num-traits |
 | `objc2` | 0.6.5 | MIT | product / build | https://github.com/madsmtm/objc2 |
+| `objc2-core-foundation` | 0.3.2 | Zlib OR Apache-2.0 OR MIT | training tool only (`av-train`, never shipped) | https://github.com/madsmtm/objc2 |
 | `objc2-encode` | 4.1.0 | MIT | product / build | https://github.com/madsmtm/objc2 |
+| `objc2-io-kit` | 0.3.2 | Zlib OR Apache-2.0 OR MIT | training tool only (`av-train`, never shipped) | https://github.com/madsmtm/objc2 |
 | `object` | 0.39.1 | Apache-2.0 OR MIT | product / build | https://github.com/gimli-rs/object |
 | `oid-registry` | 0.8.1 | MIT OR Apache-2.0 | product / build | https://github.com/rusticata/oid-registry.git |
 | `once_cell` | 1.21.4 | MIT OR Apache-2.0 | product / build | https://github.com/matklad/once_cell |
@@ -436,6 +441,7 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `pem-rfc7468` | 0.7.0 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/formats/tree/master/pem-rfc7468 |
 | `pem-rfc7468` | 1.0.0 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/formats |
 | `percent-encoding` | 2.3.2 | MIT OR Apache-2.0 | product / build | https://github.com/servo/rust-url/ |
+| `perpetual` | 2.5.0 | Apache-2.0 | training tool only (`av-train`, never shipped) | https://github.com/perpetual-ml/perpetual — gradient-boosted trees for `av-train` (D-125); exact pin, its unused nightly feature gate is accepted through `RUSTC_BOOTSTRAP=perpetual` (`.cargo/config.toml`) |
 | `pin-project-lite` | 0.2.18 | Apache-2.0 OR MIT | product / build | https://github.com/taiki-e/pin-project-lite |
 | `pkcs1` | 0.8.0 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/formats |
 | `pkcs8` | 0.11.0 | Apache-2.0 OR MIT | product / build | https://github.com/RustCrypto/formats |
@@ -467,12 +473,15 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `radium` | 0.7.0 | MIT | product / build | https://github.com/bitvecto-rs/radium |
 | `rand` | 0.4.6 | MIT/Apache-2.0 | product / build | https://github.com/rust-lang-nursery/rand |
 | `rand` | 0.9.5 | MIT OR Apache-2.0 | product / build | https://github.com/rust-random/rand |
+| `rand` | 0.10.4 | MIT OR Apache-2.0 | training tool only (`av-train`, never shipped) | https://github.com/rust-random/rand |
 | `rand_chacha` | 0.9.0 | MIT OR Apache-2.0 | product / build | https://github.com/rust-random/rand |
 | `rand_core` | 0.3.2 | MIT/Apache-2.0 | product / build | https://github.com/rust-random/rand |
 | `rand_core` | 0.4.3 | MIT/Apache-2.0 | product / build | https://github.com/rust-random/rand |
 | `rand_core` | 0.9.5 | MIT OR Apache-2.0 | product / build | https://github.com/rust-random/rand |
 | `rand_core` | 0.10.1 | MIT OR Apache-2.0 | product / build | https://github.com/rust-random/rand_core |
 | `range-map` | 0.2.0 | MIT/Apache-2.0 | product / build | http://github.com/jneem/range-map |
+| `rayon` | 1.12.0 | MIT OR Apache-2.0 | training tool only (`av-train`, never shipped) | https://github.com/rayon-rs/rayon |
+| `rayon-core` | 1.13.0 | MIT OR Apache-2.0 | training tool only (`av-train`, never shipped) | https://github.com/rayon-rs/rayon |
 | `rdrand` | 0.4.0 | ISC | product / build | https://github.com/nagisa/rust_rdrand/ |
 | `redox_syscall` | 0.5.18 | MIT | product / build | https://gitlab.redox-os.org/redox-os/syscall |
 | `regalloc2` | 0.15.3 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/regalloc2 |
@@ -542,6 +551,7 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `syn` | 3.0.10 | MIT OR Apache-2.0 | product / build | https://github.com/dtolnay/syn |
 | `synstructure` | 0.13.2 | MIT | product / build | https://github.com/mystor/synstructure |
 | `synstructure` | 0.14.0 | MIT | product / build | https://github.com/mystor/synstructure |
+| `sysinfo` | 0.38.4 | MIT | training tool only (`av-train`, never shipped) | https://github.com/GuillaumeGomez/sysinfo |
 | `tap` | 1.0.1 | MIT | product / build | https://github.com/myrrlyn/tap |
 | `tar` | 0.4.46 | MIT OR Apache-2.0 | product / build | https://github.com/composefs/tar-rs |
 | `target-lexicon` | 0.13.6 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/target-lexicon |
@@ -616,16 +626,21 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `winapi-i686-pc-windows-gnu` | 0.4.0 | MIT/Apache-2.0 | product / build | https://github.com/retep998/winapi-rs |
 | `winapi-util` | 0.1.11 | Unlicense OR MIT | product / build | https://github.com/BurntSushi/winapi-util |
 | `winapi-x86_64-pc-windows-gnu` | 0.4.0 | MIT/Apache-2.0 | product / build | https://github.com/retep998/winapi-rs |
+| `windows` | 0.62.2 | MIT OR Apache-2.0 | training tool only (`av-train`, never shipped) | https://github.com/microsoft/windows-rs |
+| `windows-collections` | 0.3.2 | MIT OR Apache-2.0 | training tool only (`av-train`, never shipped) | https://github.com/microsoft/windows-rs |
 | `windows-core` | 0.62.2 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
+| `windows-future` | 0.3.2 | MIT OR Apache-2.0 | training tool only (`av-train`, never shipped) | https://github.com/microsoft/windows-rs |
 | `windows-implement` | 0.60.2 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
 | `windows-interface` | 0.59.3 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
 | `windows-link` | 0.2.1 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
+| `windows-numerics` | 0.3.1 | MIT OR Apache-2.0 | training tool only (`av-train`, never shipped) | https://github.com/microsoft/windows-rs |
 | `windows-result` | 0.4.1 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
 | `windows-strings` | 0.5.1 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
 | `windows-sys` | 0.52.0 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
 | `windows-sys` | 0.59.0 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
 | `windows-sys` | 0.61.2 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
 | `windows-targets` | 0.52.6 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
+| `windows-threading` | 0.2.1 | MIT OR Apache-2.0 | training tool only (`av-train`, never shipped) | https://github.com/microsoft/windows-rs |
 | `windows_aarch64_gnullvm` | 0.52.6 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
 | `windows_aarch64_msvc` | 0.52.6 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
 | `windows_i686_gnu` | 0.52.6 | MIT OR Apache-2.0 | product / build | https://github.com/microsoft/windows-rs |
@@ -727,7 +742,7 @@ never linked, shipped or committed; D-111 (g)).
 | Microsoft Authenticode / PE-COFF, Win32 API documentation | Specifications implemented in `av-sig`, `av-scan::pe`, `av-fs`, `av-device` | Specifications only; bindings come from the `windows-sys` crate |
 | International standards (NIST SP 800-38D / 800-56C, ISO/IEC 29147 / 30111, CVSS, CWE, …) | Cited in `docs/STANDARDS.md`, `docs/CRYPTO_POLICY.md`, `SECURITY.md` | Referenced, not reproduced |
 | **Public Suffix List** | Compiled into the `psl` crate (via `yara-x`), see §2 | MPL-2.0 — binary distributions point to its source |
-| **EMBER2024** feature dataset (Hugging Face `joyce8/EMBER2024`) | Test data of the Phase 7 parity test: `challenge.zip` is downloaded into the git-ignored `/data`; only SHA-256 hashes of 395 of its lines and of thrember's vectors for them are committed (`crates/av-ml/tests/golden/ember_challenge.json`, D-122). Training data of Phase 7 WP B (never committed) | Apache-2.0; cite Joyce et al., "EMBER2024 — A Benchmark Dataset for Holistic Evaluation of Malware Classifiers" (KDD 2025) |
+| **EMBER2024** feature dataset (Hugging Face `joyce8/EMBER2024`) | Test data of the Phase 7 parity test: `challenge.zip` is downloaded into the git-ignored `/data`; only SHA-256 hashes of 395 of its lines and of thrember's vectors for them are committed (`crates/av-ml/tests/golden/ember_challenge.json`, D-122). Training, validation and test data of Phase 7 WP B (never committed; streamed from the archives, D-126); the models in `models/` are our own artefacts trained on it (`docs/ML_REPORT.md`) | Apache-2.0; cite Joyce et al., "EMBER2024 — A Benchmark Dataset for Holistic Evaluation of Malware Classifiers" (KDD 2025) |
 
 <!-- REUSE-IgnoreEnd -->
 

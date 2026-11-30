@@ -21,7 +21,7 @@ Licence: **AGPL-3.0-or-later** with an AGPL v3 §7 additional permission (`LICEN
 | `docs/DECISIONS.md` | **Authoritative decision log** — wins over everything else below |
 | `docs/PROJECT_BRIEF.md` | Original project brief: goals, attack surface, roadmap (phases 0–12) |
 | `docs/ARCHITECTURE.md` | Process model, crates, data flows, language map |
-| `docs/THREAT_MODEL.md` | Threat model (T-01…T-164, proposals T-HD-*); update it for every new module |
+| `docs/THREAT_MODEL.md` | Threat model (T-01…T-172, proposals T-HD-*); update it for every new module |
 | `docs/COVERAGE.md` | MITRE ATT&CK coverage map; update when detections change |
 | `docs/RESEARCH.md` | Crate and platform research with sources |
 | `docs/TESTING.md`, `docs/RULES.md` | Test strategy, rule-writing guide |
@@ -72,8 +72,12 @@ capa-rules with Info signals `CAPA-*` (D-114..D-116) and file-infector candidate
 `VIRUS-SELF-DECRYPT` (D-117..D-119); Windows CI acceptance runs 29, 31, 33 and 34.
 Phase 7 (static ML, `docs/PHASE7_PLAN.md`) is in progress: WP A (`av-ml::features`, the single
 EMBER2024 feature v3 extractor with pefile semantics and a bit-exact vectorizer, golden parity
-tests against thrember, deviations in `docs/PHASE7_FEATURES.md`, D-120..D-123) is implemented;
-its tests pass on the Windows CI runner (run 35). Next: Phase 7 WP B–D, then Phase 8; the next independent audit follows Phase 8 (D-95). Maintainer protection goals are in
+tests against thrember, deviations in `docs/PHASE7_FEATURES.md`, D-120..D-123; Windows CI run 35) and WP C
+(`av-ml::model`/`av-ml::eval`: the size-capped `.oavm` model file with a hostile-input loader and
+the iterative tree evaluator with the trainer's split semantics, D-124) and WP B (`av-train`:
+streamed, de-duplicated EMBER2024 sampling, `perpetual` 2.5.0 main and monotone models in
+`models/`, bit-exact export cross-check, report `docs/ML_REPORT.md`, D-125..D-128) are
+implemented; their Windows CI run is still to come. Next: Phase 7 WP D, then Phase 8; the next independent audit follows Phase 8 (D-95). Maintainer protection goals are in
 `docs/PLAN_ADDENDUM_PROTECTION.md` (D-100, D-101).
 
 ## 2. Language map
@@ -112,7 +116,7 @@ paths, never re-resolved paths.
 | `av-core` | lib | Signal, Verdict, `decide` (per-source caps, dedup by (source,id), decisive sources), `Budget`/`BudgetReader`, `ScanStatus`, `Reputation` |
 | `av-scan` | lib | Hash DB (text + `AVHASHDB` v2), YARA-X, file type, bounded archive walk (zip/7z/tar/gz; rar through the `av-rar-worker` process, `EngineConfig::rar_worker`), PE analysis, overlay/slack/certificate carving and padding removal, identical objects scanned once, TLSH family list, icon pHash, cost-ordered stages with allow-only early exit, name tricks; `emu` client of the separate emulator worker (`emu::emulate`) and the emulation stage (`EngineConfig::emulation`, dumps as `<emu-dump:0x…>` children, D-110); `capa` capability rules (vendored capa-rules, `EngineConfig::capabilities`, `CAPA-*` Info signals, D-114); `pe::infector` file-infector candidates emulated from their address (`VIRUS-SELF-DECRYPT`, D-117..D-119) |
 | `av-sig` | lib | Authenticode: WinVerifyTrust + catalog (Windows), pure-Rust digest check, signer thumbprints and signer lists (`rules/signers/`) |
-| `av-ml` / `av-train` | lib / bin | `features`: the single EMBER2024 v3 (thrember) extractor, pefile-semantics PE reader, bit-exact vectorizer (2,568 dims), golden parity tests (D-120..D-123); planned: native tree evaluator / Rust training pipeline |
+| `av-ml` / `av-train` | lib / bin | `features`: the single EMBER2024 v3 (thrember) extractor, pefile-semantics PE reader, bit-exact vectorizer (2,568 dims), golden parity tests (D-120..D-123); `model`: `.oavm` format + hostile-input loader, `eval`: iterative flat-array tree evaluator (D-124) / `av-train` (development tool, never shipped): stage-1 sampler, `perpetual` training of the main and monotone models, export, bit-exact cross-check, metrics (D-125..D-128) |
 | `av-behavior` | lib | ETW consumer, process tree, ATT&CK-tagged rules, scoring |
 | `av-memscan` | lib | Process memory scanning: bounded region reads + pluggable YARA matcher, memory heuristics, main-image code check; Windows backend, Linux `/proc` dev backend |
 | `av-amsi` | cdylib + rlib | AMSI provider (COM) |
@@ -133,7 +137,7 @@ paths, never re-resolved paths.
 | `av-llm` | lib | Optional LLM analyst — a single vote that can only raise suspicion |
 | `av-testkit` | lib (test-only) | EICAR generator, in-memory archive builders, synthetic Authenticode images; never shipped |
 
-Other directories: `fuzz/` (cargo-fuzz targets, separate workspace), `rules/`, `simulators/`
+Other directories: `fuzz/` (cargo-fuzz targets, separate workspace), `rules/`, `models/` (trained static ML models, `.oavm`), `simulators/`
 (harmless test simulators), `driver/` (Phase 10), `docs/`, `.claude/`.
 
 ## 4. Build and test commands
@@ -162,7 +166,7 @@ cargo +nightly fuzz run <target> -- -max_total_time=60                  # target
 missing (D-83). The same holds for `av-emu-worker` (`av_testkit::emu::emu_worker_program`; its own
 integration tests use the program Cargo builds for them, D-109).
 
-Notes: `.cargo/config.toml` links the MSVC CRT statically — never set `RUSTFLAGS` for Windows
+Notes: `.cargo/config.toml` sets `RUSTC_BOOTSTRAP=perpetual` (only the development-only trainer crate `perpetual` may use its unused nightly feature gate, D-125; do not widen it) and links the MSVC CRT statically — never set `RUSTFLAGS` for Windows
 builds (it would override that; Linux-only sanitizer runs may set it). Release builds must stay on the x86-64-v1 baseline (no `target-cpu=native`; release
 binaries must run on older CPUs without SSSE3/SSE4.1/AVX).
 

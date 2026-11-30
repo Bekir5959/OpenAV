@@ -25,6 +25,9 @@ path = [
     # and SHA-256 hashes only of EMBER2024 lines (D-122).
     "crates/av-ml/tests/golden/*.json",
     "crates/av-ml/tests/golden/*.jsonl",
+    # Phase 7 WP B: the trained static models (our own artefacts, trained on EMBER2024 features,
+    # Apache-2.0 data; docs/ML_REPORT.md, D-128).
+    "models/*.oavm",
 ]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 Bekir <195922150+Bekir5959@users.noreply.github.com>"

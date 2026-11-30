@@ -102,6 +102,35 @@ directories), 4 of 182,328 dimensions. Fuzz target `ml_features`. The model load
 `ml_model_load` belongs to WP C. The WP A tests pass on the Windows CI runner (run 35). Phase 7 stays
 in progress (WP B–D).
 
+### 3b. WP C status (2026-11-30): implemented
+
+`av-ml::model` and `av-ml::eval` (D-124): the versioned, size-capped `.oavm` format (flat 24-byte
+nodes with an explicit missing child, base score, feature version 3 and count 2,568, binary
+logistic objective, canonical metadata with the training data and run, SHA-256 of the whole
+file, an all-zero signature slot reserved for Phase 9), a hostile-input loader (caps on size,
+trees, nodes, depth, metadata; forward-only children, reachability, finite bounded values) and an
+iterative evaluator with the trainer's exact split semantics (NaN → missing child, strict `<`,
+margins summed in `f64` in tree order). Unit tests with hand-built and malformed models; fuzz
+target `ml_model_load`. Changes against the plan: the Ed25519 signature is a reserved slot only
+(the key handling belongs to the Phase 9 update channel); no calibration table in the file
+(thresholds are WP D's, chosen on the margin).
+
+### 3c. WP B status (2026-11-30): implemented
+
+`av-train` (D-125..D-128; numbers in `docs/ML_REPORT.md` "Training run"): `sample` streams one
+EMBER2024 archive (stage 1: strata counted over all distinct samples, seeded 20 % sample
+vectorized with `av_ml::features::vectorize` into a pool file, archive deleted afterwards);
+`train` draws an exact proportional stratified sample and a disjoint validation sample, trains
+the main model and the monotone model with `perpetual` 2.5.0, exports both into `.oavm`
+(`models/`), checks `av_ml::eval` against perpetual on every test row (bit-identical) and
+reports ROC AUC, TPR and thresholds at FPR 1 %, 0.1 % and 0.01 % on the test archives and the
+challenge set. Changes against the plan and the refresh: perpetual needs `RUSTC_BOOTSTRAP` for
+one unused nightly feature gate (D-125); EMBER2024 lists every sample twice, so the pipeline
+de-duplicates by `sha256` (D-126); no u8 binning in our code (perpetual bins internally and
+takes only dense `f64`), the budget is met by the stratified subsample instead; parameters were
+chosen on the validation sample among a few candidate runs, not on the test set (D-128);
+calibrated thresholds and the `Ml` stage remain WP D.
+
 ## 4. Threat-model questions (WP A's are written into THREAT_MODEL.md §3.24, T-161..T-164)
 
 Evasion: adversarial padding/section injection (monotone model, ML is one vote), packed files (ML

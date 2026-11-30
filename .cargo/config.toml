@@ -2,3 +2,9 @@
 # NOTE: the RUSTFLAGS env var overrides this setting; CI must not set RUSTFLAGS.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# `perpetual` (the trainer of the development tool `av-train`, never shipped) declares an unused
+# nightly feature gate in its crate root; this lets the pinned stable toolchain build that one
+# crate. RUSTC_BOOTSTRAP set to a crate name affects no other crate (D-125).
+[env]
+RUSTC_BOOTSTRAP = "perpetual"

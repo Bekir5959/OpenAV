@@ -383,3 +383,43 @@ The target CPU baseline is x86-64-v1 (SSE2). Release binaries must also run on o
 - A changed golden is a changed expectation (CLAUDE.md §5): regenerate with the pinned
   environment, explain the behaviour change in the commit message.
 - Fuzz target `ml_features` (bytes → raw features → vector; bytes as raw JSON).
+
+## 17. Model file and evaluator (Phase 7 WP C, D-124)
+
+- `av-ml::model` unit tests: round trip (encode → load → parts, file length, SHA-256), every
+  truncation of a valid file and a trailing byte rejected, each header field corrupted (magic,
+  version, header length, feature version/count, objective, tree/node/metadata counts, declared
+  length, reserved bytes, base score), node corruption (backward/self/out-of-range children,
+  feature index out of range, leaf with a child, non-finite or out-of-range values, unreachable
+  nodes), metadata (missing/empty required key, not an object, non-canonical key order),
+  signature slot (non-zero scheme or bytes), limits (depth 256 accepted / 257 rejected, 10,000
+  trees accepted / 10,001 rejected, oversized tree, oversized metadata, oversized file).
+- `av-ml::eval` unit tests with hand-built models: strict `<` at the threshold, NaN to the missing
+  branch (dedicated or shared), infinities, exact `f32` → `f64` widening between adjacent `f32`
+  values, summation in tree order, the logistic link, a depth-256 chain walked iteratively, wrong
+  vector length.
+- Fuzz target `ml_model_load` (bytes → load → canonical re-encode → five vectors evaluated; finite
+  margins, probabilities in [0, 1]). A valid seed (any file produced by `ModelParts::encode`)
+  lets the fuzzer reach the evaluator.
+
+
+## 18. Training pipeline (Phase 7 WP B, D-125..D-128)
+
+- `crates/av-train/tests/cross_check.rs` (part of `cargo test`): models trained by `perpetual` on
+  synthetic 2,568-dimensional data (signal spread over many columns because perpetual samples
+  columns when there are few rows per column; one column with 10 % NaN) are exported into `.oavm`
+  and must give **bit-identical** margins and probabilities in `av_ml::eval` and in perpetual's own
+  prediction, on the training and on held-out rows, for the main model and for the monotone model
+  (column subset, increasing constraints); raising a monotone feature never lowers the margin and
+  features outside the monotone set are ignored; an invalid column map is rejected.
+- Unit tests: the bounded line reader (limit across buffer refills, `\r\n`, final line), metadata
+  and raw-feature parsing, stratum keys, the pool file round trip (and a truncated pool),
+  sampling keys and thresholds, stage-1 counting, de-duplication within and across streams,
+  largest-remainder apportionment, ROC AUC with ties, operating points at fixed FPRs (ties never
+  exceed the target), the monotone feature set (offsets, size) and
+  `appending_never_decreases_the_monotone_features` (zero, random, text and printable padding
+  behind an av-testkit PE).
+- The real training run repeats the cross-check on every de-duplicated test row (both models)
+  and fails if any margin differs; the report (`docs/ML_REPORT.md`) states the count.
+- Fuzz target `train_jsonl` (line reader with a 4 KiB limit over a 7-byte buffer, parsers,
+  stage-1 counting, de-duplication and row encoding).

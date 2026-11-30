@@ -54,6 +54,11 @@ opt-level = 3
 [profile.dev.package.regex-syntax]
 opt-level = 3
 
+# The trainer of the development tool av-train: its cross-check test trains small models in the
+# debug test build, which is about an order of magnitude slower unoptimized (D-128).
+[profile.dev.package.perpetual]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
