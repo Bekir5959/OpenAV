@@ -154,3 +154,25 @@ fn a_set_that_no_longer_loads_falls_back_to_the_last_known_good_one() {
     assert_eq!(core.status().definitions.active, Some(1));
     assert_ne!(core.fingerprint(), [0; 32]);
 }
+
+#[test]
+fn a_worker_that_failed_to_start_is_started_again_when_needed() {
+    let inst = Install::new();
+    let late = inst
+        .install
+        .join(format!("av-worker-late{}", std::env::consts::EXE_SUFFIX));
+    let mut opts = inst.options();
+    opts.worker_program = Some(late.clone());
+    // The program is not there yet: the service starts without a worker (an alarm).
+    let core = av_service::ServiceCore::start(opts).unwrap();
+    assert_eq!(core.fingerprint(), [0; 32]);
+    assert!(!alarms_of(&core, "worker.unavailable").is_empty());
+    // Once it can start, the next scan starts it instead of failing forever.
+    std::fs::copy(&inst.worker, &late).unwrap();
+    let file = inst.tmp.path().join("eicar.com");
+    std::fs::write(&file, av_testkit::eicar()).unwrap();
+    let report = core.scan_file(&file).unwrap();
+    assert_eq!(report.verdict, av_core::Verdict::Malicious);
+    assert_ne!(core.fingerprint(), [0; 32]);
+    assert!(records(&core).iter().any(|r| r.kind == "worker.restarted"));
+}

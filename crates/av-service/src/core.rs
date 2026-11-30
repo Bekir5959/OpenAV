@@ -41,6 +41,8 @@ const MAX_CONNECTIONS: u64 = 16;
 /// File in `run/` the service writes when it stops on request (authorised or system shutdown):
 /// the watchdog then leaves it stopped. Removed at every start.
 pub const STOP_MARKER: &str = "stopped-on-request";
+/// Least time between two attempts to start a missing worker pool.
+pub const WORKER_RETRY: Duration = Duration::from_secs(10);
 /// How long one monitor check may run (plus four monitor intervals) before the heartbeat
 /// stops making progress.
 pub const MONITOR_STALL: Duration = Duration::from_secs(300);
@@ -155,6 +157,8 @@ pub(crate) struct Inner {
     pub(crate) log: Mutex<Log>,
     pub(crate) store: Mutex<DefinitionStore>,
     pool: Mutex<Option<Arc<WorkerPool>>>,
+    /// When the last attempt to start a missing worker pool was made.
+    pool_retry: Mutex<Option<Instant>>,
     verifier: Verifier,
     findings: Mutex<BTreeSet<String>>,
     alarms: AtomicU64,
@@ -248,6 +252,7 @@ impl ServiceCore {
                 log: Mutex::new(log),
                 store: Mutex::new(store),
                 pool: Mutex::new(None),
+                pool_retry: Mutex::new(None),
                 verifier: Verifier::new(clients),
                 findings: Mutex::new(BTreeSet::new()),
                 alarms: AtomicU64::new(0),
@@ -509,6 +514,55 @@ impl ServiceCore {
                     &format!("the parsing worker does not start: {e}"),
                 );
                 *lock(&self.inner.pool) = None;
+            }
+        }
+    }
+
+    /// The worker pool; when none runs (its start failed, e.g. transiently at service start),
+    /// a new start is attempted at most every [`WORKER_RETRY`] — a service must not stay
+    /// without scanning until the next update. Every attempt's outcome is recorded.
+    ///
+    /// # Errors
+    /// No pool runs and none could be started now (the reason, or that the last attempt was
+    /// too recent).
+    pub(crate) fn pool_or_restart(&self) -> Result<Arc<WorkerPool>, String> {
+        if let Some(pool) = self.pool() {
+            return Ok(pool);
+        }
+        {
+            let mut last = lock(&self.inner.pool_retry);
+            if last.is_some_and(|t| t.elapsed() < WORKER_RETRY) {
+                return Err(
+                    "no parsing worker is running (the next start attempt is pending)".into(),
+                );
+            }
+            *last = Some(Instant::now());
+        }
+        // The active set as it is (no fallback here: a start that fails again must not make a
+        // good set lose its place; the start-up and update paths decide about fallbacks).
+        let dir = lock(&self.inner.store)
+            .active()
+            .ok()
+            .flatten()
+            .map(|a| a.dir);
+        match WorkerPool::new(self.worker_spec(dir.as_deref())) {
+            Ok(pool) => {
+                let pool = Arc::new(pool);
+                *lock(&self.inner.pool) = Some(Arc::clone(&pool));
+                self.record(Entry::new(
+                    Severity::Warning,
+                    "worker.restarted",
+                    "service",
+                    "the parsing worker was missing and has been started again",
+                ));
+                Ok(pool)
+            }
+            Err(e) => {
+                self.alarm(
+                    "worker.unavailable",
+                    &format!("the parsing worker does not start: {e}"),
+                );
+                Err(format!("no parsing worker is running: {e}"))
             }
         }
     }
@@ -1134,7 +1188,7 @@ impl ServiceCore {
             None
         };
         data.truncate(limit);
-        let pool = self.pool().ok_or("no parsing worker is running")?;
+        let pool = self.pool_or_restart()?;
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())

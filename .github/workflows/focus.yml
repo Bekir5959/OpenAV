@@ -1,0 +1,98 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
+name: Focused Windows check (iteration only)
+
+# Manual only. Re-runs just the Windows tests that a fix is about, instead of the whole ci.yml
+# (whose System32 calibration alone takes ~30 minutes). A focused run is never an acceptance
+# result: a phase or a merge still needs a full, green ci.yml run (CLAUDE.md §7).
+on:
+  workflow_dispatch:
+    inputs:
+      build:
+        description: "Space-separated packages to build first (programs the tests start), e.g. 'av-service av-worker av-cli'"
+        required: false
+        default: ""
+      packages:
+        description: "Space-separated packages whose normal tests run (cargo test -p ... --no-fail-fast)"
+        required: false
+        default: ""
+      ignored:
+        description: "Space-separated ignored tests to run, each 'package:test' (integration test) or 'package:lib:filter'"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: focus-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  # Same job id as the Windows job of ci.yml, so rust-cache can reuse its build cache.
+  windows:
+    name: Focused Windows tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+      # Inputs are passed through the environment and validated before use (never interpolated
+      # into the script), so only package/test names can reach cargo.
+      - name: Validate inputs
+        env:
+          IN_BUILD: ${{ inputs.build }}
+          IN_PACKAGES: ${{ inputs.packages }}
+          IN_IGNORED: ${{ inputs.ignored }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($t in ("$env:IN_BUILD $env:IN_PACKAGES" -split '\s+' | Where-Object { $_ })) {
+            if ($t -notmatch '^[a-z0-9-]+$') { throw "invalid package name: $t" }
+          }
+          foreach ($t in ($env:IN_IGNORED -split '\s+' | Where-Object { $_ })) {
+            if ($t -notmatch '^[a-z0-9-]+:(lib:[a-z0-9_:]+|[a-z0-9_]+)$') { throw "invalid ignored test: $t" }
+          }
+          if (-not ("$env:IN_BUILD$env:IN_PACKAGES$env:IN_IGNORED".Trim())) { throw "nothing selected" }
+      - name: Build
+        if: inputs.build != ''
+        env:
+          IN_BUILD: ${{ inputs.build }}
+        run: |
+          $cargoArgs = @('build', '--locked')
+          foreach ($p in ($env:IN_BUILD -split '\s+' | Where-Object { $_ })) { $cargoArgs += @('-p', $p) }
+          cargo @cargoArgs
+          if ($LASTEXITCODE -ne 0) { throw "build failed" }
+      - name: Tests
+        if: inputs.packages != ''
+        env:
+          IN_PACKAGES: ${{ inputs.packages }}
+        run: |
+          $cargoArgs = @('test', '--locked', '--no-fail-fast')
+          foreach ($p in ($env:IN_PACKAGES -split '\s+' | Where-Object { $_ })) { $cargoArgs += @('-p', $p) }
+          cargo @cargoArgs
+          if ($LASTEXITCODE -ne 0) { throw "tests failed" }
+      - name: Ignored (acceptance) tests
+        if: inputs.ignored != ''
+        env:
+          IN_IGNORED: ${{ inputs.ignored }}
+        run: |
+          $failed = @()
+          foreach ($t in ($env:IN_IGNORED -split '\s+' | Where-Object { $_ })) {
+            $parts = $t -split ':', 3
+            if ($parts[1] -eq 'lib') {
+              cargo test -p $parts[0] --locked --lib $parts[2] -- --ignored --nocapture --test-threads=1
+            } else {
+              cargo test -p $parts[0] --locked --test $parts[1] -- --ignored --nocapture --test-threads=1
+            }
+            if ($LASTEXITCODE -ne 0) { $failed += $t }
+          }
+          if ($failed.Count -gt 0) { throw "failed: $($failed -join ', ')" }

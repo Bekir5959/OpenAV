@@ -60,11 +60,17 @@ fn scanned(core: &ServiceCore) -> u64 {
     core.status().realtime.map_or(0, |r| r.scanned)
 }
 
-/// The real-time records so far, for a timeout message.
+/// The real-time, worker and other warning/alarm records so far, for a timeout message.
 fn realtime_records(core: &ServiceCore) -> String {
     records(core)
         .iter()
-        .filter(|r| r.kind.starts_with("realtime.") || r.kind.starts_with("detection."))
+        .filter(|r| {
+            r.kind.starts_with("realtime.")
+                || r.kind.starts_with("detection.")
+                || r.kind.starts_with("worker.")
+                || r.kind.starts_with("definitions.")
+                || r.severity >= av_tlog::Severity::Warning
+        })
         .map(|r| format!("{} {} {:?}\n", r.kind, r.detail, r.fields))
         .collect()
 }
