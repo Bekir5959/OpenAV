@@ -118,19 +118,35 @@ candidate, not something to work around by loosening the loader.
    cargo test -p av-ml --test ember_parity -- --ignored   # needs data/challenge.zip
    ```
 
-3. **Load and score real files** with the candidate. The engine stage `Ml` (Phase 7 WP D) runs the
-   models in `models/`; to try a candidate, copy it over the committed file names in a local branch
-   and run `cargo run --release -p av-cli -- scan <dir> --format jsonl`; the `Ml` signals and
-   margins are in the report records.
+3. **Load and score real files** with the candidate. The engine stage `Ml` (Phase 7 WP D, D-130)
+   runs the two models compiled into `av-scan` (`crates/av-scan/src/ml.rs`, `include_bytes!` of
+   `models/openav-static-v1-main.oavm` and `-monotone.oavm`). To try a candidate, copy it over
+   those file names in a local branch (or point the two `include_bytes!` paths at the new names),
+   update the thresholds (step 5), rebuild, and run
+   `cargo run --release -p av-cli -- scan <dir> --format jsonl`; each PE record carries an `ml`
+   field (`main_margin`, `monotone_margin`, `band`) and any `ML-MALWARE-*` signal.
 4. **False-positive check on Windows** (the acceptance criterion, D-45): scan
    `C:\Windows\System32` (and, ideally, `C:\Program Files`) with the candidate, as the CI step
    "System32 false-positive calibration" in `.github/workflows/ci.yml` does. It must stay
    **0 Malicious / 0 Suspicious**. Also scan your own clean software folders; any `Ml` hit on a
    clean file is a finding to report with the file's name and margin (never commit the file).
 5. **Thresholds.** The `Ml` signal thresholds are margins chosen for target false-positive rates
-   on the test split (WP D). A new model has different margins: re-derive the thresholds from the
-   new run's report and update them in the one place where they are defined (see the WP D
-   decision in `docs/DECISIONS.md`), together with the tests that pin them.
+   on the test split (D-131): `ML-MALWARE-HIGH` = main at FPR 0.01 % **and** monotone at FPR 1 %,
+   `ML-MALWARE-MEDIUM` = main at FPR 0.1 %. A new model has different margins. Recompute them:
+
+   ```sh
+   target/release/av-train calibrate \
+     --main data/candidate/openav-static-v2-main.oavm \
+     --monotone data/candidate/openav-static-v2-monotone.oavm \
+     --test data/Win32_test.zip --test data/Win64_test.zip --challenge data/challenge.zip \
+     --report data/candidate/calibration.json
+   ```
+
+   (`--high-main-fpr`, `--high-monotone-fpr`, `--medium-main-fpr` change the targets.) Then set
+   `HIGH_MAIN_THRESHOLD`, `HIGH_MONOTONE_THRESHOLD` and `MEDIUM_MAIN_THRESHOLD` in
+   `crates/av-scan/src/ml.rs` to the printed values and update the tests there that pin the
+   model SHA-256 values and the thresholds. The scores (`HIGH_SCORE` 40, `MEDIUM_SCORE` 15, D-132)
+   are policy, not model-specific; change them only with a decision.
 
 Never execute a sample, never add real malware to the repository, and never upload files from
 your machine anywhere (`docs/PRIVACY.md`).

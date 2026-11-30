@@ -416,6 +416,7 @@ dependencies = [
  "av-core",
  "av-emu-proto",
  "av-fs",
+ "av-ml",
  "av-rar-proto",
  "av-sig",
  "flate2",

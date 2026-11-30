@@ -375,7 +375,7 @@ pub fn run_train(cfg: &TrainConfig) -> io::Result<Report> {
         .iter()
         .zip(&models)
         .map(|((_, b, c), m)| Evaluated {
-            booster: b,
+            booster: Some(b),
             columns: c.as_deref(),
             model: m,
         })

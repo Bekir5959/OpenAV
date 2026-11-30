@@ -8,6 +8,7 @@
 // Parses external data (EMBER2024 lines, pool files): use `get` instead of slice indexing.
 #![deny(clippy::indexing_slicing)]
 
+pub mod calibrate;
 pub mod dataset;
 pub mod export;
 pub mod jsonl;

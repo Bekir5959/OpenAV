@@ -181,6 +181,7 @@ fn allow_listed_objects_are_not_emulated() {
         [
             (Stage::Fuzzy, AllowSource::CleanHash),
             (Stage::Icon, AllowSource::CleanHash),
+            (Stage::Ml, AllowSource::CleanHash),
             (Stage::Emulation, AllowSource::CleanHash),
             (Stage::Capabilities, AllowSource::CleanHash)
         ]
@@ -962,4 +963,29 @@ fn upx_packed_test_program_unpacks_clean() {
         );
         assert_eq!(r.verdict, Verdict::Clean, "{:?}", r.reasons);
     }
+}
+
+/// Phase 7 WP D (D-130): an emulation dump that is a PE is scored by the static ML stage like
+/// any other whole PE object (the packed parent too).
+#[test]
+fn pe_dump_is_scored_by_the_ml_stage() {
+    fn pe_dump(_sample: &[u8]) -> Facts {
+        Facts::unpacked(DUMP_AT, &tk::pe(b"unpacked"))
+    }
+    let (worker, count) = fake_worker(pe_dump);
+    let base = EngineConfig {
+        ml: Some(av_scan::ml::MlModels::bundled().unwrap()),
+        ..EngineConfig::default()
+    };
+    let e = engine_with(worker, 4, base);
+    let r = scan(&e, "x.exe", &packed_pe(0));
+    assert_eq!(launched(&count), 1);
+    assert!(r.ml.is_some(), "{:?}", r.status);
+    let name = format!("<emu-dump:0x{DUMP_AT:X}>");
+    let dump = r.children.iter().find(|c| c.name == name);
+    let dump = dump.expect("the dump child");
+    assert_eq!(dump.file_type, av_scan::filetype::FileType::Pe);
+    let ml = dump.ml.expect("the PE dump has an ML result");
+    assert!(ml.main_margin.is_finite() && ml.monotone_margin.is_finite());
+    assert!(dump.status.is_complete(), "{:?}", dump.status);
 }

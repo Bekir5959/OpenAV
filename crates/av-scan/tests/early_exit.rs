@@ -161,6 +161,7 @@ fn skipped(allow: AllowSource) -> Vec<SkippedStage> {
     [
         Stage::Fuzzy,
         Stage::Icon,
+        Stage::Ml,
         Stage::Emulation,
         Stage::Capabilities,
     ]
@@ -210,9 +211,9 @@ fn assert_ran(r: &ObjectReport) {
 // ---------------------------------------------------------------------------------------------
 
 /// The fixed stage order and the skippable set (design §2.6): carving and the container walk
-/// are never skippable in Phase 1.5; ML is a reserved, skippable name; emulation (Phase 6.5
-/// WP C, D-110) and the capability rules (WP D, D-114) are skipped together with fuzzy and
-/// icon.
+/// are never skippable in Phase 1.5; ML (Phase 7 WP D, D-130, implemented in its reserved
+/// place), emulation (Phase 6.5 WP C, D-110) and the capability rules (WP D, D-114) are skipped
+/// together with fuzzy and icon.
 #[test]
 fn stage_order_and_skippable_set() {
     let names: Vec<&str> = Stage::ALL.iter().map(|s| s.as_str()).collect();
@@ -248,11 +249,13 @@ fn stage_order_and_skippable_set() {
             Stage::Capabilities
         ]
     );
+    // Phase 7 WP D (D-130): every skippable stage exists now, ML included.
     assert_eq!(
         Stage::SKIPPABLE_NOW,
         [
             Stage::Fuzzy,
             Stage::Icon,
+            Stage::Ml,
             Stage::Emulation,
             Stage::Capabilities
         ]
@@ -760,6 +763,7 @@ fn skipped_stages_are_serialized_only_when_present() {
         serde_json::json!([
             {"stage": "fuzzy", "allow": "clean_hash"},
             {"stage": "icon", "allow": "clean_hash"},
+            {"stage": "ml", "allow": "clean_hash"},
             {"stage": "emulation", "allow": "clean_hash"},
             {"stage": "capabilities", "allow": "clean_hash"}
         ])

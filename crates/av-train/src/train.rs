@@ -91,10 +91,12 @@ pub fn export_model(
         .map_err(io_err)
 }
 
-/// A model evaluated twice: by the trainer and by `av_ml::eval`.
+/// A model evaluated by `av_ml::eval` and, when the trainer's booster is given, by the trainer
+/// too (the cross-check, D-128).
 pub struct Evaluated<'a> {
-    /// The trainer's booster.
-    pub booster: &'a PerpetualBooster,
+    /// The trainer's booster (`None`: an exported model alone, as `calibrate` evaluates it; no
+    /// cross-check).
+    pub booster: Option<&'a PerpetualBooster>,
     /// Global feature index of each trainer column (`None` = all features).
     pub columns: Option<&'a [usize]>,
     /// The exported model.
@@ -104,7 +106,10 @@ pub struct Evaluated<'a> {
 impl std::fmt::Debug for Evaluated<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Evaluated")
-            .field("trees", &self.booster.get_prediction_trees().len())
+            .field(
+                "trees",
+                &self.booster.map(|b| b.get_prediction_trees().len()),
+            )
             .field("columns", &self.columns.map(<[usize]>::len))
             .field("model", &self.model)
             .finish()
@@ -163,27 +168,31 @@ fn score_chunk(
     let n = vectors.len();
     let mut ours: Vec<Vec<f64>> = vec![Vec::with_capacity(models.len()); n];
     for m in models {
-        let cols: Vec<usize> = m
-            .columns
-            .map_or_else(|| (0..DIM).collect(), <[usize]>::to_vec);
-        let mut data = vec![0.0f64; n.saturating_mul(cols.len())];
-        for (r, v) in vectors.iter().enumerate() {
-            for (j, &c) in cols.iter().enumerate() {
-                if let Some(cell) = data.get_mut(j.saturating_mul(n).saturating_add(r)) {
-                    *cell = f64::from(v.get(c).copied().unwrap_or(0.0));
+        let theirs = m.booster.map(|b| {
+            let cols: Vec<usize> = m
+                .columns
+                .map_or_else(|| (0..DIM).collect(), <[usize]>::to_vec);
+            let mut data = vec![0.0f64; n.saturating_mul(cols.len())];
+            for (r, v) in vectors.iter().enumerate() {
+                for (j, &c) in cols.iter().enumerate() {
+                    if let Some(cell) = data.get_mut(j.saturating_mul(n).saturating_add(r)) {
+                        *cell = f64::from(v.get(c).copied().unwrap_or(0.0));
+                    }
                 }
             }
-        }
-        let theirs = m.booster.predict(&Matrix::new(&data, n, cols.len()), false);
+            b.predict(&Matrix::new(&data, n, cols.len()), false)
+        });
         for (r, v) in vectors.iter().enumerate() {
             let mine = m.model.margin(v).map_err(io_err)?;
-            let t = theirs.get(r).copied().unwrap_or(f64::NAN);
-            out.check.compared = out.check.compared.saturating_add(1);
-            if mine.to_bits() != t.to_bits() {
-                out.check.mismatches = out.check.mismatches.saturating_add(1);
-                let d = (mine - t).abs();
-                if d.is_nan() || d > out.check.max_abs_diff {
-                    out.check.max_abs_diff = d;
+            if let Some(theirs) = &theirs {
+                let t = theirs.get(r).copied().unwrap_or(f64::NAN);
+                out.check.compared = out.check.compared.saturating_add(1);
+                if mine.to_bits() != t.to_bits() {
+                    out.check.mismatches = out.check.mismatches.saturating_add(1);
+                    let d = (mine - t).abs();
+                    if d.is_nan() || d > out.check.max_abs_diff {
+                        out.check.max_abs_diff = d;
+                    }
                 }
             }
             if let Some(o) = ours.get_mut(r) {

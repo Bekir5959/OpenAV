@@ -2,14 +2,17 @@
 // SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! ML training pipeline (development tool): streams EMBER2024 JSONL, vectorizes, trains GBDT models, exports them into the av-ml model format and reports metrics. Not shipped with the agent.
 //!
-//! Platform-independent. Two commands (D-126): `sample` streams one archive into a pool (stage 1);
-//! `train` draws the stratified sample from the pools, trains the main and the monotone model,
-//! exports both, cross-checks them against the trainer and evaluates them (stage 2).
+//! Platform-independent. Three commands: `sample` streams one archive into a pool (stage 1,
+//! D-126); `train` draws the stratified sample from the pools, trains the main and the monotone
+//! model, exports both, cross-checks them against the trainer and evaluates them (stage 2);
+//! `calibrate` chooses the margin thresholds of the engine's `Ml` signals on the test split
+//! (Phase 7 WP D, D-131).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
+use av_train::calibrate::{CalibrateConfig, run_calibrate};
 use av_train::pipeline::{TrainConfig, run_train};
 use av_train::sample::{SampleConfig, run as run_sample};
 use av_train::train::FitConfig;
@@ -92,6 +95,36 @@ enum Command {
         /// Log trainer progress every N iterations (0 = off).
         #[arg(long, default_value_t = 10)]
         log_iterations: usize,
+    },
+    /// Choose the margin thresholds of the engine's `Ml` signals on the test split (D-131).
+    Calibrate {
+        /// Main model file.
+        #[arg(long, default_value = "models/openav-static-v1-main.oavm")]
+        main: PathBuf,
+        /// Monotone model file.
+        #[arg(long, default_value = "models/openav-static-v1-monotone.oavm")]
+        monotone: PathBuf,
+        /// Test archives (repeat).
+        #[arg(long = "test", required = true)]
+        test: Vec<PathBuf>,
+        /// Challenge archive.
+        #[arg(long)]
+        challenge: Option<PathBuf>,
+        /// Target FPR of the main model for ML-MALWARE-HIGH.
+        #[arg(long, default_value_t = 0.0001)]
+        high_main_fpr: f64,
+        /// Target FPR of the monotone model for ML-MALWARE-HIGH (agreement).
+        #[arg(long, default_value_t = 0.01)]
+        high_monotone_fpr: f64,
+        /// Target FPR of the main model for ML-MALWARE-MEDIUM.
+        #[arg(long, default_value_t = 0.001)]
+        medium_main_fpr: f64,
+        /// Worker threads.
+        #[arg(long, default_value_t = 4)]
+        threads: usize,
+        /// JSON report to write.
+        #[arg(long, default_value = "data/openav-static-v1-calibration.json")]
+        report: PathBuf,
     },
 }
 
@@ -194,6 +227,37 @@ fn main() -> ExitCode {
         })
         .and_then(|r| {
             serde_json::to_string_pretty(&r.test_metrics)
+                .map(|s| println!("{s}"))
+                .map_err(|e| std::io::Error::other(e.to_string()))
+        }),
+        Command::Calibrate {
+            main,
+            monotone,
+            test,
+            challenge,
+            high_main_fpr,
+            high_monotone_fpr,
+            medium_main_fpr,
+            threads,
+            report,
+        } => run_calibrate(&CalibrateConfig {
+            main,
+            monotone,
+            test,
+            challenge,
+            high_main_fpr,
+            high_monotone_fpr,
+            medium_main_fpr,
+            threads,
+            report,
+        })
+        .and_then(|r| {
+            println!(
+                "thresholds (margins, >= flags): high_main {:?}, high_monotone {:?}, \
+                 medium_main {:?}",
+                r.thresholds.high_main, r.thresholds.high_monotone, r.thresholds.medium_main
+            );
+            serde_json::to_string_pretty(&r)
                 .map(|s| println!("{s}"))
                 .map_err(|e| std::io::Error::other(e.to_string()))
         }),

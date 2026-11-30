@@ -17,7 +17,8 @@ use av_scan::archive::RarWorker;
 use av_scan::capa::CapaRules;
 use av_scan::emu::EmuWorker;
 use av_scan::engine::{EmulationConfig, Engine, EngineConfig, ObjectReport};
-use av_scan::hashdb::{DbKind, HashDb};
+use av_scan::hashdb::{DbKind, HashDb, to_hex};
+use av_scan::ml::MlModels;
 use av_scan::yara::{RuleSet, builtin_sources, load_dir};
 use av_sig::SignerList;
 use serde::Serialize;
@@ -164,6 +165,9 @@ pub fn build_engine(opts: &EngineOptions) -> Result<Engine, String> {
         // The vendored capa-rules (D-114): `Info` signals that explain what a PE does. Rules
         // the matcher cannot evaluate exactly are listed by `av-cli rules check rules/`.
         capabilities: CapaRules::bundled(),
+        // The committed static ML models with their calibrated thresholds (D-130..D-132): a
+        // model that does not load fails the engine construction, never a silently missing vote.
+        ml: Some(MlModels::bundled().map_err(|e| format!("bundled {e}"))?),
         ..EngineConfig::default()
     };
     // The OS trust provider is never replaced here (D-64, decision §6.7).
@@ -336,6 +340,9 @@ pub struct Summary {
     pub icon_reference_entries: usize,
     /// Number of capability rules the matcher evaluates (bundled capa-rules, D-114).
     pub capability_rules: usize,
+    /// SHA-256 of the static ML models (main, monotone) the `Ml` stage runs (D-130); empty when
+    /// the stage is off.
+    pub ml_models: Vec<String>,
     /// Limits used.
     pub limits: ScanLimits,
     /// Records (files + streams).
@@ -372,6 +379,9 @@ impl Summary {
             fuzzy_family_entries: engine.config().fuzzy_families.len(),
             icon_reference_entries: engine.config().icon_references.len(),
             capability_rules: engine.config().capabilities.len(),
+            ml_models: engine.config().ml.as_ref().map_or_else(Vec::new, |m| {
+                vec![to_hex(&m.main().sha256()), to_hex(&m.monotone().sha256())]
+            }),
             limits: engine.config().limits.clone(),
             scanned: 0,
             clean: 0,
@@ -1369,6 +1379,91 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// Phase 7 WP D (D-130): `av-cli` runs the committed ML models (summary `ml_models`), every
+    /// native PE gets its margins in the JSON report (`ml`), and an `ML-MALWARE-*` signal is
+    /// reported with its source, score and reason and explained in the human output. To reach a
+    /// band on a harmless fixture, the second engine uses the same models with test thresholds.
+    #[test]
+    fn json_report_shows_ml_results() {
+        let d = temp_dir("ml-report");
+        std::fs::write(d.join("tool.exe"), av_testkit::pe(b"")).unwrap();
+        std::fs::write(d.join("notes.txt"), b"plain text").unwrap();
+        let engine = build_engine(&EngineOptions::default()).unwrap();
+        let bundled = MlModels::bundled().unwrap();
+        assert_eq!(engine.config().ml.as_ref(), Some(&bundled));
+        let collected = collect_targets(std::slice::from_ref(&d));
+        let mut records = Vec::new();
+        let summary = run_scan(&engine, &collected, 1, &mut |r| records.push(r.clone()));
+        let sv = serde_json::to_value(&summary).unwrap();
+        assert_eq!(
+            sv["ml_models"],
+            serde_json::json!([
+                "f88fab6735efb4004fc28c8eddb551dce2dfbc471d4f00d17b404da51efaaf2b",
+                "e2ffb89ee5547e2cc30e09366800d29ada516ba8c19e9e0d707e48e644b58c2b"
+            ])
+        );
+        records.sort_by(|a, b| a.path.cmp(&b.path));
+        let json: Vec<serde_json::Value> = records
+            .iter()
+            .map(|r| serde_json::to_value(r).unwrap())
+            .collect();
+        assert!(json[0]["report"].get("ml").is_none(), "{}", json[0]);
+        assert!(
+            json[1]["report"]["ml"]["main_margin"].is_f64(),
+            "{}",
+            json[1]
+        );
+        assert!(json[1]["report"]["ml"]["monotone_margin"].is_f64());
+
+        let flag_all = av_scan::ml::Thresholds {
+            high_main: -1.0e9,
+            high_monotone: -1.0e9,
+            medium_main: -1.0e9,
+        };
+        let models = MlModels::from_bytes(
+            av_scan::ml::MAIN_MODEL,
+            av_scan::ml::MONOTONE_MODEL,
+            flag_all,
+        )
+        .unwrap();
+        let flagging = Engine::new(
+            EngineConfig {
+                ml: Some(models),
+                ..engine.config().clone()
+            },
+            engine.rules().clone(),
+            HashDb::new(),
+        )
+        .unwrap();
+        let mut records = Vec::new();
+        let summary = run_scan(&flagging, &collected, 1, &mut |r| records.push(r.clone()));
+        assert_eq!((summary.suspicious, summary.exit_code()), (1, 1));
+        let exe = records
+            .iter()
+            .find(|r| r.path.ends_with("tool.exe"))
+            .unwrap();
+        let v = serde_json::to_value(exe).unwrap();
+        assert_eq!(v["report"]["verdict"], "suspicious");
+        assert_eq!(v["report"]["ml"]["band"], "high");
+        let signal = v["report"]["signals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == av_scan::ml::ML_MALWARE_HIGH_ID)
+            .unwrap_or_else(|| panic!("no ML signal: {v}"));
+        assert_eq!(signal["source"], "ml");
+        assert_eq!(signal["score"], 40);
+        assert!(signal["reason"].as_str().unwrap().contains("main margin"));
+        assert!(
+            explain(exe)
+                .iter()
+                .any(|l| l.contains(av_scan::ml::ML_MALWARE_HIGH_ID)),
+            "{:?}",
+            explain(exe)
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// Report schema 2 addition of D-84 (additive; schema number and exit codes unchanged):
     /// `skipped_stages` on an allow-listed PE (clean-hash list from a file), absent on every
     /// other object; the human label names the skipped stages briefly.
@@ -1412,18 +1507,22 @@ mod tests {
             serde_json::json!([
                 {"stage": "fuzzy", "allow": "clean_hash"},
                 {"stage": "icon", "allow": "clean_hash"},
+                {"stage": "ml", "allow": "clean_hash"},
                 {"stage": "emulation", "allow": "clean_hash"},
                 {"stage": "capabilities", "allow": "clean_hash"}
             ])
         );
         assert!(json[0]["report"].get("tlsh").is_none());
+        // Phase 7 WP D (D-130): the skipped ML stage leaves no ML result; the unlisted PE has one.
+        assert!(json[0]["report"].get("ml").is_none());
         assert!(json[1]["report"].get("skipped_stages").is_none());
         assert!(json[1]["report"].get("tlsh").is_some());
+        assert!(json[1]["report"]["ml"]["main_margin"].is_f64());
         // A listed non-PE object has no skippable stage: nothing to record.
         assert!(json[2]["report"].get("skipped_stages").is_none());
         assert_eq!(
             skipped_text(&records[0]).as_deref(),
-            Some("skipped fuzzy, icon, emulation, capabilities (clean_hash)")
+            Some("skipped fuzzy, icon, ml, emulation, capabilities (clean_hash)")
         );
         assert_eq!(skipped_text(&records[1]), None);
         assert_eq!(skipped_text(&records[2]), None);
@@ -1582,8 +1681,10 @@ mod tests {
     /// `AV_FP_CORPUS` (e.g. `C:\Windows\System32`) with the full engine and requires 0 Malicious
     /// and every Suspicious SHA-256 to be listed in `tests/fp_allowlist.txt`. Prints a histogram
     /// of signal IDs, how many files were emulated (D-110; the worker program of the same
-    /// profile must be built) and the file-infector candidates (D-117). Fails (does not skip)
-    /// when the variable or directory is missing.
+    /// profile must be built), the file-infector candidates (D-117) and the distribution of the
+    /// static ML margins over every scored PE object with the objects in each band (D-133; the
+    /// model is on, as in every `av-cli` scan). Fails (does not skip) when the variable or
+    /// directory is missing.
     #[test]
     #[ignore = "needs AV_FP_CORPUS (run on Windows against System32)"]
     fn fp_corpus_calibration() {
@@ -1645,6 +1746,10 @@ mod tests {
         // the last section or a host rel32 branch into it, unpacked-looking host; emulated only
         // with `Unknown` reputation), for the review of each run.
         let mut infector = Vec::new();
+        // D-133: the static ML margins (main, monotone) of every scored native PE object, the
+        // native PE objects without a score (.NET, skipped, stopped) and every object in a band.
+        let mut ml_scores: Vec<(f64, f64, String)> = Vec::new();
+        let mut ml_unscored = std::collections::BTreeMap::<String, u64>::new();
         let summary = run_scan(&engine, &collected, 4, &mut |r| {
             if let Some(rep) = &r.report
                 && rep.file_type == av_scan::filetype::FileType::Pe
@@ -1670,6 +1775,46 @@ mod tests {
                 *reputation.entry(text).or_default() += 1;
             }
             if let Some(rep) = &r.report {
+                rep.walk(&mut |path, n| {
+                    if n.file_type != av_scan::filetype::FileType::Pe {
+                        return;
+                    }
+                    let signed: Vec<&str> = n
+                        .signals
+                        .iter()
+                        .filter(|s| s.id.starts_with("SIG-"))
+                        .map(|s| s.id.as_str())
+                        .collect();
+                    match n.ml {
+                        Some(ml) => ml_scores.push((
+                            ml.main_margin,
+                            ml.monotone_margin,
+                            format!(
+                                "{} [{:?}, score {}, {}]",
+                                path.join(" / "),
+                                n.verdict,
+                                n.score,
+                                signed.join(" ")
+                            ),
+                        )),
+                        None => {
+                            let why = if n.signals.iter().any(|s| s.id == av_scan::pe::DOTNET_ID) {
+                                ".NET (not applicable)"
+                            } else if n
+                                .skipped_stages
+                                .iter()
+                                .any(|s| s.stage == av_scan::engine::Stage::Ml)
+                            {
+                                "skipped by the early exit"
+                            } else if n.hashed_bytes.is_some() || n.duplicate_of.is_some() {
+                                "prefix or duplicate"
+                            } else {
+                                "not scored (see the incomplete list)"
+                            };
+                            *ml_unscored.entry(why.to_owned()).or_default() += 1;
+                        }
+                    }
+                });
                 count_skipped(rep, &mut skipped);
                 let started = rep.stats.as_ref().map_or(0, |s| s.emulations);
                 if started > 0 {
@@ -1810,6 +1955,7 @@ mod tests {
         for (id, n) in capabilities.iter().take(40) {
             println!("{n:>8}  {id}");
         }
+        print_ml_distribution(&engine, &mut ml_scores, &ml_unscored);
         assert!(summary.scanned > 0, "no files scanned");
         assert_eq!(
             summary.malicious, 0,
@@ -1912,6 +2058,78 @@ mod tests {
                 *n = n.saturating_add(1);
             }
         });
+    }
+
+    /// D-133: count, quantiles (nearest rank) and maximum of both ML margins, the objects at or
+    /// above each threshold, every object in a band and the 20 highest main margins.
+    fn print_ml_distribution(
+        engine: &Engine,
+        scores: &mut [(f64, f64, String)],
+        unscored: &std::collections::BTreeMap<String, u64>,
+    ) {
+        let Some(models) = engine.config().ml.as_ref() else {
+            println!("static ML: off");
+            return;
+        };
+        let t = models.thresholds();
+        println!(
+            "static ML: {} native PE objects scored (main {}, monotone {}); thresholds: high \
+             main >= {} and monotone >= {}, medium main >= {}",
+            scores.len(),
+            to_hex(&models.main().sha256()),
+            to_hex(&models.monotone().sha256()),
+            t.high_main,
+            t.high_monotone,
+            t.medium_main
+        );
+        for (why, n) in unscored {
+            println!("{n:>8}  native PE objects without a score: {why}");
+        }
+        let quantiles = |values: &mut Vec<f64>| -> String {
+            values.sort_by(f64::total_cmp);
+            let len = values.len();
+            let at = |q: f64| {
+                // q is in [0, 1], so the rank is in 0..=len (no truncation, no sign).
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let rank = (q * len as f64).ceil() as usize;
+                values
+                    .get(rank.clamp(1, len.max(1)).saturating_sub(1))
+                    .copied()
+                    .unwrap_or(f64::NAN)
+            };
+            format!(
+                "p50 {:.4}, p90 {:.4}, p99 {:.4}, p99.9 {:.4}, max {:.4}",
+                at(0.5),
+                at(0.9),
+                at(0.99),
+                at(0.999),
+                values.last().copied().unwrap_or(f64::NAN)
+            )
+        };
+        let mut main: Vec<f64> = scores.iter().map(|s| s.0).collect();
+        let mut monotone: Vec<f64> = scores.iter().map(|s| s.1).collect();
+        println!("  main margin:     {}", quantiles(&mut main));
+        println!("  monotone margin: {}", quantiles(&mut monotone));
+        let count =
+            |f: &dyn Fn(&(f64, f64, String)) -> bool| scores.iter().filter(|s| f(s)).count();
+        println!(
+            "  main >= medium {}, main >= high {}, monotone >= high {}; band high {}, band \
+             medium {}",
+            count(&|s| s.0 >= t.medium_main),
+            count(&|s| s.0 >= t.high_main),
+            count(&|s| s.1 >= t.high_monotone),
+            count(&|s| av_scan::ml::classify(s.0, s.1, t) == Some(av_scan::ml::MlBand::High)),
+            count(&|s| av_scan::ml::classify(s.0, s.1, t) == Some(av_scan::ml::MlBand::Medium))
+        );
+        scores.sort_by(|a, b| b.0.total_cmp(&a.0));
+        println!("  highest main margins (and every object in a band):");
+        for (i, (m, mono, what)) in scores.iter().enumerate() {
+            let band = av_scan::ml::classify(*m, *mono, t);
+            if i >= 20 && band.is_none() {
+                break;
+            }
+            println!("    {m:>8.4} {mono:>8.4} {band:?} {what}");
+        }
     }
 
     fn print_skipped(pass: &str, histogram: &std::collections::BTreeMap<String, u64>) {

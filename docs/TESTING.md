@@ -423,3 +423,45 @@ The target CPU baseline is x86-64-v1 (SSE2). Release binaries must also run on o
   and fails if any margin differs; the report (`docs/ML_REPORT.md`) states the count.
 - Fuzz target `train_jsonl` (line reader with a 4 KiB limit over a 7-byte buffer, parsers,
   stage-1 counting, de-duplication and row encoding).
+
+## 19. Engine ML stage and calibrated signals (Phase 7 WP D, D-130..D-133)
+
+- `av-scan::ml` unit tests: the thresholds, scores and the SHA-256 values of the committed model
+  files they belong to are pinned (`thresholds_and_scores_are_pinned`); the policy intent
+  (`scores_follow_the_policy_intent`: HIGH alone `Suspicious`, below `Suspicious` next to a
+  Microsoft signature, MEDIUM alone `Clean`, MEDIUM + a 25-point indicator `Suspicious`, MEDIUM +
+  an invalid signature or high-entropy code `Clean`, the `Ml` cap 60 below `Malicious`, `Ml` not
+  decisive); the bands exactly at and one ULP below each threshold, the monotone agreement and
+  NaN; the fingerprint covers both models and the thresholds; malformed model bytes and
+  non-finite thresholds are errors; the budget's file-size cap and deadline stop `score`.
+- `crates/av-scan/tests/ml.rs` (engine): a PE gets both margins and exactly its band's signal,
+  deterministically; with test thresholds (the committed models, every margin flagged) HIGH
+  gives `Suspicious` (40) and MEDIUM stays `Clean` (15), both visible in the JSON (`ml.band`);
+  text, a DOS `MZ` and a .NET image (CLR header in the testkit PE) are not scored, an archive's
+  PE member and a carved PE are; an archive member larger than `max_file_size` is `Partial`
+  ("ML stage not completed") without a score; `EngineConfig::ml = None` turns the stage off
+  (no result, nothing incomplete); the definitions fingerprint changes with the stage, the
+  thresholds and a model; a clean-listed PE skips the stage (`ml` in `skipped_stages`); a
+  duplicate takes the first object's result over. `crates/av-scan/tests/emulation.rs`
+  (`pe_dump_is_scored_by_the_ml_stage`, fake worker): an `<emu-dump:0x…>` child that is a PE is
+  scored.
+- `av-cli`: `json_report_shows_ml_results` (the CLI engine runs the committed models, summary
+  `ml_models`, `ml` margins on the PE and not on the text file, an `ML-MALWARE-HIGH` signal with
+  source `ml`, 40 points and its reason in the JSON and in the human explanation with test
+  thresholds, exit code 1); `schema_2_reports_skipped_stages` (the skipped `ml` stage).
+- Changed exact expectations (intentional: `Ml` became a skippable stage that exists, so an
+  allow-listed PE skips it too): `early_exit.rs::stage_order_and_skippable_set`
+  (`SKIPPABLE_NOW` gains `Ml`), the `skipped()` helper used by the gate tests,
+  `early_exit.rs::skipped_stages_are_serialized_only_when_present` (JSON list),
+  `emulation.rs::allow_listed_objects_are_not_emulated`, `av-cli`
+  `schema_2_reports_skipped_stages` (JSON list and human text gain `ml`); each new expectation
+  lists the full stage set, so it is as strict as before.
+- `av-train calibrate` unit tests: the band rule (HIGH needs both models), counts per class and
+  file type, nearest-rank quantiles. The command itself runs on the git-ignored EMBER2024 test
+  archives (`docs/ML_REPORT.md` "Engine integration"); its thresholds equal the pinned ones.
+- System32 calibration (Windows CI, blocking): the same test now also prints the ML margin
+  distribution (count, quantiles, maximum of both models), how many objects reached each
+  threshold and band, every object in a band and the 20 highest main margins, and must still
+  report 0 Malicious / 0 Suspicious with the model on.
+- Latency: `cargo run -p av-scan --release --example ml_latency -- <FILE|DIR>...` (extraction,
+  vectorization and evaluation per file, median of 5 runs; median/p95/max over the files).

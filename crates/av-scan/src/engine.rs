@@ -6,8 +6,9 @@
 //! recursively): hash DB → file type + extension check → name tricks → trailing-padding check
 //! (PE/MZ) → YARA-X → PE analysis (PE/MZ) → overlay carving (PE) → container walk (recursion
 //! with a shared [`Budget`]) → early-exit gate → TLSH fuzzy hash (PE/MZ) → icon pHash (PE/MZ)
-//! → emulation (packed-looking PE/MZ or file-infector candidates with `Unknown` reputation, when
-//! configured) → capability rules (whole native PE objects, when configured).
+//! → static ML (whole native PE objects, when configured) → emulation (packed-looking PE/MZ or
+//! file-infector candidates with `Unknown` reputation, when configured) → capability rules
+//! (whole native PE objects, when configured).
 //! Each object gets its own [`av_core::decide`] result; a container's verdict is the worst of
 //! its own verdict and its children's verdicts (never the sum), and scan completeness is reported
 //! separately as [`ScanStatus`] (D-21).
@@ -109,8 +110,8 @@
 //! **Cost-ordered stages and the allow-only early exit** (H-1, D-84..D-87). The stages run in
 //! the fixed order of [`Stage`]; hash, file type, names, YARA, PE, signature, carving and the
 //! container walk are never skippable. Once per whole PE/MZ object, after the container walk and
-//! before the first skippable stage (`Fuzzy`, `Icon`, `Emulation`, then `Capabilities`; later
-//! ML), a gate decides whether those stages run: it passes only with an [`AllowSource`] (a whole-object
+//! before the first skippable stage (`Fuzzy`, `Icon`, `Ml`, `Emulation`, then `Capabilities`), a
+//! gate decides whether those stages run: it passes only with an [`AllowSource`] (a whole-object
 //! clean-hash hit, or an OS-verified `trusted` signer) **and** no Malicious/Suspicious signal so
 //! far, a `Complete` status, Clean and completely scanned children and no `pua` /
 //! `revoked-malicious` signer. Then the skippable stages are recorded in
@@ -121,6 +122,16 @@
 //! gate outcome, otherwise it is scanned again ([`ScanStats::dedup_rescans`]).
 //! [`Engine::definitions_fingerprint`] identifies everything a report depends on besides the
 //! bytes, so caches of results (`av-rt`) can tell results made with other lists apart.
+//!
+//! **Static ML** (Phase 7 WP D, D-130..D-132). When [`EngineConfig::ml`] holds models (`av-cli`
+//! loads the committed ones, [`MlModels::bundled`]), every whole native, non-.NET PE object
+//! that the early exit did not stop is scored by the main and the monotone model on its
+//! EMBER2024 v3 feature vector ([`crate::ml`]); the margins are reported in
+//! [`ObjectReport::ml`], and `ML-MALWARE-HIGH` (40 points, the monotone model must agree) or
+//! `ML-MALWARE-MEDIUM` (15) is emitted when a calibrated threshold is reached (source `Ml`,
+//! capped at 60, never decisive: ML alone is at most `Suspicious`). Feature extraction runs
+//! under the scan [`Budget`]; a deadline or limit makes the object `Partial` with the reason
+//! (no score, no signal). ML results are content results: a duplicate (D-59) takes them over.
 //!
 //! **Emulation** (Phase 6.5 WP C, D-110, D-111). When [`EngineConfig::emulation`] is set, a whole
 //! PE/MZ object that passed the gate's checks without being allow-listed, carries a packing
@@ -178,6 +189,7 @@ use crate::filetype::{self, FileType};
 use crate::fuzzy::{self, FamilyList, TlshDigest};
 use crate::hashdb::{HashDb, Lookup, Sha256Digest, sha256, to_hex};
 use crate::icon::{self, IconReferences};
+use crate::ml::{MlModels, MlScore};
 use crate::yara::{RuleSet, YaraScanner};
 use crate::{names, pe};
 
@@ -253,6 +265,10 @@ pub struct EngineConfig {
     pub capabilities: CapaRules,
     /// Per-object limits of the capability stage (D-114).
     pub capability_limits: CapaLimits,
+    /// The static ML stage (Phase 7 WP D, D-130): `None` — the default — turns it off (nothing
+    /// is scored and nothing is reported); embedders load [`MlModels::bundled`] (a model that
+    /// does not load is their construction error), as `av-cli` does.
+    pub ml: Option<MlModels>,
 }
 
 impl Default for EngineConfig {
@@ -271,6 +287,7 @@ impl Default for EngineConfig {
             icon_references: IconReferences::new(),
             capabilities: CapaRules::new(),
             capability_limits: CapaLimits::default(),
+            ml: None,
         }
     }
 }
@@ -433,7 +450,8 @@ pub enum Stage {
     Fuzzy,
     /// Main-icon pHash and the masquerade check (whole PE/MZ objects, D-78). Skippable.
     Icon,
-    /// Reserved: the ML vote (Phase 7). Not implemented yet; skippable when it arrives.
+    /// The static ML vote: main and monotone model on the EMBER2024 v3 features of whole native
+    /// PE objects (Phase 7 WP D, D-130). Skippable.
     Ml,
     /// Emulation of packed-looking whole PE/MZ objects with `Unknown` reputation in the
     /// separate worker; dumps are scanned as `<emu-dump:0x…>` children (Phase 6.5 WP C,
@@ -464,8 +482,13 @@ impl Stage {
 
     /// The skippable stages that exist today, in order: what an allow-listed whole PE/MZ
     /// object skips.
-    pub const SKIPPABLE_NOW: [Self; 4] =
-        [Self::Fuzzy, Self::Icon, Self::Emulation, Self::Capabilities];
+    pub const SKIPPABLE_NOW: [Self; 5] = [
+        Self::Fuzzy,
+        Self::Icon,
+        Self::Ml,
+        Self::Emulation,
+        Self::Capabilities,
+    ];
 
     /// Whether the allow-only early exit may skip this stage. Hash, file type, names, YARA,
     /// PE, signature, carving and the container walk never are.
@@ -531,10 +554,10 @@ pub struct SkippedStage {
 
 /// What an allow-listed object skips through a clean-hash hit: every skippable stage that
 /// exists today.
-const SKIPPED_BY_CLEAN_HASH: [SkippedStage; 4] = skipped_now(AllowSource::CleanHash);
+const SKIPPED_BY_CLEAN_HASH: [SkippedStage; 5] = skipped_now(AllowSource::CleanHash);
 
 /// [`Stage::SKIPPABLE_NOW`] skipped by `allow`.
-const fn skipped_now(allow: AllowSource) -> [SkippedStage; 4] {
+const fn skipped_now(allow: AllowSource) -> [SkippedStage; 5] {
     [
         SkippedStage {
             stage: Stage::Fuzzy,
@@ -542,6 +565,10 @@ const fn skipped_now(allow: AllowSource) -> [SkippedStage; 4] {
         },
         SkippedStage {
             stage: Stage::Icon,
+            allow,
+        },
+        SkippedStage {
+            stage: Stage::Ml,
             allow,
         },
         SkippedStage {
@@ -647,6 +674,12 @@ pub struct ObjectReport {
     /// non-flat icon; absent otherwise. Report schema 2 (D-77).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon_phash: Option<String>,
+    /// Margins of the static ML models and the band reached, for a whole native, non-.NET PE
+    /// object that the ML stage scored ([`crate::ml`], D-130); absent otherwise (stage off,
+    /// skipped by the early exit, not applicable, or stopped — then the status says why).
+    /// Report schema 2.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ml: Option<MlScore>,
     /// Skippable stages that the allow-only early exit skipped for this object, with the allow
     /// source that permitted it (H-1, D-84); empty — and absent from the JSON — when nothing
     /// was skipped. Only a whole PE/MZ object with an allow source, no Malicious/Suspicious
@@ -862,6 +895,8 @@ struct CachedResult {
     /// The first object's TLSH digest and icon pHash (content results, D-75, D-77).
     tlsh: Option<String>,
     icon_phash: Option<String>,
+    /// The first object's ML result (a content result, D-130).
+    ml: Option<MlScore>,
     /// The stages the first object skipped (H-1, D-84); empty when nothing was skipped.
     skipped_stages: Vec<SkippedStage>,
     /// The content part of the first object's early-exit gate ([`ObjectReport::content_gate`]).
@@ -1153,6 +1188,8 @@ struct Node<'n> {
     tlsh: Option<String>,
     /// Main icon pHash ([`Engine::stage_icon`]).
     icon_phash: Option<String>,
+    /// ML margins and band ([`Engine::stage_ml`]).
+    ml: Option<MlScore>,
     /// Number of identity signals at the start of `signals` (the rest are content signals).
     identity_len: usize,
     /// The content part of the early-exit gate held ([`ObjectReport::content_gate`]).
@@ -1275,7 +1312,9 @@ impl Engine {
     /// (D-86): SHA-256 over the fingerprints of the rule pack ([`RuleSet::fingerprint`]), the
     /// malicious hash database and the clean-hash list ([`HashDb::fingerprint`]), the signer
     /// list ([`SignerList::fingerprint`]), the TLSH family list ([`FamilyList::fingerprint`]),
-    /// the icon reference set ([`IconReferences::fingerprint`]) and the decision policy, scan,
+    /// the icon reference set ([`IconReferences::fingerprint`]), the capability rules
+    /// ([`CapaRules::fingerprint`]), the ML models with their thresholds
+    /// ([`MlModels::fingerprint`], D-130) and the decision policy, scan,
     /// carving, YARA and emulation limits. Two engines with the same value give the same report for the
     /// same bytes (time limits aside), with the same stages skipped; any list, database or
     /// policy change gives a different value. A verdict cache keys its entries with it, so an
@@ -1302,6 +1341,10 @@ impl Engine {
             part(&config.fuzzy_families.fingerprint());
             part(&config.icon_references.fingerprint());
             part(&config.capabilities.fingerprint());
+            match &config.ml {
+                Some(models) => part(&models.fingerprint()),
+                None => part(b"ml off"),
+            }
             part(
                 format!(
                     "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
@@ -1543,6 +1586,7 @@ impl Engine {
             signer_flagged: false,
             tlsh: None,
             icon_phash: None,
+            ml: None,
             identity_len: 0,
             content_gate: false,
             skipped_stages: Vec::new(),
@@ -1871,6 +1915,7 @@ impl Engine {
             signer_flagged: first.signer_flagged,
             tlsh: first.tlsh.clone(),
             icon_phash: first.icon_phash.clone(),
+            ml: first.ml,
             // Equal to what a fresh scan of the copy gives ([`CachedResult::skip_agrees`]).
             skipped_stages: first.skipped_stages.clone(),
             content_gate: first.content_gate,
@@ -1926,6 +1971,7 @@ impl Engine {
             signer_flagged: report.signer_flagged,
             tlsh: report.tlsh.clone(),
             icon_phash: report.icon_phash.clone(),
+            ml: report.ml,
             skipped_stages: report.skipped_stages.clone(),
             content_gate: report.content_gate,
             cost,
@@ -1969,6 +2015,7 @@ impl Engine {
             signer_flagged: false,
             tlsh: None,
             icon_phash: None,
+            ml: None,
             identity_len,
             content_gate: false,
             skipped_stages: Vec::new(),
@@ -2062,6 +2109,7 @@ impl Engine {
                 None => {
                     self.stage_fuzzy(walk, data, &mut node);
                     self.stage_icon(walk, data, &mut node);
+                    self.stage_ml(walk, data, &mut node);
                     self.stage_emulation(walk, data, depth, &mut node);
                     self.stage_capabilities(walk, data, &mut node);
                 }
@@ -2119,6 +2167,38 @@ impl Engine {
         }
         node.signals
             .extend(icon::icon_signal(&scan, &self.config.icon_references));
+    }
+
+    /// Static ML stage (Phase 7 WP D, D-130..D-132): both models of [`EngineConfig::ml`] on the
+    /// EMBER2024 v3 feature vector of a whole native PE object ([`MlModels::score`]); the margins
+    /// go into [`ObjectReport::ml`] and the band's signal, if any, into the signals. A .NET image
+    /// (`PE-DOTNET`: a file type the models were not trained on) or a DOS `MZ` object gets
+    /// nothing and stays complete (the stage does not apply); a deadline before the stage, or
+    /// a limit or deadline hit during the extraction, makes the object `Partial` with the reason
+    /// and leaves it without a score.
+    fn stage_ml(&self, walk: &Walk<'_, '_>, data: &[u8], node: &mut Node<'_>) {
+        let Some(models) = &self.config.ml else {
+            return;
+        };
+        if node.file_type != FileType::Pe
+            || node
+                .signals
+                .iter()
+                .any(|s| s.source == SignalSource::Pe && s.id == pe::DOTNET_ID)
+        {
+            return;
+        }
+        if let Err(hit) = walk.budget.check_deadline() {
+            node.partial(format!("{hit} exceeded before the ML stage"));
+            return;
+        }
+        match models.score(data, walk.budget) {
+            Ok(score) => {
+                node.signals.extend(score.signal(models.thresholds()));
+                node.ml = Some(score);
+            }
+            Err(e) => node.partial(format!("ML stage not completed: {e}")),
+        }
     }
 
     /// Emulation stage (Phase 6.5 WP C, D-110; WP E, D-118). Runs, in cost order, only for an
@@ -2675,6 +2755,7 @@ impl Engine {
             signer_flagged: node.signer_flagged,
             tlsh: node.tlsh,
             icon_phash: node.icon_phash,
+            ml: node.ml,
             skipped_stages: node.skipped_stages,
             content_gate: node.content_gate,
             children: node.children,

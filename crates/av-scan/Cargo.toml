@@ -54,6 +54,9 @@ iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "d
 # linear-time regex engine for capa's regex features (already in the tree through yara-x).
 saphyr-parser = "0.4.1"
 regex = "1.13.2"
+# Static ML (Phase 7 WP D, D-130): the single EMBER2024 v3 feature extractor and the hostile-input
+# model loader/evaluator; the committed models are compiled in (`av_scan::ml`).
+av-ml = { path = "../av-ml" }
 
 [dev-dependencies]
 av-testkit = { path = "../av-testkit" }

@@ -131,6 +131,27 @@ takes only dense `f64`), the budget is met by the stratified subsample instead; 
 chosen on the validation sample among a few candidate runs, not on the test set (D-128);
 calibrated thresholds and the `Ml` stage remain WP D.
 
+### 3d. WP D status (2026-11-30): implemented, Windows CI pending
+
+`av-scan::ml` and the engine stage `Ml` (D-130..D-133; numbers in `docs/ML_REPORT.md` "Engine
+integration"): both committed models are compiled into `av-scan` and loaded once with
+`Model::load` (`MlModels::bundled`; `EngineConfig::ml`, off in the engine default like emulation
+and capabilities, on in every `av-cli` engine; a model that does not load fails the engine
+construction); their SHA-256 values, the thresholds and the scores are in the definitions
+fingerprint. Every whole native, non-.NET PE object that the early exit did not stop (top-level
+files, archive members, carved objects, `<trimmed>` contents, `<emu-dump:0x…>` children) gets
+both margins in `ObjectReport::ml` and at most one signal: `ML-MALWARE-HIGH` (main margin at
+the test split's 0.01 % FPR threshold **and** monotone margin at its 1 % threshold; 40 points,
+`Suspicious` alone) or `ML-MALWARE-MEDIUM` (main margin at the 0.1 % threshold; 15 points,
+corroborating only). Thresholds are margins chosen by the new `av-train calibrate` command on
+the test split and pinned by tests; a budget stop is `Partial`. The System32 calibration step
+prints the ML margin distribution. Changes against the plan: the stage runs in its reserved
+place between `Icon` and `Emulation` (the cost order of D-84; ML costs milliseconds, emulation
+up to seconds; nothing in the ML input depends on the later stages), not after `Capabilities`;
+.NET images and DOS `MZ` objects are not scored (not in the training data). **Phase 7 is done
+only after the Windows CI run** (System32 calibration 0/0 with the model on, its ML distribution
+copied into the report).
+
 ## 4. Threat-model questions (WP A's are written into THREAT_MODEL.md §3.24, T-161..T-164)
 
 Evasion: adversarial padding/section injection (monotone model, ML is one vote), packed files (ML

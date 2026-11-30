@@ -1,8 +1,10 @@
 # Static ML report (Phase 7)
 
-> Status (2026-11-30): the training run of Phase 7 WP B (D-125..D-128). Work package D adds the
-> engine stage, the calibrated thresholds of the `Ml` signals, per-file latency on the x86-64-v1
-> baseline and the System32 false-positive run.
+> Status (2026-11-30): the training run of Phase 7 WP B (D-125..D-128) and the engine
+> integration of WP D (D-130..D-133: calibrated thresholds and scores of the `Ml` signals, model
+> size, per-file latency on the x86-64-v1 baseline, a benign-PE sanity run on Linux). The System32
+> score distribution comes from the Windows CI calibration step, which is still to run; its
+> output is copied into "System32 calibration" below when it has run.
 
 ## Training run
 
@@ -123,3 +125,119 @@ archives took 48 s.
   its challenge rate move noticeably between runs (2.08 % here, 6.76 % for candidate D); WP D
   chooses the thresholds and checks them against System32.
 - The challenge set shows the expected weakness of static models against evasive samples.
+
+## Engine integration (Phase 7 WP D)
+
+### Thresholds (D-131)
+
+`av-train calibrate` evaluates both committed model files with `av_ml::eval` alone on every
+de-duplicated Win32/Win64 test sample (the same 479,987 samples as above: 239,987 benign,
+240,000 malicious; 960,000 lines read) and on the 4,039 Win32/Win64 challenge samples (35 s,
+4 threads). Thresholds are margins (`>=` flags), chosen with the same rule as the training report
+(the smallest margin that flags at most `floor(target · benign)` benign samples); they equal the
+training report's values bit for bit and are pinned in `av_scan::ml`.
+
+```sh
+av-train calibrate --test data/Win32_test.zip --test data/Win64_test.zip \
+  --challenge data/challenge.zip            # defaults: models/, targets 1e-4 / 1e-2 / 1e-3
+```
+
+| Signal | Rule (margins) | Test FP (FPR) | Test TPR (Win32 / Win64) | Challenge |
+|---|---|---|---|---|
+| `ML-MALWARE-HIGH` | main ≥ 4.314005376244496 (main at FPR 0.01 %) **and** monotone ≥ 1.615305474449997 (monotone at FPR 1 %) | 6 (0.0025 %; Win32 6, Win64 0) | 41.45 % (42.34 % / 38.80 %) | 0.10 % |
+| `ML-MALWARE-MEDIUM` | otherwise main ≥ 2.7122493307369955 (main at FPR 0.1 %) | 233 (0.097 %) | 42.57 % | 26.29 % |
+| either band | | 239 (0.0996 %) | 84.03 % (82.35 % / 89.05 %) | 26.39 % |
+
+Monotone agreement for the high band, main threshold fixed at its 0.01 % point (test split):
+
+| Monotone target FPR | Monotone threshold | HIGH FP | HIGH TPR | HIGH challenge |
+|---|---|---|---|---|
+| none | — | 23 | 71.62 % | 2.08 % |
+| 10 % | 0.2732 | 19 | 59.56 % | 1.91 % |
+| 5 % | 0.9402 | 15 | 51.85 % | 0.45 % |
+| **1 % (chosen)** | **1.6153** | **6** | **41.45 %** | **0.10 %** |
+| 0.1 % | 2.7062 | 3 | 22.18 % | 0.02 % |
+
+Margin quantiles on the test split (nearest rank):
+
+| Model / class | p50 | p90 | p99 | p99.9 | p99.99 | max |
+|---|---|---|---|---|---|---|
+| main / benign | −6.591 | −2.425 | 0.623 | 2.712 | 4.314 | 7.365 |
+| main / malicious | 6.220 | 10.723 | 12.706 | 13.792 | 14.591 | 16.011 |
+| monotone / benign | −1.383 | 0.273 | 1.615 | 2.706 | 3.735 | 4.535 |
+| monotone / malicious | 1.157 | 3.490 | 4.735 | 5.503 | 6.043 | 7.916 |
+
+The thresholds are chosen on the test split itself (the 25,000 benign rows of the validation
+sample are too few for a 0.01 % point, which would rest on 2 false positives), so the test FPRs
+above hold by construction; out-of-sample checks are the benign corpus below and the System32
+run.
+
+### Scores and policy (D-132)
+
+Source `Ml` (policy cap 60, never decisive), direction `Suspicious`, one signal per object:
+`ML-MALWARE-HIGH` 40 points (the `Suspicious` threshold: alone it makes an object `Suspicious`;
+a valid Microsoft signature, −30, brings it back to `Clean`), `ML-MALWARE-MEDIUM` 15 points
+(never `Suspicious` alone, nor next to an invalid signature, +20, or high-entropy code, +15;
+`Suspicious` together with an indicator of 25 points or more, e.g. a packer section or a name
+trick). ML alone can never reach `Malicious` (100).
+
+### Benign PE sanity run (Linux)
+
+All Windows PEs available on the development machine that are not test fixtures of this
+repository, scanned with `av-cli scan` (release build, the committed models) and, as the
+calibration test would print them, with `fp_corpus_calibration` (`AV_FP_CORPUS` pointing at the
+corpus): 44 files from installed tools (Python launchers of distlib/installer/setuptools, the
+Rust standard library DLL for `x86_64-pc-windows-msvc`, ripgrep, jansi, small Node.js helper
+tools, libmwemu's test fixtures; 30 distinct) and 8 Go programs cross-compiled for this run from
+the Go toolchain's own sources (`gofmt`, `go`, `vet`, `doc` for windows/386 and windows/amd64);
+none executed, none committed.
+
+| | Value |
+|---|---|
+| PE objects scored | 52 (38 distinct), all unsigned |
+| main margin | p50 −0.698, p90 2.206, max 4.654 |
+| monotone margin | p50 −1.273, p90 −0.659, max 0.305 |
+| main ≥ medium threshold | 5 objects, all distinct (`fastlist` x86 and x64, a 12.8 KB libmwemu test loader, `gofmt` and `doc` for amd64) |
+| main ≥ high threshold | 1 (the 12.8 KB test loader, 4.654) |
+| monotone ≥ high threshold | 0 |
+| band HIGH / MEDIUM | 0 / 5 — every file stayed `Clean` (MEDIUM alone is 15 points) |
+
+The medium band is reached by benign but unusual programs far more often than the test split's
+0.1 % (5 of 38 distinct files here); this is why MEDIUM is a corroborating vote only. No benign
+file came near the monotone threshold (max 0.305 vs 1.615), which is what keeps HIGH quiet.
+
+### Model size and latency (D-133)
+
+The models add 3,164,164 bytes to `av-scan` (`include_bytes!`: main 2,785,373 B with 1,000 trees
+and 115,864 nodes, monotone 378,791 B with 105 trees and 15,735 nodes); loaded once per process
+in 4.8 ms (release build, both models, with full validation); in memory about 3.2 MB of nodes.
+
+Per-file latency of the stage (`cargo run -p av-scan --release --example ml_latency -- --repeat 5
+<corpus>`; release profile, no `target-cpu`/`RUSTFLAGS`, i.e. the x86-64-v1 baseline; Linux, one
+thread, Intel Xeon @ 2.30 GHz cloud VM with 4 vCPUs; median of 5 runs per file; the 52 PE files of
+the corpus above, 3.9 KB to 19.8 MB, median 102 KB):
+
+| | Extraction | Vectorization | Evaluation (both models) | Total |
+|---|---|---|---|---|
+| median file | 0.80 ms | 0.016 ms | 0.026 ms | **0.85 ms** |
+| p95 | | | | **90.2 ms** (vet, 10.6 MB) |
+| max | 160.0 ms | 0.070 ms | 0.146 ms | **160.2 ms** (go, 19.2 MB) |
+
+Feature extraction is 95 % of the time and grows linearly with the file size (≈ 8 ms per MB:
+byte histograms, byte-entropy windows and the string regexes run over the whole file);
+evaluation of the 1,105 trees takes 20–150 µs. Against the whole scan of the same files
+(`av-cli scan`, all stages): median scan 27 ms per file vs 0.85 ms for ML; summed over the
+corpus about 0.74 s of 13.6 s (≈ 5 %); for the largest files 152 ms of a 1.8 s scan (go) and 90 ms
+of 2.7 s (vet). The stage does not dominate scan time.
+
+### System32 calibration
+
+Pending: the Windows CI calibration step (D-45, blocking) runs with the model on and prints the
+ML margin distribution (count, quantiles, maximum of both models), the objects at or above each
+threshold and in each band, and the 20 highest main margins. Expected exposure from the last
+run's signals (run 34, before WP D): 8,666 of about 8,775 PE objects carry `SIG-VALID-MICROSOFT`
+(−30), so neither band can make them `Suspicious` alone; the remaining ~110 (90 `SIG-UNSIGNED`,
+12 `SIG-PRESENT`, 4 `SIG-INVALID`, 3 `SIG-VALID`) would become `Suspicious` only through HIGH (or
+MEDIUM next to a 25-point indicator). Child objects (carved PEs, archive members) never have an
+OS trust decision and are exposed the same way.
+
