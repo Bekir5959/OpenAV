@@ -367,9 +367,23 @@ fn tamper_event_log_edit_delete_reorder_truncate_anchor() {
         // The anchor of an earlier head (validly MAC'd) put back after more records.
         std::fs::write(&anchor, &saved).unwrap();
     });
+    // Removing the current segment while the service runs: on Unix it succeeds and the check
+    // must notice it; on Windows the running writer holds the segment without
+    // FILE_SHARE_DELETE (`av_fs::SafeDir::open_append`), so deleting or renaming it is refused
+    // while the service runs — the removal case for Windows is the stopped service below.
+    #[cfg(not(windows))]
     log_case(&core, "remove", |d| {
         std::fs::remove_file(d.join(av_tlog::LOG_FILE)).unwrap();
     });
+    #[cfg(windows)]
+    {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        let log = core.layout().log_dir().join(av_tlog::LOG_FILE);
+        let e = std::fs::remove_file(&log).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(ERROR_SHARING_VIOLATION), "{e}");
+        let e = std::fs::rename(&log, core.layout().log_dir().join("moved.jsonl")).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(ERROR_SHARING_VIOLATION), "{e}");
+    }
     // Every case left its own sealed segment behind.
     let sealed = std::fs::read_dir(core.layout().log_dir())
         .unwrap()
@@ -382,6 +396,22 @@ fn tamper_event_log_edit_delete_reorder_truncate_anchor() {
         })
         .count();
     assert!(sealed >= 5, "{sealed} sealed segments");
+
+    // Removing the log while the service is stopped (every platform): the next start finds the
+    // installation key without its log, starts a new segment with `log.tampered` and records
+    // the `tamper.log` alarm.
+    let log_dir = core.layout().log_dir();
+    drop(core);
+    std::fs::remove_file(log_dir.join(av_tlog::LOG_FILE)).unwrap();
+    let core = inst.start();
+    let recs = records(&core);
+    assert_eq!(recs[0].kind, "log.tampered", "{recs:?}");
+    let alarm = recs
+        .iter()
+        .find(|r| r.kind == "tamper.log")
+        .unwrap_or_else(|| panic!("no tamper.log alarm after removal: {recs:?}"));
+    assert_eq!(alarm.severity, Severity::Alarm);
+    assert!(!core.status().log.intact);
 }
 
 #[test]

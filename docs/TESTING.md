@@ -480,7 +480,7 @@ log. No test changes anything outside its temporary directory.
 | `tamper_ml_model_byte_flip` | flip a byte of a delivered model (committed models + thresholds) | `tamper.definitions` |
 | `tamper_update_manifest_rejections` | edited, unsigned, wrong key, expired, older counter replayed, rotation without the cross-signature | `update.rejected` (alarm except for expiry) |
 | `tamper_update_state_rollback_and_edit` | roll the state file back / edit it while running; roll back while stopped | `tamper.update_state` |
-| `tamper_event_log_edit_delete_reorder_truncate_anchor` | edit, delete, reorder, truncate a record, put an old anchor back, remove the log | `tamper.log` (new segment, `log.tampered` first) |
+| `tamper_event_log_edit_delete_reorder_truncate_anchor` | edit, delete, reorder, truncate a record, put an old anchor back, remove the log (while running on Unix; on Windows the running writer holds the segment without `FILE_SHARE_DELETE`, so removal and renaming are asserted to fail with a sharing violation), and remove the log while the service is stopped (every platform: detected at the next start) | `tamper.log` (new segment, `log.tampered` first) |
 | `tamper_configuration` | edit `service.toml` | `tamper.config` (once) |
 | `tamper_binary_modified_and_planted` | replace the worker program, plant a module | `tamper.binary` (`modified`, `appeared`) |
 | `tamper_key_file_replaced` | replace `install.key` (and restart) | `tamper.key`, then `tamper.log` |
