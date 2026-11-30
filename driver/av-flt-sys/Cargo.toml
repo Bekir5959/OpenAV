@@ -1,0 +1,18 @@
+[package]
+name = "av-flt-sys"
+description = "Own bindgen bindings over the WDK's fltKernel.h (Filter Manager, ntifs.h) for the OpenAV minifilter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+# The WDK's fltMgr.lib, ntoskrnl.lib, hal.lib (see build.rs).
+links = "openav-wdk"
+
+[build-dependencies]
+bindgen.workspace = true
+wdk-build.workspace = true
+
+# Generated code: the crate's own lints do not apply to bindgen output (src/lib.rs allows them).
+[lints]
+workspace = true

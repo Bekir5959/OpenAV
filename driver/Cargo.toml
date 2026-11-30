@@ -1,0 +1,61 @@
+# The Phase 10 minifilter driver: its own Cargo workspace (docs/PHASE10_PLAN.md, D-200).
+#
+# Separate from the main workspace because the WDK build configuration (`wdk-build`) allows one
+# driver model per workspace, the kernel image needs `panic = "abort"` and kernel linker flags,
+# and none of that may leak into the user-mode crates. Build only from this directory so that
+# `driver/.cargo/config.toml` applies. Never load the result outside the test-signing VM.
+[workspace]
+resolver = "3"
+members = ["av-flt-sys", "av-driver", "av-driver-logic"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.95"
+license = "AGPL-3.0-or-later"
+publish = false
+
+# Read by `wdk-build` (configuration of bindgen and of the kernel linker arguments).
+[workspace.metadata.wdk.driver-model]
+driver-type = "WDM"
+
+[workspace.dependencies]
+# The wire protocol shared with the user-mode service (owned by lane 10b, D-205; no_std, no deps).
+av-driver-proto = { path = "../crates/av-driver-proto" }
+av-driver-logic = { path = "av-driver-logic" }
+av-flt-sys = { path = "av-flt-sys" }
+# Build-time only: WDK discovery, bindgen configuration, kernel linker arguments (MIT OR Apache-2.0).
+wdk-build = "=0.6.0"
+# Must be the bindgen version `wdk-build` implements `BuilderExt` for (BSD-3-Clause).
+bindgen = "=0.73.2"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+dbg_macro = "deny"
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+arithmetic_side_effects = "warn"
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+mem_forget = "deny"
+# Kernel code handles buffers that come from user mode: no indexing that can panic.
+indexing_slicing = "deny"
+
+# A panic in kernel mode cannot unwind; the driver's own handler bug-checks (D-200).
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1

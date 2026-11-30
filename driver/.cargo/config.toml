@@ -1,0 +1,4 @@
+# Driver workspace build settings (D-200). `wdk-build` refuses to configure a driver without the
+# static CRT. NOTE: the RUSTFLAGS environment variable overrides this; never set it for driver builds.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

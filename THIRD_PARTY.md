@@ -696,6 +696,34 @@ The RAR worker's own fuzz workspace (`crates/av-rar-worker/fuzz/Cargo.lock`, `MI
 never shipped) contains only crates listed above, at the same versions (`libfuzzer-sys` and
 `jobserver` from this table, everything else from the main table).
 
+### Driver workspace only (`driver/Cargo.lock`, build-time only)
+
+The Phase 10 driver workspace (D-200) uses `wdk-build` and `bindgen` in build scripts only; no
+third-party crate is linked into `openav.sys` (it links only the WDK import libraries `ntoskrnl`,
+`hal`, `wmilib`, `BufferOverflowFastFailK` and `fltMgr`, which are part of Windows/the WDK and are
+not redistributed). Every other crate in `driver/Cargo.lock` has the same version as in the main
+table above, except these:
+
+| Crate | Version | Licence (as declared) | Used for | Source |
+|---|---|---|---|---|
+| `bindgen` | 0.73.2 | BSD-3-Clause | driver build | https://github.com/rust-lang/rust-bindgen |
+| `camino` | 1.2.6 | MIT OR Apache-2.0 | driver build | https://github.com/camino-rs/camino |
+| `cargo-platform` | 0.3.3 | MIT OR Apache-2.0 | driver build | https://github.com/rust-lang/cargo |
+| `cargo_metadata` | 0.23.1 | MIT | driver build | https://github.com/oli-obk/cargo_metadata |
+| `cexpr` | 0.6.0 | Apache-2.0/MIT | driver build | https://github.com/jethrogb/rust-cexpr |
+| `clang-sys` | 1.9.1 | Apache-2.0 | driver build | https://github.com/KyleMayes/clang-sys |
+| `clap-cargo` | 0.19.1 | MIT OR Apache-2.0 | driver build | https://github.com/crate-ci/clap-cargo |
+| `glob` | 0.3.4 | MIT OR Apache-2.0 | driver build | https://github.com/rust-lang/glob |
+| `libloading` | 0.8.9 | ISC | driver build | https://github.com/nagisa/rust_libloading/ |
+| `paste` | 1.0.15 | MIT OR Apache-2.0 | driver build | https://github.com/dtolnay/paste |
+| `prettyplease` | 0.3.0 | MIT OR Apache-2.0 | driver build | https://github.com/dtolnay/prettyplease |
+| `wdk-build` | 0.6.0 | MIT OR Apache-2.0 | driver build | https://github.com/microsoft/windows-drivers-rs |
+
+The bindings are generated at build time from the headers of the installed Windows Driver Kit
+(Microsoft; WDK licence terms) into `OUT_DIR`; no WDK header, library or generated binding is in
+this repository. `bindgen` needs `libclang` from an LLVM installation (Apache-2.0 WITH
+LLVM-exception; build tool, not distributed).
+
 ## 3. Claude Code skills, agents and commands
 
 Imported into `.claude/` (development tooling, not part of the product). Sources, pinned commits,
@@ -729,7 +757,8 @@ Apache-2.0), `reuse` (REUSE lint in the `audit` skill; GPL-3.0-or-later, run onl
 clang-tidy, cppcheck, and UPX 4.2.4 (`upx-4.2.4-win64.zip` from the official GitHub release,
 SHA-256 verified; GPL-2.0-or-later with the UPX stub exception; run only by the Windows CI step
 "Emulation acceptance (UPX-packed test program)" to pack an own test program at test time,
-never linked, shipped or committed; D-111 (g)).
+never linked, shipped or committed; D-111 (g)). The CI `driver` job (D-207) uses the WDK tools of
+the `windows-2022` runner image (`infverif`, `inf2cat`, `signtool`) and LLVM's `libclang` for bindgen.
 
 ## 5. Data, standards and specifications
 

@@ -1,0 +1,19 @@
+[package]
+name = "av-driver-proto"
+description = "Fixed-layout, versioned messages between the OpenAV minifilter driver and the user-mode service (no_std, no allocation)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# No dependencies: the crate is compiled into the kernel driver (no_std, no allocator) and into
+# the user-mode client (`std` feature), and both sides must parse exactly the same bytes.
+
+[features]
+default = []
+# `std::error::Error` for `Error`; nothing else changes.
+std = []
+
+[lints]
+workspace = true

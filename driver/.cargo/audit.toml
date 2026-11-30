@@ -1,0 +1,9 @@
+# cargo-audit configuration of the driver workspace (run from driver/). Every ignored advisory
+# needs a justification in docs/DECISIONS.md.
+[advisories]
+ignore = [
+    # RUSTSEC-2024-0436 "paste is no longer maintained" (informational, no vulnerability): a
+    # dependency of Microsoft's wdk-build, used only in the driver's build scripts and not compiled
+    # into openav.sys (D-200). Re-check on every wdk-build version bump (pinned =0.6.0).
+    "RUSTSEC-2024-0436",
+]

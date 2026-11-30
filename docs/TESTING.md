@@ -465,3 +465,43 @@ The target CPU baseline is x86-64-v1 (SSE2). Release binaries must also run on o
   report 0 Malicious / 0 Suspicious with the model on.
 - Latency: `cargo run -p av-scan --release --example ml_latency -- <FILE|DIR>...` (extraction,
   vectorization and evaluation per file, median of 5 runs; median/p95/max over the files).
+
+## P10a. Minifilter driver (Phase 10 lane 10a, D-200..D-209)
+
+The driver is **never loaded** on a development machine or a CI runner; what can be verified where:
+
+- **Host tests** (`cd driver && cargo test -p av-driver-logic`, Linux and the CI `driver`
+  workflow): `policy` (the full mode × outcome table — only `Block` in `Enforce` denies; every
+  failure outcome allows; the mode cell round-trips and unknown raw values read as `Audit`; the
+  verdict timeout is a compile-time bounded constant), `inflight` (admits exactly `max`,
+  releases on drop, never exceeds the bound under 16 contending threads), `client` (one client,
+  PID 0 refused), `protected` (insert/contains/remove/clear, PID 0, duplicates use one slot, a
+  full table is an error and nothing is silently dropped, 8 threads inserting the same PID leave
+  exactly one entry, distinct concurrent inserts fill distinct slots), `access` (exactly the
+  denied rights are removed from `PROCESS_ALL_ACCESS` and from all thread rights, reading rights
+  stay, kernel handles / self-access / unprotected targets untouched, documented numeric values),
+  `section` (image and executable data sections are decision points, data sections and
+  `SyncTypeOther` are not, pass-through rules) and `volume` (local file systems attached,
+  network/RAW/unknown declined), `stats` (one counter per outcome, `Audit` counts a block
+  without a denial, counters saturate at `u64::MAX`, the wire `Stats` encodes with the protocol
+  crate), `control` (mode changes and protect/unprotect only from the client, the client cannot
+  unprotect itself, a full table is reported, `QueryStats` asks for a `Stats` message, malformed
+  input changes nothing, the length gate before any copy) and `exchange` (a reply counts only at
+  exactly `EXEC_VERDICT_LEN` bytes, decoded and with the request's ID; replies for another
+  request, short/long/garbage replies, timeouts, disconnects and failures map to their
+  fail-open outcomes; paths are cut at 1,024 units with the truncation flag; the timeout is a
+  negative 100 ns value). The protocol crate's own tests and fuzz target belong to lane 10b.
+- **Kernel crates on their real target** (CI `driver` job on `windows-2022`, D-207):
+  `cargo fmt --check`, `cargo clippy --workspace --all-targets -D warnings`, release build,
+  `infverif`, `inf2cat`, throw-away test signature. Compile-time assertions check the access
+  rights against the kernel headers and the registration size.
+- **Linux development container** (not CI, D-200 (f)): the kernel crate is type-checked, linted
+  and linked with `lld-link` against bindgen output generated from the WDK NuGet headers and
+  import libraries with the same `bindings_spec.rs`; the resulting image was inspected
+  (native subsystem, `FORCE_INTEGRITY`, imports only from `ntoskrnl.exe` and `FLTMGR.SYS` — the
+  Filter Manager port, name, file-ID, volume and message APIs, `MmCopyMemory`, pool and object
+  callbacks, no CRT import —, the `PsProcessType` access compiled to one IAT load plus one
+  dereference like C's `dllimport`).
+- **Test-signing VM** (maintainer only, `docs/PHASE10_PLAN.md` §6): load/unload, audit and
+  enforce runs with the 10b client, handle protection, one hour of use, Driver Verifier, and the
+  clean-state check after uninstall.

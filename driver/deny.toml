@@ -1,0 +1,83 @@
+# cargo-deny configuration of the driver workspace (driver/Cargo.toml, D-200): the main deny.toml
+# policy (keep the two in sync) with its own advisory exceptions.
+# Run from the repository root: cargo deny --manifest-path driver/Cargo.toml --config driver/deny.toml check
+[graph]
+targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = [
+    # D-200: `paste` (unmaintained, no vulnerability) is a dependency of Microsoft's `wdk-build`,
+    # used only in the driver's build scripts (bindgen configuration, linker arguments); it is not
+    # compiled into openav.sys. Re-evaluated on every wdk-build version bump (pinned =0.6.0).
+    { id = "RUSTSEC-2024-0436", reason = "paste: build-script-only dependency of wdk-build, not in the kernel image (D-200)" },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.93
+# Some allowed licenses are pre-approved for planned dependencies; do not warn when unused.
+unused-allowed-license = "allow"
+# This list applies to *dependencies* only. GPL/AGPL/LGPL stay banned for dependencies (D-04,
+# unchanged by the relicensing in D-63). MPL-2.0 approved (2026-11-28).
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "0BSD",
+    "CC0-1.0",
+    "MPL-2.0",
+    # bzip2 license (permissive, BSD-style): libbz2-rs-sys, the pure-Rust bzip2 used by zip/sevenz-rust2 (D-28).
+    "bzip2-1.0.6",
+    # Community Data License Agreement - Permissive 2.0 (a permissive data licence, compatible
+    # with AGPL-3.0-or-later; text in LICENSES/): webpki-roots (the Mozilla CA list), pulled in by
+    # libmwemu through ureq for its symbol-server code, which av-emu-worker never reaches
+    # (D-105 (a)).
+    "CDLA-Permissive-2.0",
+]
+# Exceptions tracked by hand (cargo-deny cannot see them, so none is listed in `exceptions`):
+# - UnRAR: unrar_sys declares MIT OR Apache-2.0 but vendors the UnRAR C++ source under the UnRAR
+#   licence (freeware, not OSI-approved; text in LICENSES/LicenseRef-UnRAR.txt), plus BSD-licensed
+#   (Intel CRC32) and public-domain parts listed in its vendor/unrar/acknow.txt (THIRD_PARTY.md
+#   section 1). It is linked only into the separate, permissively licensed program
+#   av-rar-worker (MIT OR Apache-2.0, never linked with an AGPL crate; enforced by
+#   crates/av-rar-worker/tests/licence_boundary.rs): docs/DECISIONS.md D-20, D-63, D-80. No AGPL
+#   binary contains it (the LICENSE-EXCEPTION permission for UnRAR stays in the text).
+# - Unicorn (planned, Phase 6.5): GPL-2.0, only as the separate optional helper program
+#   av-emu-unicorn in its own repository/workspace, distributed alongside as an aggregate, never
+#   linked and never a dependency of this workspace (D-50, P-HD-2). It therefore never appears in
+#   this dependency graph.
+# - psl (via yara-x) declares MIT/Apache-2.0 but compiles in the Public Suffix List data, which is
+#   MPL-2.0 (allowed above; binary distributions must point to its source, THIRD_PARTY.md section 2).
+# - The separate fuzz/ workspace is checked with fuzz/deny.toml (same policy as this file, plus an
+#   NCSA exception for libfuzzer-sys only): cargo deny --manifest-path fuzz/Cargo.toml --config
+#   fuzz/deny.toml check (CI cargo-deny job and the audit skill; D-70). Keep the two files in sync.
+exceptions = []
+
+# Our own crates are not checked by the allow list above: they are publish = false, and their
+# licence is AGPL-3.0-or-later with the LICENSE-EXCEPTION permission (D-63) — except the RAR
+# worker/protocol crates, which are MIT OR Apache-2.0.
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    # ort: permanent RC + downloads prebuilt binaries from a CDN by default (supply chain).
+    { crate = "ort", reason = "ONNX Runtime is not used in the agent; see docs/DECISIONS.md D-13" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

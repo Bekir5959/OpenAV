@@ -353,6 +353,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "av-driver-proto"
+version = "0.0.1"
+
+[[package]]
 name = "av-emu-proto"
 version = "0.0.1"
 
