@@ -7,6 +7,8 @@
 //! translates between Filter Manager / object-manager structures and these types, so the parts
 //! that decide *what happens* can be reviewed and tested without a test-signing VM.
 //!
+//! - [`altitude`]: the test altitude shared by the driver, the INF and the VM scripts (D-232).
+//! - [`userbuf`]: the user-space range check before a client buffer is copied (D-232).
 //! - [`access`]: which handle rights are removed for protected processes (D-204).
 //! - [`protected`]: the fixed, lock-free table of protected process IDs (D-204).
 //! - [`policy`]: modes, send outcomes and the fail-open rule (D-202).
@@ -20,6 +22,7 @@
 #![no_std]
 
 pub mod access;
+pub mod altitude;
 pub mod client;
 pub mod control;
 pub mod exchange;
@@ -28,4 +31,5 @@ pub mod policy;
 pub mod protected;
 pub mod section;
 pub mod stats;
+pub mod userbuf;
 pub mod volume;

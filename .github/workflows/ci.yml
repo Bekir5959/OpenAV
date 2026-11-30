@@ -296,7 +296,7 @@ jobs:
         run: |
           Set-ExecutionPolicy -Scope Process Bypass -Force
           & .\openav-driver\vm\install.ps1 -Package .\openav-driver -Snapshot "$env:RUNNER_TEMP\state-before.json" -IAmInTheTestVm
-      - name: Acceptance with the user-mode client (audit, enforce, fail-open)
+      - name: Acceptance with the user-mode client (audit, enforce, fail-open, unload while connected)
         shell: powershell
         run: |
           Set-ExecutionPolicy -Scope Process Bypass -Force

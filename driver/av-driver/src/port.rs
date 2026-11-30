@@ -123,8 +123,8 @@ pub fn create(filter: *mut _FLT_FILTER) -> NTSTATUS {
     status
 }
 
-/// Closes the server port (unload, failed load). Closing it disconnects the client, which runs
-/// `disconnect_notify`.
+/// Closes the server port (unload, failed load): no new connection is accepted. A client that
+/// is already connected stays connected; [`disconnect_client`] closes its port.
 pub fn close() {
     let port = SERVER_PORT.swap(ptr::null_mut(), Ordering::AcqRel);
     if !port.is_null() {
@@ -171,17 +171,29 @@ unsafe extern "C" fn connect_notify(
     OPENAV_STATUS_SUCCESS
 }
 
-/// `DisconnectNotifyCallback`: closes the client port and resets the client state.
-unsafe extern "C" fn disconnect_notify(_connection_cookie: PVOID) {
+/// Closes the client port, if one is open, and resets the client state (no client, empty
+/// protected table, default mode). Used by the disconnect callback and by the unload, which must
+/// not leave a connected client's port open (D-232). Idempotent: `FltCloseClientPort` does
+/// nothing for a port variable that is already null.
+pub fn disconnect_client() {
+    // Readable until FltUnregisterFilter has returned (`state`), so also during the unload.
     let filter = state::filter();
     if !filter.is_null() {
-        // SAFETY: the address of the client port variable; the routine closes the port and sets
-        // the variable to null under the Filter Manager's synchronisation with FltSendMessage.
+        // SAFETY: `filter` is the registered filter (it is cleared only after
+        // FltUnregisterFilter returned); the address of the client port variable is passed as
+        // the API requires: the routine closes the port, if any, and sets the variable to null
+        // under the Filter Manager's synchronisation with FltSendMessage.
         unsafe { FltCloseClientPort(filter, CLIENT_PORT.as_mut_ptr()) };
     }
     let _ = CLIENT.disconnect();
     PROTECTED.clear();
     MODE.set(Mode::DEFAULT);
+}
+
+/// `DisconnectNotifyCallback` (the client closed its handle, or the filter is unloading):
+/// closes the client port and resets the client state.
+unsafe extern "C" fn disconnect_notify(_connection_cookie: PVOID) {
+    disconnect_client();
 }
 
 /// `MessageNotifyCallback`: control messages. `input` is a raw user-mode pointer (SEH needed in

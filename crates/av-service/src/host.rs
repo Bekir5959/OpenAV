@@ -159,6 +159,8 @@ impl WatchdogTarget {
             timeout,
         ) {
             Ok(Response::Pong { progress, pid }) => Probe::Alive { progress, pid },
+            // Another process answered on the endpoint: tampering, not a dead service.
+            Err(av_ipc::CallError::WrongServer(detail)) => Probe::WrongServer { detail },
             _ => Probe::NoAnswer {
                 stopped_on_request: self.stop_marker.is_file(),
             },
@@ -196,7 +198,13 @@ pub fn run_watchdog(
     let mut announced = None;
     while keep_running() {
         let probe = target.probe(timeout);
-        match state.observe(probe, cfg) {
+        if let Probe::WrongServer { detail } = &probe {
+            eprintln!(
+                "openav watchdog: the service's endpoint was answered by another process \
+                 ({detail})"
+            );
+        }
+        match state.observe(probe.clone(), cfg) {
             Decision::Healthy(queued) => {
                 if let Probe::Alive { pid, .. } = probe
                     && announced != Some(pid)

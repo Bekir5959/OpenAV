@@ -23,6 +23,11 @@
 #[cfg(windows)]
 mod windows;
 
+/// Quotes one Windows command-line argument by the MSVC `argv` rules (the routine the
+/// sandbox launcher uses; the service installer builds its SCM command line with it).
+#[cfg(windows)]
+pub use windows::quote as quote_windows_arg;
+
 use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, Read, Write};

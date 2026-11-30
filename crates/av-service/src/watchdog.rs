@@ -11,6 +11,11 @@
 //! delivered with `report_alarm` once it answers again, so they land in the service's
 //! tamper-evident log. A service that stopped on request (it wrote its stop marker) is left
 //! stopped.
+//!
+//! A probe that reaches **another process** on the service's endpoint (the client refuses to
+//! talk to it) is not a missing answer: it says nothing about the service, and counting it
+//! would let whoever answers there have a healthy service killed and restarted. It raises the
+//! alarm `tamper.ipc_server` once per episode and leaves the miss counter alone (D-230).
 
 use std::time::Duration;
 
@@ -48,7 +53,7 @@ impl WatchdogConfig {
 }
 
 /// One probe result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Probe {
     /// Answered with this progress counter and process id.
     Alive {
@@ -61,6 +66,11 @@ pub enum Probe {
     NoAnswer {
         /// The service left its stop marker (an authorised stop or a system shutdown).
         stopped_on_request: bool,
+    },
+    /// The endpoint was served by a process that is not the service.
+    WrongServer {
+        /// Which process (pid and image, as the client saw it).
+        detail: String,
     },
 }
 
@@ -97,6 +107,8 @@ pub struct WatchdogState {
     stopped_on_request: bool,
     /// The service has answered since the watchdog started or last restarted it.
     answered: bool,
+    /// A wrong server was already reported in this episode (until the service answers).
+    wrong_server_reported: bool,
     /// Restarts decided.
     pub restarts: u64,
 }
@@ -153,6 +165,7 @@ impl WatchdogState {
                 self.restart_pending = false;
                 self.stopped_on_request = false;
                 self.answered = true;
+                self.wrong_server_reported = false;
                 let advanced =
                     self.last_progress.is_none_or(|p| progress != p) || self.last_pid != Some(pid);
                 self.last_progress = Some(progress);
@@ -168,6 +181,21 @@ impl WatchdogState {
                              terminated and restarted",
                         cfg.misses
                     ));
+                }
+                Decision::Wait
+            }
+            // Not an answer of the service and not its silence either: never a reason to kill
+            // and restart it. Reported once per episode.
+            Probe::WrongServer { detail } => {
+                if !self.wrong_server_reported {
+                    self.wrong_server_reported = true;
+                    self.queue(
+                        "tamper.ipc_server",
+                        format!(
+                            "a process that is not the service answered on the service's IPC \
+                             endpoint ({detail}); the service was not restarted for it"
+                        ),
+                    );
                 }
                 Decision::Wait
             }
@@ -313,6 +341,39 @@ mod tests {
             ),
             Decision::Healthy(_)
         ));
+    }
+
+    /// D-230: probes that land on another process's server instance are a tamper alarm, never
+    /// misses — however many there are, the healthy service is not restarted; real misses
+    /// still count, and the alarm is delivered once the service answers.
+    #[test]
+    fn a_wrong_server_is_an_alarm_not_a_dead_service() {
+        let cfg = cfg();
+        let rogue = || Probe::WrongServer {
+            detail: "pid 4242 runs C:\\Users\\a\\rogue.exe".to_string(),
+        };
+        let mut s = WatchdogState::default();
+        assert!(matches!(s.observe(alive(1), &cfg), Decision::Healthy(_)));
+        for _ in 0..50 {
+            assert_eq!(s.observe(rogue(), &cfg), Decision::Wait);
+        }
+        assert_eq!(s.restarts, 0, "never restarted for a wrong server");
+        assert_eq!(s.queued().len(), 1, "reported once per episode");
+        assert_eq!(s.queued()[0].0, "tamper.ipc_server");
+        assert!(s.queued()[0].1.contains("pid 4242"));
+        // The service answers between rogue probes: healthy, alarm delivered.
+        match s.observe(alive(2), &cfg) {
+            Decision::Healthy(q) => assert_eq!(q.len(), 1),
+            other => panic!("{other:?}"),
+        }
+        // A new episode is reported again.
+        assert_eq!(s.observe(rogue(), &cfg), Decision::Wait);
+        assert_eq!(s.queued().len(), 1);
+        // Real silence still counts, also with wrong-server probes in between (they neither
+        // add a miss nor forgive one).
+        assert_eq!(s.observe(DOWN, &cfg), Decision::Wait);
+        assert_eq!(s.observe(rogue(), &cfg), Decision::Wait);
+        assert_eq!(s.observe(DOWN, &cfg), Decision::Restart { pid: Some(10) });
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! Volume Shadow Copies: listing and copying files out of them (P-2, D-153).
 //!
 //! * **Listing** queries WMI `Win32_ShadowCopy` through the shared read-only helper
-//!   [`crate::wmi`] (`windows` crate COM bindings, D-148).
+//!   `crate::wmi` (Windows only; `windows` crate COM bindings, D-148).
 //! * **Reading** opens `\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopyN\<path>` with
 //!   `FILE_FLAG_BACKUP_SEMANTICS` after enabling `SeBackupPrivilege` (elevated administrator or
 //!   Backup Operators), so file ACLs inside the snapshot do not block the copy.

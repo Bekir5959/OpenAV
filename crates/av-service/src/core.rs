@@ -36,8 +36,6 @@ pub const STOP_AUTHORISATION: Duration = Duration::from_secs(60);
 /// Most records per kind per minute (the excess is counted and reported in the next admitted
 /// record of that kind, never dropped silently).
 const RATE_LIMIT_PER_MINUTE: u32 = 30;
-/// Most concurrent IPC connections.
-const MAX_CONNECTIONS: u64 = 16;
 /// File in `run/` the service writes when it stops on request (authorised or system shutdown):
 /// the watchdog then leaves it stopped. Removed at every start.
 pub const STOP_MARKER: &str = "stopped-on-request";
@@ -174,7 +172,7 @@ pub(crate) struct Inner {
     pub(crate) rt: RtStats,
     integrity_ok: AtomicBool,
     log_intact: AtomicBool,
-    connections: AtomicU64,
+    admission: crate::admission::Admission,
     integrity: IntegrityMonitor,
 }
 
@@ -267,7 +265,7 @@ impl ServiceCore {
                 rt: RtStats::default(),
                 integrity_ok: AtomicBool::new(true),
                 log_intact: AtomicBool::new(report.damaged.is_none()),
-                connections: AtomicU64::new(0),
+                admission: crate::admission::Admission::default(),
                 integrity: IntegrityMonitor::new(),
             }),
         };
@@ -889,22 +887,14 @@ impl ServiceCore {
         }
     }
 
-    /// Serves one IPC connection: identify the peer, read one request, authorise, answer.
-    pub(crate) fn serve_connection(&self, mut conn: av_ipc::Conn) {
+    /// Serves one IPC connection of the identified `peer`: verify its image, read one
+    /// request (within the deadline for that kind of client, D-230), authorise, answer.
+    pub(crate) fn serve_connection(&self, mut conn: av_ipc::Conn, peer: av_ipc::PeerInfo) {
         let reply = |conn: &mut av_ipc::Conn, r: &Response| {
             // A client that went away cannot be answered; nothing else to do.
             let _ = av_ipc::frame::write_frame(conn, &av_ipc::message::encode_response(r));
         };
-        let peer = match conn.peer() {
-            Ok(p) => p,
-            Err(e) => {
-                self.alarm(
-                    "tamper.ipc_client",
-                    &format!("unidentifiable IPC client: {e}"),
-                );
-                return;
-            }
-        };
+        let read_timeout = crate::admission::Admission::read_timeout(&peer);
         let client = match self.inner.verifier.verify(peer.clone()) {
             Ok(c) => c,
             Err(denied) => {
@@ -929,7 +919,7 @@ impl ServiceCore {
                 return;
             }
         };
-        let body = match av_ipc::frame::read_frame(&mut conn, av_ipc::IO_TIMEOUT) {
+        let body = match av_ipc::frame::read_frame(&mut conn, read_timeout) {
             Ok(b) => b,
             Err(e) => {
                 self.record(Entry::new(
@@ -1117,25 +1107,44 @@ impl ServiceCore {
             if self.is_shutting_down() {
                 break;
             }
-            if self.inner.connections.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
-                self.record(Entry::new(
-                    Severity::Warning,
-                    "ipc.busy",
-                    "ipc",
-                    "too many concurrent IPC connections; one was dropped",
-                ));
-                continue;
-            }
-            self.inner.connections.fetch_add(1, Ordering::Relaxed);
+            // Who is it? The operating system says (nothing the client sends is needed), so
+            // the slots can be given out per kind of client before a thread waits for it.
+            let peer = match conn.peer() {
+                Ok(p) => p,
+                Err(e) => {
+                    self.alarm(
+                        "tamper.ipc_client",
+                        &format!("unidentifiable IPC client: {e}"),
+                    );
+                    continue;
+                }
+            };
+            let ticket = match self.inner.admission.admit(&peer) {
+                Ok(t) => t,
+                Err(refused) => {
+                    self.record(
+                        Entry::new(
+                            Severity::Warning,
+                            "ipc.busy",
+                            "ipc",
+                            &format!("{refused}; one was dropped"),
+                        )
+                        .field("pid", peer.pid)
+                        .field("user", &peer.user)
+                        .field("admin", peer.admin),
+                    );
+                    continue;
+                }
+            };
             let core = self.clone();
             let spawned = std::thread::Builder::new()
                 .name("av-service-ipc".into())
                 .spawn(move || {
-                    core.serve_connection(conn);
-                    core.inner.connections.fetch_sub(1, Ordering::Relaxed);
+                    // The slot is held exactly as long as the connection is served.
+                    let _ticket = ticket;
+                    core.serve_connection(conn, peer);
                 });
             if let Err(e) = spawned {
-                self.inner.connections.fetch_sub(1, Ordering::Relaxed);
                 self.record(Entry::new(
                     Severity::Warning,
                     "ipc.busy",

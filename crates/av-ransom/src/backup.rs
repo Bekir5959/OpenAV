@@ -19,8 +19,17 @@
 //!
 //! Storage reuses `av-quarantine` (encrypted, integrity-checked items, owner-only directory,
 //! hash-chained audit log; no second crypto design): [`av_quarantine::Store::copy_in`] stores a
-//! copy and leaves the original in place. The quota (total bytes, bytes per file, versions per
-//! file) evicts oldest versions first; every eviction is journaled and counted, never silent.
+//! copy and leaves the original in place. Every eviction and every refused copy is journaled
+//! or counted, never silent.
+//!
+//! **Quota (D-227).** Bytes per file, versions per file (oldest evicted first) and total
+//! bytes. The total quota must not let an attacker push pre-attack copies out of the cache by
+//! making the guard copy other files: a copy taken *on first sight* is taken after the event
+//! that changed the file ([`Version::late`]) — it can serve a later writer, but it is worth
+//! less than a baseline copy. When the total quota is full, late versions go first (oldest
+//! first), then versions that are not their file's last baseline copy; **the last baseline
+//! copy of a file is never evicted for another file**. When nothing may be evicted the new
+//! copy is refused ([`CaptureError::Quota`], counted).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
@@ -77,6 +86,8 @@ pub struct Version {
     pub captured: u64,
     /// Content sample at capture time.
     pub state: Option<ContentState>,
+    /// Taken on first sight, after an event that changed the file (not a baseline copy).
+    pub late: bool,
 }
 
 /// Cache counters.
@@ -88,6 +99,11 @@ pub struct BackupStats {
     pub skipped_large: u64,
     /// Copies that failed (locked, protected location, changed during the read, I/O).
     pub failed: u64,
+    /// Copies refused because the total quota is full of copies that must be kept.
+    pub skipped_quota: u64,
+    /// Evictions whose journal record could not be written (the journal then still lists the
+    /// version; its item is gone from the store).
+    pub journal_failed: u64,
     /// Versions evicted by the quota.
     pub evicted: u64,
     /// Bytes evicted.
@@ -101,6 +117,8 @@ pub struct BackupStats {
 pub enum CaptureError {
     /// Larger than the per-file limit.
     TooLarge(u64),
+    /// The total quota is full and no version may be evicted for this copy.
+    Quota(u64),
     /// The store refused or failed.
     Store(av_quarantine::Error),
     /// The journal could not be written (the version was stored).
@@ -111,6 +129,11 @@ impl std::fmt::Display for CaptureError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::TooLarge(n) => write!(f, "file of {n} bytes exceeds the backup per-file limit"),
+            Self::Quota(n) => write!(
+                f,
+                "no room for {n} bytes: the backup quota is full of pre-change copies that are \
+                 kept"
+            ),
             Self::Store(e) => write!(f, "backup copy failed: {e}"),
             Self::Journal(e) => write!(f, "backup stored but not journaled: {e}"),
         }
@@ -142,8 +165,11 @@ impl BackupCache {
             av_fs::open_dir_no_follow(state_dir).map_err(|e| io::Error::other(e.to_string()))?;
         dir.verify_private()?;
         let store = Store::open(&state_dir.join(STORE_DIR)).map_err(io::Error::other)?;
-        let journal = Journal::new(dir);
-        let parsed = journal.read()?;
+        let mut journal = Journal::new(dir);
+        let mut parsed = journal.read()?;
+        // A journal that outgrew its limit is rewritten with what was kept of it (D-228).
+        // Best effort: a journal that cannot be rewritten now (in use) was still read.
+        let _ = journal.compact(&mut parsed);
         let mut cache = Self {
             store,
             journal,
@@ -162,6 +188,7 @@ impl BackupCache {
                     sha256,
                     captured,
                     state,
+                    late,
                 } => cache.insert(Version {
                     id: id.clone(),
                     file: *file,
@@ -170,6 +197,7 @@ impl BackupCache {
                     sha256: sha256.clone(),
                     captured: *captured,
                     state: *state,
+                    late: *late,
                 }),
                 Record::Evict { id, file, .. } => cache.forget(id, file),
                 _ => {}
@@ -236,8 +264,9 @@ impl BackupCache {
             .max_by_key(|v| v.captured)
     }
 
-    /// Copies `path` into the cache as a new version of `file`. `now` must return the current
-    /// FILETIME; it is called after the content has been read.
+    /// Copies `path` into the cache as a new **baseline** version of `file` (taken before any
+    /// change the guard saw). `now` must return the current FILETIME; it is called after the
+    /// content has been read.
     ///
     /// # Errors
     /// [`CaptureError`]; failures are also counted.
@@ -248,6 +277,32 @@ impl BackupCache {
         state: Option<ContentState>,
         now: impl Fn() -> u64,
     ) -> Result<Version, CaptureError> {
+        self.capture_as(path, file, state, now, false)
+    }
+
+    /// [`BackupCache::capture`] for a copy taken on first sight, after the event that changed
+    /// the file ([`Version::late`]): it never pushes a baseline copy out of the cache.
+    ///
+    /// # Errors
+    /// [`CaptureError`]; failures are also counted.
+    pub fn capture_late(
+        &mut self,
+        path: &Path,
+        file: FileIdentity,
+        state: Option<ContentState>,
+        now: impl Fn() -> u64,
+    ) -> Result<Version, CaptureError> {
+        self.capture_as(path, file, state, now, true)
+    }
+
+    fn capture_as(
+        &mut self,
+        path: &Path,
+        file: FileIdentity,
+        state: Option<ContentState>,
+        now: impl Fn() -> u64,
+        late: bool,
+    ) -> Result<Version, CaptureError> {
         let size = std::fs::symlink_metadata(path)
             .map(|m| m.len())
             .unwrap_or(0);
@@ -255,7 +310,10 @@ impl BackupCache {
             self.stats.skipped_large = self.stats.skipped_large.saturating_add(1);
             return Err(CaptureError::TooLarge(size));
         }
-        self.make_room(size, &file);
+        if !self.make_room(size, &file) {
+            self.stats.skipped_quota = self.stats.skipped_quota.saturating_add(1);
+            return Err(CaptureError::Quota(size));
+        }
         let request = QuarantineRequest {
             reason: "OpenAV pre-write backup".to_owned(),
             verdict: None,
@@ -277,6 +335,7 @@ impl BackupCache {
             sha256: out.metadata.sha256.clone(),
             captured,
             state,
+            late,
         };
         self.stats.captured = self.stats.captured.saturating_add(1);
         self.insert(v.clone());
@@ -289,13 +348,16 @@ impl BackupCache {
                 sha256: v.sha256.clone(),
                 captured,
                 state,
+                late,
             })
             .map_err(CaptureError::Journal)?;
         Ok(v)
     }
 
-    /// Evicts oldest versions until `incoming` bytes fit and `file` has room for one more.
-    fn make_room(&mut self, incoming: u64, file: &FileIdentity) {
+    /// Makes room for `incoming` bytes of a new version of `file`: the per-file version limit
+    /// evicts that file's oldest versions; the total quota evicts by [`Self::evictable`].
+    /// Returns `false` when the total quota is full of versions that must be kept.
+    fn make_room(&mut self, incoming: u64, file: &FileIdentity) -> bool {
         while self.versions(file).len() >= self.cfg.max_versions_per_file.max(1) {
             let Some(oldest) = self.versions(file).first().map(|v| v.id.clone()) else {
                 break;
@@ -303,11 +365,34 @@ impl BackupCache {
             self.evict(&oldest, *file, "per-file version limit");
         }
         while self.stats.bytes.saturating_add(incoming) > self.cfg.max_total_bytes {
-            let Some((id, f, _)) = self.order.front().cloned() else {
-                break;
+            let Some((id, f)) = self.evictable() else {
+                return false;
             };
             self.evict(&id, f, "total size quota");
         }
+        true
+    }
+
+    /// The next version the total quota may evict (module documentation): the oldest late
+    /// version, else the oldest version that is not its file's last baseline copy.
+    fn evictable(&self) -> Option<(String, FileIdentity)> {
+        let version = |id: &str, f: &FileIdentity| self.versions(f).iter().find(|v| v.id == id);
+        let oldest_late = self
+            .order
+            .iter()
+            .find(|(id, f, _)| version(id, f).is_some_and(|v| v.late));
+        let redundant = || {
+            self.order.iter().find(|(id, f, _)| {
+                self.versions(f)
+                    .iter()
+                    .filter(|v| !v.late && v.id != *id)
+                    .count()
+                    > 0
+            })
+        };
+        oldest_late
+            .or_else(redundant)
+            .map(|(id, f, _)| (id.clone(), *f))
     }
 
     fn evict(&mut self, id: &str, file: FileIdentity, reason: &str) {
@@ -324,12 +409,18 @@ impl BackupCache {
             Ok(()) => reason.to_owned(),
             Err(e) => format!("{reason}; purge failed: {e}"),
         };
-        // An eviction that cannot be journaled is still counted in the stats.
-        let _ = self.journal.append(&Record::Evict {
-            id: id.to_owned(),
-            file,
-            reason,
-        });
+        // An eviction that cannot be journaled is counted on its own: never silent.
+        if self
+            .journal
+            .append(&Record::Evict {
+                id: id.to_owned(),
+                file,
+                reason,
+            })
+            .is_err()
+        {
+            self.stats.journal_failed = self.stats.journal_failed.saturating_add(1);
+        }
     }
 
     /// Restores version `id` to `dest` (create-new; never overwrites, never follows a link).
@@ -353,6 +444,28 @@ impl BackupCache {
         self.store.quarantine(
             path,
             &QuarantineRequest {
+                reason: reason.to_owned(),
+                verdict: Some("ransomware rollback".to_owned()),
+                ..QuarantineRequest::default()
+            },
+        )
+    }
+
+    /// [`BackupCache::quarantine`] for content that was checked first: the store refuses the
+    /// file when its content is not `sha256` any more (swapped after the check).
+    ///
+    /// # Errors
+    /// Store errors, e.g. a hash mismatch.
+    pub fn quarantine_exact(
+        &self,
+        path: &Path,
+        reason: &str,
+        sha256: [u8; 32],
+    ) -> Result<QuarantineOutcome, av_quarantine::Error> {
+        self.store.quarantine(
+            path,
+            &QuarantineRequest {
+                expected_sha256: Some(sha256),
                 reason: reason.to_owned(),
                 verdict: Some("ransomware rollback".to_owned()),
                 ..QuarantineRequest::default()
@@ -520,6 +633,107 @@ mod tests {
                 .iter()
                 .any(|x| x.id == v1.id || x.id == v2.id)
         );
+    }
+
+    /// D-227: a total quota smaller than the attacked set. The baseline holds pre-attack
+    /// copies of the documents; an attacker then makes the guard copy many other files on
+    /// first sight (late copies). No baseline copy is pushed out: late copies replace each
+    /// other, a baseline copy that does not fit is refused, and every document still has its
+    /// pre-attack version — also after the journal is read back.
+    #[test]
+    fn late_copies_never_evict_the_last_baseline_copy_of_a_file() {
+        let t = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(t.path()).unwrap();
+        let state = private_dir(&base, "state");
+        let work = base.join("work");
+        std::fs::create_dir(&work).unwrap();
+        let cfg = BackupConfig {
+            max_total_bytes: 5000,
+            max_file_bytes: 2000,
+            max_versions_per_file: 4,
+        };
+        let (mut cache, _) = BackupCache::open(&state, cfg).unwrap();
+        let file = |name: &str, fill: u8| {
+            let p = work.join(name);
+            std::fs::write(&p, vec![fill; 1000]).unwrap();
+            let id = FileIdentity::path(&p.to_string_lossy());
+            (p, id)
+        };
+        // Baseline: four documents, 4000 of 5000 bytes.
+        let docs: Vec<_> = (0..4u8).map(|i| file(&format!("doc{i}.txt"), i)).collect();
+        for (p, id) in &docs {
+            cache.capture(p, *id, None, || 100).unwrap();
+        }
+        // The attack: ten other files touched first, each copied on first sight.
+        let mut late_ok = 0;
+        for i in 0..10u8 {
+            let (p, id) = file(&format!("decoy{i}.bin"), 0x80 + i);
+            match cache.capture_late(&p, id, None, || 200 + u64::from(i)) {
+                Ok(v) => {
+                    assert!(v.late);
+                    late_ok += 1;
+                }
+                Err(e) => panic!("a late copy replaces an older late copy: {e}"),
+            }
+        }
+        assert_eq!(late_ok, 10);
+        let stats = cache.stats();
+        assert!(stats.bytes <= 5000, "{stats:?}");
+        assert_eq!(stats.evicted, 9, "only late copies were evicted: {stats:?}");
+        for (_, id) in &docs {
+            assert!(
+                cache.pre_write_version(id, 10_000_000_000).is_some(),
+                "the pre-attack copy is still there"
+            );
+        }
+        // A late copy that would need a baseline copy's place is refused, and counted.
+        let big = work.join("big.bin");
+        std::fs::write(&big, vec![7u8; 2000]).unwrap();
+        let big_id = FileIdentity::path("big");
+        // (the one late copy left is evicted for it first: 4000 + 2000 still exceeds 5000)
+        assert!(matches!(
+            cache.capture_late(&big, big_id, None, || 300),
+            Err(CaptureError::Quota(2000))
+        ));
+        assert_eq!(cache.stats().skipped_quota, 1);
+        // The same holds for a baseline copy of yet another file: it does not evict the only
+        // copy of a different file.
+        assert!(matches!(
+            cache.capture(&big, big_id, None, || 301),
+            Err(CaptureError::Quota(2000))
+        ));
+        for (_, id) in &docs {
+            assert_eq!(cache.versions(id).len(), 1);
+        }
+        // A second baseline version of a document makes the older one redundant: that one
+        // may go, the newest stays.
+        let (p0, id0) = &docs[0];
+        std::fs::write(p0, vec![9u8; 1000]).unwrap();
+        let newer = cache.capture(p0, *id0, None, || 400).unwrap();
+        assert_eq!(cache.versions(id0).len(), 2);
+        let (p1, id1) = &docs[1];
+        std::fs::write(p1, vec![8u8; 1000]).unwrap();
+        cache.capture(p1, *id1, None, || 500).unwrap();
+        assert_eq!(
+            cache
+                .versions(id0)
+                .iter()
+                .map(|v| v.id.clone())
+                .collect::<Vec<_>>(),
+            vec![newer.id.clone()],
+            "the redundant older version was evicted, not a file's only copy"
+        );
+        assert_eq!(cache.stats().journal_failed, 0);
+        drop(cache);
+
+        // Read back: the late flag and the evictions survive.
+        let (cache, parsed) = BackupCache::open(&state, cfg).unwrap();
+        assert!(parsed.bad_lines.is_empty(), "{:?}", parsed.bad_lines);
+        for (_, id) in &docs {
+            assert!(cache.has(id));
+            assert!(cache.versions(id).iter().all(|v| !v.late));
+        }
+        assert!(cache.stats().bytes <= 5000);
     }
 
     #[test]

@@ -47,8 +47,19 @@ if (-not (Test-Path $ServiceKey) -or -not (Test-Path $DriverFile)) {
     throw "INF install did not create the service or the driver file. $($r.Output)"
 }
 
-# 4. Load.
+# 4. Load. The loaded filters are printed first (diagnostics), and a filter that already uses
+#    our altitude stops the load with a clear message instead of error 0x801F0011.
+Write-Output 'Loaded filters before the load (fltmc filters):'
+Get-FilterLines | Write-Output
+$collisions = @(Get-AltitudeCollisions)
+if ($collisions.Count -gt 0) {
+    throw "Altitude $Altitude is already used by a loaded filter: $($collisions -join '; '). The OpenAV test altitude must be changed (driver/openav.inf, driver/vm/common.ps1, av-driver-logic altitude.rs)."
+}
 $r = Invoke-Checked 'fltmc.exe' @('load', $ServiceName)
-if ($r.Code -ne 0) { throw "fltmc load failed ($($r.Code)): $($r.Output)" }
+if ($r.Code -ne 0) {
+    Write-Output 'Loaded filters after the failed load (fltmc filters):'
+    Get-FilterLines | Write-Output
+    throw "fltmc load failed ($($r.Code)): $($r.Output)"
+}
 & (Join-Path $PSScriptRoot 'verify.ps1') -IAmInTheTestVm
 Write-Output "Installed. Keep '$Snapshot' for clean-check.ps1 after uninstall.ps1."

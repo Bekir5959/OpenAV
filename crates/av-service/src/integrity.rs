@@ -546,16 +546,44 @@ pub fn protect_defaults(core: &crate::ServiceCore) {
             programs.push(p);
         }
     }
+    // An installation recorded its programs' digests under the installation key (D-231):
+    // the programs are compared with those records, so a program replaced while the service
+    // was stopped is found at the first check. Without records (development runs) the
+    // baseline is what is found now.
+    let installed = crate::install::has_records(&layout);
     for p in programs {
         let stem = p.file_stem().map_or_else(
             || p.display().to_string(),
             |s| s.to_string_lossy().into_owned(),
         );
-        items.push(ProtectedItem::file(
-            &format!("binary {stem}"),
-            &p,
-            "tamper.binary",
-        ));
+        let item = ProtectedItem::file(&format!("binary {stem}"), &p, "tamper.binary");
+        let recorded = crate::install::recorded_digest(&layout, core.key(), &stem);
+        let problem = match &recorded {
+            Ok(Some(_)) => None,
+            Ok(None) if installed => Some(format!(
+                "the installation has no digest record for {}",
+                p.display()
+            )),
+            Ok(None) => None,
+            Err(e) => Some(format!(
+                "the digest record of {stem} cannot be trusted: {e}"
+            )),
+        };
+        if let Some(problem) = problem {
+            core.record(
+                av_tlog::Entry::new(
+                    av_tlog::Severity::Alarm,
+                    "tamper.binary",
+                    "monitor",
+                    &problem,
+                )
+                .field("path", p.display()),
+            );
+        }
+        items.push(match recorded {
+            Ok(Some(digest)) => item.expecting(digest),
+            _ => item,
+        });
     }
     items.push(ProtectedItem::module_dir(
         "install directory",

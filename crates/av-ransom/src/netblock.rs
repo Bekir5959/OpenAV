@@ -7,8 +7,9 @@
 //! (IPv4 and IPv6) with the condition `FWPM_CONDITION_ALE_APP_ID` = the image's application id
 //! (`FwpmGetAppIdFromFileName0`). The session is opened with `FWPM_SESSION_FLAG_DYNAMIC`, so
 //! **every filter disappears when the session closes** — when the [`NetworkBlock`] is dropped or
-//! the process ends, even by a crash: no stale filter can outlive the guard (the Phase 9 service
-//! will hold the session for as long as a block is wanted). Needs an elevated administrator.
+//! the process ends, even by a crash: no stale filter can outlive the guard. The block therefore
+//! lasts only as long as the foreground `av-cli guard` run that made it; the service does not
+//! hold such a session yet (D-233). Needs an elevated administrator.
 //! Never used by tests on a development machine; exercised only by the Windows CI step.
 
 /// A set of WFP block filters that lives as long as this value.

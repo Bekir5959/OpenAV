@@ -229,8 +229,9 @@ fn acl_equal(a: *const ACL, b: *const ACL) -> bool {
     sa == sb
 }
 
-/// Quotes one argument by the MSVC `argv` rules.
-fn quote(arg: &OsStr, out: &mut Vec<u16>) {
+/// Quotes one argument by the MSVC `argv` rules (quotes inside are escaped, backslashes before
+/// a quote and at the end of a quoted argument are doubled) and appends it to `out`.
+pub fn quote(arg: &OsStr, out: &mut Vec<u16>) {
     let units: Vec<u16> = arg.encode_wide().collect();
     let needs = units.is_empty()
         || units

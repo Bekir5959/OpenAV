@@ -51,10 +51,14 @@ host or on a real machine.
    The script refuses to run without the switch, without Administrator rights or with test
    signing off; it records the pre-install state, trusts only this build's certificate
    (`LocalMachine\Root` and `TrustedPublisher`), installs from the INF and runs `fltmc load`.
-3. `.\vm\verify.ps1 -IAmInTheTestVm`: `fltmc filters` lists `OpenAV` at 328010 and there is an
+   Before the load it prints `fltmc filters` and stops when a loaded filter already uses the
+   test altitude `324570.7` (not allocated by Microsoft, D-232; two filters cannot share an
+   altitude — the first test altitude was Microsoft Defender's and did not load next to it).
+3. `.\vm\verify.ps1 -IAmInTheTestVm`: `fltmc filters` lists `OpenAV` at 324570.7 (D-232) and there is an
    instance on the system volume.
 4. Acceptance steps of `docs/PHASE10_PLAN.md` §6: steps 2–4 (audit, enforce, fail-open with
-   the user-mode client) run with
+   the user-mode client) and the unload with a connected client (D-232: the unload must not
+   hang, the filter loads again; the script ends with the filter **unloaded**) run with
    `.\vm\acceptance.ps1 -AvCli <path>\av-cli.exe -WorkDir C:\avtest\acceptance -IAmInTheTestVm`
    (the CI job `driver-load` runs the same script on a disposable runner, D-223); then handle
    protection and one hour of use.

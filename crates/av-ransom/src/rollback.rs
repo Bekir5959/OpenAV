@@ -19,7 +19,8 @@
 //!   attacker's):
 //!   - if the attackers are the **last writers**, their current file is moved into the store
 //!     and the original content is written to the original path (create-new; if that path is
-//!     taken by other content, next to it as `<name>.openav-restored.<ext>`);
+//!     taken by other content, next to it as `<name>.openav-restored.<ext>` — journaled as
+//!     `restored-beside`, never as `restored`: the file is not handled for good, D-226);
 //!   - if **someone else changed the content after them**, nothing is moved or overwritten:
 //!     the newer file is kept where it is and the pre-attack version is written to the
 //!     original path when that is free, else next to it, and the conflict is reported (V-10:
@@ -35,11 +36,22 @@
 //! after the attackers' last change counts as newer work only when its sample **differs** from
 //! the sample at the attackers' last change (or no such sample exists to compare with); an
 //! activity without a sample of its own (the file was not there under that name) proves
-//! nothing. A file whose restore target already holds the pre-attack content is not written
-//! again, so a repeated or overlapping rollback leaves no duplicates.
+//! nothing. A rollback does not write a second copy while an existing target still holds the
+//! version's content, so a repeated or overlapping rollback leaves no duplicates.
 //!
-//! Every step is journaled; every file the rollback moves away is kept in the store, so the
-//! rollback itself can be undone.
+//! **The plan names paths; the execution checks files (D-226).** Between the plan and the
+//! execution (and between two overlapping rollbacks) a path can come to hold another file. A
+//! step therefore moves a file into the store only after it has opened it without following
+//! links and found the file the journal recorded: the same file identity; for a file known
+//! only by its path, the content sample the attackers left, or — when the guard never sampled
+//! it — no change after the attackers' last recorded one. The store then takes exactly the
+//! content that was checked (its SHA-256). Anything else is left where it is and reported.
+//! Files created by the attackers are removed before originals are restored, so a decoy at an
+//! original path does not push the original to a side name.
+//!
+//! Every step is journaled (a step whose record cannot be written is reported as failed);
+//! every file the rollback moves away is kept in the store, so the rollback itself can be
+//! undone.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -80,8 +92,19 @@ impl Convicted {
     }
 }
 
+/// What the journal recorded about the file a step moves away; checked against the file found
+/// at execute time when the file is known only by its path.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub struct Expected {
+    /// The content sample at the attackers' last sampled change.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<ContentState>,
+    /// Time of the last recorded activity that says where the file is (FILETIME ticks).
+    pub changed: u64,
+}
+
 /// One planned step.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Step {
     /// Move the attacker's current file away (if any) and restore the original content.
@@ -98,6 +121,8 @@ pub enum Step {
         /// as the attackers left it (or named a file that was not there): not newer work.
         /// Reported with the step, never dropped silently.
         unchanged_events: usize,
+        /// What `current` must still be when it is moved away.
+        expected: Expected,
     },
     /// Someone else changed the file after the attack: the newer file is kept, nothing is
     /// overwritten.
@@ -118,6 +143,8 @@ pub enum Step {
         file: FileIdentity,
         /// Path of the created file.
         path: String,
+        /// What the file must still be when it is moved away.
+        expected: Expected,
     },
     /// Nothing can be done for this file.
     Skip {
@@ -144,12 +171,15 @@ impl Step {
 }
 
 /// What happened to one step.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct StepResult {
     /// The step.
     pub step: Step,
-    /// Whether it completed.
+    /// Whether it completed (and was journaled).
     pub ok: bool,
+    /// The journaled action: `restored`, `restored-beside`, `restored-incomplete`,
+    /// `quarantined-created`, `created-gone`, `skipped`, `failed`.
+    pub outcome: String,
     /// Details: restored path, store ids, error.
     pub detail: String,
 }
@@ -188,12 +218,20 @@ fn same_content(a: &ContentState, b: &ContentState) -> bool {
         && (f64::from(a.entropy) - f64::from(b.entropy)).abs() < SAME_ENTROPY
 }
 
-/// The rollback action that leaves a file handled for good: the original content back at its
-/// path, the attacker's version moved away. Restores beside a newer file and removals of
-/// created files are planned again (harmless: a removed file is gone, and a restore target that
-/// already holds the pre-attack content is not written again), so a different incident on the
-/// same file is never hidden.
-const DONE_ACTIONS: &[&str] = &["restored"];
+/// The rollback actions that leave a file handled for good: the original content back at its
+/// **original path** with the attacker's version moved away (`restored`), or a file the
+/// attackers created moved into the store or found gone. A restore next to an occupied or
+/// newer file (`restored-beside`) is planned again (harmless: a target that already holds the
+/// pre-attack content is not written again), so the file is never reported as handled while
+/// its original path holds something else. A later change by a convicted process is newer
+/// than the handling time and is always planned again.
+pub const DONE_ACTIONS: &[&str] = &["restored", "quarantined-created", "created-gone"];
+
+/// Whether a completed step with this journaled action leaves its file handled for good.
+#[must_use]
+pub fn handled(result: &StepResult) -> bool {
+    result.ok && DONE_ACTIONS.contains(&result.outcome.as_str())
+}
 
 /// When each file was last handled by a completed rollback step, from the journal's rollback
 /// records.
@@ -312,10 +350,18 @@ pub fn plan(
         let current = last
             .filter(|l| l.op != FileOp::Delete)
             .map(|l| l.path.clone());
+        let expected = Expected {
+            state: left,
+            changed: last.map_or(0, |l| l.time),
+        };
         let created_by_attacker = first.op == FileOp::Create && !first.pre_existing;
         if created_by_attacker {
             match (current, newer) {
-                (Some(path), false) => steps.push(Step::RemoveCreated { file, path }),
+                (Some(path), false) => steps.push(Step::RemoveCreated {
+                    file,
+                    path,
+                    expected,
+                }),
                 (Some(path), true) => steps.push(Step::Skip {
                     file,
                     path,
@@ -358,9 +404,13 @@ pub fn plan(
                 to: original,
                 current,
                 unchanged_events: if newer { 0 } else { later.len() },
+                expected,
             }),
         }
     }
+    // Files the attackers created go first: a decoy at an original path must be gone before
+    // the original is restored there (stable: the order by file is kept within each group).
+    steps.sort_by_key(|s| !matches!(s, Step::RemoveCreated { .. }));
     steps
 }
 
@@ -422,6 +472,116 @@ fn sha256_of(path: &Path, size: u64) -> Option<String> {
     Some(av_quarantine::format::hex_encode(&h.finalize()))
 }
 
+/// Margin for comparing a file's own timestamps with journal times (FILETIME ticks, 2 s:
+/// file systems round timestamps, and an event is stamped when the operation is logged).
+const TIMESTAMP_MARGIN: u64 = 20_000_000;
+
+/// A `SystemTime` as FILETIME ticks.
+fn filetime_of(t: std::time::SystemTime) -> u64 {
+    const EPOCH_DIFF_SECS: u64 = 11_644_473_600;
+    let d = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    d.as_secs()
+        .saturating_add(EPOCH_DIFF_SECS)
+        .saturating_mul(10_000_000)
+        .saturating_add(u64::from(d.subsec_nanos() / 100))
+}
+
+/// The identity of the file now at `path` (opened without following links).
+#[must_use]
+pub fn identity_at(path: &Path) -> Option<FileIdentity> {
+    let f = av_fs::open_file_no_follow(path, false).ok()?;
+    let id = f.id();
+    Some(FileIdentity::id(av_core::FileRef {
+        volume: id.volume,
+        index: id.index,
+    }))
+}
+
+/// Checks that the file now at `path` is still the file the journal recorded as `file`
+/// (module documentation) and returns the SHA-256 of the content that was checked, for the
+/// store to take exactly that content.
+///
+/// # Errors
+/// Why the file is not (or cannot be shown to be) the recorded one; it must be left alone.
+fn verify_recorded(
+    path: &Path,
+    file: &FileIdentity,
+    expected: &Expected,
+) -> Result<[u8; 32], String> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Seek, SeekFrom};
+    let f = av_fs::open_file_no_follow(path, false).map_err(|e| format!("cannot open it: {e}"))?;
+    let meta = f
+        .file()
+        .metadata()
+        .map_err(|e| format!("cannot read its attributes: {e}"))?;
+    let mut reader = f.file();
+    match file {
+        FileIdentity::Id { volume, index } => {
+            let id = f.id();
+            if id.volume != *volume || id.index != *index {
+                return Err("another file now has this name (the file identity differs)".to_owned());
+            }
+        }
+        FileIdentity::Path { .. } => match &expected.state {
+            Some(left) => {
+                let now = crate::sample::sample_reader(&mut reader, meta.len())
+                    .map_err(|e| format!("cannot sample it: {e}"))?;
+                if !same_content(left, &now) {
+                    return Err(
+                        "its content is not what the convicted process left (the file is known \
+                         only by its path)"
+                            .to_owned(),
+                    );
+                }
+            }
+            None => {
+                // Never sampled: the only evidence left is time. A file created or changed
+                // after the last recorded activity is not shown to be the recorded one.
+                let limit = expected.changed.saturating_add(TIMESTAMP_MARGIN);
+                let newest = [meta.modified().ok(), meta.created().ok()]
+                    .into_iter()
+                    .flatten()
+                    .map(filetime_of)
+                    .max();
+                match newest {
+                    Some(t) if t <= limit => {}
+                    Some(_) => {
+                        return Err(
+                            "it was created or changed after the last recorded activity (the \
+                             file is known only by its path and was never sampled)"
+                                .to_owned(),
+                        );
+                    }
+                    None => return Err("its timestamps cannot be read".to_owned()),
+                }
+            }
+        },
+    }
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| format!("cannot read it: {e}"))?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("cannot read it: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        if total > av_quarantine::DEFAULT_MAX_FILE_SIZE {
+            return Err("larger than the store accepts".to_owned());
+        }
+        h.update(buf.get(..n).unwrap_or_default());
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&h.finalize());
+    Ok(out)
+}
+
 /// Where version `id` of `file` goes for the original path `to`: `to` itself, else
 /// `beside(to)`, else numbered variants — the first of them that is free or already holds the
 /// version's content (an earlier rollback step put it there).
@@ -464,6 +624,7 @@ pub fn execute(
                 to,
                 current,
                 unchanged_events,
+                expected,
             } => {
                 let mut notes = Vec::new();
                 if *unchanged_events > 0 {
@@ -476,7 +637,18 @@ pub fn execute(
                 if let Some(cur) = current
                     && std::fs::symlink_metadata(cur).is_ok()
                 {
-                    match cache.quarantine(Path::new(cur), "rollback: attacker's version") {
+                    let moved = verify_recorded(Path::new(cur), file, expected)
+                        .map_err(|why| format!("{cur} left where it is: {why}"))
+                        .and_then(|sha| {
+                            cache
+                                .quarantine_exact(
+                                    Path::new(cur),
+                                    "rollback: attacker's version",
+                                    sha,
+                                )
+                                .map_err(|e| format!("could not move {cur} away: {e}"))
+                        });
+                    match moved {
                         Ok(out) if out.original_deleted => {
                             notes.push(format!("moved {cur} into the store as {}", out.id));
                         }
@@ -490,16 +662,21 @@ pub fn execute(
                         }
                         Err(e) => {
                             moved_ok = false;
-                            notes.push(format!("could not move {cur} away: {e}"));
+                            notes.push(e);
                         }
                     }
                 }
-                // `restored` only when the attacker's version was moved away too; the
-                // journal's "handled" rule reads exactly this action.
-                let action = if moved_ok {
-                    "restored"
-                } else {
-                    "restored-incomplete"
+                // `restored` only when the attacker's version was moved away and the original
+                // content is at the original path; the "handled" rule reads exactly this
+                // action. Content written next to an occupied path is `restored-beside`.
+                let action = |at: &Path| {
+                    if !moved_ok {
+                        "restored-incomplete"
+                    } else if at == Path::new(to) {
+                        "restored"
+                    } else {
+                        "restored-beside"
+                    }
                 };
                 match place(cache, file, version, to) {
                     Place::Held(p) => {
@@ -507,7 +684,7 @@ pub fn execute(
                             "{} already holds the content of {version}",
                             p.display()
                         ));
-                        (moved_ok, notes.join("; "), action, to.clone())
+                        (moved_ok, notes.join("; "), action(&p), to.clone())
                     }
                     Place::Free(target) => {
                         if target != Path::new(to) {
@@ -516,7 +693,7 @@ pub fn execute(
                         match cache.restore_to(version, &target) {
                             Ok(p) => {
                                 notes.push(format!("restored {} from {version}", p.display()));
-                                (moved_ok, notes.join("; "), action, to.clone())
+                                (moved_ok, notes.join("; "), action(&target), to.clone())
                             }
                             Err(e) => {
                                 notes.push(format!("restore of {version} failed: {e}"));
@@ -562,7 +739,11 @@ pub fn execute(
                     ),
                 }
             }
-            Step::RemoveCreated { path, .. } => {
+            Step::RemoveCreated {
+                file,
+                path,
+                expected,
+            } => {
                 if std::fs::symlink_metadata(path).is_err() {
                     (
                         true,
@@ -571,32 +752,44 @@ pub fn execute(
                         path.clone(),
                     )
                 } else {
-                    match cache
-                        .quarantine(Path::new(path), "rollback: file created by the attacker")
-                    {
-                        Ok(out) if out.original_deleted => (
-                            true,
-                            format!("moved into the store as {}", out.id),
-                            "quarantined-created",
-                            path.clone(),
-                        ),
-                        Ok(out) => (
+                    match verify_recorded(Path::new(path), file, expected) {
+                        // Not the file the attackers created: kept, and said so.
+                        Err(why) => (
                             false,
-                            format!(
-                                "stored as {} but not removed: {}",
-                                out.id,
-                                out.delete_error.unwrap_or_default()
-                            ),
-                            "failed",
+                            format!("left where it is: {why}"),
+                            "skipped",
                             path.clone(),
                         ),
-                        Err(e) => (false, e.to_string(), "failed", path.clone()),
+                        Ok(sha) => match cache.quarantine_exact(
+                            Path::new(path),
+                            "rollback: file created by the attacker",
+                            sha,
+                        ) {
+                            Ok(out) if out.original_deleted => (
+                                true,
+                                format!("moved into the store as {}", out.id),
+                                "quarantined-created",
+                                path.clone(),
+                            ),
+                            Ok(out) => (
+                                false,
+                                format!(
+                                    "stored as {} but not removed: {}",
+                                    out.id,
+                                    out.delete_error.unwrap_or_default()
+                                ),
+                                "failed",
+                                path.clone(),
+                            ),
+                            Err(e) => (false, e.to_string(), "failed", path.clone()),
+                        },
                     }
                 }
             }
             Step::Skip { path, reason, .. } => (false, reason.clone(), "skipped", path.clone()),
         };
-        let _ = cache.journal().append(&Record::Rollback {
+        // A step that is not in the journal is not complete: a later run would not know it.
+        let journaled = cache.journal().append(&Record::Rollback {
             time: now(),
             subject,
             action: action.to_owned(),
@@ -604,13 +797,23 @@ pub fn execute(
             detail: detail.clone(),
             file: Some(step.file()),
         });
+        let (ok, detail) = match journaled {
+            Ok(()) => (ok, detail),
+            Err(e) => (false, format!("{detail}; NOT journaled: {e}")),
+        };
         results.push(StepResult {
             step: step.clone(),
             ok,
+            outcome: action.to_owned(),
             detail,
         });
     }
-    let _ = cache.journal().flush();
+    if let Err(e) = cache.journal().flush()
+        && let Some(last) = results.last_mut()
+    {
+        last.ok = false;
+        last.detail = format!("{}; journal not flushed: {e}", last.detail);
+    }
     results
 }
 
@@ -682,16 +885,17 @@ mod tests {
         (t, work, cache, 1000 + CAPTURE_MARGIN + 10)
     }
 
-    /// A pre-attack file with its baseline copy.
+    /// A pre-attack file with its baseline copy, under its real file identity (the rollback
+    /// checks it when it moves a file away; `_index` only numbers the call sites).
     fn victim(
         cache: &mut BackupCache,
         work: &Path,
         name: &str,
-        index: u128,
+        _index: u128,
     ) -> (PathBuf, FileIdentity) {
         let p = work.join(name);
         std::fs::write(&p, format!("original {name}")).unwrap();
-        let id = FileIdentity::Id { volume: 1, index };
+        let id = identity_at(&p).unwrap();
         cache.capture(&p, id, None, || 1000).unwrap();
         (p, id)
     }
@@ -786,7 +990,10 @@ mod tests {
         let family = Convicted::new(head, [worker0, worker1]);
         let steps = plan(&rec, &family, &[], &cache, &BTreeMap::new());
         assert_eq!(steps.len(), 3, "{steps:#?}");
-        for (step, (p, _)) in steps.iter().zip(&files) {
+        // (Steps come in the order of the file identities, which are real ones here: each
+        // file is looked up by its identity.)
+        for (p, id) in &files {
+            let step = steps.iter().find(|s| s.file() == *id).unwrap();
             assert!(
                 matches!(step, Step::Restore { to, current: Some(cur), .. }
                     if Path::new(to) == p && Path::new(cur) == locked(p)),
@@ -1135,13 +1342,10 @@ mod tests {
 
         let names = ["a.docx", "b.docx", "c.docx", "d.docx"];
         let mut ids = Vec::new();
-        for (i, n) in names.iter().enumerate() {
+        for n in &names {
             let p = work.join(n);
             std::fs::write(&p, format!("original {n}")).unwrap();
-            let id = FileIdentity::Id {
-                volume: 1,
-                index: i as u128,
-            };
+            let id = identity_at(&p).unwrap();
             cache.capture(&p, id, None, || 1000).unwrap();
             ids.push((p, id));
         }
@@ -1299,10 +1503,7 @@ mod tests {
         let (mut cache, _) = BackupCache::open(&state, BackupConfig::default()).unwrap();
         let original = work.join("report.docx");
         std::fs::write(&original, b"original report").unwrap();
-        let id = FileIdentity::Id {
-            volume: 1,
-            index: 7,
-        };
+        let id = identity_at(&original).unwrap();
         cache.capture(&original, id, None, || 1000).unwrap();
         let locked = work.join("report.docx.locked");
         std::fs::write(&original, b"\x8f ciphertext").unwrap();
@@ -1345,10 +1546,7 @@ mod tests {
         for (i, child) in [(0u128, child_a), (1u128, child_b), (2u128, child_a)] {
             let p = work.join(format!("doc{i}.docx"));
             std::fs::write(&p, format!("original {i}")).unwrap();
-            let id = FileIdentity::Id {
-                volume: 1,
-                index: i,
-            };
+            let id = identity_at(&p).unwrap();
             cache.capture(&p, id, None, || 1000).unwrap();
             std::fs::write(&p, b"\x8f ciphertext").unwrap();
             std::fs::rename(&p, locked(&p)).unwrap();
@@ -1447,6 +1645,296 @@ mod tests {
             steps.iter().any(|s| s.file() == id0),
             "a newer attack is not hidden by the earlier rollback: {steps:#?}"
         );
+    }
+
+    /// D-226 (order and journal action). The attacker renames a victim away and plants a
+    /// decoy under the original name: the decoy (a created file) is removed first, so the
+    /// original goes back to its own path and is journaled `restored`. When the original path
+    /// is occupied by a file the rollback must keep, the content goes next to it — to the
+    /// first free numbered name — and is journaled `restored-beside`: not handled, so the
+    /// next rollback plans the file again and, once the path is free, restores it there.
+    #[test]
+    fn an_occupied_original_path_is_restored_beside_and_not_marked_handled() {
+        let (_t, work, mut cache, t0) = scene();
+        let attacker = Proc { pid: 50, start: 1 };
+        let user = Proc { pid: 60, start: 2 };
+
+        // (Both victims exist from the start, so that no file identity of this test is a
+        // reused one.)
+        let (doc, id) = victim(&mut cache, &work, "doc.txt", 1);
+        let (plan_file, id2) = victim(&mut cache, &work, "plan.txt", 2);
+
+        // 1. A decoy created by the attacker at the original path.
+        std::fs::write(&doc, b"\x8f ciphertext").unwrap();
+        std::fs::rename(&doc, locked(&doc)).unwrap();
+        let mut rec = vec![act(
+            t0,
+            attacker,
+            &[],
+            FileOp::Rename,
+            &locked(&doc),
+            Some(&doc),
+            id,
+            true,
+        )];
+        std::fs::write(&doc, b"decoy").unwrap();
+        let decoy = identity_at(&doc).unwrap();
+        rec.push(act(
+            t0 + 1,
+            attacker,
+            &[],
+            FileOp::Create,
+            &doc,
+            None,
+            decoy,
+            false,
+        ));
+        let convicted = Convicted::new(attacker, []);
+        let steps = plan(&rec, &convicted, &[], &cache, &BTreeMap::new());
+        assert!(
+            matches!(
+                &steps[..],
+                [Step::RemoveCreated { .. }, Step::Restore { .. }]
+            ),
+            "created files are removed before originals are restored: {steps:#?}"
+        );
+        let results = execute(&steps, &mut cache, attacker, &|| t0 + 100);
+        assert!(results.iter().all(|r| r.ok), "{results:#?}");
+        assert_eq!(
+            results
+                .iter()
+                .map(|r| r.outcome.as_str())
+                .collect::<Vec<_>>(),
+            ["quarantined-created", "restored"]
+        );
+        assert!(results.iter().all(handled));
+        assert_eq!(names(&work), ["doc.txt", "plan.txt"]);
+        assert_eq!(std::fs::read(&doc).unwrap(), b"original doc.txt");
+
+        // 2. The original path (and the first side name) occupied by files of someone else.
+        std::fs::write(&plan_file, b"\x8f ciphertext").unwrap();
+        std::fs::rename(&plan_file, locked(&plan_file)).unwrap();
+        let mut rec2 = vec![act(
+            t0 + 200,
+            attacker,
+            &[],
+            FileOp::Rename,
+            &locked(&plan_file),
+            Some(&plan_file),
+            id2,
+            true,
+        )];
+        std::fs::write(&plan_file, b"the user's new plan").unwrap();
+        let other = identity_at(&plan_file).unwrap();
+        rec2.push(act(
+            t0 + 201,
+            user,
+            &[],
+            FileOp::Create,
+            &plan_file,
+            None,
+            other,
+            false,
+        ));
+        let side = work.join("plan.openav-restored.txt");
+        std::fs::write(&side, b"something else").unwrap();
+        let steps = plan(&rec2, &convicted, &[], &cache, &BTreeMap::new());
+        assert!(matches!(&steps[..], [Step::Restore { .. }]), "{steps:#?}");
+        let results = execute(&steps, &mut cache, attacker, &|| t0 + 300);
+        assert!(results[0].ok, "{results:#?}");
+        assert_eq!(
+            results[0].outcome, "restored-beside",
+            "content next to an occupied path is not `restored`"
+        );
+        assert!(!handled(&results[0]));
+        let numbered = work.join("plan.openav-restored.txt-2");
+        assert_eq!(
+            std::fs::read(&numbered).unwrap(),
+            b"original plan.txt",
+            "{:?}",
+            names(&work)
+        );
+        assert_eq!(std::fs::read(&plan_file).unwrap(), b"the user's new plan");
+        assert_eq!(std::fs::read(&side).unwrap(), b"something else");
+        assert!(
+            !locked(&plan_file).exists(),
+            "the attacker's version is in the store"
+        );
+
+        // The journal agrees: the first file is handled, the second is not, and a later
+        // rollback finds the content already beside the path (no further copy).
+        let (mut cache, parsed) = BackupCache::open(
+            cache.store_root().parent().unwrap(),
+            BackupConfig::default(),
+        )
+        .unwrap();
+        let done = rolled_back(&parsed.records);
+        assert!(done.contains_key(&id) && done.contains_key(&decoy));
+        assert!(!done.contains_key(&id2), "restored-beside is not handled");
+        let steps = plan(&rec2, &convicted, &[], &cache, &BTreeMap::new());
+        assert_eq!(steps.len(), 1, "planned again: {steps:#?}");
+        let before = names(&work);
+        let results = execute(&steps, &mut cache, attacker, &|| t0 + 400);
+        assert_eq!(results[0].outcome, "restored-beside");
+        assert!(results[0].detail.contains("already holds"), "{results:#?}");
+        assert_eq!(names(&work), before, "no second copy");
+    }
+
+    /// D-226 (identity at execute time). A path named by the plan holds another file when the
+    /// step runs — replaced between plan and execute, or by the time an overlapping rollback
+    /// plans the same step again: the file is left where it is and the step says so. Covers
+    /// a file known by its identity, a file known only by its path with a sample, and one
+    /// that was never sampled (only time is left as evidence).
+    #[test]
+    fn a_path_that_holds_another_file_at_execute_time_is_left_alone() {
+        let (_t, work, mut cache, t0) = scene();
+        let attacker = Proc { pid: 50, start: 1 };
+        let convicted = Convicted::new(attacker, []);
+        // Replaces `path` by a different file (the new one exists before the old one goes, so
+        // the two can never share an inode number).
+        let replace = |path: &Path, content: &[u8]| {
+            let tmp = path.with_extension("incoming");
+            std::fs::write(&tmp, content).unwrap();
+            std::fs::rename(&tmp, path).unwrap();
+        };
+
+        // A note created by the attacker, known by its file identity.
+        let note = work.join("READ_ME.txt");
+        std::fs::write(&note, b"pay").unwrap();
+        let note_id = identity_at(&note).unwrap();
+        // A victim the attacker encrypted in place.
+        let (doc, doc_id) = victim(&mut cache, &work, "doc.txt", 1);
+        std::fs::write(&doc, b"\x8f ciphertext").unwrap();
+        // A created file known only by its path, sampled.
+        let sampled = work.join("sampled.bin");
+        std::fs::write(&sampled, b"attacker bytes").unwrap();
+        let sampled_id = FileIdentity::path(&sampled.to_string_lossy());
+        // A created file known only by its path, never sampled (locked at the time).
+        let unsampled = work.join("unsampled.bin");
+        std::fs::write(&unsampled, b"attacker bytes 2").unwrap();
+        let unsampled_id = FileIdentity::path(&unsampled.to_string_lossy());
+        let mut rec = vec![
+            act(
+                t0,
+                attacker,
+                &[],
+                FileOp::Create,
+                &note,
+                None,
+                note_id,
+                false,
+            ),
+            act(
+                t0 + 1,
+                attacker,
+                &[],
+                FileOp::Modify,
+                &doc,
+                None,
+                doc_id,
+                true,
+            ),
+            act(
+                t0 + 2,
+                attacker,
+                &[],
+                FileOp::Create,
+                &sampled,
+                None,
+                sampled_id,
+                false,
+            ),
+            act(
+                t0 + 3,
+                attacker,
+                &[],
+                FileOp::Create,
+                &unsampled,
+                None,
+                unsampled_id,
+                false,
+            ),
+        ];
+        if let Some(Record::Activity { state, .. }) = rec.last_mut() {
+            *state = None;
+        }
+        let steps = plan(&rec, &convicted, &[], &cache, &BTreeMap::new());
+        assert_eq!(steps.len(), 4, "{steps:#?}");
+
+        // Between plan and execute every path gets another file.
+        replace(&note, b"shopping list");
+        replace(&doc, b"a new document under the old name");
+        replace(&sampled, b"a different, legitimate file");
+        // (`unsampled` keeps its file: its timestamps are far newer than the recorded
+        // activity at `t0 + 3`, which is all the plan knows about it.)
+        let results = execute(&steps, &mut cache, attacker, &|| t0 + 100);
+        for r in &results {
+            match &r.step {
+                Step::RemoveCreated { .. } => {
+                    assert!(!r.ok && r.outcome == "skipped", "{r:#?}");
+                    assert!(r.detail.contains("left where it is"), "{r:#?}");
+                }
+                Step::Restore { .. } => {
+                    assert!(!r.ok, "{r:#?}");
+                    assert_eq!(r.outcome, "restored-incomplete");
+                    assert!(r.detail.contains("left where it is"), "{r:#?}");
+                }
+                other => panic!("{other:?}"),
+            }
+            assert!(!handled(r));
+        }
+        assert_eq!(std::fs::read(&note).unwrap(), b"shopping list");
+        assert_eq!(
+            std::fs::read(&doc).unwrap(),
+            b"a new document under the old name"
+        );
+        assert_eq!(
+            std::fs::read(&sampled).unwrap(),
+            b"a different, legitimate file"
+        );
+        assert_eq!(std::fs::read(&unsampled).unwrap(), b"attacker bytes 2");
+        // The pre-attack content was still recovered, next to the file that took the name.
+        assert_eq!(
+            std::fs::read(work.join("doc.openav-restored.txt")).unwrap(),
+            b"original doc.txt"
+        );
+
+        // The unsampled file is removed when the journal's time covers its timestamps.
+        if let Some(Record::Activity { time, .. }) = rec.last_mut() {
+            *time = filetime_of(std::time::SystemTime::now());
+        }
+        let steps: Vec<Step> = plan(&rec, &convicted, &[], &cache, &BTreeMap::new())
+            .into_iter()
+            .filter(|s| s.file() == unsampled_id)
+            .collect();
+        assert_eq!(steps.len(), 1);
+        let results = execute(&steps, &mut cache, attacker, &|| u64::MAX);
+        assert!(
+            results[0].ok && results[0].outcome == "quarantined-created",
+            "{results:#?}"
+        );
+        assert!(!unsampled.exists());
+    }
+
+    /// A step whose journal record cannot be written is reported as failed, never as done
+    /// (here: a record longer than a journal line).
+    #[test]
+    fn a_step_that_cannot_be_journaled_is_not_reported_as_done() {
+        let (_t, _work, mut cache, t0) = scene();
+        let attacker = Proc { pid: 50, start: 1 };
+        let long = format!("/x/{}", "p".repeat(crate::journal::MAX_LINE));
+        let steps = vec![Step::RemoveCreated {
+            file: FileIdentity::path(&long),
+            path: long,
+            expected: Expected::default(),
+        }];
+        // The file is not there: the step itself succeeds ("already gone") ...
+        let results = execute(&steps, &mut cache, attacker, &|| t0);
+        assert_eq!(results[0].outcome, "created-gone");
+        // ... but it is not in the journal, so it does not count.
+        assert!(!results[0].ok, "{results:#?}");
+        assert!(results[0].detail.contains("NOT journaled"), "{results:#?}");
+        assert!(!handled(&results[0]));
     }
 
     #[test]

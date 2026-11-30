@@ -1737,7 +1737,7 @@ fn run_guard_command(out: &mut impl Write, command: GuardCommand) -> ExitCode {
                 &members,
                 execute,
             ) {
-                Ok((steps, results, bad)) => {
+                Ok((steps, results, bad, dropped)) => {
                     let failed = results.iter().filter(|r| !r.ok).count();
                     let ok = json_line(
                         out,
@@ -1747,9 +1747,10 @@ fn run_guard_command(out: &mut impl Write, command: GuardCommand) -> ExitCode {
                             "plan": steps,
                             "results": results,
                             "journal_bad_lines": bad,
+                            "journal_dropped_activities": dropped,
                         }),
                     );
-                    if !ok || failed > 0 || bad > 0 {
+                    if !ok || failed > 0 || bad > 0 || dropped > 0 {
                         ExitCode::from(3)
                     } else {
                         ExitCode::SUCCESS

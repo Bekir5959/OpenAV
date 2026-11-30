@@ -17,9 +17,17 @@
 //! * `passive` mode plans nothing beyond the alert.
 //!
 //! The record of every detection carries `response_planned`, `response_taken` and the reason
-//! for any difference (`softened`). Phase 8 adds `av_core::plan_response` for its own process
-//! responses in parallel (D-160); the two are reconciled when both are merged, with the rows of
-//! this module's tests as the common acceptance.
+//! for any difference (`softened`).
+//!
+//! **One policy for processes, one interpreter list (D-234).** The interpreter list is
+//! `av_core::INTERPRETERS` (re-exported here), the same one the ransomware guard uses.
+//! [`plan_process`] takes its stop decision from `av_core::plan_response` — the policy the
+//! guard executes — and only maps it to this module's [`Action`] and to the service's
+//! configuration mode; the rows of this module's tests hold for both. What stays different:
+//! this module also plans **files** ([`plan_file`]: quarantine needs decisive evidence), which
+//! `av_core::plan_response` does not cover, and the service's mode is `passive` / `policy`
+//! while the guard's opt-in switches (`av_core::ResponseMode`) allow each action separately.
+//! Nothing in the service executes a process plan yet (D-233).
 
 use av_core::Verdict;
 use serde::Serialize;
@@ -89,42 +97,7 @@ pub struct Plan {
     pub softened: Option<&'static str>,
 }
 
-/// File names of script hosts, interpreters and LOLBins whose trust never softens a response.
-pub const INTERPRETERS: &[&str] = &[
-    "powershell.exe",
-    "pwsh.exe",
-    "powershell_ise.exe",
-    "cmd.exe",
-    "wscript.exe",
-    "cscript.exe",
-    "mshta.exe",
-    "rundll32.exe",
-    "regsvr32.exe",
-    "msiexec.exe",
-    "installutil.exe",
-    "msbuild.exe",
-    "certutil.exe",
-    "bitsadmin.exe",
-    "wmic.exe",
-    "python.exe",
-    "pythonw.exe",
-    "node.exe",
-    "java.exe",
-    "javaw.exe",
-    "bash.exe",
-    "wsl.exe",
-    "sh",
-    "bash",
-    "python3",
-    "perl",
-];
-
-/// Whether the file name (any directory) is one of [`INTERPRETERS`] (ASCII case-insensitive).
-#[must_use]
-pub fn is_interpreter(name: &str) -> bool {
-    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
-    INTERPRETERS.iter().any(|i| base.eq_ignore_ascii_case(i))
-}
+pub use av_core::{INTERPRETERS, is_interpreter};
 
 fn trust_softens(f: &Facts) -> bool {
     f.trusted && !f.interpreter && !f.memory_finding && !f.listed_signer && !f.hash_mismatch
@@ -169,34 +142,53 @@ pub fn plan_file(mode: ResponseMode, f: &Facts) -> Plan {
     }
 }
 
-/// The plan for a running process (executed by the Phase 8 response executor).
+/// The plan for a running process: the stop decision of `av_core::plan_response` (the policy
+/// the ransomware guard executes, D-234) expressed as an [`Action`], under the service's mode.
 #[must_use]
 pub fn plan_process(mode: ResponseMode, f: &Facts) -> Plan {
     let alert = matches!(f.verdict, Some(Verdict::Suspicious | Verdict::Malicious));
-    match (mode, f.verdict) {
-        (_, Some(Verdict::Clean) | None) => Plan {
+    let Some(verdict) = f.verdict.filter(|v| *v != Verdict::Clean) else {
+        return Plan {
             alert,
             action: Action::None,
             softened: None,
-        },
-        (ResponseMode::Passive, _) => Plan {
+        };
+    };
+    if mode == ResponseMode::Passive {
+        return Plan {
             alert,
             action: Action::Alert,
             softened: Some("passive mode"),
+        };
+    }
+    let planned = av_core::plan_response(
+        verdict,
+        &av_core::ResponseFacts {
+            trusted_image: f.trusted,
+            interpreter: f.interpreter,
+            memory_finding: f.memory_finding,
+            listed_signer: f.listed_signer,
+            hash_mismatch: f.hash_mismatch,
+            // Protection and the image's identity are facts of a running process that the
+            // executor of a plan establishes (the guard does); they are not known here.
+            protected: None,
+            image_known: false,
         },
-        (ResponseMode::Policy, Some(Verdict::Suspicious)) => Plan {
+    );
+    match (verdict, planned.stop) {
+        (Verdict::Malicious, av_core::StopAction::Terminate) => Plan {
             alert,
-            action: Action::Alert,
+            action: Action::Terminate,
             softened: None,
         },
-        (ResponseMode::Policy, Some(Verdict::Malicious)) if trust_softens(f) => Plan {
+        (Verdict::Malicious, av_core::StopAction::Suspend) => Plan {
             alert,
             action: Action::Suspend,
             softened: Some("trusted image: suspended, the user decides"),
         },
-        (ResponseMode::Policy, Some(Verdict::Malicious)) => Plan {
+        _ => Plan {
             alert,
-            action: Action::Terminate,
+            action: Action::Alert,
             softened: None,
         },
     }
@@ -256,6 +248,56 @@ mod tests {
             assert_eq!(plan_process(p, &f).action, Action::Terminate);
         }
         assert_eq!(plan_process(p, &mal(false)).action, Action::Terminate);
+    }
+
+    /// D-234: the service's process plan is the guard's policy. For every combination of the
+    /// facts the action is exactly the stop `av_core::plan_response` plans, and the two
+    /// layers agree on what an interpreter is.
+    #[test]
+    fn process_plans_follow_the_core_policy() {
+        for bits in 0u8..32 {
+            let flag = |n: u8| bits & (1 << n) != 0;
+            for verdict in [Verdict::Clean, Verdict::Suspicious, Verdict::Malicious] {
+                let f = Facts {
+                    verdict: Some(verdict),
+                    decisive: true,
+                    trusted: flag(0),
+                    interpreter: flag(1),
+                    memory_finding: flag(2),
+                    listed_signer: flag(3),
+                    hash_mismatch: flag(4),
+                };
+                let core = av_core::plan_response(
+                    verdict,
+                    &av_core::ResponseFacts {
+                        trusted_image: f.trusted,
+                        interpreter: f.interpreter,
+                        memory_finding: f.memory_finding,
+                        listed_signer: f.listed_signer,
+                        hash_mismatch: f.hash_mismatch,
+                        protected: None,
+                        image_known: true,
+                    },
+                );
+                let plan = plan_process(ResponseMode::Policy, &f);
+                let expected = match (verdict, core.stop) {
+                    (Verdict::Clean, _) => Action::None,
+                    (_, av_core::StopAction::Terminate) => Action::Terminate,
+                    (_, av_core::StopAction::Suspend) => Action::Suspend,
+                    (_, av_core::StopAction::None) => Action::Alert,
+                };
+                assert_eq!(plan.action, expected, "{f:?}");
+                assert_eq!(plan.alert, core.alert, "{f:?}");
+            }
+        }
+        // The same list in both layers.
+        assert_eq!(INTERPRETERS, av_core::INTERPRETERS);
+        for name in ["certutil.exe", "msiexec.exe", "powershell_ise.exe", "node"] {
+            assert!(
+                is_interpreter(name) && av_core::is_interpreter(name),
+                "{name}"
+            );
+        }
     }
 
     #[test]

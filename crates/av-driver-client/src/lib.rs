@@ -3,7 +3,7 @@
 //! User-mode client of the OpenAV minifilter driver (Phase 10, `docs/PHASE10_PLAN.md` WP B2).
 //!
 //! * [`port`]: the [`Port`] transport trait (`FilterGetMessage` / `FilterReplyMessage` /
-//!   `FilterSendMessage`), implemented by [`windows::CommPort`] on Windows and by
+//!   `FilterSendMessage`), implemented by `windows::CommPort` on Windows and by
 //!   [`mock::MockPort`] everywhere (a scripted stand-in driver with a reply timeout, so all of
 //!   this runs and is tested without loading a driver).
 //! * [`dispatch`]: the [`Dispatcher`] turns driver requests into scan requests for a

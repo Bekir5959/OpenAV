@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! The ransomware guard: one pipeline from behaviour events to detection, opt-in response and
 //! rollback (Phase 8 WP A–D, D-149). `av-cli guard` drives it with the ETW sensor (Windows) or
-//! the polling development sensor (Linux); the Phase 9 service will drive the same type.
+//! the polling development sensor (Linux). It runs only as that foreground command: the
+//! service (`av-service`) does not drive it yet (D-233).
 //!
 //! Per event:
 //!
@@ -50,28 +51,9 @@ use crate::rollback::{self, Convicted, StepResult};
 use crate::sample::{ContentState, assess, sample_reader};
 
 /// Script hosts, interpreters and LOLBins: the image is trusted, the code is not (V-1 b, V-9).
-pub const INTERPRETERS: &[&str] = &[
-    "powershell.exe",
-    "pwsh.exe",
-    "cmd.exe",
-    "wscript.exe",
-    "cscript.exe",
-    "mshta.exe",
-    "rundll32.exe",
-    "regsvr32.exe",
-    "msbuild.exe",
-    "installutil.exe",
-    "python.exe",
-    "pythonw.exe",
-    "node.exe",
-    "java.exe",
-    "javaw.exe",
-    "bash",
-    "sh",
-    "python3",
-    "perl",
-    "node",
-];
+/// The project's one list lives in `av-core` (D-234); the service's default response uses the
+/// same one.
+pub use av_core::INTERPRETERS;
 
 /// Activities kept in memory for rollback planning (older ones stay in the journal file).
 pub const MAX_ACTIVITIES: usize = 1_000_000;
@@ -269,8 +251,8 @@ pub struct GuardSummary {
 }
 
 impl GuardSummary {
-    /// 2 Malicious, 1 Suspicious, 3 incomplete (lost events, evictions, failed backups or
-    /// rollback steps, warnings), else 0.
+    /// 2 Malicious, 1 Suspicious, 3 incomplete (lost events, evictions, failed or refused
+    /// backups or rollback steps, warnings), else 0.
     #[must_use]
     pub fn exit_code(&self) -> u8 {
         if self.malicious > 0 {
@@ -281,6 +263,8 @@ impl GuardSummary {
             || self.warnings > 0
             || self.rollback_failed > 0
             || self.backup.failed > 0
+            || self.backup.skipped_quota > 0
+            || self.backup.journal_failed > 0
             || self.backup.evicted > 0
             || self.ransom.state_evictions > 0
             || self.activities_dropped > 0
@@ -367,9 +351,16 @@ fn late_stop(key: ProcessKey, stop: StopAction, ancestors: &[u32]) -> (Late, Str
     if stop < StopAction::Suspend {
         return (held, "running; stopping is not allowed".to_owned());
     }
+    if let Some(why) = &facts.stop_refused {
+        return (held, stop_refused_alarm(key, why));
+    }
     match process::suspend(key) {
         Ok(process::Acted::AlreadyGone(why)) => (Late::Stopped, why),
         Err(e) => (held, format!("suspend failed: {e}")),
+        Ok(process::Acted::Done) if facts.suspend_only.is_some() => (
+            Late::Stopped,
+            format!("suspended ({})", facts.suspend_only.unwrap_or_default()),
+        ),
         Ok(process::Acted::Done) if stop == StopAction::Terminate => {
             match process::terminate(key) {
                 Ok(_) => (Late::Stopped, "suspended and terminated".to_owned()),
@@ -378,6 +369,17 @@ fn late_stop(key: ProcessKey, stop: StopAction, ancestors: &[u32]) -> (Late, Str
         }
         Ok(process::Acted::Done) => (Late::Stopped, "suspended".to_owned()),
     }
+}
+
+/// The alarm text for a process of a convicted tree that refuses to be stopped (D-224): the
+/// operating system does not protect it, it denied the stop rights itself.
+fn stop_refused_alarm(key: ProcessKey, why: &str) -> String {
+    format!(
+        "ALARM: process {}:{} of a convicted tree refuses to be stopped and is NOT protected \
+         by the operating system ({why}); it keeps running — run the guard as an elevated \
+         administrator (SeDebugPrivilege) or stop it by hand",
+        key.pid, key.start_time
+    )
 }
 
 /// `PID:START` of each key, as `av-cli guard rollback` takes them.
@@ -421,6 +423,8 @@ pub struct Guard {
     sensor_time: u64,
     netblock: Option<NetworkBlock>,
     trust: Box<dyn ImageJudge + Send>,
+    /// Why `SeDebugPrivilege` could not be enabled, if so (said with a refused stop).
+    debug_privilege: Option<String>,
     own_pid: u32,
     ancestors: Vec<u32>,
     policy: Policy,
@@ -540,6 +544,14 @@ impl Guard {
         } else {
             None
         };
+        // A stop must also reach a process that denies the stop rights in its own DACL
+        // (D-224). Only asked for when the user allowed stopping; without it (not elevated)
+        // such a refusal is reported as an alarm when it happens.
+        let debug_privilege = if opts.mode.allow_suspend || opts.mode.allow_terminate {
+            process::enable_debug_privilege().err()
+        } else {
+            None
+        };
         let policy = opts.ransom.policy.clone();
         let mut ransom = opts.ransom.clone();
         ransom.roots = protect.iter().map(|p| av_fs::display_path(p)).collect();
@@ -573,12 +585,22 @@ impl Guard {
             sensor_time: 0,
             netblock,
             trust,
+            debug_privilege,
             own_pid: std::process::id(),
             ancestors: process::ancestors_of_self(),
             policy,
             summary: GuardSummary::default(),
         };
         let mut records = Vec::new();
+        if parsed.dropped_activities > 0 {
+            records.push(GuardRecord::Warning {
+                message: format!(
+                    "the journal grew beyond its limit: the {} oldest activity records were \
+                     dropped; files changed only in them cannot be rolled back",
+                    parsed.dropped_activities
+                ),
+            });
+        }
         let (mut baseline_files, mut baseline_errors) = (0u64, 0u64);
         if guard.opts.baseline {
             let (files, errors) = walk_files(
@@ -861,11 +883,13 @@ impl Guard {
         let note = matches!(op, FileOp::Create | FileOp::Modify)
             && note_name_hint(file_name(&path))
             && read_prefix(Path::new(&path)).is_some_and(|b| match_note(&b).is_note());
-        // Backup on first sight (best effort; the baseline is the reliable copy).
+        // Backup on first sight (best effort; the baseline is the reliable copy). The copy is
+        // taken after the event that changed the file: a late copy, which never pushes a
+        // baseline copy out of the cache (D-227). Failures are counted in the cache's stats.
         if op != FileOp::Delete && pre_existing && !self.cache.has(&file) && opened.is_some() {
             let _ = self
                 .cache
-                .capture(Path::new(&path), file, after, filetime_now);
+                .capture_late(Path::new(&path), file, after, filetime_now);
         }
         Some((
             Activity {
@@ -928,13 +952,9 @@ impl Guard {
             }
             Err(_) => (None, None),
         };
-        let image_name = image
+        let interpreter = image
             .as_ref()
-            .and_then(|p| p.file_name())
-            .map(|n| n.to_string_lossy().to_lowercase());
-        let interpreter = image_name
-            .as_deref()
-            .is_some_and(|n| INTERPRETERS.contains(&n));
+            .is_some_and(|p| av_core::is_interpreter(&p.to_string_lossy()));
         let image_sha = image.as_ref().and_then(|p| sha256_file(p));
         let judged = image
             .as_ref()
@@ -943,7 +963,8 @@ impl Guard {
         let facts = ResponseFacts {
             trusted_image: judged.trusted,
             interpreter,
-            // The foreground CLI has no memory-scanner feed; the Phase 9 service adds it.
+            // The guard has no memory-scanner feed: it runs as a foreground command, and
+            // the service does not host it or the memory scanner yet (D-233).
             memory_finding: false,
             listed_signer: judged.listed_signer,
             hash_mismatch: judged.hash_mismatch,
@@ -992,29 +1013,48 @@ impl Guard {
             // Name protection never shields a process of the convicted tree: a real service
             // host is a child of services.exe / wininit.exe, never of the attacker.
             let by_name = *t == subject && subject_by_name;
-            let r = match process::inspect(*t, &self.ancestors) {
-                Err(e) => action("not-running", true, e),
-                Ok(f) if f.protection(by_name).is_some() => {
-                    hold(f.observable);
-                    action(
-                        "skip",
-                        true,
-                        format!("not touched: {}", f.protection(by_name).unwrap_or_default()),
-                    )
+            let facts = match process::inspect(*t, &self.ancestors) {
+                Err(e) => {
+                    actions.push(action("not-running", true, e));
+                    continue;
                 }
-                Ok(f) if taken.stop >= StopAction::Suspend => match process::suspend(*t) {
+                Ok(f) => f,
+            };
+            let r = match target_plan(&facts, by_name, taken.stop) {
+                TargetPlan::Protected(why) => {
+                    hold(facts.observable);
+                    action("skip", true, format!("not touched: {why}"))
+                }
+                // The stop rights were refused and nothing says the process is protected: it
+                // denied them itself. Never a quiet "skip" (D-224).
+                TargetPlan::Refused(why) => {
+                    hold(facts.observable);
+                    let mut alarm = stop_refused_alarm(*t, &why);
+                    if let Some(e) = &self.debug_privilege {
+                        alarm.push_str(&format!("; SeDebugPrivilege is not enabled: {e}"));
+                    }
+                    out.push(GuardRecord::Warning {
+                        message: alarm.clone(),
+                    });
+                    action("stop-refused", false, alarm)
+                }
+                TargetPlan::Suspend { terminate, note } => match process::suspend(*t) {
                     Ok(process::Acted::Done) => {
-                        suspended.push(*t);
-                        action("suspend", true, String::new())
+                        // A process marked critical without being a system image stays
+                        // suspended (a terminated critical process stops the machine).
+                        if terminate {
+                            suspended.push(*t);
+                        }
+                        action("suspend", true, note)
                     }
                     Ok(process::Acted::AlreadyGone(why)) => action("already-stopped", true, why),
                     Err(e) => {
-                        hold(f.observable);
+                        hold(facts.observable);
                         action("suspend", false, e)
                     }
                 },
-                Ok(f) => {
-                    hold(f.observable);
+                TargetPlan::Leave => {
+                    hold(facts.observable);
                     continue;
                 }
             };
@@ -1272,11 +1312,9 @@ impl Guard {
                 rollback::execute(&steps, &mut self.cache, p.subject.into(), &filetime_now);
             let handled_at = filetime_now();
             // The same rule as for the journal's records (rollback::rolled_back): only a
-            // complete restore at the original path counts as handled.
-            for r in results
-                .iter()
-                .filter(|r| r.ok && matches!(r.step, rollback::Step::Restore { .. }))
-            {
+            // complete restore at the original path, or a created file that is gone, counts
+            // as handled (D-226).
+            for r in results.iter().filter(|r| rollback::handled(r)) {
                 self.rolled_back.insert(r.step.file(), handled_at);
             }
             for r in &results {
@@ -1354,6 +1392,9 @@ impl Guard {
     /// rollback`): `members` are extra processes of the convicted set. The process tree must
     /// already be stopped.
     ///
+    /// Returns the plan, the results, the number of damaged journal lines and the number of
+    /// activity records dropped from an oversized journal (D-228).
+    ///
     /// # Errors
     /// State-directory errors.
     pub fn offline_rollback(
@@ -1362,7 +1403,7 @@ impl Guard {
         subject: ProcessKey,
         members: &[ProcessKey],
         execute: bool,
-    ) -> Result<(Vec<rollback::Step>, Vec<StepResult>, usize), String> {
+    ) -> Result<(Vec<rollback::Step>, Vec<StepResult>, usize, u64), String> {
         let (mut cache, parsed) =
             BackupCache::open(state_dir, backup).map_err(|e| format!("state directory: {e}"))?;
         let convicted = Convicted::new(subject.into(), members.iter().map(|m| Proc::from(*m)));
@@ -1375,7 +1416,12 @@ impl Guard {
         } else {
             Vec::new()
         };
-        Ok((steps, results, parsed.bad_lines.len()))
+        Ok((
+            steps,
+            results,
+            parsed.bad_lines.len(),
+            parsed.dropped_activities,
+        ))
     }
 
     /// The offline rollback command for `subject` and its tree `members`.
@@ -1383,29 +1429,23 @@ impl Guard {
         rollback_command(&self.opts.state_dir, subject, members)
     }
 
-    /// Whether name protection may shield the convicted `subject`: only when nothing says it
-    /// was started by the attacker — its parent (or creator) is unknown to the tree or a
-    /// placeholder (started before the guard), or is itself protected (a real service host
-    /// is started by `services.exe` / `wininit.exe`). A genuine system image started by
-    /// anything else (hollowing) is stopped like any process.
+    /// Whether name protection may shield the convicted `subject` (D-225). Decided from
+    /// operating-system facts at the time of the response: the subject's **live parent** must
+    /// be a system parent at its exact path (`services.exe`, `wininit.exe`, `winlogon.exe`,
+    /// `smss.exe`; older than the subject, so not a reused PID). What the process tree does
+    /// not know never grants protection — a launcher that starts a hollowed genuine
+    /// `svchost.exe` and exits leaves it without a live system parent. The tree is used only
+    /// as evidence against: a creator the sensor recorded that is not that parent (parent-PID
+    /// spoofing) removes the protection.
     fn subject_name_protection(&self, subject: ProcessKey) -> bool {
-        let tree = self.ransom.tree();
-        let Some(node) = tree.get(&subject) else {
-            return true;
-        };
-        let Some(parent) = node
-            .creator
-            .or(node.parent)
-            .filter(|p| *p != ProcessKey::NONE)
-        else {
-            return true;
-        };
-        match tree.get(&parent) {
-            None => true,
-            Some(pn) if pn.placeholder => true,
-            Some(_) => process::inspect(parent, &self.ancestors)
-                .is_ok_and(|f| f.protection(true).is_some()),
-        }
+        let parent = process::live_parent(subject);
+        let creator = self
+            .ransom
+            .tree()
+            .get(&subject)
+            .and_then(|n| n.creator)
+            .filter(|c| *c != ProcessKey::NONE);
+        name_protection_allowed(parent.as_ref(), creator, &process::system_parent_images())
     }
 
     /// Tells the guard that its sensor has delivered every event up to `sensor_time` (FILETIME
@@ -1436,6 +1476,48 @@ impl Guard {
             .map(|k| (*k, self.combined(k)))
             .collect()
     }
+}
+
+/// What the response does with one running process of the convicted tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TargetPlan {
+    /// Protected by the operating system (or, for the subject, by its name): never touched.
+    Protected(String),
+    /// A stop is allowed but the process refused the stop rights and is not protected: alarm.
+    Refused(String),
+    /// Suspend it; `terminate` says whether a termination may follow.
+    Suspend { terminate: bool, note: String },
+    /// Stopping is not allowed by the mode: left running.
+    Leave,
+}
+
+/// Decides [`TargetPlan`] from the inspected facts (D-224): protection first, then the
+/// allowed stop; a refusal is reported only when a stop was allowed at all.
+fn target_plan(facts: &process::ProcessFacts, by_name: bool, stop: StopAction) -> TargetPlan {
+    if let Some(why) = facts.protection(by_name) {
+        return TargetPlan::Protected(why.to_owned());
+    }
+    if stop < StopAction::Suspend {
+        return TargetPlan::Leave;
+    }
+    if let Some(why) = &facts.stop_refused {
+        return TargetPlan::Refused(why.clone());
+    }
+    TargetPlan::Suspend {
+        terminate: facts.suspend_only.is_none(),
+        note: facts.suspend_only.clone().unwrap_or_default(),
+    }
+}
+
+/// See [`Guard::subject_name_protection`]: a live system parent, and no recorded creator
+/// that is someone else.
+fn name_protection_allowed(
+    parent: Option<&process::ParentFacts>,
+    recorded_creator: Option<ProcessKey>,
+    system_parents: &[PathBuf],
+) -> bool {
+    process::started_by_system(parent, system_parents)
+        && recorded_creator.is_none_or(|c| parent.is_some_and(|p| p.key == c))
 }
 
 fn read_prefix(path: &Path) -> Option<Vec<u8>> {
@@ -2053,12 +2135,14 @@ mod tests {
         );
     }
 
-    /// Name protection shields the convicted subject only when nothing says the attacker
-    /// started it: unknown or placeholder parent yes; a running unprotected parent (the
-    /// attacker's launcher starting and hollowing a genuine system image) no.
+    /// Name protection of the convicted subject comes from operating-system facts at the
+    /// time of the response (D-225), never from what the process tree does not know: a
+    /// subject whose parent is unknown to the tree, a placeholder or missing — the cases a
+    /// launcher creates by exiting or by starting before the guard — is **not** shielded, and
+    /// neither is one whose live parent is an ordinary process.
     #[cfg(target_os = "linux")]
     #[test]
-    fn subject_name_protection_needs_an_innocent_parent() {
+    fn subject_name_protection_comes_from_the_live_parent() {
         let t = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(t.path()).unwrap();
         let mut g = test_guard(&base, ResponseMode::default());
@@ -2091,20 +2175,146 @@ mod tests {
             !g.subject_name_protection(hollowed),
             "started by a running unprotected launcher"
         );
-        assert!(g.subject_name_protection(orphan), "no parent known");
         assert!(
-            g.subject_name_protection(under_placeholder),
-            "parent started before the guard"
+            !g.subject_name_protection(orphan),
+            "no parent known to the tree: no live system parent either"
         );
         assert!(
-            g.subject_name_protection(ProcessKey {
+            !g.subject_name_protection(under_placeholder),
+            "a parent the guard never saw grants nothing"
+        );
+        assert!(
+            !g.subject_name_protection(ProcessKey {
                 pid: 4250,
                 start_time: 9
             }),
             "not in the tree"
         );
+        // A real running process whose live parent is this test (an ordinary program), and
+        // which the tree has never seen: not shielded.
+        assert!(
+            !g.subject_name_protection(l),
+            "the live parent is not a system parent"
+        );
         launcher.kill().unwrap();
         launcher.wait().unwrap();
+    }
+
+    /// D-224 in the response: a process that refuses the stop rights without being protected
+    /// is an alarm (never a quiet skip), a self-made critical process is suspended but not
+    /// terminated, and real protection still wins.
+    #[test]
+    fn refused_and_critical_targets_are_not_skipped_quietly() {
+        let facts = |protected: Option<&str>, refused: Option<&str>, only: Option<&str>| {
+            process::ProcessFacts {
+                image: None,
+                protected: protected.map(str::to_owned),
+                stop_refused: refused.map(str::to_owned),
+                suspend_only: only.map(str::to_owned),
+                name_protected: Some("session-critical system process".to_owned()),
+                observable: true,
+            }
+        };
+        let refused = facts(None, Some("access denied"), None);
+        for stop in [StopAction::Suspend, StopAction::Terminate] {
+            assert_eq!(
+                target_plan(&refused, false, stop),
+                TargetPlan::Refused("access denied".to_owned())
+            );
+        }
+        assert_eq!(
+            target_plan(&refused, false, StopAction::None),
+            TargetPlan::Leave,
+            "no alarm about a stop that was not allowed anyway"
+        );
+        assert!(
+            matches!(
+                target_plan(&refused, true, StopAction::Terminate),
+                TargetPlan::Protected(_)
+            ),
+            "the subject's name protection (live system parent) still applies"
+        );
+        assert!(matches!(
+            target_plan(
+                &facts(Some("protected process"), Some("x"), None),
+                false,
+                StopAction::Terminate
+            ),
+            TargetPlan::Protected(_)
+        ));
+        assert_eq!(
+            target_plan(
+                &facts(None, None, Some("marked critical")),
+                false,
+                StopAction::Terminate
+            ),
+            TargetPlan::Suspend {
+                terminate: false,
+                note: "marked critical".to_owned()
+            }
+        );
+        assert_eq!(
+            target_plan(&facts(None, None, None), false, StopAction::Terminate),
+            TargetPlan::Suspend {
+                terminate: true,
+                note: String::new()
+            }
+        );
+        let alarm = stop_refused_alarm(
+            ProcessKey {
+                pid: 7,
+                start_time: 9,
+            },
+            "access denied",
+        );
+        assert!(
+            alarm.starts_with("ALARM") && alarm.contains("7:9") && alarm.contains("NOT protected")
+        );
+    }
+
+    /// The rule behind it: a live system parent at its exact path, and no recorded creator
+    /// that is someone else (parent-PID spoofing).
+    #[test]
+    fn name_protection_needs_a_system_parent_and_no_other_creator() {
+        let image = if cfg!(windows) {
+            r"C:\Windows\System32\services.exe"
+        } else {
+            "/usr/lib/systemd/systemd"
+        };
+        let parents = vec![PathBuf::from(image)];
+        let services = process::ParentFacts {
+            key: ProcessKey {
+                pid: 700,
+                start_time: 3,
+            },
+            image: Some(PathBuf::from(image)),
+        };
+        let launcher = process::ParentFacts {
+            key: ProcessKey {
+                pid: 900,
+                start_time: 4,
+            },
+            image: Some(PathBuf::from(if cfg!(windows) {
+                r"C:\Users\a\launcher.exe"
+            } else {
+                "/tmp/launcher"
+            })),
+        };
+        assert!(name_protection_allowed(Some(&services), None, &parents));
+        assert!(name_protection_allowed(
+            Some(&services),
+            Some(services.key),
+            &parents
+        ));
+        assert!(
+            !name_protection_allowed(Some(&services), Some(launcher.key), &parents),
+            "the sensor recorded another creator: spoofed parent"
+        );
+        assert!(!name_protection_allowed(Some(&launcher), None, &parents));
+        assert!(
+            !name_protection_allowed(None, None, &parents),
+            "no live parent"
+        );
     }
 
     /// The tree's head is convicted first but cannot be touched (unknown creation time: a

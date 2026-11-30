@@ -24,9 +24,13 @@ use windows_sys::Win32::Foundation::{
     GetLastError, HANDLE, LocalFree, NO_ERROR,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+    GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
 };
-use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+use windows_sys::Win32::Security::{
+    ACCESS_ALLOWED_ACE, ACL, DACL_SECURITY_INFORMATION, GetAce, GetTokenInformation,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
+};
 use windows_sys::Win32::System::EventLog::{
     DeregisterEventSource, EVENTLOG_ERROR_TYPE, EVENTLOG_WARNING_TYPE, REPORT_EVENT_TYPE,
     RegisterEventSourceW, ReportEventW,
@@ -49,11 +53,14 @@ use windows_sys::Win32::System::Services::{
 
 use av_ipc::Endpoint;
 use windows_sys::Win32::Foundation::CloseHandle;
-use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_TERMINATE, TerminateProcess,
+};
 
 use crate::config::{Config, Layout, ResponseMode};
 use crate::core::{CoreOptions, ServiceCore};
 use crate::host::{Supervisor, WatchdogTarget, run_watchdog};
+use crate::install::{Allow, Role, Security, offending};
 use crate::watchdog::WatchdogConfig;
 
 /// SCM name of the service.
@@ -531,25 +538,186 @@ impl Supervisor for ScmSupervisor {
 // Installer
 // ---------------------------------------------------------------------------------------------
 
-fn quote_arg(s: &OsStr) -> Vec<u16> {
-    let mut v = vec![u16::from(b'"')];
-    v.extend(s.encode_wide());
-    v.push(u16::from(b'"'));
-    v
-}
-
+/// The SCM command line `exe args…`, NUL-terminated. Every part is quoted by the MSVC `argv`
+/// rules (the sandbox launcher's routine): quotes are escaped and a trailing backslash of a
+/// quoted argument is doubled, so no argument can run into the next one. A program path with
+/// a space is quoted, which the SCM needs to find the program.
 fn command_line(exe: &Path, args: &[&OsStr]) -> Vec<u16> {
-    let mut line = quote_arg(exe.as_os_str());
+    let mut line = Vec::new();
+    av_sandbox::quote_windows_arg(exe.as_os_str(), &mut line);
     for a in args {
         line.push(u16::from(b' '));
-        if a.encode_wide().any(|u| u == u16::from(b' ')) {
-            line.extend(quote_arg(a));
-        } else {
-            line.extend(a.encode_wide());
-        }
+        av_sandbox::quote_windows_arg(a, &mut line);
     }
     line.push(0);
     line
+}
+
+// ---------------------------------------------------------------------------------------------
+// Who may change the installation (D-231)
+// ---------------------------------------------------------------------------------------------
+
+/// A SID as text.
+fn sid_text(sid: PSID) -> Result<String, String> {
+    let mut text: *mut u16 = std::ptr::null_mut();
+    // SAFETY: `sid` is a valid SID inside a buffer the caller keeps alive; `text` receives a
+    // LocalAlloc'd, NUL-terminated string that is freed below.
+    if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 || text.is_null() {
+        return Err(last_error("ConvertSidToStringSidW"));
+    }
+    let mut units = Vec::new();
+    // SID strings are short; the bound keeps the walk finite in any case.
+    for i in 0..256usize {
+        // SAFETY: the string is NUL-terminated and the loop stops at the terminator, so
+        // every read is inside the allocation.
+        let c = unsafe { *text.add(i) };
+        if c == 0 {
+            break;
+        }
+        units.push(c);
+    }
+    // SAFETY: allocated by ConvertSidToStringSidW with LocalAlloc; freed once.
+    unsafe { LocalFree(text.cast()) };
+    Ok(String::from_utf16_lossy(&units))
+}
+
+/// Owner and access-allowed entries of the file or directory `path`.
+fn security_of(path: &Path) -> Result<Security, String> {
+    /// `ACCESS_ALLOWED_ACE_TYPE` and `ACCESS_ALLOWED_CALLBACK_ACE_TYPE`: both start with the
+    /// header, the mask and the SID.
+    const ALLOW_TYPES: [u8; 2] = [0, 9];
+    const INHERIT_ONLY_ACE: u8 = 0x08;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut owner: PSID = std::ptr::null_mut();
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: `wide` is NUL-terminated; group and SACL are not requested (null); `owner`,
+    // `dacl` and `sd` are valid out-pointers. `owner` and `dacl` point into `sd`.
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if status != 0 || sd.is_null() {
+        return Err(format!(
+            "{}: its security descriptor cannot be read (error {status})",
+            path.display()
+        ));
+    }
+    let read = || -> Result<Security, String> {
+        if owner.is_null() {
+            return Err(format!("{}: no owner", path.display()));
+        }
+        let owner = sid_text(owner)?;
+        if dacl.is_null() {
+            return Ok(Security { owner, allow: None });
+        }
+        // SAFETY: `dacl` is a valid ACL inside the descriptor `sd`, which is alive.
+        let count = u32::from(unsafe { (*dacl).AceCount });
+        let mut allow = Vec::new();
+        for i in 0..count {
+            let mut ace: *mut c_void = std::ptr::null_mut();
+            // SAFETY: `dacl` is valid and `i` is below its entry count; `ace` is an
+            // out-pointer.
+            if unsafe { GetAce(dacl, i, &mut ace) } == 0 || ace.is_null() {
+                return Err(last_error("GetAce"));
+            }
+            let ace = ace.cast::<ACCESS_ALLOWED_ACE>();
+            // SAFETY: every entry of an ACL starts with an ACE_HEADER.
+            let (kind, flags) = unsafe { ((*ace).Header.AceType, (*ace).Header.AceFlags) };
+            if !ALLOW_TYPES.contains(&kind) {
+                continue;
+            }
+            // SAFETY: an entry of one of ALLOW_TYPES has the ACCESS_ALLOWED_ACE layout: the
+            // mask follows the header and the SID starts at `SidStart`.
+            let (mask, sid) = unsafe { ((*ace).Mask, (&raw mut (*ace).SidStart).cast::<c_void>()) };
+            allow.push(Allow {
+                sid: sid_text(sid)?,
+                mask,
+                inherit_only: flags & INHERIT_ONLY_ACE != 0,
+            });
+        }
+        Ok(Security {
+            owner,
+            allow: Some(allow),
+        })
+    };
+    let result = read();
+    // SAFETY: `sd` was allocated by GetNamedSecurityInfoW with LocalAlloc; freed once, after
+    // the last use of `owner` and `dacl`.
+    unsafe { LocalFree(sd) };
+    result
+}
+
+/// The user SID of this process's token.
+fn own_sid() -> Result<String, String> {
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: the pseudo-handle of the current process; `token` is a valid out-pointer.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(last_error("OpenProcessToken"));
+    }
+    // 8-byte aligned and far larger than a TOKEN_USER with its SID (at most 68 bytes).
+    let mut buf = [0u64; 32];
+    let size = u32::try_from(std::mem::size_of_val(&buf)).unwrap_or(0);
+    let mut needed = 0u32;
+    // SAFETY: `token` is open with TOKEN_QUERY; `buf` is writable for `size` bytes and
+    // suitably aligned for TOKEN_USER.
+    let ok = unsafe {
+        GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), size, &mut needed)
+    };
+    let result = if ok == 0 {
+        Err(last_error("GetTokenInformation(TokenUser)"))
+    } else {
+        // SAFETY: the call succeeded, so `buf` starts with a TOKEN_USER whose SID pointer
+        // points into `buf`, which is alive.
+        sid_text(unsafe { (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid })
+    };
+    // SAFETY: a token handle from a successful OpenProcessToken, closed once.
+    unsafe { CloseHandle(token) };
+    result
+}
+
+/// Refuses an installation whose programs someone other than an administrator can change:
+/// the program files, their directory and every parent directory are checked
+/// ([`crate::install::offending`]).
+fn check_install_location(exe: &Path) -> Result<(), String> {
+    let installer = own_sid()?;
+    let dir = exe
+        .parent()
+        .ok_or_else(|| format!("{}: no directory", exe.display()))?;
+    let mut objects: Vec<(PathBuf, Role)> = vec![(exe.to_path_buf(), Role::Program)];
+    for name in crate::core::PROGRAMS {
+        let p = crate::core::program(dir, name);
+        if p.is_file() && p != exe {
+            objects.push((p, Role::Program));
+        }
+    }
+    objects.push((dir.to_path_buf(), Role::ProgramDir));
+    objects.extend(
+        dir.ancestors()
+            .skip(1)
+            .filter(|a| !a.as_os_str().is_empty())
+            .map(|a| (a.to_path_buf(), Role::Ancestor)),
+    );
+    for (path, role) in objects {
+        if let Some(why) = offending(&security_of(&path)?, role, &installer) {
+            return Err(format!(
+                "refusing to install from {}: {}: {why}. The services run as SYSTEM from this \
+                 directory: install from a directory that only administrators can change \
+                 (for example below %ProgramFiles%)",
+                dir.display(),
+                path.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn change_config2<T>(svc: &ScHandle, level: u32, info: &T, what: &str) -> Result<(), String> {
@@ -703,12 +871,26 @@ fn write_config(data_dir: &Path, watch: &[PathBuf], passive: bool) -> Result<(),
 /// Any SCM or file error (a partly installed service is removed again).
 pub fn install(data_dir: &Path, watch: &[PathBuf], passive: bool) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("own path: {e}"))?;
+    // Nothing is created before the location is known to be safe (D-231).
+    check_install_location(&exe)?;
+    let install_dir = exe
+        .parent()
+        .ok_or_else(|| format!("{}: no directory", exe.display()))?;
     let data_dir = std::path::absolute(data_dir).map_err(|e| format!("data directory: {e}"))?;
     write_config(&data_dir, watch, passive)?;
+    crate::install::prepare(&Layout::new(&data_dir), install_dir)?;
     let scm = open_scm(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)?;
-    let undo = |scm: &ScHandle| {
-        let _ = remove_service(scm, WATCHDOG_NAME);
-        let _ = remove_service(scm, SERVICE_NAME);
+    // Removes what was created; what cannot be removed is said with the error.
+    let undo = |scm: &ScHandle, error: String| -> String {
+        let mut message = error;
+        for name in [WATCHDOG_NAME, SERVICE_NAME] {
+            if let Err(e) = remove_service(scm, name) {
+                message.push_str(&format!(
+                    "; the partly installed service was not removed: {e}"
+                ));
+            }
+        }
+        message
     };
     let services = [
         (
@@ -738,15 +920,18 @@ pub fn install(data_dir: &Path, watch: &[PathBuf], passive: bool) -> Result<(), 
                 data_dir.as_os_str(),
             ],
         )
-        .inspect_err(|_| undo(&scm))?;
+        .map_err(|e| undo(&scm, e))?;
         handles.push(svc);
     }
     for svc in &handles {
-        start_service(svc).inspect_err(|_| undo(&scm))?;
+        start_service(svc).map_err(|e| undo(&scm, e))?;
     }
     for (svc, (name, ..)) in handles.iter().zip(services) {
         if !wait_for_state(svc, SERVICE_RUNNING, Duration::from_secs(180)) {
-            return Err(format!("service {name} did not reach the running state"));
+            return Err(undo(
+                &scm,
+                format!("service {name} did not reach the running state"),
+            ));
         }
     }
     Ok(())
@@ -809,6 +994,85 @@ mod tests {
             String::from_utf16(&line[..line.len() - 1]).unwrap(),
             r#""C:\Program Files\OpenAV\av-service.exe" service --data-dir "C:\Program Data\x""#
         );
+    }
+
+    /// Quotes and trailing backslashes cannot move an argument boundary: the line the SCM
+    /// stores splits back into exactly the arguments given (MSVC `argv` rules).
+    #[test]
+    fn service_command_line_escapes_quotes_and_trailing_backslashes() {
+        let text = |exe: &str, args: &[&str]| {
+            let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+            let line = command_line(Path::new(exe), &args);
+            assert_eq!(line.last(), Some(&0));
+            String::from_utf16(&line[..line.len() - 1]).unwrap()
+        };
+        // A data directory that ends in a backslash: the closing quote stays a quote.
+        assert_eq!(
+            text(
+                r"C:\OpenAV\av-service.exe",
+                &["service", "--data-dir", r"C:\Program Data\x\"]
+            ),
+            r#"C:\OpenAV\av-service.exe service --data-dir "C:\Program Data\x\\""#
+        );
+        // A quote inside an argument is escaped, not a boundary.
+        assert_eq!(
+            text(r"C:\a b\s.exe", &[r#"x" --data-dir "C:\evil"#]),
+            r#""C:\a b\s.exe" "x\" --data-dir \"C:\evil""#
+        );
+        // An empty argument stays an argument.
+        assert_eq!(text(r"C:\s.exe", &[""]), r#"C:\s.exe """#);
+    }
+
+    /// D-231 on real objects: a Windows system program in its directory is acceptable in
+    /// every role, a directory that the Users group may modify is refused and the refusal
+    /// names the group.
+    #[test]
+    fn install_location_is_checked_against_real_acls() {
+        let me = own_sid().unwrap();
+        assert!(me.starts_with("S-1-5-"), "{me}");
+        let windows =
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()));
+        let system32 = windows.join("System32");
+        for (path, role) in [
+            (system32.join("cmd.exe"), Role::Program),
+            (system32.clone(), Role::ProgramDir),
+            (windows, Role::Ancestor),
+        ] {
+            let security = security_of(&path).unwrap();
+            assert!(security.allow.as_ref().is_some_and(|a| !a.is_empty()));
+            assert_eq!(
+                offending(&security, role, &me),
+                None,
+                "{path:?}: {security:?}"
+            );
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("shared");
+        std::fs::create_dir(&dir).unwrap();
+        let exe = dir.join("av-service.exe");
+        std::fs::write(&exe, b"not a program").unwrap();
+        let out = std::process::Command::new("icacls.exe")
+            .arg(&dir)
+            .args(["/grant", "*S-1-5-32-545:(OI)(CI)M"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        for (path, role) in [(&exe, Role::Program), (&dir, Role::ProgramDir)] {
+            let why = offending(&security_of(path).unwrap(), role, &me)
+                .unwrap_or_else(|| panic!("{path:?} is writable by Users"));
+            assert!(why.contains("S-1-5-32-545"), "{why}");
+        }
+        let refused = check_install_location(&exe).unwrap_err();
+        assert!(
+            refused.contains("refusing to install") && refused.contains("S-1-5-32-545"),
+            "{refused}"
+        );
+        assert!(security_of(&dir.join("missing")).is_err());
     }
 
     #[test]

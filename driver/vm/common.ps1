@@ -8,7 +8,9 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $script:ServiceName = 'OpenAV'
-$script:Altitude = '328010'
+# The test altitude (not allocated by Microsoft; D-232). The same text is in openav.inf and in
+# av-driver-logic (altitude.rs), whose test compares the three.
+$script:Altitude = '324570.7'
 $script:DriverFile = Join-Path $env:windir 'System32\drivers\openav.sys'
 $script:ServiceKey = "HKLM:\SYSTEM\CurrentControlSet\Services\$script:ServiceName"
 
@@ -42,9 +44,35 @@ function Get-FilterLines {
 
 function Test-FilterLoaded {
     foreach ($line in Get-FilterLines) {
-        if ($line -match "^\s*$script:ServiceName\s+\d+\s+$script:Altitude") { return $true }
+        if ($line -match "^\s*$script:ServiceName\s+\d+\s+$([regex]::Escape($script:Altitude))(\s|$)") { return $true }
     }
     return $false
+}
+
+# Loaded filters other than ours that use our altitude (name and line), from `fltmc filters`.
+# Two filters cannot share an altitude on a volume: the load would fail with
+# ERROR_FLT_INSTANCE_ALTITUDE_COLLISION (0x801F0011).
+function Get-AltitudeCollisions {
+    $hits = @()
+    foreach ($line in Get-FilterLines) {
+        if ($line -match "^\s*(\S+)\s+\d+\s+$([regex]::Escape($script:Altitude))(\s|$)" -and $Matches[1] -ne $script:ServiceName) {
+            $hits += $line.Trim()
+        }
+    }
+    return $hits
+}
+
+# Runs a program with a time limit; a program that does not finish is killed and reported.
+function Invoke-WithTimeout([string]$File, [string[]]$Arguments, [int]$Seconds, [string]$LogBase) {
+    $p = Start-Process -FilePath $File -ArgumentList $Arguments -NoNewWindow -PassThru `
+        -RedirectStandardOutput "$LogBase.out" -RedirectStandardError "$LogBase.err"
+    if (-not $p.WaitForExit($Seconds * 1000)) {
+        try { $p.Kill() } catch { }
+        return [pscustomobject]@{ TimedOut = $true; Code = $null; Output = '' }
+    }
+    $p.WaitForExit()
+    $text = ((Get-Content -Raw "$LogBase.out" -ErrorAction SilentlyContinue), (Get-Content -Raw "$LogBase.err" -ErrorAction SilentlyContinue)) -join ' '
+    return [pscustomobject]@{ TimedOut = $false; Code = $p.ExitCode; Output = "$text".Trim() }
 }
 
 # The state the install changes, as one object that serialises to stable JSON (D-208).

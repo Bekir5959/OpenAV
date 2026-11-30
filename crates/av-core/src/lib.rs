@@ -60,7 +60,8 @@ pub use limits::{
 };
 pub use reputation::{Reputation, ReputationBasis};
 pub use response::{
-    ResponseFacts, ResponseMode, ResponsePlan, ResponseTaken, StopAction, plan_response,
+    INTERPRETERS, ResponseFacts, ResponseMode, ResponsePlan, ResponseTaken, StopAction,
+    is_interpreter, plan_response,
 };
 pub use signal::{
     Confidence, ConfidenceOutOfRange, Direction, Evidence, MAX_EVIDENCE_LABEL,
