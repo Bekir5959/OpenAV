@@ -603,10 +603,20 @@ mod tests {
         )];
         let steps = plan(&rec, &Convicted::new(p, []), &cache);
         assert!(matches!(&steps[..], [Step::Skip { reason, .. }] if reason.contains("no backup")));
+        // Compared as paths (component by component): the new name is joined with the
+        // platform's separator, the directory is kept.
         assert_eq!(
-            beside("/a/b/report.docx"),
-            "/a/b/report.openav-restored.docx"
+            Path::new(&beside("/a/b/report.docx")),
+            Path::new("/a/b/report.openav-restored.docx")
         );
-        assert_eq!(beside("/a/README"), "/a/README.openav-restored");
+        assert_eq!(
+            Path::new(&beside("/a/README")),
+            Path::new("/a/README.openav-restored")
+        );
+        let dir = Path::new("a").join("b");
+        assert_eq!(
+            PathBuf::from(beside(&dir.join("report.docx").to_string_lossy())),
+            dir.join("report.openav-restored.docx")
+        );
     }
 }

@@ -355,12 +355,10 @@ fn norm(path: &str) -> String {
     }
 }
 
+/// Whether `path` is `root` or below it, compared by path components (both separators on
+/// Windows; callers pass both sides through [`norm`], which settles case there).
 fn under(path: &str, root: &str) -> bool {
-    let sep = if cfg!(windows) { '\\' } else { '/' };
-    path == root
-        || path
-            .strip_prefix(root)
-            .is_some_and(|rest| rest.starts_with(sep) || root.ends_with(sep))
+    !root.is_empty() && Path::new(path).starts_with(Path::new(root))
 }
 
 fn file_name(path: &str) -> &str {
@@ -1136,6 +1134,17 @@ mod tests {
         assert!(under("/a/b/c", "/a/b"));
         assert!(!under("/a/bc", "/a/b"));
         assert!(under("/a/b", "/a/b"));
+        assert!(under("/a/b/c", "/a/b/"), "a trailing separator on the root");
+        assert!(!under("/a/b/c", ""), "an empty root contains nothing");
+        #[cfg(windows)]
+        {
+            // The forms the guard compares on Windows: lower-cased display paths.
+            assert!(under(r"c:\users\ann\doc.txt", r"c:\users\ann"));
+            assert!(under(r"c:\users\ann", r"c:\users\ann\"));
+            assert!(!under(r"c:\users\annex\doc.txt", r"c:\users\ann"));
+            assert!(!under(r"d:\users\ann\doc.txt", r"c:\users\ann"));
+            assert!(under(r"\\srv\share\docs\a.txt", r"\\srv\share\docs"));
+        }
         let t = filetime_now();
         assert!(t > 133_000_000_000_000_000, "after 2022: {t}");
     }
