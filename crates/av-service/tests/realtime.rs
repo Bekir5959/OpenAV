@@ -15,10 +15,10 @@
 mod common;
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use av_service::Config;
 use av_service::host;
+use av_service::{Config, ServiceCore};
 use av_tlog::Record;
 use av_update::ArtefactKind;
 use common::{Install, records, test_rule, wait_until};
@@ -56,6 +56,57 @@ fn detection_for(recs: &[Record], path: &Path) -> Option<Record> {
         .cloned()
 }
 
+fn scanned(core: &ServiceCore) -> u64 {
+    core.status().realtime.map_or(0, |r| r.scanned)
+}
+
+/// The real-time records so far, for a timeout message.
+fn realtime_records(core: &ServiceCore) -> String {
+    records(core)
+        .iter()
+        .filter(|r| r.kind.starts_with("realtime.") || r.kind.starts_with("detection."))
+        .map(|r| format!("{} {} {:?}\n", r.kind, r.detail, r.fields))
+        .collect()
+}
+
+/// Waits until `f` holds; the timeout message lists the real-time records.
+fn wait_rt(core: &ServiceCore, timeout: Duration, what: &str, mut f: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    while !f() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {what}; real-time records:\n{}",
+            realtime_records(core)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Starts the service's loops and waits until real-time protection is armed: the directory
+/// readers start on their own threads (on Windows `ReadDirectoryChangesW` is issued after the
+/// pipeline reports its start), so a probe file is rewritten in `dir` until a scan arrives.
+/// Returns the running loops and the scan count after the probe.
+fn start_armed(core: &ServiceCore, dir: &Path) -> (host::Running, u64) {
+    let running = host::run(core);
+    wait_rt(core, Duration::from_secs(30), "real-time start", || {
+        records(core).iter().any(|r| r.kind == "realtime.started")
+    });
+    let probe = dir.join("armed-probe.txt");
+    let mut n = 0u32;
+    let mut next_write = Instant::now();
+    wait_rt(core, Duration::from_secs(60), "the probe scan", || {
+        if Instant::now() >= next_write {
+            n += 1;
+            std::fs::write(&probe, format!("probe {n}")).unwrap();
+            next_write = Instant::now() + Duration::from_secs(1);
+        }
+        scanned(core) >= 1
+    });
+    // Let the last probe write settle (debounce) so it is not counted later.
+    std::thread::sleep(Duration::from_secs(2));
+    (running, scanned(core))
+}
+
 #[test]
 fn eicar_in_a_watched_directory_is_quarantined_and_logged() {
     let inst = Install::new();
@@ -66,15 +117,15 @@ fn eicar_in_a_watched_directory_is_quarantined_and_logged() {
     std::fs::create_dir(&watched).unwrap();
     configure(&inst, &[&root]);
     let core = inst.start();
-    let running = host::run(&core);
-    wait_until(Duration::from_secs(30), "real-time start", || {
-        records(&core).iter().any(|r| r.kind == "realtime.started")
-    });
+    let (running, base) = start_armed(&core, &watched);
     let eicar = watched.join("eicar.com");
     std::fs::write(&eicar, av_testkit::eicar()).unwrap();
-    wait_until(Duration::from_secs(60), "the detection record", || {
-        detection_for(&records(&core), &eicar).is_some()
-    });
+    wait_rt(
+        &core,
+        Duration::from_secs(60),
+        "the detection record",
+        || detection_for(&records(&core), &eicar).is_some(),
+    );
     let r = detection_for(&records(&core), &eicar).unwrap();
     assert_eq!(r.fields["verdict"], "malicious");
     assert_eq!(r.fields["response_planned"], "quarantine");
@@ -88,13 +139,14 @@ fn eicar_in_a_watched_directory_is_quarantined_and_logged() {
     });
     let status = core.status();
     let rt = status.realtime.expect("real-time status");
-    assert!(rt.scanned >= 1 && rt.detections == 1, "{rt:?}");
+    assert!(rt.scanned > base && rt.detections == 1, "{rt:?}");
+    let after_eicar = rt.scanned;
 
     // A clean file is scanned but not recorded.
     let clean = watched.join("notes.txt");
     std::fs::write(&clean, b"nothing to see").unwrap();
-    wait_until(Duration::from_secs(60), "the clean scan", || {
-        core.status().realtime.unwrap().scanned >= 2
+    wait_rt(&core, Duration::from_secs(60), "the clean scan", || {
+        scanned(&core) > after_eicar
     });
     running.stop();
     let recs = records(&core);
@@ -114,15 +166,12 @@ fn a_rule_from_a_signed_update_reaches_the_realtime_path() {
     std::fs::create_dir(&watched).unwrap();
     configure(&inst, &[&watched]);
     let core = inst.start();
-    let running = host::run(&core);
-    wait_until(Duration::from_secs(30), "real-time start", || {
-        records(&core).iter().any(|r| r.kind == "realtime.started")
-    });
+    let (running, base) = start_armed(&core, &watched);
     let marker = "openav-realtime-update-marker";
     let file = watched.join("doc.txt");
     std::fs::write(&file, format!("before the update: {marker}")).unwrap();
-    wait_until(Duration::from_secs(60), "the first scan", || {
-        core.status().realtime.unwrap().scanned >= 1
+    wait_rt(&core, Duration::from_secs(60), "the first scan", || {
+        scanned(&core) > base
     });
     assert!(detection_for(&records(&core), &file).is_none());
 
@@ -130,7 +179,8 @@ fn a_rule_from_a_signed_update_reaches_the_realtime_path() {
     core.apply_update(&inst.update("u1", 1, &[(ArtefactKind::Yara, "rt.yar", &rule)]))
         .unwrap();
     std::fs::write(&file, format!("after the update: {marker}")).unwrap();
-    wait_until(
+    wait_rt(
+        &core,
         Duration::from_secs(60),
         "the detection with the new rule",
         || detection_for(&records(&core), &file).is_some(),

@@ -38,13 +38,14 @@ pub fn worker_built() -> PathBuf {
     path
 }
 
-/// A unique IPC endpoint for one test (the production pipe name is fixed on Windows).
+/// A unique IPC endpoint for one test (the production pipe name is fixed on Windows). Unique
+/// per process *and* per call: tests of one binary run in parallel, and two of them sharing a
+/// pipe name would make the second service see the first one's pipe as squatted while its
+/// clients talk to the first service.
 pub fn endpoint(data: &Path) -> Endpoint {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if cfg!(windows) {
-        let n: u64 = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos() as u64;
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Endpoint(format!(r"\\.\pipe\OpenAV.Test.{}.{n}", std::process::id()))
     } else {
         Endpoint::default_for(data)
