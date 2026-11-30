@@ -22,7 +22,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 
-use super::matcher::{Evaluator, Exhausted, Expr, FeatureSet, Key, Loc, Predicate};
+use super::matcher::{DeferredRegex, Evaluator, Exhausted, Expr, FeatureSet, Key, Loc, Predicate};
 use super::rule::{self, Feature, Meta, Node, ParsedRule, Scope, Scopes};
 use super::yaml;
 
@@ -221,10 +221,55 @@ pub struct Inner {
     pub report: LoadReport,
 }
 
+/// When the regex predicates of a rule set are compiled one by one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RegexCheck {
+    /// While loading: a pattern that does not compile within [`REGEX_SIZE_LIMIT`] is the
+    /// issue of its rule ([`SkipReason::Regex`]).
+    AtLoad,
+    /// On first use ([`DeferredRegex`]); loading compiles the patterns in the combined set
+    /// only.
+    OnUse,
+}
+
 /// Loads the rule set from `(path, text)` sources. Never fails: rules that cannot be loaded or
 /// matched are listed in the report.
 #[must_use]
-pub fn build(mut sources: Vec<(String, String)>) -> Inner {
+pub fn build(sources: Vec<(String, String)>) -> Inner {
+    build_with(sources, RegexCheck::AtLoad)
+}
+
+/// [`build`] for the rules compiled into the program (D-241). Compiling every regex on its
+/// own allocates and frees some 200 MB for the vendored rules (each compilation starts with
+/// fresh caches), only to be told what the test
+/// `bundled_rules_load_the_same_with_every_regex_checked_at_load` already asserts for these
+/// rule files: every pattern compiles within [`REGEX_SIZE_LIMIT`]. So the patterns are compiled
+/// once, together, in the combined set, and one by one only where a predicate is tested
+/// outside the set. If the set does not build (a pattern with a syntax error, or the whole
+/// over its size limit), the sources are loaded again exactly as [`build`] loads them, so a
+/// broken pattern is still the reported issue of its rule.
+#[must_use]
+pub fn build_bundled(sources: Vec<(String, String)>) -> Inner {
+    let deferred = build_with(sources.clone(), RegexCheck::OnUse);
+    if deferred.predicate_set.is_some() {
+        deferred
+    } else {
+        build_with(sources, RegexCheck::AtLoad)
+    }
+}
+
+/// Compiles one regex predicate from its Rust pattern ([`regex_pattern`]).
+///
+/// # Errors
+/// A pattern the `regex` crate refuses, or one larger than [`REGEX_SIZE_LIMIT`] when compiled.
+pub fn compile_regex(pattern: &str) -> Result<regex::Regex, regex::Error> {
+    regex::RegexBuilder::new(pattern)
+        .dot_matches_new_line(true)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .build()
+}
+
+fn build_with(mut sources: Vec<(String, String)>, check: RegexCheck) -> Inner {
     sources.sort_by(|a, b| a.0.cmp(&b.0));
     let mut report = LoadReport {
         files: sources.len(),
@@ -331,6 +376,7 @@ pub fn build(mut sources: Vec<(String, String)>) -> Inner {
                 predicates: &mut predicates,
                 ids: &mut pred_ids,
                 patterns: &mut set_patterns,
+                check,
             };
             match compiler.compile(root) {
                 Ok(e) => expr = Some(e),
@@ -682,6 +728,7 @@ struct Compiler<'c> {
     predicates: &'c mut Vec<Predicate>,
     ids: &'c mut HashMap<(bool, String), usize>,
     patterns: &'c mut Vec<String>,
+    check: RegexCheck,
 }
 
 impl Compiler<'_> {
@@ -721,17 +768,19 @@ impl Compiler<'_> {
                 Predicate::Substring(source.to_owned()),
                 regex::escape(source),
             )
+        } else if self.check == RegexCheck::OnUse {
+            let pattern = regex_pattern(source);
+            (
+                Predicate::Deferred(DeferredRegex::new(pattern.clone())),
+                pattern,
+            )
         } else {
             let pattern = regex_pattern(source);
-            let re = regex::RegexBuilder::new(&pattern)
-                .dot_matches_new_line(true)
-                .size_limit(REGEX_SIZE_LIMIT)
-                .build()
-                .map_err(|e| {
-                    let first = e.to_string();
-                    let first = first.lines().last().unwrap_or("").trim().to_owned();
-                    format!("{source}: {first}")
-                })?;
+            let re = compile_regex(&pattern).map_err(|e| {
+                let first = e.to_string();
+                let first = first.lines().last().unwrap_or("").trim().to_owned();
+                format!("{source}: {first}")
+            })?;
             (Predicate::Regex(re), pattern)
         };
         let id = self.predicates.len();

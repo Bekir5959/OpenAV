@@ -131,8 +131,15 @@ if [ -f Cargo.toml ]; then
       if [ -z "$targets" ]; then
         printf 'fuzz-run\tFAIL (no targets listed)\t-\n' >> "$SUMMARY"
       fi
+      # Same sanitizer setting as the CI fuzz job (.github/workflows/ci.yml, "Smoke-run every
+      # target"): AddressSanitizer keeps freed memory in a quarantine (256 MB by default) that
+      # counts towards the RSS that -rss_limit_mb measures; while libFuzzer replays a corpus the
+      # quarantine fills up whatever the target does, so a target with a large fixed footprint
+      # (engine_carve: ~240 MB) ends as "out of memory" on a grown corpus although its live heap
+      # is a few tens of MB. The limit is unchanged; a 64 MB quarantine still catches
+      # use-after-free of recent frees.
       for t in $targets; do
-        run "fuzz-run-$t" cargo +nightly fuzz run "$t" -- -max_total_time="$FUZZ_SECONDS" -rss_limit_mb=512 -timeout=10
+        run "fuzz-run-$t" env ASAN_OPTIONS=quarantine_size_mb=64 cargo +nightly fuzz run "$t" -- -max_total_time="$FUZZ_SECONDS" -rss_limit_mb=512 -timeout=10
       done
     fi
     # The RAR worker's own fuzz workspace (D-80).
@@ -140,7 +147,7 @@ if [ -f Cargo.toml ]; then
       run fuzz-build-rar cargo +nightly fuzz build --fuzz-dir crates/av-rar-worker/fuzz
       if [ "$FUZZ_SECONDS" -gt 0 ]; then
         for t in $(cargo +nightly fuzz list --fuzz-dir crates/av-rar-worker/fuzz 2>/dev/null); do
-          run "fuzz-run-$t" cargo +nightly fuzz run --fuzz-dir crates/av-rar-worker/fuzz "$t" -- -max_total_time="$FUZZ_SECONDS" -rss_limit_mb=512 -timeout=10
+          run "fuzz-run-$t" env ASAN_OPTIONS=quarantine_size_mb=64 cargo +nightly fuzz run --fuzz-dir crates/av-rar-worker/fuzz "$t" -- -max_total_time="$FUZZ_SECONDS" -rss_limit_mb=512 -timeout=10
         done
       fi
     fi
@@ -148,11 +155,17 @@ if [ -f Cargo.toml ]; then
 
   if [ "$SANITIZERS" -eq 1 ] && nightly; then
     # ASan+UBSan for C/C++ compiled through the cc crate, ASan for Rust. Linux host only.
+    # --no-fail-fast: one failing test binary must not hide the rest of the workspace.
     run rust-test-asan env RUSTFLAGS="-Zsanitizer=address" RUSTDOCFLAGS="-Zsanitizer=address" \
       CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
       CXXFLAGS="-fsanitize=address,undefined -fno-sanitize=vptr -fno-omit-frame-pointer" \
       CARGO_TARGET_DIR="$ROOT/target/asan" \
-      cargo +nightly test --workspace --lib --tests --target x86_64-unknown-linux-gnu
+      cargo +nightly test --workspace --lib --tests --no-fail-fast --target x86_64-unknown-linux-gnu \
+      -- --skip memscan_acceptance_dev_backend
+    # D-243: the memory-scanner acceptance needs a complete scan of the simulator process; built
+    # with ASan, that process maps the sanitizer's shadow memory (256 MB and 14 TB regions), which
+    # the scanner correctly reports as over its region cap (Partial). The test runs uninstrumented
+    # in `cargo test --workspace` and in CI (Linux and Windows); only this stage skips it.
   elif [ "$SANITIZERS" -eq 1 ]; then skip rust-test-asan "nightly toolchain missing"; fi
 fi
 

@@ -23,19 +23,11 @@ use av_update::release::{describe_artefact, generate_signing_key, sign_manifest}
 use av_update::{ArtefactKind, Keyset, Manifest};
 use ed25519_dalek::SigningKey;
 
-/// The `av-worker` program Cargo built next to the test binaries (`cargo test --workspace`
-/// builds it; with `-p av-service` build it first: `cargo build -p av-worker`).
+/// The `av-worker` program Cargo built for this profile (`cargo test --workspace` builds it;
+/// with `-p av-service` build it first: `cargo build -p av-worker`). A missing program fails
+/// the test.
 pub fn worker_built() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let profile_dir = exe.parent().and_then(Path::parent).unwrap();
-    let path = profile_dir.join(format!("av-worker{}", std::env::consts::EXE_SUFFIX));
-    assert!(
-        path.is_file(),
-        "the worker program {} is missing: build it with `cargo build -p av-worker` \
-         (`cargo test --workspace` does)",
-        path.display()
-    );
-    path
+    av_testkit::built_program("av-worker")
 }
 
 /// A unique IPC endpoint for one test (the production pipe name is fixed on Windows). Unique

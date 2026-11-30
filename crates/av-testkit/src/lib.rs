@@ -51,25 +51,55 @@ pub fn eicar() -> Vec<u8> {
     v
 }
 
-/// Path of the built `av-rar-worker` program for tests (D-80): `target/<profile>/av-rar-worker`,
-/// found from the running test binary (`target/<profile>/deps/<test>`). `cargo test --workspace`
-/// builds it (the worker crate has integration tests). A missing program **fails** the test; it
-/// is never skipped.
+/// Most directory levels above a test binary that are searched for a built program: the
+/// profile directory is the second one in Cargo's classic layout
+/// (`target/<profile>/deps/<test>`) and the fifth one in the per-package build directory
+/// layout of newer toolchains (`target/<profile>/build/<package>/<hash>/<dir>/<test>`).
+pub const BUILT_SEARCH_DEPTH: usize = 5;
+
+/// Finds `relative` (a file below the profile directory, e.g. `av-worker` or
+/// `examples/upx_target`) from the path of a test binary: the nearest of the
+/// [`BUILT_SEARCH_DEPTH`] directories above `exe` that holds it.
+///
+/// # Errors
+/// Every path that was tried, when none of them is a file.
+pub fn find_built(
+    exe: &std::path::Path,
+    relative: &str,
+) -> Result<std::path::PathBuf, Vec<std::path::PathBuf>> {
+    let tried: Vec<std::path::PathBuf> = exe
+        .ancestors()
+        .skip(1)
+        .take(BUILT_SEARCH_DEPTH)
+        .map(|dir| dir.join(relative))
+        .collect();
+    match tried.iter().find(|path| path.is_file()) {
+        Some(path) => Ok(path.clone()),
+        None => Err(tried),
+    }
+}
+
+/// Path of the program `name` that Cargo built for the profile of the running test binary
+/// (`target/<profile>/<name>`, see [`find_built`]). `cargo test --workspace` builds every
+/// program of the workspace. A missing program **fails** the test; it is never skipped.
+#[must_use]
+pub fn built_program(name: &str) -> std::path::PathBuf {
+    let exe = std::env::current_exe().expect("path of the test binary");
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    find_built(&exe, &file).unwrap_or_else(|tried| {
+        panic!(
+            "the program {file} is missing (looked for {tried:?}): build it with \
+             `cargo build -p {name}` (`cargo test --workspace` does)"
+        )
+    })
+}
+
+/// Path of the built `av-rar-worker` program for tests (D-80), see [`built_program`].
+/// `cargo test --workspace` builds it (the worker crate has integration tests). A missing
+/// program **fails** the test; it is never skipped.
 #[must_use]
 pub fn rar_worker_program() -> std::path::PathBuf {
-    let exe = std::env::current_exe().expect("path of the test binary");
-    let profile_dir = exe
-        .parent()
-        .and_then(std::path::Path::parent)
-        .expect("test binaries live in target/<profile>/deps");
-    let path = profile_dir.join(format!("av-rar-worker{}", std::env::consts::EXE_SUFFIX));
-    assert!(
-        path.is_file(),
-        "the RAR worker program {} is missing: build it with `cargo build -p av-rar-worker` \
-         (`cargo test --workspace` does)",
-        path.display()
-    );
-    path
+    built_program("av-rar-worker")
 }
 
 /// In-memory ZIP (deflate).
@@ -667,6 +697,75 @@ fn build_pe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A scratch directory of one test, removed when dropped.
+    struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn new(test: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("av-testkit-{test}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn file(&self, relative: &str) -> std::path::PathBuf {
+            let path = self.0.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"x").unwrap();
+            path
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn built_programs_are_found_in_both_cargo_layouts() {
+        let tmp = Scratch::new("layouts");
+        let program = tmp.file("debug/av-worker");
+        let example = tmp.file("debug/examples/upx_target");
+        // Classic layout: target/<profile>/deps/<test>.
+        let classic = tmp.file("debug/deps/relay-0123");
+        assert_eq!(find_built(&classic, "av-worker"), Ok(program.clone()));
+        assert_eq!(find_built(&classic, "examples/upx_target"), Ok(example));
+        // Per-package build directories: target/<profile>/build/<package>/<hash>/<dir>/<test>.
+        let nested = tmp.file("debug/build/av-agent/43c49c7eb71f30ad/out/relay-0123");
+        assert_eq!(find_built(&nested, "av-worker"), Ok(program.clone()));
+        // The nearest directory wins: a program of the test's own profile is never replaced
+        // by one further up.
+        tmp.file("av-worker");
+        assert_eq!(find_built(&classic, "av-worker"), Ok(program));
+    }
+
+    #[test]
+    fn a_missing_built_program_is_an_error_naming_every_path_tried() {
+        let tmp = Scratch::new("missing");
+        // Deep enough that every directory searched lies inside the scratch directory.
+        let exe = tmp.file("x/y/z/debug/deps/relay-0123");
+        let tried = find_built(&exe, "av-worker").unwrap_err();
+        assert_eq!(tried.len(), BUILT_SEARCH_DEPTH);
+        assert_eq!(tried[0], tmp.0.join("x/y/z/debug/deps/av-worker"));
+        assert_eq!(tried[1], tmp.0.join("x/y/z/debug/av-worker"));
+        // A directory with the program's name is not the program.
+        std::fs::create_dir(tmp.0.join("x/y/z/debug/av-worker")).unwrap();
+        assert!(find_built(&exe, "av-worker").is_err());
+        // The search is bounded: a program further up than the deepest known layout is not
+        // taken.
+        let far = tmp.file("target/debug/a/b/c/d/e/f/relay-0123");
+        tmp.file("target/debug/av-emu-worker");
+        assert!(find_built(&far, "av-emu-worker").is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "the program av-no-such-program")]
+    fn a_missing_program_fails_the_test() {
+        let _ = built_program("av-no-such-program");
+    }
 
     #[test]
     fn pe_builder_layout() {

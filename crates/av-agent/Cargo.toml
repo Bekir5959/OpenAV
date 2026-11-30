@@ -17,6 +17,7 @@ clap = { version = "4.5", features = ["derive"] }
 # The relay tests run the agent against a service core in the test process and share the
 # service's test helpers (`crates/av-service/tests/common`).
 av-service = { path = "../av-service" }
+av-testkit = { path = "../av-testkit" }
 av-update = { path = "../av-update" }
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"] }
 tempfile = "3.27.0"

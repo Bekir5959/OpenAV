@@ -381,21 +381,9 @@ pub fn returns() -> Vec<u8> {
     vec![0xc3]
 }
 
-/// Path of the built `av-emu-worker` program for tests (like [`crate::rar_worker_program`]):
-/// `target/<profile>/av-emu-worker`. A missing program **fails** the test.
+/// Path of the built `av-emu-worker` program for tests (like [`crate::rar_worker_program`],
+/// see [`crate::built_program`]). A missing program **fails** the test.
 #[must_use]
 pub fn emu_worker_program() -> std::path::PathBuf {
-    let exe = std::env::current_exe().expect("path of the test binary");
-    let profile_dir = exe
-        .parent()
-        .and_then(std::path::Path::parent)
-        .expect("test binaries live in target/<profile>/deps");
-    let path = profile_dir.join(format!("av-emu-worker{}", std::env::consts::EXE_SUFFIX));
-    assert!(
-        path.is_file(),
-        "the emulator worker program {} is missing: build it with `cargo build -p av-emu-worker` \
-         (`cargo test --workspace` does)",
-        path.display()
-    );
-    path
+    crate::built_program("av-emu-worker")
 }

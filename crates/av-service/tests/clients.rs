@@ -25,17 +25,10 @@ use av_service::{ServiceCore, host};
 use av_update::ArtefactKind;
 use common::{Install, alarms_of, test_rule, wait_until};
 
-/// A program Cargo built next to the test binaries (`cargo test --workspace` builds them).
+/// A program Cargo built for this profile (`cargo test --workspace` builds them); a missing
+/// program fails the test.
 fn built(name: &str) -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let dir = exe.parent().and_then(Path::parent).unwrap();
-    let path = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-    assert!(
-        path.is_file(),
-        "{} is missing: build it with `cargo build -p {name}` (`cargo test --workspace` does)",
-        path.display()
-    );
-    path
+    av_testkit::built_program(name)
 }
 
 /// Starts the service allowing `program` in `role` (and this test binary as the watchdog, only

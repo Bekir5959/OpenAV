@@ -916,16 +916,13 @@ fn real_worker_program_off_windows_is_partial_with_the_platform_reason() {
 fn upx_packed_test_program_unpacks_clean() {
     let upx = std::env::var_os("AV_UPX").unwrap_or_else(|| "upx".into());
     let exe = std::env::current_exe().unwrap();
-    let profile = exe.parent().and_then(std::path::Path::parent).unwrap();
-    let program = profile
-        .join("examples")
-        .join(format!("upx_target{}", std::env::consts::EXE_SUFFIX));
-    assert!(
-        program.is_file(),
-        "{} is missing: build it with `cargo build -p av-scan --example upx_target` (same \
-         profile)",
-        program.display()
-    );
+    let example = format!("examples/upx_target{}", std::env::consts::EXE_SUFFIX);
+    let program = av_testkit::find_built(&exe, &example).unwrap_or_else(|tried| {
+        panic!(
+            "{example} is missing (looked for {tried:?}): build it with \
+             `cargo build -p av-scan --example upx_target` (same profile)"
+        )
+    });
     let dir = tempfile::tempdir().unwrap();
     let packed = dir.path().join("packed.exe");
     let status = std::process::Command::new(&upx)

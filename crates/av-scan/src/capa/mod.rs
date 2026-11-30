@@ -25,9 +25,11 @@
 //! points): it explains what a sample does; scoring is a later, calibrated decision.
 //!
 //! Bounds: rule files are parsed with size and depth limits (`yaml`, [`MAX_RULE_BYTES`]);
-//! regexes use the linear-time `regex` crate with a compiled-size limit; per object the string
-//! pass is limited in count and bytes, the evaluation in work, and both ask the caller's
-//! deadline ([`CapaLimits`]); a limit makes the result incomplete, never silently complete.
+//! regexes use the linear-time `regex` crate with a compiled-size limit (checked per pattern
+//! while loading rule files from outside; the vendored rules are checked by a test and compiled
+//! together, D-241); per object the string pass is limited in count and bytes, the evaluation
+//! in work, and both ask the caller's deadline ([`CapaLimits`]); a limit makes the result
+//! incomplete, never silently complete.
 //!
 //! Untrusted input: rule files (bundled data, still parsed defensively) and the scanned object.
 //! Fuzz targets: `capa_rules_parse`, `capa_match`.
@@ -148,6 +150,10 @@ impl CapaRules {
     /// matched is listed in [`CapaRules::report`].
     #[must_use]
     pub fn from_sources(sources: Vec<(String, String)>) -> Self {
+        Self::load(sources, ruleset::build)
+    }
+
+    fn load(sources: Vec<(String, String)>, build: fn(Vec<(String, String)>) -> Inner) -> Self {
         let mut sorted: Vec<&(String, String)> = sources.iter().collect();
         sorted.sort();
         let mut h = Sha256::new();
@@ -160,24 +166,27 @@ impl CapaRules {
         }
         Self {
             fingerprint: h.finalize().into(),
-            inner: Arc::new(ruleset::build(sources)),
+            inner: Arc::new(build(sources)),
         }
     }
 
-    /// The vendored capa-rules (`rules/capa/`), loaded once per process.
+    /// The vendored capa-rules (`rules/capa/`), loaded once per process. Their regexes are
+    /// compiled together in the combined set and one by one only on first use (D-241); the
+    /// result is the one [`CapaRules::from_sources`] gives for the same files.
     #[must_use]
     pub fn bundled() -> Self {
         static BUNDLED: OnceLock<CapaRules> = OnceLock::new();
         BUNDLED
-            .get_or_init(|| {
-                Self::from_sources(
-                    bundle::BUNDLED
-                        .iter()
-                        .map(|(p, t)| ((*p).to_owned(), (*t).to_owned()))
-                        .collect(),
-                )
-            })
+            .get_or_init(|| Self::load(Self::bundled_sources(), ruleset::build_bundled))
             .clone()
+    }
+
+    /// The vendored rule files as `(path, text)`.
+    fn bundled_sources() -> Vec<(String, String)> {
+        bundle::BUNDLED
+            .iter()
+            .map(|(p, t)| ((*p).to_owned(), (*t).to_owned()))
+            .collect()
     }
 
     /// Loads every `*.yml` / `*.yaml` file below `dir` (recursively, symlinks not followed),

@@ -39,18 +39,30 @@ Set-Content -Path $hashDb -Encoding Ascii -Value @('# OpenAV driver acceptance t
 
 function Invoke-Program([string]$Path) {
     # Returns 'started:<exit code>' or 'denied' (Win32 error 5), throws on anything else.
+    #
+    # Started through .NET, not with Start-Process: a start that Windows refuses is then a
+    # Win32Exception with its native error code in the exception chain (PowerShell wraps the
+    # exception of a .NET call), whichever PowerShell version runs this. Start-Process reports
+    # the refusal as its own InvalidOperationException, which the typed catch clauses used here
+    # before did not turn into 'denied' on Windows PowerShell 5.1 (CI run 62: the expected
+    # denial of the enforce step ended the script).
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = $Path
+    $info.Arguments = '/user'
+    $info.UseShellExecute = $false
+    $info.RedirectStandardOutput = $true
     try {
-        $p = Start-Process -FilePath $Path -ArgumentList '/user' -NoNewWindow -Wait -PassThru `
-            -RedirectStandardOutput (Join-Path $WorkDir 'program.out')
-        return "started:$($p.ExitCode)"
-    } catch [System.ComponentModel.Win32Exception] {
-        if ($_.Exception.NativeErrorCode -eq 5) { return 'denied' }
-        throw
-    } catch [System.InvalidOperationException] {
-        $inner = $_.Exception.InnerException
-        if ($inner -is [System.ComponentModel.Win32Exception] -and $inner.NativeErrorCode -eq 5) { return 'denied' }
+        $p = [System.Diagnostics.Process]::Start($info)
+    } catch {
+        for ($e = $_.Exception; $null -ne $e; $e = $e.InnerException) {
+            if ($e -is [System.ComponentModel.Win32Exception] -and $e.NativeErrorCode -eq 5) { return 'denied' }
+        }
         throw
     }
+    $text = $p.StandardOutput.ReadToEnd()
+    $p.WaitForExit()
+    [IO.File]::WriteAllText((Join-Path $WorkDir 'program.out'), $text)
+    return "started:$($p.ExitCode)"
 }
 
 function Start-Listen([string]$Mode, [int]$Seconds, [string]$Name) {

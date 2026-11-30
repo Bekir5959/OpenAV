@@ -635,3 +635,133 @@ fn bundled_rules_match_upx_sections() {
         "{names:?}"
     );
 }
+
+/// D-241: the vendored rules compile their regexes together and one by one only on first use.
+/// That is only the same rule set as loading them like any other rule files if every one of
+/// their patterns compiles on its own within the size limit; this test is that check, and it
+/// pins that the bundled set really defers (the per-pattern compilation is the largest part of
+/// the allocations of loading the rules).
+#[test]
+fn bundled_rules_load_the_same_with_every_regex_checked_at_load() {
+    let bundled = CapaRules::bundled();
+    let checked = CapaRules::from_sources(CapaRules::bundled_sources());
+    assert_eq!(bundled.fingerprint(), checked.fingerprint());
+    let (a, b) = (&bundled.inner, &checked.inner);
+    assert_eq!(a.report, b.report);
+    assert_eq!(a.order, b.order);
+    assert_eq!(a.wanted_strings, b.wanted_strings);
+    assert_eq!(a.rules.len(), b.rules.len());
+    for (x, y) in a.rules.iter().zip(&b.rules) {
+        assert_eq!(
+            (&x.name, &x.path, x.parent, &x.deps, x.exact, x.reportable),
+            (&y.name, &y.path, y.parent, &y.deps, y.exact, y.reportable)
+        );
+        assert_eq!(
+            format!("{:?}", x.expr),
+            format!("{:?}", y.expr),
+            "{}",
+            x.name
+        );
+    }
+    assert!(a.predicate_set.is_some() && b.predicate_set.is_some());
+    assert_eq!(
+        a.predicate_set.as_ref().map(regex::RegexSet::patterns),
+        b.predicate_set.as_ref().map(regex::RegexSet::patterns)
+    );
+    assert_eq!(a.predicates.len(), b.predicates.len());
+    let mut deferred = 0usize;
+    for (x, y) in a.predicates.iter().zip(&b.predicates) {
+        match (x, y) {
+            (matcher::Predicate::Substring(x), matcher::Predicate::Substring(y)) => {
+                assert_eq!(x, y);
+            }
+            (matcher::Predicate::Deferred(x), matcher::Predicate::Regex(y)) => {
+                // The pattern compiles on its own, to the regex the checked load compiled.
+                let x = x.regex().expect("a bundled pattern compiles on its own");
+                assert_eq!(x.as_str(), y.as_str());
+                deferred += 1;
+            }
+            other => panic!("predicate kinds differ: {other:?}"),
+        }
+    }
+    assert!(deferred > 400, "{deferred} regexes of the bundled rules");
+    assert!(
+        b.report
+            .skipped
+            .iter()
+            .all(|s| !matches!(s.reason, SkipReason::Regex(_)))
+    );
+}
+
+/// D-241: a set that cannot defer (one pattern does not compile) is loaded exactly like rule
+/// files from outside: the broken pattern is the reported issue of its rule and the other
+/// regexes are compiled while loading.
+#[test]
+fn a_bundled_set_with_a_broken_regex_is_checked_at_load() {
+    let sources = || {
+        vec![
+            src("bad regex", None, FILE, "", "    - string: /a{2,1}/"),
+            src("good regex", None, FILE, "", "    - string: /hel+o/i"),
+        ]
+    };
+    let bundled = CapaRules::load(sources(), ruleset::build_bundled);
+    let checked = set(sources());
+    assert_eq!(bundled.report(), checked.report());
+    assert!(matches!(
+        reason(&bundled, "bad regex"),
+        SkipReason::Regex(_)
+    ));
+    assert!(
+        bundled
+            .inner
+            .predicates
+            .iter()
+            .all(|p| matches!(p, matcher::Predicate::Regex(_))),
+        "{:?}",
+        bundled.inner.predicates
+    );
+    assert_eq!(matched(&bundled, &[]), matched(&checked, &[]));
+    assert!(matched(&bundled, &[]).contains_key("good regex"));
+}
+
+/// D-241: deferred regexes match like regexes compiled while loading, through the combined set
+/// (the file scope's string pass) and when a predicate is tested on its own.
+#[test]
+fn deferred_regexes_match_like_checked_ones() {
+    let sources = || {
+        vec![
+            src("re", None, FILE, "", "    - string: /^HEL+O.WORLD$/i"),
+            src("other", None, FILE, "", "    - string: /^goodbye/"),
+            src("sub", None, FILE, "", "    - substring: \"ware\\\\Run\""),
+        ]
+    };
+    let bundled = CapaRules::load(sources(), ruleset::build_bundled);
+    let checked = set(sources());
+    assert_eq!(bundled.report(), checked.report());
+    assert_eq!(bundled.report().skipped, vec![]);
+    let deferred: Vec<&matcher::Predicate> = bundled
+        .inner
+        .predicates
+        .iter()
+        .filter(|p| matches!(p, matcher::Predicate::Deferred(_)))
+        .collect();
+    assert_eq!(deferred.len(), 2, "{:?}", bundled.inner.predicates);
+    let found = matched(&bundled, &[]);
+    assert_eq!(found, matched(&checked, &[]));
+    assert_eq!(
+        found.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["re", "sub"]
+    );
+    // On their own (what the evaluator does for a feature set without the bulk results).
+    for (x, y) in bundled
+        .inner
+        .predicates
+        .iter()
+        .zip(&checked.inner.predicates)
+    {
+        for s in ["hello world", "HELLLO\nWORLD", "goodbye", "say goodbye", ""] {
+            assert_eq!(x.test(s), y.test(s), "{x:?} on {s:?}");
+        }
+    }
+    assert!(deferred.iter().any(|p| p.test("hello world")));
+}

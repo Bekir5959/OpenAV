@@ -63,16 +63,34 @@ function Get-AltitudeCollisions {
 }
 
 # Runs a program with a time limit; a program that does not finish is killed and reported.
+# Its output is returned and also written to "$LogBase.out" / "$LogBase.err".
+#
+# The program is started through .NET, not with Start-Process -PassThru: on Windows PowerShell 5.1
+# the process object of Start-Process has no process handle of its own, so a program that ends
+# before anything read that handle reports an empty ExitCode (CI run 62: "fltmc unload failed
+# (): "). A process object from Process.Start owns its handle from the start, so ExitCode is
+# always the program's exit code. The output is read asynchronously, so a program that fills
+# a pipe cannot block the wait.
 function Invoke-WithTimeout([string]$File, [string[]]$Arguments, [int]$Seconds, [string]$LogBase) {
-    $p = Start-Process -FilePath $File -ArgumentList $Arguments -NoNewWindow -PassThru `
-        -RedirectStandardOutput "$LogBase.out" -RedirectStandardError "$LogBase.err"
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = $File
+    $info.Arguments = ($Arguments -join ' ')
+    $info.UseShellExecute = $false
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $p = [System.Diagnostics.Process]::Start($info)
+    $stdout = $p.StandardOutput.ReadToEndAsync()
+    $stderr = $p.StandardError.ReadToEndAsync()
     if (-not $p.WaitForExit($Seconds * 1000)) {
         try { $p.Kill() } catch { }
         return [pscustomobject]@{ TimedOut = $true; Code = $null; Output = '' }
     }
     $p.WaitForExit()
-    $text = ((Get-Content -Raw "$LogBase.out" -ErrorAction SilentlyContinue), (Get-Content -Raw "$LogBase.err" -ErrorAction SilentlyContinue)) -join ' '
-    return [pscustomobject]@{ TimedOut = $false; Code = $p.ExitCode; Output = "$text".Trim() }
+    $out = $stdout.GetAwaiter().GetResult()
+    $err = $stderr.GetAwaiter().GetResult()
+    [IO.File]::WriteAllText("$LogBase.out", $out)
+    [IO.File]::WriteAllText("$LogBase.err", $err)
+    return [pscustomobject]@{ TimedOut = $false; Code = $p.ExitCode; Output = "$out $err".Trim() }
 }
 
 # The state the install changes, as one object that serialises to stable JSON (D-208).
