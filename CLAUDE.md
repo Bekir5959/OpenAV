@@ -30,6 +30,7 @@ Licence: **AGPL-3.0-or-later** with an AGPL v3 §7 additional permission (`LICEN
 | `.claude/THIRD_PARTY.md` | Imported skills/agents, their sources and licenses |
 | `docs/audits/` | Audit reports produced by the `audit` skill (open findings to fix) |
 | `docs/STANDARDS.md` | International standards alignment ("aligned, not certified") and claims we must never make |
+| `docs/ML_REPORT.md`, `docs/ML_TRAINING.md` | Static ML: data, parameters and results of the committed models; how to retrain and test them on a local workstation |
 | `docs/CRYPTO_POLICY.md`, `docs/PRIVACY.md` | Approved algorithms and key management; privacy/transparency statement |
 
 **Status (2026-11-30):** Phase 1 (static CLI scanner) is implemented: `av-cli scan` with hash DB,
