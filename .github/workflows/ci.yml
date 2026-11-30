@@ -115,6 +115,19 @@ jobs:
       # live ETW sensor; every simulator removes its change again. Blocking.
       - name: Behaviour rule pack 2 acceptance (ETW)
         run: cargo test -p av-sim --locked --test pack2_acceptance -- --ignored --nocapture
+      # Phase 8 acceptance (D-149): the live ETW sensor drives the ransomware guard while
+      # `av-sim ransom-sim` encrypts its own generated test files (single process and two child
+      # processes): detected, suspended and terminated (opt-in response), its image copy
+      # quarantined and every file rolled back byte-identically; `remediation-sim --system` adds a
+      # Run value, a scheduled task, a never-started service and a hosts line that the persistence
+      # baseline restores item by item (the test undoes them itself on failure); the WFP dynamic
+      # session blocks and releases the test binary's own connections (D-146). Blocking.
+      - name: Ransomware guard acceptance (ETW)
+        run: |
+          cargo test -p av-sim --locked --test ransom_acceptance --test remediation_acceptance -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { throw "ransomware guard acceptance failed" }
+          cargo test -p av-ransom --locked --lib netblock -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { throw "WFP dynamic-session test failed" }
       # Phase 5 acceptance (D-49): an obfuscated PowerShell script is scanned in its deobfuscated
       # form by the registered av_amsi.dll (passive; the test unregisters it again). Blocking.
       - name: Build AMSI provider DLL

@@ -15,6 +15,8 @@
 //! | `rename-burst` | creates 25 marked files in `<dir>` and renames them to `*.avsimlocked` | B-0005 |
 //! | `certutil-dryrun` | `certutil -urlcache -f http://127.0.0.1:9/av-sim <dir>\x` — refused if anything listens on that port | B-0006 |
 //! | `raw-disk`, `driver-service`, `usb-autorun`, `smb-fanout`, `remote-service-dryrun`, `hidden-share-write` | rule pack 2 traces (Phase 8 WP 0; scratch virtual disk, throw-away service key, hidden share — CI runner / VM only, see [`pack2`]) | B-0007 … B-0012 |
+//! | `ransom-sim` | fake ransomware on its own generated files: AES-256-GCM in place with a key that never leaves the process, rename, note; slow / Base64 / random-extension / application-data / multi-process modes (Phase 8 acceptance, [`ransom`]) | `RANSOM-*` + B-0005 |
+//! | `remediation-sim` | Run value, scheduled task, service entry, hosts line, created and modified files (Phase 8 P-6 acceptance, [`remediation`]) | remediation baseline |
 //! | `mem-decrypt` | decrypts the XOR-encrypted EICAR string into a private RW page and a private RX page, waits on stdin, then wipes and frees both (Phase 6, [`mem`]) | `EICAR_EMBEDDED` (memory YARA) + `MEM-PRIVATE-EXEC` |
 //!
 //! Safety rules (`simulators/README.md`): every subcommand refuses to run without
@@ -31,6 +33,8 @@ use std::time::Duration;
 
 pub mod mem;
 pub mod pack2;
+pub mod ransom;
+pub mod remediation;
 
 /// First bytes of every file a simulator creates; only files starting with it are touched.
 pub const MARKER: &[u8] = b"AV-SIM HARMLESS TEST FILE v1\n";

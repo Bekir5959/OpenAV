@@ -432,6 +432,7 @@ dependencies = [
  "av-fs",
  "av-quarantine",
  "getrandom 0.4.3",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "sha2 0.10.9",

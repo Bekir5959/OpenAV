@@ -35,7 +35,7 @@ av-ml = { path = "../crates/av-ml" }
 # development-only trainer `perpetual` into this (nightly) workspace.
 av-train = { path = "../crates/av-train" }
 # Ransomware protection (Phase 8): note patterns, content sampling, the remediation journal,
-# persistence snapshots, boot-record and recovery parsers.
+# persistence snapshots.
 av-ransom = { path = "../crates/av-ransom" }
 av-boot = { path = "../crates/av-boot" }
 # The baseline key type of av-boot (already in the lock file through av-quarantine).
@@ -277,6 +277,13 @@ bench = false
 [[bin]]
 name = "ransom_journal"
 path = "fuzz_targets/ransom_journal.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "persist_snapshot"
+path = "fuzz_targets/persist_snapshot.rs"
 test = false
 doc = false
 bench = false

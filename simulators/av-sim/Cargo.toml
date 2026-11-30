@@ -1,6 +1,6 @@
 [package]
 name = "av-sim"
-description = "Harmless simulators for the Phase 4 (behaviour) and Phase 6 (memory scanner) acceptance tests (never shipped)"
+description = "Harmless simulators for the Phase 4 (behaviour), Phase 6 (memory scanner) and Phase 8 (ransomware, remediation) acceptance tests (never shipped)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,6 +10,13 @@ publish = false
 [[bin]]
 name = "av-sim"
 path = "src/main.rs"
+
+[dependencies]
+# ransom-sim: real AES-256-GCM encryption of its own test files under a random key that never
+# leaves the process (same crates as av-quarantine; already in the tree).
+aes-gcm = { version = "0.10.3", default-features = false, features = ["aes", "alloc", "zeroize"] }
+getrandom = "0.4.3"
+sha2 = "0.10"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
@@ -35,6 +42,11 @@ av-behavior = { path = "../../crates/av-behavior" }
 # test targets too (D-83 supersedes the D-51 exclusion).
 av-core = { path = "../../crates/av-core" }
 av-memscan = { path = "../../crates/av-memscan" }
+# Phase 8 acceptance (tests/ransom_acceptance.rs, tests/remediation_acceptance.rs): the
+# ransomware guard drives the simulators end to end.
+av-ransom = { path = "../../crates/av-ransom" }
+av-fs = { path = "../../crates/av-fs" }
+av-quarantine = { path = "../../crates/av-quarantine" }
 av-scan = { path = "../../crates/av-scan" }
 av-testkit = { path = "../../crates/av-testkit" }
 serde_json.workspace = true

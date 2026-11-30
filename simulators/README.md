@@ -64,4 +64,22 @@ The acceptance test `simulators/av-sim/tests/pack2_acceptance.rs` (`#[ignore]`d,
 CI step) runs the live ETW sensor and requires each rule for the expected image, then runs every
 `--undo` and checks that the test directory is empty.
 
+## Ransomware and remediation simulators (Phase 8 acceptance, D-149)
+
+Both need `--i-am-in-a-vm` and an existing test directory, never follow links and touch only files
+they generated (marked or listed in their manifest).
+
+| Subcommand | Harmless action | Expected detection |
+|---|---|---|
+| `ransom-sim --prepare [--files N] [--appdata]` | generates N typed test files (PDF, DOCX-like ZIP, PNG, JPEG, text, CSV; deterministic content) and a marked manifest with their SHA-256 values | — |
+| `ransom-sim [--pace-ms MS] [--slow-secs S] [--base64] [--random-ext] [--children N] [--limit N] [--wait-stdin]` | encrypts the listed files **in place** with AES-256-GCM under a random key that is never stored (only a backup can bring them back), appends a marker trailer, renames them to `.avsimlocked` (or a random extension) and drops `README-AVSIM-RESTORE.txt` | `RANSOM-CONTENT`, `-EXTENSION`, `-NOTE` (+ `-FILE-BURST`, B-0005) → `Malicious`, response, rollback |
+| `ransom-sim --verify` / `--undo` | checks that every listed file is back byte-identically and no encrypted file or note is left / removes generated, encrypted and note files | — |
+| `remediation-sim --prepare` / run / `--undo` | adds an autorun entry, a task, a hosts line (files under `<dir>/points`), creates three and modifies three marked files under `<dir>/files`; `--system` (Windows CI runner / VM only) uses the real HKCU Run value `AvSimRemediation`, a scheduled task, a never-started service and the hosts file instead; every target is `<dir>\never-run.exe`, which never exists | persistence diff + journal rollback (`remediation_acceptance.rs`) |
+
+The acceptance tests `simulators/av-sim/tests/ransom_acceptance.rs` and `remediation_acceptance.rs`
+run on Linux with the polling development sensor; their Windows variants (live ETW, two child
+processes, `--system`) are `#[ignore]`d and run by the blocking CI step "Ransomware guard
+acceptance (ETW)". The ransomware test runs a **copy** of `av-sim` from a separate folder so that
+its image can be quarantined.
+
 Planned: fake infostealer (reading a fake browser DB).

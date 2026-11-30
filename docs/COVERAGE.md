@@ -44,7 +44,7 @@
 | T1059.005 | Visual Basic | ❌ | amsi, scan | — | — | P5 | |
 | T1059.007 | JavaScript | ❌ | amsi, behavior | — | — | P5 | Bun/Deno/Node are outside AMSI (T-32) |
 | T1047 | WMI | 🟡 | behavior | B-0011 | `rule_pack.rs` (synthetic positive/negative streams); `pack2_acceptance` (Windows CI) | P4/P8 | remote `wmic /node: process call create` only |
-| T1053.005 | Scheduled task | 🟡 | behavior | B-0011 | `rule_pack.rs` (synthetic positive/negative streams); `pack2_acceptance` (Windows CI) | P4/P8 | remote `schtasks /create /s` only; local task persistence is a P-6 persistence point (Phase 8 remediation baseline) |
+| T1053.005 | Scheduled task | 🟡 | behavior | B-0011 | `rule_pack.rs` (synthetic positive/negative streams); `pack2_acceptance` (Windows CI) | P4/P8 | remote `schtasks /create /s` only; local task persistence is a P-6 persistence point: tasks added after the baseline are found and deleted on confirmation (D-148, `remediation_acceptance.rs`) |
 | T1569.002 | Service execution | 🟡 | behavior | B-0011 | `rule_pack.rs` (synthetic positive/negative streams); `pack2_acceptance` (Windows CI) | P8 | remote `sc create` only |
 | T1204.002 | User execution: file | 🟡 | behavior, scan | B-0001 | `rule_pack.rs` (synthetic positive/negative streams) | P1/P4 | engine + synthetic tests; Windows sensor + simulator test (`av-sim`, CI acceptance step); T-24 MSIX |
 | T1204.004 | User execution: malicious copy and paste | ❌ | behavior | — | — | P4 | T-18 ClickFix |
@@ -54,7 +54,7 @@
 
 | Technique | Name | Status | Module | Rule | Test | Plan | Note / T-xx |
 |---|---|---|---|---|---|---|---|
-| T1547.001 | Run keys / Startup folder | 🟡 | behavior | B-0003 | `rule_pack.rs` (synthetic positive/negative streams) | P4 | engine + synthetic tests; Windows sensor + simulator test (`av-sim`, CI acceptance step); Startup folder not yet covered |
+| T1547.001 | Run keys / Startup folder | 🟡 | behavior; ransom (P8 remediation) | B-0003 | `rule_pack.rs` (synthetic positive/negative streams); `remediation_acceptance.rs` | P4/P8 | engine + synthetic tests; Windows sensor + simulator test (`av-sim`, CI acceptance step); Startup folder not detected, but Run values and Startup entries added after the persistence baseline are found and undone item by item (D-148) |
 | T1547.004 | Winlogon helper DLL | ❌ | behavior | — | — | P4 | |
 | T1543.003 | Windows service | 🟡 | behavior | B-0008 | `rule_pack.rs` (synthetic positive/negative streams); `pack2_acceptance` (Windows CI) | P4/P8 | kernel-driver service with an image in a user-writable path (T-10; D-135: the two values are not bound to one key) |
 | T1546.003 | WMI event subscription | ❌ | behavior | — | — | P4 | |
@@ -167,7 +167,7 @@
 
 | Technique | Name | Status | Module | Rule | Test | Plan | Note / T-xx |
 |---|---|---|---|---|---|---|---|
-| T1486 | Data encrypted for impact | 🟡 | behavior (ransom P8) | B-0005 | `rule_pack.rs` (synthetic positive/negative streams) | P4/P8 | engine + synthetic tests; Windows sensor + simulator test (`av-sim`, CI acceptance step); rename-to-new-extension burst only |
+| T1486 | Data encrypted for impact | 🟡 | behavior + ransom (P8, `av-ransom`) | B-0005, `RANSOM-FILE-BURST`/`-CONTENT`/`-EXTENSION`/`-NOTE`/`-CANARY`/`-SPREAD` | `detect.rs` unit tests; `ransom_acceptance.rs` (Linux: detect → stop → byte-identical rollback, also slow/Base64/random-extension/AppData); `negative_workloads.rs`; Windows ETW variant in the CI step "Ransomware guard acceptance (ETW)" | P4/P8 | two independent indicators convict (D-138); opt-in suspend/terminate, image quarantine, WFP block, tree rollback with the last-writer rule (D-144..D-147); Windows CI run of the new step outstanding; gaps: SMB/mapped-share writers, memory-mapped writes, first-sight capture race (D-149, T-180..T-195) |
 | T1490 | Inhibit system recovery (vssadmin) | 🟡 | behavior | B-0002 | `rule_pack.rs` (synthetic positive/negative streams) | P4 | engine + synthetic tests; Windows sensor + simulator test (`av-sim`, CI acceptance step); `vssadmin list shadows` is a negative test |
 | T1490 | Inhibit system recovery — recovery after the fact | 🟡 | ransom (recovery assistant) | — | `av-ransom` `recovery_undelete.rs`, `av-cli` `recover.rs`; `recover_windows.rs` (Windows CI: shadow round trip, raw undelete) | P8 | WP E: surviving shadow copies listed and copied out, deleted originals undeleted when their clusters are free, offline family hint; never promises recovery (T-196, D-150..D-153) |
 | T1485 | Data destruction | ❌ | ransom | — | — | P8 | T-12 (against us) |

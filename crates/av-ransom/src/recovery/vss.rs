@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Volume Shadow Copies: listing and copying files out of them (P-2, D-153).
 //!
-//! * **Listing** uses WMI `Win32_ShadowCopy` through the `windows` crate (read-only query).
+//! * **Listing** queries WMI `Win32_ShadowCopy` through the shared read-only helper
+//!   [`crate::wmi`] (`windows` crate COM bindings, D-148).
 //! * **Reading** opens `\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopyN\<path>` with
 //!   `FILE_FLAG_BACKUP_SEMANTICS` after enabling `SeBackupPrivilege` (elevated administrator or
 //!   Backup Operators), so file ACLs inside the snapshot do not block the copy.
@@ -219,165 +220,42 @@ mod platform {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::OpenOptionsExt;
 
-    use windows::Win32::System::Com::{
-        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-        CoInitializeSecurity, CoSetProxyBlanket, CoUninitialize, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL,
-        RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_IMPERSONATE,
-    };
-    use windows::Win32::System::Rpc::{RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE};
-    use windows::Win32::System::Variant::{
-        VARIANT, VariantClear, VariantToBoolean, VariantToString,
-    };
-    use windows::Win32::System::Wmi::{
-        IWbemClassObject, IWbemLocator, WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY,
-        WBEM_INFINITE, WbemLocator,
-    };
-    use windows::core::{BSTR, PCWSTR};
-
     use super::{MAX_SHADOWS, ShadowCopy, VssError, valid_device_object};
 
     /// `FILE_FLAG_BACKUP_SEMANTICS`.
     const BACKUP_SEMANTICS: u32 = 0x0200_0000;
 
-    fn wmi(e: &windows::core::Error) -> VssError {
-        VssError::Wmi(e.to_string())
-    }
-
-    /// Balances a successful `CoInitializeEx`.
-    struct Com;
-    impl Drop for Com {
-        fn drop(&mut self) {
-            // SAFETY: paired with the successful CoInitializeEx in `list` on this thread.
-            unsafe { CoUninitialize() };
-        }
-    }
-
-    fn get(obj: &IWbemClassObject, name: &str) -> Result<VARIANT, VssError> {
-        let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
-        let mut v = VARIANT::default();
-        // SAFETY: `wide` is NUL-terminated and outlives the call; `v` is a valid VARIANT the
-        // callee fills; the optional out-pointers are not requested.
-        unsafe { obj.Get(PCWSTR(wide.as_ptr()), 0, &mut v, None, None) }.map_err(|e| wmi(&e))?;
-        Ok(v)
-    }
-
-    fn get_string(obj: &IWbemClassObject, name: &str) -> Result<String, VssError> {
-        let mut v = get(obj, name)?;
-        let mut buf = [0_u16; 1024];
-        // SAFETY: `v` is a VARIANT filled by IWbemClassObject::Get; the slice length bounds the
-        // output and the callee NUL-terminates (truncation is an error, mapped to empty text).
-        let ok = unsafe { VariantToString(&v, &mut buf) }.is_ok();
-        // SAFETY: `v` was initialized by IWbemClassObject::Get and is cleared exactly once.
-        let _ = unsafe { VariantClear(&mut v) };
-        if !ok {
-            return Ok(String::new());
-        }
-        let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
-        Ok(String::from_utf16_lossy(buf.get(..end).unwrap_or_default()))
-    }
-
-    fn get_bool(obj: &IWbemClassObject, name: &str) -> Result<bool, VssError> {
-        let mut v = get(obj, name)?;
-        // SAFETY: `v` is a VARIANT filled by IWbemClassObject::Get.
-        let b = unsafe { VariantToBoolean(&v) }.is_ok_and(|b| b.as_bool());
-        // SAFETY: as in `get_string`.
-        let _ = unsafe { VariantClear(&mut v) };
-        Ok(b)
-    }
-
+    /// Lists through the shared read-only WMI helper (`crate::wmi`, D-148). Properties are
+    /// read as strings, so client accessibility comes from two filtered queries instead of a
+    /// boolean conversion.
     pub(super) fn list() -> Result<Vec<ShadowCopy>, VssError> {
-        // SAFETY: plain COM initialization for this thread; balanced by `Com`'s drop.
-        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
-            .ok()
-            .map_err(|e| wmi(&e))?;
-        let _com = Com;
-        // SAFETY: process-wide default security; RPC_E_TOO_LATE (already set by the host
-        // process) is fine and ignored, as is any other failure (the proxy blanket below sets
-        // what this query needs).
-        let _ = unsafe {
-            CoInitializeSecurity(
-                None,
-                -1,
-                None,
-                None,
-                RPC_C_AUTHN_LEVEL_DEFAULT,
-                RPC_C_IMP_LEVEL_IMPERSONATE,
-                None,
-                EOAC_NONE,
-                None,
-            )
-        };
-        // SAFETY: creates the in-process WMI locator; COM is initialized on this thread.
-        let locator: IWbemLocator =
-            unsafe { CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER) }
-                .map_err(|e| wmi(&e))?;
-        // SAFETY: valid BSTR arguments; no context object.
-        let services = unsafe {
-            locator.ConnectServer(
-                &BSTR::from("ROOT\\CIMV2"),
-                &BSTR::new(),
-                &BSTR::new(),
-                &BSTR::new(),
-                0,
-                &BSTR::new(),
-                None,
-            )
-        }
-        .map_err(|e| wmi(&e))?;
-        // SAFETY: sets the authentication of the live proxy `services`.
-        unsafe {
-            CoSetProxyBlanket(
-                &services,
-                RPC_C_AUTHN_WINNT,
-                RPC_C_AUTHZ_NONE,
-                None,
-                RPC_C_AUTHN_LEVEL_CALL,
-                RPC_C_IMP_LEVEL_IMPERSONATE,
-                None,
-                EOAC_NONE,
-            )
-        }
-        .map_err(|e| wmi(&e))?;
-        // SAFETY: valid BSTR query; forward-only enumerator; no context.
-        let rows = unsafe {
-            services.ExecQuery(
-                &BSTR::from("WQL"),
-                &BSTR::from(
-                    "SELECT ID, DeviceObject, VolumeName, InstallDate, ClientAccessible FROM Win32_ShadowCopy",
-                ),
-                WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
-                None,
-            )
-        }
-        .map_err(|e| wmi(&e))?;
+        let props = ["ID", "DeviceObject", "VolumeName", "InstallDate"];
         let mut out = Vec::new();
-        loop {
-            let mut row: [Option<IWbemClassObject>; 1] = [None];
-            let mut returned = 0_u32;
-            // SAFETY: one output slot and a valid count pointer.
-            unsafe { rows.Next(WBEM_INFINITE, &mut row, &mut returned) }
-                .ok()
-                .map_err(|e| wmi(&e))?;
-            let [Some(obj)] = row else { break };
-            if returned == 0 {
-                break;
+        for accessible in [true, false] {
+            let wql = format!(
+                "SELECT ID, DeviceObject, VolumeName, InstallDate FROM Win32_ShadowCopy WHERE ClientAccessible = {}",
+                if accessible { "TRUE" } else { "FALSE" }
+            );
+            let rows = crate::wmi::query("ROOT\\CIMV2", &wql, &props).map_err(VssError::Wmi)?;
+            for row in rows {
+                let field = |i: usize| row.get(i).cloned().flatten().unwrap_or_default();
+                let device_object = field(1);
+                if !valid_device_object(&device_object) {
+                    continue;
+                }
+                if out.len() >= MAX_SHADOWS {
+                    return Err(VssError::Wmi(
+                        "more shadow copies than the listing limit".to_owned(),
+                    ));
+                }
+                out.push(ShadowCopy {
+                    id: field(0),
+                    device_object,
+                    volume_name: field(2),
+                    install_date: field(3),
+                    client_accessible: accessible,
+                });
             }
-            if out.len() >= MAX_SHADOWS {
-                return Err(VssError::Wmi(
-                    "more shadow copies than the listing limit".to_owned(),
-                ));
-            }
-            let device_object = get_string(&obj, "DeviceObject")?;
-            if !valid_device_object(&device_object) {
-                continue;
-            }
-            out.push(ShadowCopy {
-                id: get_string(&obj, "ID")?,
-                device_object,
-                volume_name: get_string(&obj, "VolumeName")?,
-                install_date: get_string(&obj, "InstallDate")?,
-                client_accessible: get_bool(&obj, "ClientAccessible")?,
-            });
         }
         Ok(out)
     }

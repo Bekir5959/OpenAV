@@ -34,7 +34,8 @@
 //! [`ScanStatus`]: it never changes a verdict and is never a signal.
 //!
 //! [`Entropy`] is the only type that carries an entropy value across crates (bits per byte,
-//! D-137).
+//! D-137). [`plan_response`] is the response policy (P-VK-1 (b), D-144), separate from
+//! [`decide`].
 //!
 //! Signals may carry bounded [`Evidence`] (byte ranges relative to the scanned object, never the
 //! bytes; D-60); [`decide`] ignores it.
@@ -46,6 +47,7 @@ mod entropy;
 mod event;
 mod limits;
 mod reputation;
+mod response;
 mod signal;
 mod status;
 
@@ -57,6 +59,9 @@ pub use limits::{
     read_bounded,
 };
 pub use reputation::{Reputation, ReputationBasis};
+pub use response::{
+    ResponseFacts, ResponseMode, ResponsePlan, ResponseTaken, StopAction, plan_response,
+};
 pub use signal::{
     Confidence, ConfidenceOutOfRange, Direction, Evidence, MAX_EVIDENCE_LABEL,
     MAX_EVIDENCE_PER_OBJECT, MAX_EVIDENCE_PER_SIGNAL, Signal, SignalSource, cap_object_evidence,

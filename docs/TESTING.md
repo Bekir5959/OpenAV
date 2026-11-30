@@ -466,7 +466,47 @@ The target CPU baseline is x86-64-v1 (SSE2). Release binaries must also run on o
 - Latency: `cargo run -p av-scan --release --example ml_latency -- <FILE|DIR>...` (extraction,
   vectorization and evaluation per file, median of 5 runs; median/p95/max over the files).
 
-## 20. Recovery assistant (Phase 8 WP E, D-150..D-153)
+## 20. Ransomware detection, response and rollback (Phase 8 WP A–D, D-137..D-149)
+
+- `av-core`: `entropy::unit_is_bits_per_byte` pins the entropy scale (0, 8, English text band,
+  exactly 1 bit for two values; nothing outside 0..=8 constructs); `ransom_source_needs_two_indicators`
+  pins the `Ransom` cap and that one indicator stays below `Malicious`; `response` tests cover the
+  P-VK-1 (b) table (trust softens only the irreversible part, never for listed signers, hash
+  mismatches, memory findings or interpreters; protected processes never stopped; the opt-in mode
+  and its reasons).
+- `av-ransom` unit tests: detection (burst alone `Suspicious`, burst + content `Malicious`, slow
+  encryption by lifetime counters, rename chains count once, family of workers but not through a
+  shell, canary/note/spread, the state table keeps evidence longest, weights below the protected
+  root); content evidence and note patterns (positive and negative); canaries (identity, path and
+  name matching, never an empty path, removal only of unchanged canaries, links refused); backup
+  (pre-write selection with the capture margin, quota and per-file eviction, reload from the
+  journal); journal (round trip, damaged lines counted, long lines refused); rollback
+  (`tree_rollback_with_last_writer_rule`: two children of a launcher, an unrelated editor, a newer
+  edit kept with the pre-attack version beside it, PID reuse not convicted, everything moved kept
+  in the store); process response on Linux (suspend / resume / terminate of an own child, a wrong
+  creation time refused, own and ancestor processes protected); persistence (snapshot / diff /
+  restore round trip on file points, hostile snapshots refused); Windows-only: the WFP test
+  (`#[ignore]`, CI step).
+- `crates/av-ransom/tests/negative_workloads.rs`: compiler, archiver, photo editor, video export,
+  backup tool, database, git checkout, cloud sync and an encrypting sync client through the guard
+  pipeline: none `Malicious`; the three bulk-rewrite workloads reach `Suspicious` (burst only).
+- `crates/av-quarantine/tests/store.rs::copy_in_keeps_the_original_and_restores_byte_identically`.
+- Acceptance (`simulators/av-sim/tests/ransom_acceptance.rs`, `remediation_acceptance.rs`): on
+  Linux with the polling development sensor (the test attributes the changes to the simulator it
+  started): detect → suspend + terminate → image copy quarantined → `ransom-sim --verify`
+  (byte-identical) with a sentinel next to the test directory unchanged; the slow / Base64 /
+  random-extension / application-data variant; the remediation flow (persistence items restored
+  one by one, created files removed, modified files restored). The Windows variants (live ETW, two
+  children, `remediation-sim --system`) and the WFP test run in the blocking CI step "Ransomware
+  guard acceptance (ETW)".
+- `av-cli`: `ransom::tests::guard_run_on_linux_is_passive_and_reports` (start record, canaries
+  planted and removed, user file untouched).
+- Fuzz targets: `ransom_note` (note patterns, name hint, magic, sampling), `ransom_journal`,
+  `persist_snapshot`.
+- Backup overhead: `cargo run -p av-ransom --example backup_bench -- [FILES] [SIZE_KIB]`
+  (numbers in D-142).
+
+## 22. Recovery assistant (Phase 8 WP E, D-150..D-153)
 
 - `av-ransom::recovery::ntfs` unit tests: data runs with negative deltas and sparse runs; negative
   cluster numbers, zero-length, truncated and over-wide runs and the run cap are rejected; a torn
@@ -504,7 +544,7 @@ The target CPU baseline is x86-64-v1 (SSE2). Release binaries must also run on o
 - Fuzz targets `ntfs_mft` (single records and whole images, small limits) and
   `ransom_families` (database text + name + marker matching).
 
-## 21. Boot-record protection (Phase 8 WP F, D-154..D-159)
+## 23. Boot-record protection (Phase 8 WP F, D-154..D-159)
 
 - `av-boot` unit tests: GUID text/disk order; MBR forms (protective, hybrid, legacy, invalid
   boot indicator, short input); baseline round trip, tamper detection at several offsets and

@@ -261,6 +261,13 @@ impl Engine {
         decide(&signals, &self.cfg.policy)
     }
 
+    /// The behaviour signals of `process` within the score window (one per rule), for callers
+    /// that combine them with other sources (the ransomware guard, D-149).
+    #[must_use]
+    pub fn signals(&self, process: &ProcessKey) -> Vec<Signal> {
+        self.window_signals(process)
+    }
+
     fn window_signals(&self, process: &ProcessKey) -> Vec<Signal> {
         let since = self
             .last_time

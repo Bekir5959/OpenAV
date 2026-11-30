@@ -16,8 +16,8 @@
 //!   not inflate or hide the count;
 //! * **several horizons** (60 s and 10 min) and **lifetime** counters (slow encryption).
 //!
-//! Nothing is excluded from counting; locations only change a file's **weight** (temp, cache and
-//! build folders weigh 0.25, everything else 1.0).
+//! Nothing is excluded from counting; locations only change a file's **weight** (below the
+//! protected root, temp, cache and build folders weigh 0.25, everything else 1.0).
 //!
 //! Indicators (each a [`Signal`] of source [`SignalSource::Ransom`]; none scores more than
 //! [`MAX_INDICATOR_SCORE`], so one alone stays below `Malicious` and two independent ones can
@@ -192,6 +192,10 @@ pub struct RansomConfig {
     pub tree: TreeLimits,
     /// Decision policy.
     pub policy: Policy,
+    /// Protected roots: location weights look only at the part of a path below the longest
+    /// matching root (a protected folder that itself lies under a temp-named folder is user
+    /// data). Empty: the whole path is weighed.
+    pub roots: Vec<String>,
 }
 
 impl Default for RansomConfig {
@@ -211,6 +215,7 @@ impl Default for RansomConfig {
             max_files_per_state: 16_384,
             tree: TreeLimits::default(),
             policy: Policy::default(),
+            roots: Vec::new(),
         }
     }
 }
@@ -325,6 +330,26 @@ pub fn weight(path: &str) -> f64 {
     } else {
         1.0
     }
+}
+
+/// The weight of a change at `path`, looking only below the longest of `roots` that contains it.
+#[must_use]
+pub fn weight_below(path: &str, roots: &[String]) -> f64 {
+    let norm = |s: &str| s.to_lowercase().replace('/', "\\");
+    let p = norm(path);
+    let rest = roots
+        .iter()
+        .map(|r| norm(r))
+        .filter(|r| !r.is_empty())
+        .filter_map(|r| {
+            let r = r.trim_end_matches('\\').to_owned();
+            p.strip_prefix(&r)
+                .filter(|rest| rest.is_empty() || rest.starts_with('\\'))
+                .map(|rest| (r.len(), rest.to_owned()))
+        })
+        .max_by_key(|(len, _)| *len)
+        .map_or(p.clone(), |(_, rest)| rest);
+    weight(&rest)
 }
 
 fn extension(path: &str) -> &str {
@@ -502,7 +527,8 @@ impl RansomEngine {
         if changes_existing && !m.modified {
             m.modified = true;
             st.modified = st.modified.saturating_add(1);
-            st.window.push_back((a.time, weight(&a.path)));
+            st.window
+                .push_back((a.time, weight_below(&a.path, &cfg.roots)));
             if st.window.len() > 65_536 {
                 st.window.pop_front();
                 window_overflow = 1;
@@ -913,5 +939,15 @@ mod tests {
         assert_ne!(FileIdentity::path("a"), FileIdentity::path("b"));
         assert!((weight(r"C:\Users\u\AppData\Local\Temp\x.txt") - 0.25).abs() < f64::EPSILON);
         assert!((weight(r"C:\Users\u\AppData\Roaming\App\x.txt") - 1.0).abs() < f64::EPSILON);
+        // Below a protected root only the remainder is weighed.
+        let roots = vec!["/tmp/run1/Users/ann".to_owned()];
+        assert!((weight_below("/tmp/run1/Users/ann/doc.txt", &roots) - 1.0).abs() < f64::EPSILON);
+        assert!(
+            (weight_below("/tmp/run1/Users/ann/build/x.o", &roots) - 0.25).abs() < f64::EPSILON
+        );
+        assert!(
+            (weight_below("/tmp/run1/Users/annex/doc.txt", &roots) - 0.25).abs() < f64::EPSILON
+        );
+        assert!((weight_below("/tmp/other.txt", &[]) - 0.25).abs() < f64::EPSILON);
     }
 }
