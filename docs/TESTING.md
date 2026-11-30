@@ -465,3 +465,62 @@ The target CPU baseline is x86-64-v1 (SSE2). Release binaries must also run on o
   report 0 Malicious / 0 Suspicious with the model on.
 - Latency: `cargo run -p av-scan --release --example ml_latency -- <FILE|DIR>...` (extraction,
   vectorization and evaluation per file, median of 5 runs; median/p95/max over the files).
+
+## 20. Driver protocol (Phase 10 WP B1, D-210)
+
+No driver is loaded, installed or started by any test, locally or on CI (the driver runs only in
+the maintainer's test-signing VM, `docs/VM_SETUP.md`, PHASE10_PLAN §6).
+
+- `av-driver-proto` unit tests: the exact byte layout of an `ExecRequest`, `ExecVerdict`, `Stats`
+  and every control message; the port name constants; the driver entry points
+  (`encode_exec_request`, `encode_stats`, `decode_exec_verdict`, `decode_control`) check kind and
+  length, and `decode_control` refuses more than 24 bytes before decoding; header errors
+  (truncation, magic, version, kind, reserved, trailing bytes, body lengths); request field rules
+  (PID, IMAGE/DATA exclusivity, unknown flags, cut-path flag only on a full path, unit count vs
+  body length, the 1,024-unit cap, NUL units, reserved bytes, creation time 0 allowed); unknown codes and
+  non-zero reserved bytes in verdicts, modes and statistics; the Filter Manager header layout.
+  Seeded property tests (xorshift, no dependency): 20,000 random valid messages round-trip
+  canonically and every prefix and extension fails; 5,000 single-byte mutations either fail or
+  re-encode to the mutated bytes; 50,000 random bodies behind valid headers never panic and are
+  canonical when accepted (the test asserts that over 1,000 are accepted, so the property is not
+  vacuous). `cargo check -p av-driver-proto --target x86_64-unknown-none` checks the `no_std`
+  build.
+- Fuzz target `driver_proto_decode` (`fuzz/`): every decoder (generic, both directions,
+  `decode_exec_verdict`, `decode_control`) never panics and agrees with the others; accepted
+  messages pass `validate`, re-encode to the same bytes and are refused by a one-byte-short
+  buffer; the same after splitting a Filter Manager header. Seed inputs: one valid message of
+  each kind, with and without the Filter Manager header (generated, not committed).
+
+## 21. Driver client, dispatcher and `av-cli driver` (Phase 10 WP B2, D-211, D-212, D-214)
+
+Still no driver anywhere: every test runs against `av_driver_client::mock::MockPort`, a scripted
+driver that refuses replies after its own timeout (as `ERROR_FLT_NO_WAITER_FOR_REPLY` does) and
+decodes replies and control messages with the driver's own entry points (`decode_exec_verdict`,
+`decode_control`).
+
+- `av-driver-client` unit tests: the exactly-once answer slot, saturating counters, the default
+  reply deadline below the driver timeout, both readings of the transferred byte count.
+- Integration tests (`crates/av-driver-client/tests/dispatch.rs`): verdicts follow scan results
+  (clean/suspicious allow, malicious block, failed scan → allow with the error fallback); a held
+  scan is answered `Allow` **while the mock driver still waits** and is then reported once as a
+  late result; `block_suspicious` and the session mode reach the driver; a full queue is answered
+  at once with the overload fallback; garbage, service-direction messages and a request without a
+  reply buffer are counted and reported while the next request is still served; `Stats` arrive
+  through the get loop without a reply; a disconnect stops the receivers and is reported once per
+  receiver; `stop()` answers the running and the queued request at once (the running scan is
+  reported late, the queued one never scanned); 300 concurrent requests get exactly one in-time
+  reply each with the right message and request IDs; a refused mode or a bad setting (zero
+  threads, a deadline at or above the driver timeout) prevents start; controls and `read_stats`
+  without a dispatcher (requests meanwhile answered `Allow` and counted, driver refusals passed
+  on, no statistics → error).
+- Windows-only unit tests (`av-driver-client::windows`, Windows CI runner):
+  `FILTER_MESSAGE_HEADER` / `FILTER_REPLY_HEADER` sizes and offsets match the protocol's
+  statement; connecting to a port that does not exist fails cleanly; `HRESULT_FROM_NT` and Win32
+  forms of the driver's statuses map to the same errors.
+- `av-cli` (`driver` module tests, Linux): `run_listen` with the real engine over the mock driver
+  blocks an EICAR file (built at run time), allows a clean file, fails open on a missing file,
+  sets the mode first and ends with the driver's statistics; a disconnect ends the session with
+  exit code 3; statistics render in the driver's counter order. `av-cli driver …` exits with an
+  error outside Windows.
+- VM acceptance (PHASE10_PLAN §6, maintainer): the real port, `STATUS_TIMEOUT`, the
+  transferred-length reading, the `fltlib` status form and the deadlock test are verified there.

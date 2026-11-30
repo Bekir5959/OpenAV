@@ -784,6 +784,7 @@ committed):
 | Source | Licence | What was taken |
 |---|---|---|
 | HydraDragonAntivirus | GPL-2.0 / AGPL-3.0 | Ideas only, from a written review (`docs/PLAN_ADDENDUM_HYDRADRAGON.md`); its source was not copied or read-and-rewritten (D-04, clean room) |
+| Windows-driver-samples, `filesys/miniFilter/scanner` (Microsoft) | MIT | The user-mode pattern of overlapped `FilterGetMessage` calls with synchronous `FilterReplyMessage` from worker threads (`av-driver-client`, D-212); no code copied |
 | pe-sieve (hasherezade) | BSD-2-Clause | Approach for comparing loaded images with files on disk (planned, Phase 6) |
 | pefile 2024.8.26, signify 0.7.1, scikit-learn `FeatureHasher`, NumPy reductions | MIT, MIT, BSD-3-Clause, BSD-3-Clause | Their observable behaviour, reproduced bit for bit by `av-ml::features` for EMBER2024 feature parity (D-120, D-121); the copied tables are listed in section 1a |
 | Published research cited in `docs/RESEARCH.md` and `docs/THREAT_MODEL.md` (EMBER papers, monotonic classifiers, confident learning, vendor and CVE write-ups) | various | Ideas and threat scenarios; cited with links |

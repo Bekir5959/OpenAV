@@ -216,8 +216,69 @@ enum Command {
         #[arg(long, value_enum, default_value_t = Format::Human)]
         format: Format,
     },
+    /// Phase 10 minifilter client (Windows, test-signing VM only; docs/PHASE10_PLAN.md). The
+    /// driver accepts one client at a time and returns to audit mode when it disconnects.
+    Driver {
+        #[command(subcommand)]
+        command: DriverCommand,
+    },
     /// Print version, rule and limit information.
     Version,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum DriverModeArg {
+    /// No requests; everything is allowed.
+    Off,
+    /// Requests are answered and counted, never applied (default).
+    Audit,
+    /// Block verdicts fail the image mapping.
+    Enforce,
+}
+
+#[derive(Subcommand)]
+enum DriverCommand {
+    /// Print the driver's statistics. Requests that arrive meanwhile are answered `allow`.
+    Status {
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = Format::Human)]
+        format: Format,
+    },
+    /// Connect, set the mode and answer the driver's execution requests with the engine's
+    /// verdict (fail open on timeouts, errors and overload) until the driver disconnects or
+    /// `--for-secs` passes; exits 3 if anything was lost.
+    Listen {
+        /// Driver mode for this session.
+        #[arg(long, value_enum, default_value_t = DriverModeArg::Audit)]
+        mode: DriverModeArg,
+        /// Also block suspicious images (has an effect in enforce mode only).
+        #[arg(long)]
+        block_suspicious: bool,
+        /// Stop after this many seconds.
+        #[arg(long)]
+        for_secs: Option<u64>,
+        /// Scan threads.
+        #[arg(long, default_value_t = 4)]
+        workers: usize,
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = Format::Human)]
+        format: Format,
+        /// Extra YARA rule directory (repeatable).
+        #[arg(long = "rules")]
+        rule_dirs: Vec<PathBuf>,
+        /// Do not load the built-in rule pack.
+        #[arg(long)]
+        no_builtin_rules: bool,
+        /// SHA-256 hash database file (text, or AVHASHDB v2 of kind malicious).
+        #[arg(long)]
+        hashdb: Option<PathBuf>,
+        /// Clean-hash list (text, or AVHASHDB v2 of kind clean).
+        #[arg(long)]
+        clean_hashdb: Option<PathBuf>,
+        /// Extra signer list (TOML) merged into the bundled list.
+        #[arg(long)]
+        signers: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -493,6 +554,7 @@ fn main() -> ExitCode {
             for_secs,
         } => run_behave_command(&mut out, format, rules_dir, events, for_secs),
         Command::Amsi { command } => run_amsi_command(&mut out, command),
+        Command::Driver { command } => run_driver_command(&mut out, command),
         Command::Memscan {
             pid,
             all,
@@ -1132,6 +1194,132 @@ fn run_amsi_command(out: &mut impl Write, command: AmsiCommand) -> ExitCode {
 #[cfg(not(windows))]
 fn run_amsi_command(_out: &mut impl Write, _command: AmsiCommand) -> ExitCode {
     fail("the AMSI provider is Windows-only")
+}
+
+#[cfg(windows)]
+fn run_driver_command(out: &mut impl Write, command: DriverCommand) -> ExitCode {
+    use av_cli::driver::{DriverEvent, ListenOptions, run_listen};
+    use av_driver_client::client::read_stats;
+    use av_driver_client::windows::CommPort;
+    use av_driver_proto::{Mode, PORT_NAME};
+    use std::sync::Arc;
+
+    fn write_driver_line(out: &mut impl Write, format: Format, event: &DriverEvent) -> bool {
+        match format {
+            Format::Jsonl => writeln!(out, "{}", event.to_json()).is_ok(),
+            Format::Human => writeln!(out, "{}", event.to_human()).is_ok(),
+        }
+    }
+
+    let port = match CommPort::connect(PORT_NAME) {
+        Ok(p) => p,
+        Err(e) => {
+            return fail(&format!(
+                "cannot connect to the driver port {PORT_NAME}: {e}"
+            ));
+        }
+    };
+    match command {
+        DriverCommand::Status { format } => {
+            match read_stats(&port, std::time::Duration::from_secs(5)) {
+                Ok(reading) => {
+                    let ok = write_driver_line(out, format, &DriverEvent::Stats(reading.stats));
+                    if reading.answered > 0 || reading.undecodable > 0 {
+                        eprintln!(
+                            "answered {} request(s) with allow while waiting ({} reply                              failure(s)); {} undecodable message(s)",
+                            reading.answered, reading.reply_failures, reading.undecodable
+                        );
+                    }
+                    if ok && reading.reply_failures == 0 && reading.undecodable == 0 {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(3)
+                    }
+                }
+                Err(e) => fail(&e.to_string()),
+            }
+        }
+        DriverCommand::Listen {
+            mode,
+            block_suspicious,
+            for_secs,
+            workers,
+            format,
+            rule_dirs,
+            no_builtin_rules,
+            hashdb,
+            clean_hashdb,
+            signers,
+        } => {
+            let opts = EngineOptions {
+                builtin_rules: !no_builtin_rules,
+                rule_dirs,
+                hashdb,
+                clean_hashdb,
+                signers,
+                fuzzy_families: None,
+                icon_references: None,
+                limits: ScanLimits::default(),
+            };
+            let engine = match build_engine(&opts) {
+                Ok(e) => Arc::new(e),
+                Err(e) => return fail(&e),
+            };
+            let listen = ListenOptions {
+                mode: match mode {
+                    DriverModeArg::Off => Mode::Off,
+                    DriverModeArg::Audit => Mode::Audit,
+                    DriverModeArg::Enforce => Mode::Enforce,
+                },
+                block_suspicious,
+                duration: for_secs.map(std::time::Duration::from_secs),
+                workers,
+            };
+            let mut output_failures = 0u64;
+            let result = run_listen(Arc::new(port), engine, &listen, &mut |event| {
+                if !write_driver_line(out, format, event) {
+                    output_failures = output_failures.saturating_add(1);
+                }
+            });
+            match result {
+                Ok(summary) => {
+                    let m = &summary.metrics;
+                    eprintln!(
+                        "received {} | scanned replies {} | blocks sent {} | fallbacks: timeout {} \
+                         overloaded {} error {} | late results {} | reply failures {} | too late {} \
+                         | decode errors {} | dropped output {}{}",
+                        m.received,
+                        m.scan_replies,
+                        m.blocks_sent,
+                        m.fallback_timeout,
+                        m.fallback_overloaded,
+                        m.fallback_error,
+                        m.late_results,
+                        m.reply_failures,
+                        m.replies_too_late,
+                        m.decode_errors,
+                        summary.dropped_events,
+                        if summary.disconnected {
+                            " | driver disconnected"
+                        } else {
+                            ""
+                        }
+                    );
+                    if output_failures > 0 {
+                        ExitCode::from(3)
+                    } else {
+                        ExitCode::from(summary.exit_code())
+                    }
+                }
+                Err(e) => fail(&e),
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn run_driver_command(_out: &mut impl Write, _command: DriverCommand) -> ExitCode {
+    fail("the driver client is Windows-only (test-signing VM, docs/PHASE10_PLAN.md)")
 }
 
 /// `av-cli icon-hash`: one line (or JSON object) per file; exit code 3 when any file has no

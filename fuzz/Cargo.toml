@@ -27,6 +27,8 @@ av-memscan = { path = "../crates/av-memscan" }
 av-rar-proto = { path = "../crates/av-rar-proto" }
 # Permissive emulation protocol (Phase 6.5, D-102).
 av-emu-proto = { path = "../crates/av-emu-proto" }
+# Driver <-> service messages (Phase 10).
+av-driver-proto = { path = "../crates/av-driver-proto" }
 # The emulator worker library (AGPL, libmwemu inside) for emu_worker_run (D-107).
 av-emu-worker = { path = "../crates/av-emu-worker" }
 # The EMBER2024 v3 feature extractor (Phase 7 WP A, D-123).
@@ -173,6 +175,13 @@ bench = false
 [[bin]]
 name = "rar_proto_decode"
 path = "fuzz_targets/rar_proto_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "driver_proto_decode"
+path = "fuzz_targets/driver_proto_decode.rs"
 test = false
 doc = false
 bench = false

@@ -24,6 +24,7 @@ use av_sig::SignerList;
 use serde::Serialize;
 
 pub mod behave;
+pub mod driver;
 pub mod fuzzy;
 pub mod hashdb;
 pub mod memscan;

@@ -318,6 +318,8 @@ dependencies = [
  "av-behavior",
  "av-core",
  "av-device",
+ "av-driver-client",
+ "av-driver-proto",
  "av-fs",
  "av-memscan",
  "av-quarantine",
@@ -351,6 +353,18 @@ dependencies = [
  "tempfile",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "av-driver-client"
+version = "0.0.1"
+dependencies = [
+ "av-driver-proto",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "av-driver-proto"
+version = "0.0.1"
 
 [[package]]
 name = "av-emu-proto"
