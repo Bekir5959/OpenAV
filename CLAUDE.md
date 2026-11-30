@@ -333,6 +333,10 @@ Phase 9).
   do not add push/PR triggers. Trigger it after meaningful code changes (new features, fixes that
   need a Windows run, dependency or toolchain changes) or before a merge — not for documentation
   or other trivial commits.
+- `.github/workflows/focus.yml` (manual) re-runs only selected Windows builds, package tests and
+  `#[ignored]` acceptance tests on a branch, to iterate on a CI failure without the full ~50-minute
+  `ci.yml`. A focused run is **never** an acceptance result: before a phase counts as done or a
+  branch is merged, a full `ci.yml` run on that exact tree must be green.
 
 - Work on feature branches; never push to a branch you were not asked to use.
 - Commit messages and PR descriptions in English. Do not commit secrets, datasets or samples.
