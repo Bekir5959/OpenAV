@@ -59,6 +59,13 @@ opt-level = 3
 [profile.dev.package.perpetual]
 opt-level = 3
 
+# SHA-256 runs over whole program images in debug builds (IPC client verification, the integrity
+# monitor): unoptimized it takes seconds per debug image (hundreds of MB with debug info), which
+# pushed client verification past the IPC deadline in the CI test build. Release builds are
+# unaffected.
+[profile.dev.package.sha2]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! AppContainer + job object + handle list + mitigations (Windows).
+//!
+//! The child gets the caller's environment plus the profile variables AppContainer process
+//! creation needs ([`PROFILE_VARIABLES`]); nothing else is inherited.
 
 use std::ffi::{OsStr, c_void};
 use std::fs::File;
@@ -276,6 +279,44 @@ fn command_line(cmd: &SandboxCommand) -> Vec<u16> {
     line
 }
 
+/// Profile variables that process creation for an AppContainer reads from the new process's
+/// environment block (it derives the container's own folders, e.g. its `LocalAppData`
+/// package directory, from them): without them `CreateProcessW` fails with
+/// `ERROR_ENVVAR_NOT_FOUND` (203). They name directories of the calling account, not secrets.
+const PROFILE_VARIABLES: &[&str] = &[
+    "SystemRoot",
+    "SystemDrive",
+    "windir",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "ALLUSERSPROFILE",
+    "ProgramData",
+    "PUBLIC",
+    "USERNAME",
+    "USERDOMAIN",
+];
+
+/// The caller's environment plus every [`PROFILE_VARIABLES`] entry it does not set itself, taken
+/// from this process (names compare case-insensitively, as Windows does).
+fn with_profile_variables(
+    env: &[(std::ffi::OsString, std::ffi::OsString)],
+    parent: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    let mut out = env.to_vec();
+    for name in PROFILE_VARIABLES {
+        let present = out
+            .iter()
+            .any(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(name));
+        if !present && let Some(value) = parent(name) {
+            out.push(((*name).into(), value));
+        }
+    }
+    out
+}
+
 fn environment_block(env: &[(std::ffi::OsString, std::ffi::OsString)]) -> Vec<u16> {
     let mut pairs: Vec<(String, Vec<u16>)> = env
         .iter()
@@ -501,7 +542,7 @@ pub(crate) fn spawn(cmd: &SandboxCommand, policy: &SandboxPolicy) -> io::Result<
 
     let app = wide(cmd.program.as_os_str());
     let mut line = command_line(cmd);
-    let env = environment_block(&cmd.env);
+    let env = environment_block(&with_profile_variables(&cmd.env, |n| std::env::var_os(n)));
     let cwd = wide(cmd.current_dir.as_os_str());
     // SAFETY: an all-zero PROCESS_INFORMATION is a valid output buffer.
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
@@ -609,6 +650,26 @@ mod tests {
     fn system32() -> std::path::PathBuf {
         let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
         std::path::PathBuf::from(root).join("System32")
+    }
+
+    #[test]
+    fn profile_variables_are_added_only_when_missing() {
+        let env = vec![
+            ("TEMP".into(), "C:\\t".into()),
+            ("localappdata".into(), "C:\\mine".into()),
+        ];
+        let out = with_profile_variables(&env, |n| Some(format!("parent-{n}").into()));
+        assert!(out.contains(&("TEMP".into(), "C:\\t".into())));
+        // The caller's own value wins (case-insensitive name).
+        assert!(out.contains(&("localappdata".into(), "C:\\mine".into())));
+        assert!(!out.iter().any(|(k, _)| k == "LOCALAPPDATA"));
+        assert!(out.contains(&("USERPROFILE".into(), "parent-USERPROFILE".into())));
+        assert_eq!(out.len(), env.len() + PROFILE_VARIABLES.len() - 1);
+        // Nothing is invented when the parent does not have a variable either.
+        assert_eq!(with_profile_variables(&env, |_| None), env);
+        // The block is sorted, NUL-separated and ends with two NULs.
+        let block = environment_block(&out);
+        assert_eq!(&block[block.len() - 2..], &[0, 0]);
     }
 
     #[test]

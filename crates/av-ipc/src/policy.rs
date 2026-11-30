@@ -144,12 +144,35 @@ pub struct Verifier {
 }
 
 impl Verifier {
-    /// A verifier for these images.
+    /// A verifier for these images. The hash cache is primed now: each image is hashed again
+    /// between two `stat`s, and an image whose size and modification time did not change during
+    /// the hash and whose content is the allowed one is cached, so the first connection of a
+    /// client does not hash a large image under the client's I/O deadline. An image that
+    /// changed in between, or differs from its allowed hash, is not cached (it is hashed again,
+    /// and refused, when it connects).
     #[must_use]
     pub fn new(allowed: Vec<AllowedImage>) -> Self {
+        let mut cache = Vec::new();
+        for a in &allowed {
+            let stamp = |p: &Path| {
+                std::fs::metadata(p)
+                    .ok()
+                    .map(|m| (m.len(), m.modified().ok()))
+            };
+            let before = stamp(&a.path);
+            let hash = file_sha256(&a.path).ok();
+            let after = stamp(&a.path);
+            if let (Some((len, modified)), Some(h)) = (before, hash)
+                && after == before
+                && h == a.sha256
+                && !cache.iter().any(|(p, ..): &CachedHash| *p == a.path)
+            {
+                cache.push((a.path.clone(), len, modified, h));
+            }
+        }
         Self {
             allowed,
-            cache: Mutex::new(Vec::new()),
+            cache: Mutex::new(cache),
         }
     }
 
@@ -258,6 +281,30 @@ mod tests {
         );
         // Replaced binary at the allowed path.
         std::fs::write(&cli, b"cli evil, longer").unwrap();
+        assert_eq!(
+            v.verify(peer(&cli, true)).unwrap_err(),
+            Denied::ImageChanged(cli.clone())
+        );
+    }
+
+    #[test]
+    fn the_hash_cache_is_primed_only_with_the_allowed_content() {
+        let d = tempfile::tempdir().unwrap();
+        let cli = d.path().join("av-cli");
+        std::fs::write(&cli, b"cli v1").unwrap();
+        let allowed = AllowedImage {
+            role: ClientRole::Cli,
+            path: cli.clone(),
+            sha256: file_sha256(&cli).unwrap(),
+        };
+        let v = Verifier::new(vec![allowed.clone()]);
+        assert_eq!(v.cache.lock().unwrap().len(), 1, "primed at start");
+        assert_eq!(v.verify(peer(&cli, true)).unwrap().role, ClientRole::Cli);
+        // The image changed (same length) after its allowed hash was taken and before the
+        // verifier was built: nothing is cached for it, and it is refused.
+        std::fs::write(&cli, b"cli v2").unwrap();
+        let v = Verifier::new(vec![allowed]);
+        assert!(v.cache.lock().unwrap().is_empty());
         assert_eq!(
             v.verify(peer(&cli, true)).unwrap_err(),
             Denied::ImageChanged(cli.clone())

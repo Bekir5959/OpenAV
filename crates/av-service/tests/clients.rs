@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! The clients of the service (Phase 9 WP J, D-178, D-179): the real `av-cli service …`,
-//! `av-cli tlog verify` and `av-agent` programs against a service core running in this test
-//! process. The service allows exactly the client program under test (by path and SHA-256), and
+//! `av-cli tlog verify` programs against a service core running in this test process (the
+//! `av-agent` tests live in that package, `crates/av-agent/tests/relay.rs`, where Cargo builds
+//! the program for them). The service allows exactly the client program under test (by path and SHA-256), and
 //! the clients verify that the endpoint is served by this test binary (`--server`).
 
 #![allow(
@@ -15,9 +16,8 @@
 
 mod common;
 
-use std::io::BufRead;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::time::Duration;
 
 use av_ipc::policy::{AllowedImage, ClientRole, file_sha256};
@@ -313,75 +313,4 @@ fn tlog_verify_reports_intact_tampered_and_sealed_segments() {
         .output()
         .unwrap();
     assert_eq!(o.status.code(), Some(1), "{}", text(&o.stdout));
-}
-
-/// Runs `av-agent` in the background and collects its JSON lines.
-fn spawn_agent(inst: &Install, server: &Path, secs: u64) -> std::process::Child {
-    Command::new(built("av-agent"))
-        .args(["--endpoint", &inst.endpoint.0, "--server"])
-        .arg(server)
-        .args([
-            "--interval-secs",
-            "1",
-            "--for-secs",
-            &secs.to_string(),
-            "--format",
-            "jsonl",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap()
-}
-
-#[test]
-fn agent_relays_new_alarms_to_its_session() {
-    let inst = Install::new();
-    let (core, running) = start_for(&inst, &built("av-agent"), ClientRole::Agent);
-    core.alarm("test.before", "written before the agent connected");
-    let mut child = spawn_agent(&inst, &me(), 8);
-    let stdout = child.stdout.take().unwrap();
-    let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
-    let reader = std::thread::spawn(move || {
-        for line in std::io::BufReader::new(stdout).lines() {
-            let line = line.unwrap();
-            tx.send(serde_json::from_str(&line).unwrap()).unwrap();
-        }
-    });
-    let first = rx.recv_timeout(Duration::from_secs(20)).unwrap();
-    assert_eq!(first["type"], "agent_connected", "{first}");
-    core.alarm("test.after", "written after the agent connected");
-    let mut seen = Vec::new();
-    while let Ok(v) = rx.recv_timeout(Duration::from_secs(20)) {
-        seen.push(v);
-    }
-    assert!(child.wait().unwrap().success());
-    reader.join().unwrap();
-    let kinds: Vec<&str> = seen
-        .iter()
-        .filter(|v| v["type"] == "agent_record")
-        .map(|v| v["record"]["kind"].as_str().unwrap())
-        .collect();
-    assert_eq!(kinds, ["test.after"], "{seen:?}");
-    // The agent only reads: no alarm about it on the service side.
-    assert!(alarms_of(&core, "tamper.ipc_client").is_empty());
-    running.stop();
-}
-
-#[test]
-fn agent_reports_an_untrusted_server_and_sends_nothing() {
-    let inst = Install::new();
-    let (core, running) = start_for(&inst, &built("av-agent"), ClientRole::Agent);
-    let child = spawn_agent(&inst, &inst.worker, 3);
-    let o = child.wait_with_output().unwrap();
-    assert!(o.status.success());
-    let v = json_lines(&o);
-    let untrusted: Vec<_> = v
-        .iter()
-        .filter(|x| x["type"] == "agent_untrusted_server")
-        .collect();
-    assert_eq!(untrusted.len(), 1, "reported once: {v:?}");
-    assert!(v.iter().all(|x| x["type"] != "agent_connected"));
-    assert_no_request_received(&common::records(&core));
-    running.stop();
 }

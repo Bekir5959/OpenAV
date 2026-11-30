@@ -498,10 +498,16 @@ SCM stop and configuration changes, watchdog) belong to the WP K Windows CI step
 
 ## 21. Service clients (Phase 9 WP J, D-178, D-179)
 
-`crates/av-service/tests/clients.rs` runs the real `av-cli` and `av-agent` programs (built by
-`cargo test --workspace`) against a service core in the test process; the service allows exactly
-the program under test (path + SHA-256) and the clients are told to expect the test binary as
-the server (`--server`).
+`crates/av-service/tests/clients.rs` runs the real `av-cli` program (built by
+`cargo test --workspace` for av-cli's own integration tests) and `crates/av-agent/tests/relay.rs`
+the real `av-agent` program (`CARGO_BIN_EXE_av-agent`: a program is built only for the
+integration tests of its own package, so the agent tests live there and share the service's test
+helpers) against a service core in the test process; the service allows exactly the program
+under test (path + SHA-256) and the clients are told to expect the test binary as the server
+(`--server`). The service's client verifier primes its hash cache at start (image hashed between
+two `stat`s, cached only when unchanged and equal to the allowed hash), so a client's first
+request is not delayed by hashing a large debug image under the IPC deadline; `sha2` is built
+optimized in the dev profile for the same reason.
 
 | Test | What it shows |
 |---|---|
@@ -509,8 +515,8 @@ the server (`--server`).
 | `cli_refuses_an_unexpected_server` | a client expecting another server image exits 3 and sends nothing |
 | `cli_privileged_verbs_need_the_cli_role` | `check` from an image allowed only as agent: exit 3, one `tamper.ipc_client` alarm |
 | `tlog_verify_reports_intact_tampered_and_sealed_segments` | intact log (0), an edited record (1, JSON names the current segment), after the service sealed it (0, sealed segment listed), a wrong key (1) |
-| `agent_relays_new_alarms_to_its_session` | the agent relays an alarm written after it connected and not one written before |
-| `agent_reports_an_untrusted_server_and_sends_nothing` | wrong server image: one `agent_untrusted_server` line, no connection, no service-side alarm |
+| `agent_relays_new_alarms_to_its_session` (av-agent) | the agent relays an alarm written after it connected and not one written before |
+| `agent_reports_an_untrusted_server_and_sends_nothing` (av-agent) | wrong server image: one `agent_untrusted_server` line, no connection, no service-side alarm |
 
 Unit tests: `av-cli::service` (exit codes, escaping, summaries, mismatched responses as errors,
 request bounds, target resolution, verification rendering), `av-agent` (escaped lines, JSON,
