@@ -635,20 +635,243 @@ fn self_decryption_with_a_clean_body_is_suspicious() {
     }
 }
 
+fn nothing_happens(_request: &Request, _sample: &[u8]) -> Facts {
+    Facts::default()
+}
+
 /// A candidate whose emulation does not write and execute is no evidence: the infected-looking
-/// host keeps its static verdict (Clean, the W+X section's 20 points) and no child.
+/// host keeps its static verdict (Clean, the W+X section's 20 points) and no child. The host
+/// carries a packing indication (the W+X section), so a host whose candidate is not its entry
+/// point (EPO) is also emulated from the entry point (D-246): two runs, and what only the
+/// entry-point run unpacks is found there, as `EMU-WX-EXEC`, never as `VIRUS-SELF-DECRYPT`.
 #[test]
 fn candidates_that_do_not_self_decrypt_are_not_evidence() {
     for (what, host) in hosts() {
-        let (worker, count) = fake_worker_to(decrypts_from_the_entry_point_only);
+        let runs = if what.ends_with("Epo") { 2 } else { 1 };
+        let (worker, count) = fake_worker_to(nothing_happens);
         let r = scan(&engine(worker, 4), "host.exe", &host);
-        assert_eq!(launched(&count), 1, "{what}");
+        assert_eq!(launched(&count), runs, "{what}");
+        assert_eq!(r.stats.as_ref().unwrap().emulations, runs as u64, "{what}");
         assert!(!has_emu_signal(&r), "{what}: {:?}", r.signals);
-        assert!(!ids(&r).contains(&VIRUS_SELF_DECRYPT_ID));
         assert!(r.children.is_empty(), "{what}");
         assert_eq!((r.verdict, r.score), (Verdict::Clean, 20), "{what}");
         assert!(r.status.is_complete(), "{what}: {:?}", r.status);
+
+        let (worker, count) = fake_worker_to(decrypts_from_the_entry_point_only);
+        let r = scan(&engine(worker, 4), "host.exe", &host);
+        assert_eq!(launched(&count), runs, "{what}");
+        assert!(!ids(&r).contains(&VIRUS_SELF_DECRYPT_ID));
+        if what.ends_with("Epo") {
+            // The owed entry-point run: the packer path, with its own signal and child.
+            assert!(ids(&r).contains(&EMU_WX_EXEC_ID), "{what}: {:?}", r.signals);
+            assert_eq!(
+                found_eicar(&r),
+                [format!("host.exe / <emu-dump:0x{DUMP_AT:X}>")],
+                "{what}"
+            );
+            assert_eq!(r.verdict, Verdict::Malicious, "{what}");
+        } else {
+            // The entry point is the candidate: it was emulated as one (from its address).
+            assert!(!has_emu_signal(&r), "{what}: {:?}", r.signals);
+            assert!(r.children.is_empty(), "{what}");
+            assert_eq!((r.verdict, r.score), (Verdict::Clean, 20), "{what}");
+        }
+        assert!(r.status.is_complete(), "{what}: {:?}", r.status);
     }
+}
+
+/// An EPO host whose code holds `decoys` more `call rel32` into the last section (written
+/// over its `int3` padding), none of them the entry point.
+fn host_with_decoy_calls(decoys: u32) -> Vec<u8> {
+    let mut host = tk::emu::infected_host(Bits::Pe64, Infection::Epo);
+    for i in 0..decoys {
+        let at = 0x500 + 5 * i as usize;
+        assert!(
+            host[at..at + 5].iter().all(|&b| b == 0xcc),
+            "padding at {at:#x}"
+        );
+        let from = 0x1100 + 5 * i;
+        let rel = (0x3100 + 0x10 * i).wrapping_sub(from + 5);
+        host[at] = 0xe8;
+        host[at + 1..at + 5].copy_from_slice(&rel.to_le_bytes());
+    }
+    host
+}
+
+/// Audit E-1 (D-246): decoy branches into the last section cannot keep the entry point of a
+/// file with a packing indication from being emulated. With four candidates and a cap of four,
+/// three candidate runs are made, the fourth candidate is `Partial` with the reason, and the
+/// last emulation is the entry-point run, whose unpacked EICAR convicts the file. With a single
+/// emulation left the first candidate takes it and the object says that its entry point was
+/// not emulated.
+#[test]
+fn decoy_candidates_do_not_replace_the_entry_point_run() {
+    let host = host_with_decoy_calls(3);
+    let (worker, count) = fake_worker_to(decrypts_from_the_entry_point_only);
+    let r = scan(&engine(worker, 4), "host.exe", &host);
+    assert_eq!(launched(&count), 4);
+    assert!(ids(&r).contains(&EMU_WX_EXEC_ID), "{:?}", r.signals);
+    assert!(!ids(&r).contains(&VIRUS_SELF_DECRYPT_ID));
+    assert_eq!(
+        found_eicar(&r),
+        [format!("host.exe / <emu-dump:0x{DUMP_AT:X}>")]
+    );
+    assert_eq!(r.verdict, Verdict::Malicious);
+    assert_eq!(
+        r.status,
+        ScanStatus::partial(
+            "infector candidate 0x3120: emulation not run: limit of 4 emulations per scan \
+             reached (one emulation is kept for the entry point)"
+        )
+    );
+
+    // More candidates than the finder keeps: still the entry-point run, and every reason.
+    let (worker, count) = fake_worker_to(decrypts_from_the_entry_point_only);
+    let r = scan(&engine(worker, 4), "host.exe", &host_with_decoy_calls(6));
+    assert_eq!(launched(&count), 4);
+    assert_eq!(r.verdict, Verdict::Malicious);
+    assert!(
+        reasons(&r).contains("further candidate(s) beyond the limit"),
+        "{}",
+        reasons(&r)
+    );
+
+    // One emulation in all: the candidate found first runs, the rest is named.
+    let (worker, count) = fake_worker_to(decrypts_from_the_entry_point_only);
+    let r = scan(&engine(worker, 1), "host.exe", &host);
+    assert_eq!(launched(&count), 1);
+    assert!(!has_emu_signal(&r), "{:?}", r.signals);
+    assert_eq!(r.verdict, Verdict::Clean);
+    let why = reasons(&r);
+    assert!(
+        why.contains(
+            "entry point not emulated: the infector candidate runs used the limit of 1 \
+             emulations per scan"
+        ),
+        "{why}"
+    );
+    assert!(
+        why.contains("infector candidate 0x3100: emulation not run: limit of 1"),
+        "{why}"
+    );
+
+    // A candidate that self-decrypts ends the search: no entry-point run is owed any more.
+    let (worker, count) = fake_worker_to(decrypts_from_the_decoder);
+    let r = scan(&engine(worker, 4), "host.exe", &host);
+    assert_eq!(launched(&count), 1);
+    assert!(ids(&r).contains(&VIRUS_SELF_DECRYPT_ID));
+    assert!(r.status.is_complete(), "{:?}", r.status);
+}
+
+fn clean_dump_then_unsupported(_sample: &[u8]) -> Facts {
+    let mut facts = clean_dump(&[]);
+    facts.status = Some(av_scan::emu::EmuStatus::Unsupported);
+    facts
+}
+
+fn clean_dump_then_out_of_instructions(_sample: &[u8]) -> Facts {
+    let mut facts = clean_dump(&[]);
+    facts
+        .events
+        .push(Event::BudgetExhausted(EmuBudget::Instructions));
+    facts.status = Some(av_scan::emu::EmuStatus::BudgetExhausted);
+    facts
+}
+
+fn clean_dump_then_fault(_sample: &[u8]) -> Facts {
+    let mut facts = clean_dump(&[]);
+    facts.status = Some(av_scan::emu::EmuStatus::Faulted);
+    facts
+}
+
+/// Audit E-2 (D-246): an emulation that did not end by itself lowers nothing. A sample that
+/// writes and runs a harmless stub and then stops the emulator (an unsupported API, the
+/// instruction budget, a fault) before its real payload keeps every packer point; the clean
+/// dump is still reported (`EMU-UNPACKED-CLEAN`, Info) and says that it changed nothing.
+#[test]
+fn incomplete_emulation_does_not_cap_the_packer_indicators() {
+    let upx = upx_named_pe();
+    let static_only = scan(
+        &Engine::new(
+            EngineConfig::default(),
+            RuleSet::builtin().unwrap(),
+            HashDb::new(),
+        )
+        .unwrap(),
+        "u.exe",
+        &upx,
+    );
+    assert!(packer_points(&static_only) > 35);
+    let responders: [(fake_emu::Respond, &str); 3] = [
+        (clean_dump_then_unsupported, "unsupported"),
+        (clean_dump_then_out_of_instructions, "budget"),
+        (clean_dump_then_fault, "fault"),
+    ];
+    for (respond, what) in responders {
+        let (worker, count) = fake_worker(respond);
+        let r = scan(&engine(worker, 4), "u.exe", &upx);
+        assert_eq!(launched(&count), 1, "{what}");
+        assert!(!r.status.is_complete(), "{what}: {:?}", r.status);
+        assert_eq!(
+            packer_points(&r),
+            packer_points(&static_only),
+            "{what}: {:?}",
+            r.signals
+        );
+        assert_eq!((r.verdict, r.score), (Verdict::Clean, 35), "{what}");
+        assert!(
+            r.signals.iter().all(|s| !s.reason.contains("counted")),
+            "{what}: {:?}",
+            r.signals
+        );
+        let info = r
+            .signals
+            .iter()
+            .find(|s| s.id == EMU_UNPACKED_CLEAN_ID)
+            .unwrap_or_else(|| panic!("{what}: {:?}", r.signals));
+        assert_eq!((info.direction, info.score), (Direction::Info, 0), "{what}");
+        assert!(
+            info.reason.contains("the emulation did not complete"),
+            "{what}: {}",
+            info.reason
+        );
+        assert_eq!(r.children.len(), 1, "{what}");
+        assert_eq!(r.children[0].verdict, Verdict::Clean, "{what}");
+    }
+}
+
+/// Audit M-1 (D-247): a dump is charged to the per-file budget like an archive member (one
+/// entry and its bytes). A dump that does not fit is not scanned; the object is `Partial` with
+/// the limit, nothing is lowered and nothing is raised (D-112).
+#[test]
+fn dumps_are_charged_to_the_scan_budget() {
+    let upx = upx_named_pe();
+    let (worker, _) = fake_worker(clean_dump);
+    let base = EngineConfig {
+        limits: ScanLimits {
+            max_total_unpacked: 8,
+            ..ScanLimits::default()
+        },
+        ..EngineConfig::default()
+    };
+    let r = scan(&engine_with(worker, 4, base), "u.exe", &upx);
+    assert!(r.children.is_empty(), "{:#?}", r.children);
+    assert!(!ids(&r).contains(&EMU_UNPACKED_CLEAN_ID));
+    assert!(r.signals.iter().all(|s| !s.reason.contains("counted")));
+    assert_eq!((r.verdict, r.score), (Verdict::Clean, 35));
+    let why = reasons(&r);
+    assert!(
+        why.contains(&format!(
+            "emulation dumps from <emu-dump:0x{DUMP_AT:X}> on not scanned"
+        )),
+        "{why}"
+    );
+    // With room for it the same dump is scanned and counted.
+    let (worker, _) = fake_worker(clean_dump);
+    let r = scan(&engine(worker, 4), "u.exe", &upx);
+    assert_eq!(r.children.len(), 1);
+    assert!(r.status.is_complete());
+    assert!(ids(&r).contains(&EMU_UNPACKED_CLEAN_ID));
 }
 
 /// Candidates run in the order found until one self-decrypts: the entry point first, then the

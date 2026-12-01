@@ -345,15 +345,9 @@ Phase 9).
   integrated tree (`docs/audits/2026-11-30-phase8-11.md`, diff 585f9aa..b6415e3, last audited
   commit 41eaaae). Phases 6.5 and 7 (301cee4..585f9aa, after the Phase 1.5 audit) were outside
   that diff and get their own audit before the next phase starts.
-- **Agents:** do small things yourself (reading, grep, edits, running tests, short research);
-  delegate only broad code searches, long background research, escalations and audits. At most
-  two agents run at a time, agents never start agents, and never two Fable agents at once. The
-  scheduled review uses the `fable-auditor` agent (`.claude/agents/`, see the `audit` skill); the
-  project's agent definitions and `.claude/settings.json` (model, agent limits) are versioned.
-- **Escalation:** if the same error comes back twice, or two different approaches fail, do not try
-  a third time: write `.claude/escalations/<date>-<topic>.md` (goal, error output, what was tried
-  and why it failed, relevant files) and hand it to the `fable-solver` agent (or a Fable agent
-  with that brief).
+- **Agents and escalation:** see §8 "Working system". The scheduled review uses the
+  `fable-auditor` agent (`.claude/agents/`, see the `audit` skill); the project's agent
+  definitions and `.claude/settings.json` (model, agent limits) are versioned.
 
 ## 6. Claude Code setup in this repo
 
@@ -384,6 +378,53 @@ Phase 9).
   branch is merged, a full `ci.yml` run on that exact tree must be green.
 
 - Work on feature branches; never push to a branch you were not asked to use.
-- Commit messages and PR descriptions in English. Do not commit secrets, datasets or samples.
+- Commit messages and PR descriptions in English. A phase commit's subject starts with the phase in
+  English, e.g. `Phase 9.5 (WP A): ...` or `Phase 8-11 (audit): ...` (earlier commits used the
+  Turkish word "faz"; they stay as they are). Do not commit secrets, datasets or samples.
 - Every commit message ends with the trailer
   `Co-Authored-By: Bekir <195922150+Bekir5959@users.noreply.github.com>`. Do **not** add `Claude-Session:` links to commit messages.
+
+## 8. Working system
+
+### Default: do it yourself
+Handing work to a sub-agent means writing a brief, waiting and reading the result; that has a
+cost. Do work you can do yourself in a few steps (reading files, grep, edits, running tests, short
+research) YOURSELF. Use a sub-agent only in these four cases:
+1. A broad code search (many files, short result) → `Explore`
+2. Long research that would keep you waiting while you continue with other work → `researcher`
+   (in the background)
+3. The escalation rule was triggered → `fable-solver`
+4. An audit is due → `fable-auditor`
+If unsure, do not use a sub-agent; do it yourself.
+
+### Escalation
+If the same error comes back twice, or two different approaches fail, do not try a third time.
+Write `.claude/escalations/<date>-<topic>.md` (goal, error output, what was tried and why it did
+not work, relevant files), then call `fable-solver`.
+
+### Limits
+At most two agents run at a time. Agents do not start agents. Two Fable agents never run at the
+same time. No review that runs several agents in parallel.
+
+### Task flow
+- For every non-trivial task write a plan: numbered phases, each with its acceptance criterion and
+  how it is tested. This repository's plans are `docs/PHASE*_PLAN.md` (`.claude/plan.md` only for
+  work outside the phase plans). Keep the task list in line with it.
+- A phase counts as done only when its acceptance criterion is met, the project's test/build/CI
+  steps pass (§4, full `ci.yml` on Windows) and no TODO/stub/fake data is left.
+- Commit at the end of every phase, following the project's commit rules (§7).
+- Audit schedule: after every three completed phases, at the end of the work (remaining phases
+  fewer than three go into the final audit) and when the maintainer marks a phase "audit now",
+  call `fable-auditor` with the commit before the first audited phase and the phases to audit
+  (D-95). Record the last audited commit in the audit report under `docs/audits/` and in the
+  audit-schedule line of §5.
+- Fix CRITICAL and IMPORTANT findings and commit the fixes. List MINOR findings and ask the
+  maintainer. Do not move to the next phase before the fixes are done.
+
+### Quality line
+- Apply the smallest correct solution. No unrequested features, new dependencies or unnecessary
+  layers. Do not touch unrelated code.
+- Leave no half-done work: no placeholders, fake implementations, swallowed errors, deleted or
+  skipped tests, or hard-coding to pass a test.
+- Write down the assumptions you make. Ask before irreversible actions (deleting data, force push,
+  production).

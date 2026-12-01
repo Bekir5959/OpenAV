@@ -212,6 +212,10 @@ The target CPU baseline is x86-64-v1 (SSE2). Release binaries must also run on o
   maps-folder-creating, guest-file-system or endpoint API.
 - Fuzz target `emu_worker_run` (raw bytes into `emulate` with tiny budgets; no panic escapes,
   budgets and caps hold, the outcome round-trips through the worker's frame writer).
+  Since D-250 it also asserts that a run ends within its wall-clock limit plus 8 s. **Not
+  fuzzed:** the worker loads PE images only on Windows, and the fuzz job runs on Linux, so of
+  the image path only the header checks (`image_start`, `import_names`) are fuzzed; the load
+  itself is covered by the Windows tests of the real worker (T-152).
 
 ## 13. Engine emulation stage (Phase 6.5 WP C, D-110..D-112)
 
@@ -229,6 +233,18 @@ The target CPU baseline is x86-64-v1 (SSE2). Release binaries must also run on o
   statically, 10 with a clean dump → Clean; still 35 and `Partial` when the dump budget cut the
   dumps (D-112); a Malicious dump leaves the packer points untouched); identical packed members are
   emulated once.
+- **Audit of Phases 6.5 and 7 (D-246, D-247):** decoy `call rel32` into the last section do not
+  replace the entry-point run (`decoy_candidates_do_not_replace_the_entry_point_run`: three
+  candidate runs, the fourth candidate `Partial`, the entry-point run finds the EICAR dump; with a
+  cap of 1 "entry point not emulated: …"); an emulation that ended in an unsupported API, the
+  instruction budget or a fault reports `EMU-UNPACKED-CLEAN` but keeps every packer point
+  (`incomplete_emulation_does_not_cap_the_packer_indicators`); a dump that does not fit into
+  the per-file budget is not scanned (`dumps_are_charged_to_the_scan_budget`).
+- **Table bounds (D-248):** `pe::bounds` unit tests and
+  `capabilities.rs::import_table_over_the_parsing_bound_is_partial` with the testkit fixtures
+  `host_with_shared_import_table` / `host_with_shared_export_name` (many descriptors sharing one
+  table, many names sharing one string); the `pe_analyze` fuzz target asserts that goblin never
+  returns more imports than the bound.
 - **Real worker, Windows only** (`#[cfg(windows)]`, normal test step): the testkit write → execute
   PE (x64 and x86) is Malicious with the EICAR detection at `x.exe / <emu-dump:0x…>`. Debug
   builds of the emulator are slow, so these tests raise the wall clock to 60 s and the memory to
@@ -383,6 +399,12 @@ The target CPU baseline is x86-64-v1 (SSE2). Release binaries must also run on o
 - A changed golden is a changed expectation (CLAUDE.md §5): regenerate with the pinned
   environment, explain the behaviour change in the commit message.
 - Fuzz target `ml_features` (bytes → raw features → vector; bytes as raw JSON).
+  Since D-249 a counting allocator in the target bounds the peak allocation of every
+  extraction (16 MiB + 256 bytes per input byte), its time (20 s) and the number of warning
+  names (87). Fuzz inputs are small, so this finds large per-byte amplification; growth that is
+  linear in a very large file is bounded by fixed caps tested in `features::pe::tests`
+  (`repeated_warnings_are_kept_once`, `forwarder_strings_are_not_read_in_the_export_loops`,
+  `runtime_function_count_is_capped`).
 
 ## 17. Model file and evaluator (Phase 7 WP C, D-124)
 

@@ -48,6 +48,7 @@
 //! last section or a host `call`/`jmp rel32` into it, in an image whose host code does not look
 //! packed; the engine emulates from those addresses.
 
+pub mod bounds;
 pub mod infector;
 pub mod resources;
 
@@ -220,6 +221,16 @@ fn parse_inner(data: &[u8], depth: Depth) -> Result<Parsed, String> {
         Depth::Full => ParseMode::Strict,
         Depth::Permissive | Depth::NoImports => ParseMode::Permissive,
     };
+    // goblin's import and export walks are unbounded: checked first (D-248).
+    let table_bounds = bounds::check(data);
+    if let Some(why) = table_bounds.exports {
+        return Err(format!("{why}; not parsed"));
+    }
+    if opts.parse_imports
+        && let Some(why) = table_bounds.imports
+    {
+        return Err(format!("{why}; not parsed"));
+    }
     let pe = PE::parse_with_opts(data, &opts).map_err(|e| truncate(&e.to_string()))?;
     let optional = pe
         .header

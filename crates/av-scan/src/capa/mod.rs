@@ -303,7 +303,8 @@ impl CapaRules {
     /// Matches a whole object: the static facts and strings of `data` when it is a native PE
     /// image, plus the emulation `trace` (API names, e.g. `kernel32!VirtualAlloc`) when an
     /// emulation ran. A .NET image or a non-PE gives no matches and is complete (not
-    /// applicable). `keep_going` is the caller's deadline check.
+    /// applicable); an image whose import or export table is over the parsing bounds
+    /// ([`crate::pe::bounds`]) gives no matches and is incomplete. `keep_going` is the caller's deadline check.
     #[must_use]
     pub fn scan(
         &self,
@@ -320,6 +321,10 @@ impl CapaRules {
                 self.match_facts(&facts, data, trace.unwrap_or(&[]), limits, keep_going)
             }
             PeFacts::DotNet | PeFacts::NotPe(_) => CapaOutcome::default(),
+            PeFacts::OverBound(why) => CapaOutcome {
+                incomplete: Some(format!("capability rules not matched: {why}")),
+                ..CapaOutcome::default()
+            },
         }
     }
 

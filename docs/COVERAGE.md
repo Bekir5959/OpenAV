@@ -185,7 +185,7 @@
 
 | Technique | Name | Today | Proposed by | Phase | Planned test |
 |---|---|---|---|---|---|
-| T1027.002 | Software packing | 🟡 (emulation unpacking + rescan implemented in Phase 6.5 WP C, D-110; see the Defense Evasion table) | H-12/H-14 emulation unpacking + rescan | 6.5 | UPX-packed own harmless program (`upx_packed_test_program_unpacks_clean`, Windows CI); packed clean fixture stays clean (`unpacked_clean_caps_only_the_packer_indicators`) |
+| T1027.002 | Software packing | 🟡 (emulation unpacking + rescan implemented in Phase 6.5 WP C, D-110; see the Defense Evasion table) | H-12/H-14 emulation unpacking + rescan | 6.5 | UPX-packed own harmless program (`upx_packed_test_program_unpacks_clean`, Windows CI); packed clean fixture stays clean (`unpacked_clean_caps_only_the_packer_indicators`); the entry-point run is kept when decoy infector candidates exist and an incomplete emulation lowers nothing (D-246: `decoy_candidates_do_not_replace_the_entry_point_run`, `incomplete_emulation_does_not_cap_the_packer_indicators`) |
 | T1027.001 | Binary padding | 🟡 (implemented in Phase 1.5 WP A, D-57; see the Defense Evasion table) | H-9a trailing-padding trim + rescan | 1.5 | 300 MiB zero-padded PE fixture |
 | T1036.008 | Masquerade file type (icon) | 🟡 (implemented in Phase 1.5 WP E, D-76–D-78; reference set ships empty; see the Defense Evasion table) | H-8 icon pHash | 1.5 | EXE with document icon fixture (`pdf_like_icon_as_dib_and_png_is_a_masquerade_but_clean_alone`) |
 | T1553.002 | Code signing (stolen certs) | 🟡 (Authenticode validity; signer block/PUA lists implemented in Phase 1.5 WP C, D-64; see the Defense Evasion table) | H-5 signer block/PUA lists | 1.5 | test-cert block-list fixture (`block_listed_signer_is_malicious_on_the_pure_path`) |

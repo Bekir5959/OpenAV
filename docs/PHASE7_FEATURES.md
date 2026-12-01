@@ -88,11 +88,20 @@ affected warnings bound their effect.
 | D8 | vectorizer | Unknown names (string-count keys, warning names, data-directory names) raise in thrember; they are ignored here (a warning still counts in the total). | — |
 | D9 | section names, imports | Python `str.lower()` vs Rust `to_lowercase()` may differ for characters whose case mapping changed between Unicode versions; ASCII is identical. | Corpus and edge cases: 0. |
 | D10 | `section` hashed columns | SciPy sums duplicate hash columns after an unstable `std::sort`; with more than 16 entries in a row the float64 summation order may differ from input order. | The 70-section edge case is bit-exact. |
+| D11 | all PE groups | The exception directory is read up to 2,097,152 RUNTIME_FUNCTION entries (24 MiB of entries); pefile has no limit. Above it `extract` fails with `FeatureError::Limit(LimitHit::Entries)` and the object is not scored (`Partial`) instead of getting pefile's features (D-249). | Corpus: 0 (the largest has a handful of entries). No dataset line can be attributed (EMBER2024 ships no binaries); an image needs more than two million functions to reach it. |
 
 ## 5. Bounds (untrusted input)
 
 `extract` takes an `av_core::Budget`: the file-size limit is checked first and the deadline at
 stage boundaries and every 4,096 strings, byte-entropy windows, relocation blocks or runtime
 functions. Every loop is bounded by pefile's own limits (2,048 sections, 8,192 import symbols,
-8,192 exports, 255 unwind codes) or by the input size. The module is `clippy::indexing_slicing`
-clean and fuzzed by `fuzz/fuzz_targets/ml_features.rs` (D-123).
+8,192 exports, 255 unwind codes), by the cap of deviation D11 or by the input size. Since D-249
+the deadline is also asked every 4,096 entries of both export loops, warnings are kept as the
+normalised set the features use (at most the 87 names of `pefile_warnings.txt`, whatever the input
+repeats), forwarder strings of exports are not read (pefile reads up to 1 MiB each into a field
+the features do not have), and the exception directory keeps a record only for functions with a
+chained UNWIND_INFO. Known remaining cost: one printable run as long as the file is matched by the
+string regexes in a single call, without a deadline check inside (linear in the run, bounded by
+the 256 MiB file limit); it is not chunked because a chunk border would change the string counts. The module is `clippy::indexing_slicing`
+clean and fuzzed by `fuzz/fuzz_targets/ml_features.rs` (D-123), which also bounds the peak
+allocation and the time of every extraction and the number of warning names (D-249).

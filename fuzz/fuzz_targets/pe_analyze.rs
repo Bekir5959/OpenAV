@@ -3,7 +3,9 @@
 //! Fuzz target: `av_scan::pe::analyze_pe` must never panic or abort on malformed PEs, must keep
 //! the overlay range inside the input, must keep facts and status consistent ("not analyzed"
 //! never looks like "clean"), must only emit known `PE-` signals, and PE heuristics alone must
-//! never reach `Suspicious`.
+//! never reach `Suspicious`. The import count goblin returns must stay within the bound the
+//! table pre-walk enforces (`av_scan::pe::bounds`, D-248): a larger count would mean the
+//! pre-walk under-counted what goblin visits.
 #![no_main]
 
 use av_core::{Direction, Policy, ScanLimits, ScanStatus, SignalSource, Verdict, decide};
@@ -41,6 +43,11 @@ fn check(data: &[u8], visible: usize, report: &PeReport) {
                 }
                 None => assert!(!has("PE-OVERLAY") && !has("PE-OVERLAY-HIGH-ENTROPY")),
             }
+            assert!(
+                facts.imports <= av_scan::pe::bounds::MAX_IMPORT_THUNKS,
+                "{} imports parsed past the table bound",
+                facts.imports
+            );
             assert_eq!(facts.is_dotnet, has("PE-DOTNET"));
             if has("PE-FEW-IMPORTS") {
                 assert!(facts.imports < 3);

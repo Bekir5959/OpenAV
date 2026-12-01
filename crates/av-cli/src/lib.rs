@@ -270,7 +270,7 @@ pub fn check_rules(dir: &Path) -> Result<Vec<String>, String> {
 }
 
 /// The load report of a capa rule set (D-114): counts, every skipped rule with its first
-/// reason, and the number of skipped rules per reason.
+/// reason, the number of skipped rules per reason, and the notes about the set as a whole.
 #[must_use]
 pub fn capa_report_lines(set: &CapaRules, dir: &Path) -> Vec<String> {
     let r = set.report();
@@ -295,6 +295,9 @@ pub fn capa_report_lines(set: &CapaRules, dir: &Path) -> Vec<String> {
     }
     for (category, n) in r.skipped_by_category() {
         lines.push(format!("SKIPPED {n:>4} {category}"));
+    }
+    for note in &r.notes {
+        lines.push(format!("NOTE {note}"));
     }
     lines
 }

@@ -18,9 +18,9 @@
 //! operations to satisfy the lints. Every loop is bounded by pefile's own limits or by the input.
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-use av_core::Budget;
+use av_core::{Budget, LimitHit};
 
 use super::FeatureError;
 use super::pefile_tables::ord_lookup;
@@ -42,8 +42,11 @@ const MAX_IMPORT_SYMBOLS: u64 = 0x2000;
 const MAX_IMPORT_NAME_LENGTH: Py = 0x200;
 const MAX_DLL_LENGTH: Py = 0x200;
 const MAX_SYMBOL_NAME_LENGTH: Py = 0x200;
-const MAX_STRING_LENGTH: Py = 0x10_0000;
 const MAX_SYMBOL_EXPORT_COUNT: usize = 0x2000;
+/// Most RUNTIME_FUNCTION entries of the exception directory that are read (24 MiB of entries).
+/// pefile has no such limit; above it the extraction stops with [`LimitHit::Entries`]
+/// (`docs/PHASE7_FEATURES.md` D11, D-249).
+const MAX_RUNTIME_FUNCTIONS: Py = 0x20_0000;
 const MAX_REPEATED_SYMBOL: usize = 120;
 const CORRUPT: &str = "Data length less than expected header length.";
 
@@ -420,7 +423,11 @@ impl UnwindInfo {
 #[derive(Debug)]
 pub(crate) struct Pe<'a> {
     data: &'a [u8],
-    warnings: Vec<String>,
+    /// The warnings so far, already normalised to their `pefile_warnings.txt` entries
+    /// (`normalize_warning`): a set bounded by that table, whatever the input repeats (D-249).
+    warnings: BTreeSet<String>,
+    /// A limit hit inside a parser that reports pefile errors (taken by its caller).
+    limit: Option<LimitHit>,
     pub(crate) dos: [u64; 17],
     pub(crate) file: FileHeader,
     pub(crate) opt: Optional,
@@ -447,7 +454,8 @@ impl<'a> Pe<'a> {
     ) -> Result<Result<Self, NotPe>, FeatureError> {
         let mut pe = Self {
             data,
-            warnings: Vec::new(),
+            warnings: BTreeSet::new(),
+            limit: None,
             dos: [0; 17],
             file: FileHeader::default(),
             opt: Optional::default(),
@@ -477,12 +485,15 @@ impl<'a> Pe<'a> {
     }
 
     fn warn(&mut self, w: String) {
-        self.warnings.push(w);
+        if let Some(entry) = super::normalize_warning(&w) {
+            self.warnings.insert(entry);
+        }
     }
 
-    /// The raw warning messages.
-    pub(crate) fn warnings(&self) -> &[String] {
-        &self.warnings
+    /// The warnings as thrember's `PEFormatWarnings.raw_features` lists them: normalised,
+    /// sorted, unique.
+    pub(crate) fn warnings(&self) -> Vec<String> {
+        self.warnings.iter().cloned().collect()
     }
 
     fn byte_warnings(&mut self) {
@@ -927,11 +938,17 @@ impl<'a> Pe<'a> {
                     }
                     Ok(())
                 }
-                0 => self.parse_export_directory(rva, size).map(|v| {
-                    if v.is_some() {
-                        self.exports = v;
+                0 => {
+                    let parsed = self.parse_export_directory(rva, size, budget);
+                    if let Some(hit) = self.limit.take() {
+                        return Err(hit.into());
                     }
-                }),
+                    parsed.map(|v| {
+                        if v.is_some() {
+                            self.exports = v;
+                        }
+                    })
+                }
                 5 => {
                     self.has_relocs = self.parse_relocations_directory(rva, size, budget)?;
                     Ok(())
@@ -1205,10 +1222,14 @@ impl<'a> Pe<'a> {
 
     /// `parse_export_directory(rva, size)`: `Ok(None)` when pefile returns None.
     #[allow(clippy::too_many_lines)]
+    ///
+    /// Both loops ask `budget` for the deadline every 4,096 entries (D-123); a hit is left in
+    /// `self.limit` for the caller and ends the parse.
     fn parse_export_directory(
         &mut self,
         rva: Py,
         size: Py,
+        budget: &Budget,
     ) -> Result<Option<Vec<ExportSymbol>>, PyFormatError> {
         let fetched = self
             .get_data(rva, Some(40))
@@ -1269,6 +1290,12 @@ impl<'a> Pe<'a> {
         while i < count {
             let cur = i;
             i = i.saturating_add(1);
+            if cur % 4096 == 4095
+                && let Err(hit) = budget.check_deadline()
+            {
+                self.limit = Some(hit);
+                return Ok(None);
+            }
             let symbol_ordinal = word_from_data(ordinals, cur);
             let symbol_address = match symbol_ordinal {
                 Some(o) if (Py::from(o).saturating_mul(4)) < functions.len() as Py => {
@@ -1281,11 +1308,11 @@ impl<'a> Pe<'a> {
             };
             let ordinal = Py::from(symbol_ordinal.unwrap_or(0));
             let addr = Py::from(symbol_address);
-            if addr >= rva && addr < rva.saturating_add(size) {
-                let _ = self.string_at_rva(addr, MAX_STRING_LENGTH);
-                if self.offset_from_rva(addr).is_err() {
-                    continue;
-                }
+            // A forwarder: pefile reads its string here (up to 1 MiB) and uses it only for a
+            // field the features do not have, so the string is not read (D-249).
+            if addr >= rva && addr < rva.saturating_add(size) && self.offset_from_rva(addr).is_err()
+            {
+                continue;
             }
             let Some(name_rva) = dword_from_data(names, cur) else {
                 // pefile decrements its failure budget here, but then `get_string_at_rva(None)`
@@ -1354,6 +1381,12 @@ impl<'a> Pe<'a> {
         while idx < count {
             let cur = idx;
             idx = idx.saturating_add(1);
+            if cur % 4096 == 4095
+                && let Err(hit) = budget.check_deadline()
+            {
+                self.limit = Some(hit);
+                return Ok(None);
+            }
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let ordinal = cur.saturating_add(base) as u64;
             if ordinals_seen.contains(&ordinal) {
@@ -1370,12 +1403,8 @@ impl<'a> Pe<'a> {
             if symbol_address == Some(0) {
                 continue;
             }
-            if let Some(a) = symbol_address {
-                let a = Py::from(a);
-                if a >= rva && a < rva.saturating_add(size) {
-                    let _ = self.string_at_rva(a, MAX_STRING_LENGTH);
-                }
-            }
+            // (pefile reads a forwarder string here as well; it has no effect on the features
+            // and is not read, D-249.)
             let slot = counts.entry(symbol_address).or_insert(0);
             *slot = slot.saturating_add(1);
             if *slot > MAX_REPEATED_SYMBOL {
@@ -1500,14 +1529,19 @@ impl<'a> Pe<'a> {
         }
         let mut infos: Vec<UnwindInfo> = Vec::new();
         let mut by_rva: HashMap<u32, usize> = HashMap::new();
-        // (RUNTIME_FUNCTION file offset, its UNWIND_INFO)
-        let mut functions: Vec<(Py, Option<usize>)> = Vec::new();
+        // (RUNTIME_FUNCTION file offset, its UNWIND_INFO), only for the functions the pass
+        // after the loop looks at: those whose UNWIND_INFO has a chained function entry.
+        let mut functions: Vec<(Py, usize)> = Vec::new();
         let mut by_begin: HashSet<u32> = HashSet::new();
         let count = size / 12;
         let mut n: Py = 0;
         while n < count {
             if n % 4096 == 4095 {
                 budget.check_deadline()?;
+            }
+            if n >= MAX_RUNTIME_FUNCTIONS {
+                // The bookkeeping below grows with every entry (D-249).
+                return Err(FeatureError::Limit(LimitHit::Entries));
             }
             n = n.saturating_add(1);
             let step = self
@@ -1523,7 +1557,6 @@ impl<'a> Pe<'a> {
             }
             let begin = u32_at(raw, 0);
             let unwind = u32_at(raw, 8);
-            let mut ui = None;
             if unwind & 1 == 0 {
                 let idx = match by_rva.get(&unwind) {
                     Some(i) => *i,
@@ -1563,14 +1596,15 @@ impl<'a> Pe<'a> {
                     self.warn(w);
                     break;
                 }
-                ui = Some(idx);
+                if infos.get(idx).is_some_and(|i| i.function_entry.is_some()) {
+                    functions.push((off, idx));
+                }
             }
-            functions.push((off, ui));
             by_begin.insert(begin);
             rva = rva.saturating_add(12);
         }
         for (off, ui) in functions {
-            let Some(info) = ui.and_then(|i| infos.get_mut(i)) else {
+            let Some(info) = infos.get_mut(ui) else {
                 continue;
             };
             let Some(entry) = info.function_entry else {
@@ -1692,8 +1726,128 @@ fn py_bytes_repr(b: &[u8]) -> String {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
 mod tests {
     use super::*;
+
+    use super::super::test_corpus as corpus;
+    use av_core::ScanLimits;
+    use corpus::{RDATA, Sec, export_section, rich_pe};
+
+    fn parse(data: &[u8]) -> Result<Pe<'_>, FeatureError> {
+        let budget = Budget::new(ScanLimits::default());
+        Pe::parse(data, &budget).map(|pe| pe.expect("a PE image"))
+    }
+
+    /// Audit E-5 (D-249): a warning that the input can repeat without limit is kept once. 50,000
+    /// relocation blocks with a duplicated entry each gave 50,000 warning strings; the reader
+    /// now keeps the normalised entry, which is all the features use.
+    #[test]
+    fn repeated_warnings_are_kept_once() {
+        let blocks: Vec<(u32, Vec<(u16, u16)>)> = (0..50_000)
+            .map(|_| (0x1000, vec![(3, 0x10), (3, 0x10)]))
+            .collect();
+        let reloc = corpus::reloc_section(&blocks);
+        let mut spec = rich_pe(true);
+        spec.dirs[5] = (0x4000, reloc.len() as u32);
+        spec.sections[3] = Sec::new(b".reloc", 0x4000, reloc, 0x4200_0040);
+        let image = spec.build();
+        let pe = parse(&image).unwrap();
+        assert!(pe.has_relocs);
+        let warnings = pe.warnings();
+        assert!(
+            warnings.contains(&"Overlapping offsets in relocation data...".to_owned()),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.len() <= super::super::thrember_tables::PEFILE_WARNINGS.len(),
+            "{} warnings kept",
+            warnings.len()
+        );
+        // What the features see is what `normalize_warnings` made of the raw list before.
+        let budget = Budget::new(ScanLimits::default());
+        let raw = super::super::extract(&image, &budget).unwrap();
+        assert_eq!(raw.pefilewarnings, warnings);
+        let mut sorted = warnings.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(warnings, sorted);
+    }
+
+    /// Audit E-4 (D-249): the export loops do not read forwarder strings they then discard.
+    /// 983,040 ordinal entries (8,192 distinct addresses inside the export directory, 120
+    /// times each: pefile's own limits) each pointed at a megabyte of text; reading it made
+    /// one export table cost about 10^12 byte copies. All entries are still exports.
+    #[test]
+    fn forwarder_strings_are_not_read_in_the_export_loops() {
+        const DISTINCT: u32 = 0x2000;
+        const ENTRIES: usize = DISTINCT as usize * 120;
+        let rva = 0x3000_u32;
+        let dll = "big.dll";
+        // Layout of `export_section`: directory, function table, DLL name; the text follows.
+        let text_rva = rva + 40 + (ENTRIES as u32) * 4 + dll.len() as u32 + 1;
+        let functions: Vec<u32> = (0..ENTRIES as u32)
+            .map(|i| text_rva + i % DISTINCT)
+            .collect();
+        let (mut edata, _) = export_section(rva, dll, 1, &[], &functions);
+        assert_eq!(rva + edata.len() as u32, text_rva);
+        edata.resize(edata.len() + DISTINCT as usize + (1 << 20), b'A');
+        let mut spec = rich_pe(true);
+        spec.dirs[0] = (rva, edata.len() as u32);
+        spec.dirs[5] = (0, 0);
+        spec.sections.truncate(2);
+        spec.sections.push(Sec::new(b".edata", rva, edata, RDATA));
+        let image = spec.build();
+        let started = std::time::Instant::now();
+        let pe = parse(&image).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(pe.exports.as_ref().map(Vec::len), Some(ENTRIES));
+        assert!(
+            pe.exports
+                .as_ref()
+                .is_some_and(|e| e.iter().all(|x| x.name.is_none()))
+        );
+        // Reading the strings took minutes; without them the table parses in about a second.
+        assert!(
+            elapsed < std::time::Duration::from_secs(20),
+            "the export table took {elapsed:?}"
+        );
+    }
+
+    /// Audit E-5 (D-249): the exception directory's bookkeeping is bounded. Up to the cap every
+    /// RUNTIME_FUNCTION is read as before; one more ends the extraction with the entry limit.
+    #[test]
+    fn runtime_function_count_is_capped() {
+        let cap = usize::try_from(MAX_RUNTIME_FUNCTIONS).unwrap();
+        let build = |count: usize| {
+            let mut pdata = Vec::with_capacity(count * 12);
+            for i in 0..count as u32 {
+                pdata.extend_from_slice(&(0x1000 + i).to_le_bytes());
+                pdata.extend_from_slice(&(0x1001 + i).to_le_bytes());
+                // Bit 0 set: the entry points at another RUNTIME_FUNCTION, no UNWIND_INFO.
+                pdata.extend_from_slice(&1_u32.to_le_bytes());
+            }
+            let mut spec = rich_pe(true);
+            spec.dirs[3] = (0x5000, pdata.len() as u32);
+            spec.sections
+                .push(Sec::new(b".pdata", 0x5000, pdata, RDATA));
+            spec.build()
+        };
+        let image = build(cap);
+        assert!(parse(&image).is_ok());
+        let image = build(cap + 1);
+        assert_eq!(
+            parse(&image).err(),
+            Some(FeatureError::Limit(LimitHit::Entries))
+        );
+    }
 
     #[test]
     fn python_slice_semantics() {

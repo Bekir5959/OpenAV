@@ -360,6 +360,91 @@ pub fn infected_host(bits: Bits, infection: Infection) -> Vec<u8> {
     host_pe(bits, HostTail::Infected(infection))
 }
 
+/// Replaces the last section of a plain PE32+ [`host_pe`] with `blob` (at [`HOST_LAST_RVA`]),
+/// padded to the file alignment, and fixes the section header and `SizeOfImage`.
+fn host_with_last_section(blob: &[u8]) -> Vec<u8> {
+    let mut pe = host_pe(Bits::Pe64, HostTail::Resources);
+    pe.truncate(HOST_LAST_RAW);
+    pe.extend_from_slice(blob);
+    let raw_len = blob.len().next_multiple_of(0x200);
+    pe.resize(HOST_LAST_RAW + raw_len, 0);
+    let opt = HOST_PE_OFFSET + 4 + 20;
+    let last_header = opt + 240 + 2 * 40;
+    host_put32(&mut pe, last_header + 8, u32::try_from(blob.len()).unwrap());
+    host_put32(&mut pe, last_header + 16, u32::try_from(raw_len).unwrap());
+    let image = HOST_LAST_RVA + u32::try_from(blob.len().next_multiple_of(0x1000)).unwrap();
+    host_put32(&mut pe, opt + 56, image);
+    pe
+}
+
+/// Offset of the data directories of a PE32+ [`host_pe`].
+const HOST_DIRS_64: usize = HOST_PE_OFFSET + 4 + 20 + 112;
+
+/// A PE32+ host whose import directory (in its last section) has `descriptors` descriptors
+/// that all share one lookup table of `thunks` name entries, every entry naming the same
+/// function whose name is `name_len` bytes long: a small file whose import table describes
+/// `descriptors` × `thunks` imports (a parser-cost amplification fixture; harmless data).
+#[must_use]
+pub fn host_with_shared_import_table(
+    descriptors: usize,
+    thunks: usize,
+    name_len: usize,
+) -> Vec<u8> {
+    let rva = |offset: usize| HOST_LAST_RVA + u32::try_from(offset).unwrap();
+    let table_at = (descriptors + 1) * 20;
+    let hint_at = table_at + (thunks + 1) * 8;
+    let dll_at = hint_at + 2 + name_len + 1;
+    let mut blob = vec![0_u8; dll_at + 8];
+    for d in 0..descriptors {
+        let at = d * 20;
+        host_put32(&mut blob, at, rva(table_at)); // OriginalFirstThunk
+        host_put32(&mut blob, at + 12, rva(dll_at)); // Name
+        host_put32(&mut blob, at + 16, rva(table_at)); // FirstThunk
+    }
+    for t in 0..thunks {
+        host_put32(&mut blob, table_at + t * 8, rva(hint_at));
+    }
+    blob[hint_at + 2..hint_at + 2 + name_len].fill(b'F');
+    blob[dll_at..dll_at + 6].copy_from_slice(b"k.dll\0");
+    let mut pe = host_with_last_section(&blob);
+    host_put32(&mut pe, HOST_DIRS_64 + 8, HOST_LAST_RVA);
+    host_put32(&mut pe, HOST_DIRS_64 + 12, u32::try_from(table_at).unwrap());
+    // No separate IAT directory: the descriptors point at the shared table.
+    host_put32(&mut pe, HOST_DIRS_64 + 12 * 8, 0);
+    host_put32(&mut pe, HOST_DIRS_64 + 12 * 8 + 4, 0);
+    pe
+}
+
+/// A PE32+ host whose export directory (in its last section) has `names` name pointers that
+/// all point at one name of `name_len` bytes (and one exported address): a small file whose
+/// export table describes `names` × `name_len` bytes of names (a parser-cost amplification
+/// fixture; harmless data).
+#[must_use]
+pub fn host_with_shared_export_name(names: usize, name_len: usize) -> Vec<u8> {
+    let rva = |offset: usize| HOST_LAST_RVA + u32::try_from(offset).unwrap();
+    let pointers_at = 40;
+    let ordinals_at = pointers_at + names * 4;
+    let addresses_at = ordinals_at + names * 2;
+    let name_at = addresses_at + 4;
+    let mut blob = vec![0_u8; name_at + name_len + 1];
+    host_put32(&mut blob, 12, rva(name_at)); // Name
+    host_put32(&mut blob, 16, 1); // OrdinalBase
+    host_put32(&mut blob, 20, 1); // AddressTableEntries
+    host_put32(&mut blob, 24, u32::try_from(names).unwrap()); // NumberOfNamePointers
+    host_put32(&mut blob, 28, rva(addresses_at));
+    host_put32(&mut blob, 32, rva(pointers_at));
+    host_put32(&mut blob, 36, rva(ordinals_at));
+    for n in 0..names {
+        host_put32(&mut blob, pointers_at + n * 4, rva(name_at));
+    }
+    host_put32(&mut blob, addresses_at, HOST_FUNCTION_RVA);
+    blob[name_at..name_at + name_len].fill(b'E');
+    let mut pe = host_with_last_section(&blob);
+    host_put32(&mut pe, HOST_DIRS_64, HOST_LAST_RVA);
+    host_put32(&mut pe, HOST_DIRS_64 + 4, 40);
+    pe
+}
+
 /// An endless loop of 128 `inc eax` and a `jmp` back to the start (the same bytes in 32- and
 /// 64-bit mode): runs until a budget stops it, with enough distinct addresses that libmwemu's
 /// stalled-loop detector does not stop it first.

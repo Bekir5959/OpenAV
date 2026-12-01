@@ -152,6 +152,10 @@ pub struct LoadReport {
     pub span_scope: usize,
     /// Every rule that is not matched, in path order, with its first reason.
     pub skipped: Vec<SkippedRule>,
+    /// Notes about the set as a whole (empty when everything was built): e.g. the combined
+    /// regex set could not be built and the regex predicates are tested one by one instead
+    /// (same results, slower).
+    pub notes: Vec<String>,
 }
 
 impl LoadReport {
@@ -518,11 +522,22 @@ fn build_with(mut sources: Vec<(String, String)>, check: RegexCheck) -> Inner {
             collect_strings(e, &mut wanted_strings);
         }
     }
-    let predicate_set = regex::RegexSetBuilder::new(&set_patterns)
+    let predicate_set = match regex::RegexSetBuilder::new(&set_patterns)
         .dot_matches_new_line(true)
         .size_limit(REGEX_SET_SIZE_LIMIT)
         .build()
-        .ok();
+    {
+        Ok(set) => Some(set),
+        Err(e) => {
+            // Never silent: the predicates still work one by one, and the report says so.
+            let why: String = e.to_string().chars().take(200).collect();
+            report.notes.push(format!(
+                "the combined regex set was not built ({why}); regex predicates are tested one \
+                 by one"
+            ));
+            None
+        }
+    };
     Inner {
         rules,
         predicates,

@@ -77,8 +77,10 @@ pub const MAX_REASONS: usize = 32;
 /// explains where the `<emu-dump:0x…>` children come from; the verdict comes from scanning them.
 pub const EMU_WX_EXEC_ID: &str = "EMU-WX-EXEC";
 /// Info (Phase 6.5 WP C, D-110, H-14): emulation dumped what the sample wrote and then ran,
-/// and every dump scanned `Clean` and complete; the packer indicators of the PE analysis are
-/// then capped together at [`UNPACKED_CLEAN_PACKER_CAP`] points. Never lowers a signal of
+/// and every dump scanned `Clean` and complete; when every emulation of the object also ended
+/// by itself (no budget, unsupported API, fault or run that could not start, D-246), the
+/// packer indicators of the PE analysis are capped together at [`UNPACKED_CLEAN_PACKER_CAP`]
+/// points. Never lowers a signal of
 /// another source and never turns a Malicious or Suspicious child into anything else.
 pub const EMU_UNPACKED_CLEAN_ID: &str = "EMU-UNPACKED-CLEAN";
 /// Most points the PE packer indicators ([`crate::pe::PACKER_SECTION_ID`],
@@ -135,16 +137,21 @@ pub fn wx_exec_signal(regions: usize, first: u64) -> av_core::Signal {
     .with_attack(["T1027.002", "T1140"])
 }
 
-/// `EMU-UNPACKED-CLEAN` for `dumps` dumps that all scanned clean.
+/// `EMU-UNPACKED-CLEAN` for `dumps` dumps that all scanned clean. `complete` says whether every
+/// emulation of the object ended by itself; only then are the packer indicators capped (D-246).
 #[must_use]
-pub fn unpacked_clean_signal(dumps: usize) -> av_core::Signal {
+pub fn unpacked_clean_signal(dumps: usize, complete: bool) -> av_core::Signal {
+    let effect = if complete {
+        format!("the packer indicators count at most {UNPACKED_CLEAN_PACKER_CAP} points together")
+    } else {
+        "the emulation did not complete, so the packer indicators keep their points".to_owned()
+    };
     av_core::Signal::info(
         av_core::SignalSource::Emulation,
         EMU_UNPACKED_CLEAN_ID,
         format!(
             "all {dumps} memory dump(s) of what the sample unpacked and ran during emulation \
-             scanned clean; the packer indicators count at most {UNPACKED_CLEAN_PACKER_CAP} \
-             points together"
+             scanned clean; {effect}"
         ),
     )
 }

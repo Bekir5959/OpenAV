@@ -287,3 +287,40 @@ fn rule_set_is_part_of_the_definitions_fingerprint() {
         Some(vec![Scope::SpanOfCalls])
     );
 }
+
+/// Audit E-3 (D-248): an image whose import table describes far more entries than the file
+/// could hold honestly (many descriptors sharing one table) is not handed to the PE parser for
+/// its imports. The object is `Partial` with the reason from both stages that needed the table
+/// (the PE analysis and the capability rules), no capability is reported for it, and the scan
+/// ends at once instead of building millions of import names.
+#[test]
+fn import_table_over_the_parsing_bound_is_partial() {
+    let mut pe = tk::emu::host_with_shared_import_table(1000, 3000, 8);
+    assert!(pe.len() < 64 * 1024);
+    // The marker rule would match this image if its facts were built.
+    pe[0x480..0x480 + 23].copy_from_slice(b"openav-test-marker-0042");
+    let started = std::time::Instant::now();
+    let r = scan(&engine(None, rules()), "many.exe", &pe);
+    assert!(capa_ids(&r).is_empty(), "{:?}", r.signals);
+    let reasons = r.status.reasons().join(" | ");
+    assert!(
+        reasons.contains(
+            "capability rules not matched: the import table has more than 131072 entries"
+        ),
+        "{reasons}"
+    );
+    assert!(
+        reasons.contains("import table could not be parsed"),
+        "{reasons}"
+    );
+    assert_eq!(r.verdict, Verdict::Clean);
+    // Generous: the unbounded parse of this file built 6,000,000 import names.
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+
+    // The same image with an ordinary table is matched.
+    let mut pe = tk::emu::host_with_shared_import_table(2, 30, 8);
+    pe[0x480..0x480 + 23].copy_from_slice(b"openav-test-marker-0042");
+    let r = scan(&engine(None, rules()), "few.exe", &pe);
+    assert_eq!(capa_ids(&r), ["CAPA-CONTAIN-THE-OPENAV-TEST-MARKER"]);
+    assert!(r.status.is_complete(), "{:?}", r.status);
+}

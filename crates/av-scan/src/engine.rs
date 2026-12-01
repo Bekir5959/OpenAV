@@ -140,7 +140,8 @@
 //! dump becomes the child `<emu-dump:0xADDR>` ([`emu_dump_name`]), scanned by the full pipeline
 //! but never emulated again (nor anything below it). `EMU-WX-EXEC` (source `Emulation`, Info)
 //! marks write → execute; `EMU-UNPACKED-CLEAN` (Info), when every dump scanned clean, caps the
-//! packer indicators at [`emu::UNPACKED_CLEAN_PACKER_CAP`] points. A candidate that cannot be
+//! packer indicators at [`emu::UNPACKED_CLEAN_PACKER_CAP`] points — only when every emulation
+//! of the object ended by itself (D-246). A candidate that cannot be
 //! emulated (cap, deadline, no PE emulation on this host, worker missing, budget, unsupported)
 //! is `Partial` with the reason. Emulation results are content results: a duplicate (D-59) takes
 //! them over and is charged its emulations under the cap.
@@ -149,9 +150,11 @@
 //! reputation whose host code does not look packed and whose last section is reached from the
 //! entry point or from a host `call`/`jmp rel32` ([`pe::infector`]) is emulated from each such
 //! candidate (at most four, under the same per-file cap, with
-//! [`EmulationConfig::infector_limits`]) instead of from its entry point; when a candidate run
-//! executes memory it wrote itself, `VIRUS-SELF-DECRYPT` (source `Emulation`, Suspicious, 40
-//! points) is emitted and the decrypted body is scanned as an `<emu-dump:0x…>` child.
+//! [`EmulationConfig::infector_limits`]); when a candidate run executes memory it wrote itself,
+//! `VIRUS-SELF-DECRYPT` (source `Emulation`, Suspicious, 40 points) is emitted and the decrypted
+//! body is scanned as an `<emu-dump:0x…>` child. Candidate runs never replace the entry-point
+//! run of an object with a packing indication: unless a candidate is the entry point or one
+//! self-decrypted, that run follows them, with one emulation of the cap kept for it (D-246).
 //!
 //! **Capability rules** (Phase 6.5 WP D, D-114..D-116). When [`EngineConfig::capabilities`] holds
 //! rules (`av-cli` loads the vendored capa-rules, [`CapaRules::bundled`]), every whole native PE
@@ -2209,10 +2212,13 @@ impl Engine {
     /// - from each of its **file-infector candidates** ([`pe::infector::find_candidates`]: the
     ///   entry point in the last section, or a host `call`/`jmp rel32` into it, in a host that
     ///   does not look packed), in the order found, with [`EmulationConfig::infector_limits`],
-    ///   until one self-decrypts; these runs replace the WP C run (the entry-point candidate is
-    ///   that run, an EPO candidate executes the same appended code); or else
+    ///   until one self-decrypts; and
     /// - once from its entry point when the PE analysis found a packing indication
-    ///   ([`packing_indicated`]), with [`EmulationConfig::limits`].
+    ///   ([`packing_indicated`]), with [`EmulationConfig::limits`], unless a candidate is the
+    ///   entry point or a candidate run self-decrypted. Candidate runs never replace this run
+    ///   (D-246): of the emulations the object may still start, the last one is kept for it
+    ///   when at least two are left, and when none is left the object is `Partial` ("entry
+    ///   point not emulated: …").
     ///
     /// Every run counts against [`EmulationConfig::max_per_scan`]. An object that should be
     /// emulated but cannot be — the per-scan cap is reached, too little time is left before the
@@ -2222,10 +2228,12 @@ impl Engine {
     ///
     /// Facts become signals here: `EMU-WX-EXEC` when the entry-point run reached memory the
     /// sample wrote, `VIRUS-SELF-DECRYPT` when a candidate run did; every dump becomes the
-    /// child `<emu-dump:0xADDR>` scanned by the full pipeline (without emulation), and when
-    /// every dump scanned `Clean` and complete (and none was cut by the dump budgets)
-    /// `EMU-UNPACKED-CLEAN` caps the PE packer indicators ([`cap_packer_signals`]; never
-    /// `VIRUS-SELF-DECRYPT`).
+    /// child `<emu-dump:0xADDR>` (charged to the per-file budget as one entry and its bytes, D-247)
+    /// scanned by the full pipeline (without emulation), and when every dump scanned `Clean`
+    /// and complete (and none was cut by the dump budgets) `EMU-UNPACKED-CLEAN` is reported; it
+    /// caps the PE packer indicators ([`cap_packer_signals`]; never `VIRUS-SELF-DECRYPT`) only
+    /// when every run that was due ran and ended by itself — an emulation cut by a budget, an
+    /// unsupported API or a fault lowers nothing (D-246).
     fn stage_emulation(
         &self,
         walk: &mut Walk<'_, '_>,
@@ -2253,31 +2261,72 @@ impl Engine {
         if let Some(why) = &infector.incomplete {
             node.partial(why.clone());
         }
-        let runs: Vec<Option<&pe::infector::Candidate>> = if infector.candidates.is_empty() {
-            if !packing_indicated(&node.signals) {
-                return;
-            }
-            vec![None]
-        } else {
-            infector.candidates.iter().map(Some).collect()
-        };
+        let packed = packing_indicated(&node.signals);
+        if infector.candidates.is_empty() && !packed {
+            return;
+        }
+        // The entry-point run is owed whenever the PE analysis found a packing indication and
+        // no candidate run starts at the entry point (D-246): candidate runs never replace it.
+        let entry_owed = packed
+            && !infector
+                .candidates
+                .iter()
+                .any(|c| c.hook == pe::infector::Hook::EntryPoint);
+        let mut runs: Vec<Option<&pe::infector::Candidate>> =
+            infector.candidates.iter().map(Some).collect();
+        if entry_owed {
+            runs.push(None);
+        }
         if matches!(self.config.emu_worker, EmuWorker::Program(_)) && !PE_EMULATION_HOST {
             node.partial(EMULATION_PLATFORM_REASON.to_owned());
             return;
         }
+        // Of the emulations this object may still start, the last one is kept for the owed
+        // entry-point run when there are at least two (with one left the first candidate takes
+        // it and the entry point is reported as not emulated).
+        let available = config.max_per_scan.saturating_sub(walk.state.emulations);
+        let mut candidate_runs_left = if entry_owed && available >= 2 {
+            available.saturating_sub(1)
+        } else {
+            available
+        };
         let mut dumps: Vec<emu::EmuDump> = Vec::new();
         let mut dumps_cut = false;
+        // Whether every run that was due ran and ended by itself (D-246): only then may clean
+        // dumps lower the packer indicators.
+        let mut emulation_complete = true;
         for candidate in runs {
             let label = candidate.map(|c| infector.describe(c));
             let prefix = candidate.map_or_else(String::new, |c| {
                 format!("infector candidate 0x{:X}: ", c.rva)
             });
             if walk.state.emulations >= config.max_per_scan {
-                node.partial(format!(
-                    "{prefix}emulation not run: limit of {} emulations per scan reached",
-                    config.max_per_scan
-                ));
+                emulation_complete = false;
+                node.partial(if candidate.is_none() && !infector.candidates.is_empty() {
+                    format!(
+                        "entry point not emulated: the infector candidate runs used the limit \
+                         of {} emulations per scan",
+                        config.max_per_scan
+                    )
+                } else {
+                    format!(
+                        "{prefix}emulation not run: limit of {} emulations per scan reached",
+                        config.max_per_scan
+                    )
+                });
                 continue;
+            }
+            if candidate.is_some() {
+                if candidate_runs_left == 0 {
+                    emulation_complete = false;
+                    node.partial(format!(
+                        "{prefix}emulation not run: limit of {} emulations per scan reached \
+                         (one emulation is kept for the entry point)",
+                        config.max_per_scan
+                    ));
+                    continue;
+                }
+                candidate_runs_left = candidate_runs_left.saturating_sub(1);
             }
             let configured = if candidate.is_some() {
                 config.infector_limits
@@ -2287,6 +2336,7 @@ impl Engine {
             let limits = match emulation_limits(configured, walk.budget) {
                 Ok(limits) => limits,
                 Err(why) => {
+                    emulation_complete = false;
                     node.partial(format!("{prefix}emulation not run: {why}"));
                     continue;
                 }
@@ -2300,6 +2350,7 @@ impl Engine {
                 start_rva: candidate.map(|c| c.rva),
             };
             let outcome = emu::emulate(&self.config.emu_worker, data, &request);
+            emulation_complete &= outcome.is_complete();
             for reason in outcome.status.reasons() {
                 node.partial(format!("{prefix}{reason}"));
             }
@@ -2331,6 +2382,7 @@ impl Engine {
             for dump in outcome.dumps {
                 if dumps.iter().any(|d| d.address == dump.address) {
                     // Same name as a dump of an earlier run: not scanned twice under one name.
+                    emulation_complete = false;
                     node.partial(format!(
                         "{prefix}emulation dump at 0x{:X} not scanned: an earlier run dumped \
                          the same address",
@@ -2341,7 +2393,8 @@ impl Engine {
                 dumps.push(dump);
             }
             if self_written.is_some() && candidate.is_some() {
-                // The first candidate that self-decrypts ends the search.
+                // The first candidate that self-decrypts ends the search: the remaining
+                // candidates are skipped, and so is an owed entry-point run.
                 break;
             }
         }
@@ -2363,6 +2416,20 @@ impl Engine {
         let mut all_clean = !dumps_cut;
         for dump in &dumps {
             let name = emu_dump_name(dump.address);
+            // A dump is new content like an archive member: one entry and its bytes of the
+            // per-file budget (D-247).
+            let len = u64::try_from(dump.data.len()).unwrap_or(u64::MAX);
+            let charged = walk
+                .budget
+                .charge_entry()
+                .and_then(|()| walk.budget.charge_bytes(len));
+            if let Err(hit) = charged {
+                // No limit signal: what the emulator produced is not the file's own content,
+                // and an emulation that could not be judged never raises a verdict (D-112).
+                node.partial(format!("emulation dumps from {name} on not scanned: {hit}"));
+                all_clean = false;
+                break;
+            }
             let child = self.scan_object(
                 walk,
                 &name,
@@ -2375,8 +2442,14 @@ impl Engine {
             node.children.push(child);
         }
         if all_clean {
-            node.signals.push(emu::unpacked_clean_signal(dumps.len()));
-            cap_packer_signals(&mut node.signals);
+            // Clean dumps lower the packer indicators only when every run that was due ran and
+            // ended by itself: a run cut by a budget, an unsupported API or a fault may have
+            // stopped before the real payload was written (D-246).
+            node.signals
+                .push(emu::unpacked_clean_signal(dumps.len(), emulation_complete));
+            if emulation_complete {
+                cap_packer_signals(&mut node.signals);
+            }
         }
     }
 
