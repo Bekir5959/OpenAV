@@ -137,7 +137,11 @@ fn windows_service_guard_acceptance() {
     for name in ["av-service", "av-worker", "av-cli"] {
         std::fs::copy(built(name), install.join(format!("{name}.exe"))).unwrap();
     }
-    let prepared = sim(&test, &["--prepare"]);
+    // 200 files at 100 ms keep the simulator running for about 20 s: well past the sensor's
+    // delivery delay (reorder holdback 3 s + the ETW flush second + the hub's tick), so it is
+    // stopped mid-run. The default 30 files are over in 3 s, before the first event is released
+    // (the CLI guard's "finished before detection" case, `ransom_acceptance.rs`; D-273).
+    let prepared = sim(&test, &["--prepare", "--files", "200"]);
     assert!(prepared.status.success(), "{}", text(&prepared));
 
     let out = Command::new(install.join("av-service.exe"))
@@ -183,8 +187,7 @@ fn windows_service_guard_acceptance() {
         .arg(&test)
         .arg("--wait-stdin")
         .arg("--memory-payload")
-        // The same pace as the CLI guard's suspended case (`ransom_acceptance.rs`): unpaced, the
-        // simulator encrypts every file before the first indicator window closes and exits.
+        // The pace and the file count of the CLI guard's stopped case (`ransom_acceptance.rs`).
         .args(["--pace-ms", "100"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -206,9 +209,21 @@ fn windows_service_guard_acceptance() {
     let response = inst.of("guard.response").into_iter().next().unwrap();
     assert_eq!(response.severity, Severity::Alarm);
     assert_eq!(response.fields["taken_stop"], "suspend", "{response:?}");
+    let pid_prefix = format!("{sim_pid}:");
+    let actions = inst.of("guard.action");
     assert!(
         child.try_wait().unwrap().is_none(),
-        "the simulator was suspended, not finished"
+        "the simulator was suspended, not finished: {response:?}\n{actions:#?}"
+    );
+    // The stop is a real suspension of the simulator itself, not only the planned action.
+    assert!(
+        actions.iter().any(|r| {
+            r.fields["incident"] == response.fields["incident"]
+                && r.fields["target"].starts_with(&pid_prefix)
+                && r.fields["action"] == "suspend"
+                && r.fields["ok"] == "true"
+        }),
+        "no successful suspend of the simulator: {response:?}\n{actions:#?}"
     );
     // Rollbacks of late changes of the stopped tree may follow; the verifier decides.
     let mut verdict = sim(&test, &["--verify"]);
@@ -227,7 +242,6 @@ fn windows_service_guard_acceptance() {
             .collect::<Vec<_>>()
     );
     // The memory feed scanned the simulator (suspicious, then convicted) and found the payload.
-    let pid_prefix = format!("{sim_pid}:");
     wait_until(Duration::from_secs(180), "memscan.finding", || {
         inst.of("memscan.finding")
             .iter()

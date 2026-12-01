@@ -26,29 +26,7 @@
   --ease: cubic-bezier(0.2, 0, 0, 1);
 }
 
-/* The light theme is derived from the same rules: paper surfaces, ink text, darker warn and
-   danger for contrast. */
-@media (prefers-color-scheme: light) {
-  :root {
-    color-scheme: light;
-    --shell: #E4E1DA;
-    --canvas: #F2EFE8;
-    --surface: #FBFAF7;
-    --surface-2: #E9E6DF;
-    --backdrop: #CFCBC2;
-    --line: rgba(21, 23, 26, 0.1);
-    --text: #15171A;
-    --text-2: #4F535A;
-    --text-3: #5E626A;
-    --paper: #15171A;
-    --ink: #F2EFE8;
-    --warn: #8A5A00;
-    --danger: #A8352B;
-    --step-1: #15171A;
-    --step-2: #5E626A;
-    --step-3: #9A9DA3;
-  }
-}
+/* One theme: the approved dark ink design, whatever the system colour scheme (D-311). */
 
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; }

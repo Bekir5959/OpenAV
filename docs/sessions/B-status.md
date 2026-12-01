@@ -65,6 +65,14 @@ Branch: `phase12` (from `dev`). Plan: `docs/PHASE12_PLAN.md`. Decisions D-300…
 
 ## CI requested
 
+- Newest tip of `phase12`: the D-311 fixes after the first screenshot run (one dark theme, DOS
+  paths in the app, overview and tray-popup captures); this commit is the tip. Full `ci.yml` and
+  `ui-screens.yml` requested on it.
+
+- Newest tip of `phase12`: dev f52396a (D-273, guard acceptance workload) merged into 0db73f0
+  (WP E + the ui-screens fix); this status commit is the tip. Full `ci.yml` and `ui-screens.yml`
+  requested on it.
+
 - Full `ci.yml` on the tip of `phase12` (WP E merged with dev 3783af6; this status commit is
   the tip). New: the `desktop` job builds and tests the Tauri app on Windows for the first time.
 - Then `ui-screens.yml` (public repository) for the desktop app's screens (10-18).
