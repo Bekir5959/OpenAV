@@ -231,9 +231,10 @@ pub fn authorize(request: &Request, client: &ClientIdentity) -> Result<(), Denie
     let admin = client.peer.admin;
     let ok = match request {
         Request::Status | Request::Ping | Request::Alarms { .. } => true,
-        Request::CheckIntegrity | Request::AuthoriseStop { .. } | Request::ApplyUpdate { .. } => {
-            admin && matches!(client.role, ClientRole::Cli)
-        }
+        Request::CheckIntegrity
+        | Request::AuthoriseStop { .. }
+        | Request::ApplyUpdate { .. }
+        | Request::SetConfig { .. } => admin && matches!(client.role, ClientRole::Cli),
         Request::ReportAlarm { .. } => admin && client.role == ClientRole::Watchdog,
     };
     if ok {

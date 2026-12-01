@@ -425,6 +425,12 @@ enum ServiceCommand {
         /// The update directory (`manifest.bin` + artefacts).
         dir: PathBuf,
     },
+    /// Replace the service configuration (administrator): validated, applied and recorded by
+    /// the service, which restarts the affected components.
+    SetConfig {
+        /// The new configuration file (TOML, at most 64 KiB).
+        file: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -689,6 +695,7 @@ fn main() -> ExitCode {
                     service::Action::AuthoriseStop { reason }
                 }
                 ServiceCommand::UpdateApply { dir } => service::Action::UpdateApply { dir },
+                ServiceCommand::SetConfig { file } => service::Action::SetConfig { file },
             };
             let target = match service::ServiceTarget::resolve(
                 data_dir.as_deref(),
@@ -745,6 +752,7 @@ fn main() -> ExitCode {
                 fuzzy_families,
                 icon_references,
                 limits: ScanLimits::default(),
+                exec_profile: false,
             };
             let engine = match build_engine(&opts) {
                 Ok(e) => e,
@@ -880,6 +888,7 @@ fn main() -> ExitCode {
                 fuzzy_families,
                 icon_references,
                 limits,
+                exec_profile: false,
             };
             let engine = match build_engine(&opts) {
                 Ok(e) => e,
@@ -1527,6 +1536,7 @@ fn run_driver_command(out: &mut impl Write, command: DriverCommand) -> ExitCode 
                 fuzzy_families: None,
                 icon_references: None,
                 limits: ScanLimits::default(),
+                exec_profile: false,
             };
             let engine = match build_engine(&opts) {
                 Ok(e) => Arc::new(e),
@@ -1659,6 +1669,16 @@ fn run_guard_command(out: &mut impl Write, command: GuardCommand) -> ExitCode {
             for_secs,
             quota_mb,
         } => {
+            // One guard per machine: the service's answers the processes when it runs.
+            if let Ok(target) = av_cli::service::ServiceTarget::resolve(None, None, None)
+                && av_cli::service::service_runs_guard(&target)
+            {
+                return fail(
+                    "the OpenAV service runs the ransomware guard; `guard run` would answer \
+                     the same processes a second time. Disable [guard] in the service \
+                     configuration (or stop the service) first",
+                );
+            }
             let engine = match build_engine(&EngineOptions::default()) {
                 Ok(e) => e,
                 Err(e) => return fail(&e),

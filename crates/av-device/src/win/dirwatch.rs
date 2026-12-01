@@ -126,8 +126,22 @@ pub fn run_dir_watch(
     };
 
     let mut lost_in_a_row = false;
+    let mut armed = false;
     while !stop.load(Ordering::Relaxed) {
-        let read = io.read_dir_changes(&dir, &mut buffer, cfg.recursive, filter, stop, cfg.poll);
+        let read = io.read_dir_changes(
+            &dir,
+            &mut buffer,
+            cfg.recursive,
+            filter,
+            stop,
+            cfg.poll,
+            &mut || {
+                if !armed {
+                    armed = true;
+                    sink.armed();
+                }
+            },
+        );
         // Changes that happen between two calls are queued by the kernel on the open handle.
         let mut lost = false;
         match read {

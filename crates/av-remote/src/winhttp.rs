@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! The Windows transport (D-181): WinHTTP, i.e. the operating system's HTTP stack with SChannel
-//! TLS (TLS 1.2/1.3 only), the system certificate store and the system proxy configuration.
+//! TLS (TLS 1.2/1.3 only), the system certificate store; never through a proxy (D-258).
 //!
 //! FFI rules (CLAUDE.md §5): every handle is owned by a [`Handle`] that closes it exactly once;
 //! every `BOOL`/handle return is checked and mapped to [`HttpError::Backend`] with the Win32 error
@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Networking::WinHttp::{
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE,
+    WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE,
     WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3,
     WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_OPTION_REDIRECT_POLICY,
     WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_OPTION_SECURE_PROTOCOLS,
@@ -195,12 +195,13 @@ impl HttpTransport for WinHttp {
             .ok_or(HttpError::Timeout)?;
         let agent = wide(USER_AGENT);
         // SAFETY: `agent` is a NUL-terminated UTF-16 string that outlives the call; null proxy
-        // name/bypass pointers are allowed with the automatic proxy access type.
+        // name/bypass pointers are required with the no-proxy access type (D-258: no system or
+        // auto-discovered proxy sees hashes, samples or tokens).
         let session = Handle::new(
             unsafe {
                 WinHttpOpen(
                     agent.as_ptr(),
-                    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                    WINHTTP_ACCESS_TYPE_NO_PROXY,
                     ptr::null(),
                     ptr::null(),
                     0,
