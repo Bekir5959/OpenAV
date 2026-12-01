@@ -65,6 +65,14 @@ Branch: `phase12` (from `dev`). Plan: `docs/PHASE12_PLAN.md`. Decisions D-300…
 
 ## CI requested
 
+- Newest tip of `phase12`: dev 9768b4e (D-275, held-file rollback) merged into 4884e43 (the
+  DECISIONS.md conflict resolved by keeping both sections); this status commit is the tip. Full
+  `ci.yml` requested on it as the Phase 12 acceptance run.
+
+- Newest tip of `phase12`: dev 5cb77c3 (D-274, watchdog alarm dedup) merged into b252fd4
+  (ui-screens run 46751698385 on b252fd4 captured every screen); this status commit is the tip.
+  Full `ci.yml` requested on it.
+
 - Newest tip of `phase12`: D-312 (the tray popup no longer closes on the focus change of its own
   start; `--popup` keeps it open) after ui-screens run 46741774993 on 7ae08b1 missed
   `18-app-tray`; this commit is the tip. Full `ci.yml` and `ui-screens.yml` requested on it.
@@ -88,6 +96,8 @@ Branch: `phase12` (from `dev`). Plan: `docs/PHASE12_PLAN.md`. Decisions D-300…
   since 46f21ee.
 
 ## Screenshots
+
+- 46751698385 on b252fd4: every screen captured (1–5, 10–18), dark theme, DOS paths.
 
 - Run 46699398240 (ba3d556, artifact `ui-screens`, 5 PNGs): protected tray, after the EICAR
   alarm, tray menu ("OpenAV: 1 new alarm"), recent-alerts box (the escaped detection record),

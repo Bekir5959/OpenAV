@@ -57,6 +57,22 @@ Answered in `docs/THREAT_MODEL.md` (T-400…; this phase numbers its threats fro
 
 ## Handoff
 
+**2026-12-01, after the screenshot fixes (D-311, D-312).**
+
+- Done: after the first screenshot run, one dark theme regardless of the system colour scheme,
+  DOS-form paths in every view model (`view::display_path`; actions keep ids), complete captures
+  in `ui-screens.yml` (windows found by width among the app's visible windows, a missing screen
+  fails the step), `av-desktop --popup` (D-311); the tray popup no longer closes on the focus
+  change of its own start (D-312; the cause was traced in the tauri-runtime-wry/wry sources by
+  the escalation `.claude/escalations/2026-12-01-tray-popup-capture.md`). Screenshot run
+  46751698385 on b252fd4 captured every screen. Full CI 46741769381 on 7ae08b1 was green; the
+  run on b252fd4 failed only in a service watchdog test fixed on `dev` (D-274), now merged.
+- Next: merge `dev` once more when the coordinator says (service guard fix), then the single
+  full CI run on that tip; on green, HAZIR in `docs/sessions/B-status.md`.
+- Open problems: the click-opened popup's dismissal on focus loss (D-312 (1)) is checked only by
+  reading the dependency sources; it needs one manual check on a Windows desktop.
+- Last audited commit: unchanged (Phase 12 not audited).
+
 **2026-12-01, after WP E (E1–E5; E6 documentation done).**
 
 - Done: E1 `av_core::explain` and explained worker reports (D-307); E2/E3 findings store,
