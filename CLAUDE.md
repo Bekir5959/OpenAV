@@ -5,33 +5,47 @@
 Mandatory working rules. They come before every other section of this file, the skills and the
 plans; where anything below or elsewhere disagrees, these rules win.
 
+### Autonomy
+- Work fully autonomously: do not ask questions and do not wait for approval. Where a decision is
+  needed, choose the most reasonable option, record it with its rationale in `docs/DECISIONS.md`
+  and continue.
+- The only exception is irreversible actions: deleting data, deleting branches, force-pushing to
+  `main`, deploying to production. Do not do them; skip them and note them in the report — still
+  without asking.
+- Fix MINOR audit findings too; if a fix is expensive, record the deferral in `docs/DECISIONS.md`
+  and move on.
+
 ### Default: do it yourself
 Handing work to a sub-agent means writing a brief, waiting and reading the result; that has a
 cost. Do work you can do yourself in a few steps (reading files, grep, edits, running tests, short
-research) YOURSELF.
+research) YOURSELF. Keep the context small: never read whole CI or test logs, only filter the
+error lines; read only the relevant part of a file; hand broad searches to `Explore`.
 
 ### Sub-agents
 Only `Explore`, `researcher`, `fable-solver` and `fable-auditor` are used. At most two agents run
 at a time. Agents do not start agents. Two Fable agents never run at the same time. No review
-that runs several agents in parallel. `general-purpose` is denied and `fable-solver` asks the
-maintainer for approval on every call (`.claude/settings.json`); if the maintainer does not
-approve, ask or stop.
+that runs several agents in parallel. `general-purpose` is denied (`.claude/settings.json`).
+`fable-solver` and `fable-auditor` run with effort medium and at most 20 turns.
 
-### Escalation
-If the same error comes back three times, or three different approaches fail, write
-`.claude/escalations/<date>-<topic>.md` (goal, error output, what was tried and why it did not
-work, relevant files) and request `fable-solver`. At most one `fable-solver` call per phase. If
-Fable cannot solve it either, stop and ask the maintainer.
+### Fixing failures (Fable workflow)
+- When CI or a test fails, the main agent tries to fix it once. If the same failure comes back,
+  do not try a second time: write `.claude/escalations/<date>-<topic>.md` (goal, error lines,
+  what was tried and why it did not work, relevant files) and let `fable-solver` fix it.
+- CRITICAL and IMPORTANT findings of an audit are not fixed by the main agent: all of them go in
+  one brief to `fable-solver`, which fixes them and verifies until CI is green.
+- Limits: at most two `fable-solver` calls per phase; audit fixes do not count against this and
+  get one call per audit. When the limit is reached, record the problem in the handoff note and in
+  `docs/DECISIONS.md` and move on to the next independent work; if none is left, write the status
+  in the report and stop. Do not ask.
 
 ### Audit
 Only after every third completed phase, at the end of the work (remaining phases fewer than three
 go into the final audit) and for a phase the maintainer marks "audit now": call `fable-auditor`
 with the commit before the first audited phase and the phases to audit (D-95). There is no audit
 per phase. Record the last audited commit in the audit report under `docs/audits/` and in the
-audit line of §5. Fix CRITICAL and IMPORTANT findings and commit the fixes; list MINOR findings and
-ask the maintainer. Do not move to the next phase before the fixes are done.
+audit line of §5. Do not move to the next phase before the CRITICAL/IMPORTANT fixes are done.
 
-### Task flow and sessions
+### Task flow and handoff
 - For every non-trivial task write a plan: numbered phases, each with its acceptance criterion and
   how it is tested. This repository's plans are `docs/PHASE*_PLAN.md` (`.claude/plan.md` only for
   work outside the phase plans). Keep the task list in line with it.
@@ -40,17 +54,16 @@ ask the maintainer. Do not move to the next phase before the fixes are done.
   of every phase, following the commit rules (§7).
 - When a phase is done, write a handoff note at the end of that phase's plan file (section
   "Handoff": work done, next work, open problems, last audited commit; no personal information,
-  chat content or session links), commit it, then tell the maintainer "faz bitti, yeni oturum
-  aç". The first thing in a new session is to read the latest handoff note (the plan file named
-  under "Next" in the status paragraph of §1).
+  chat content or session links) and commit it, so that work can resume after an automatic
+  context compaction. Then go on to the next phase without waiting. After a compaction, first read
+  the latest handoff note (the plan file named under "Next" in the status paragraph of §1).
 
 ### Quality line
 - Apply the smallest correct solution. No unrequested features, new dependencies or unnecessary
   layers. Do not touch unrelated code.
 - Leave no half-done work: no placeholders, fake implementations, swallowed errors, deleted or
   skipped tests, or hard-coding to pass a test.
-- Write down the assumptions you make. Ask before irreversible actions (deleting data, force push,
-  production).
+- Write down the assumptions you make.
 
 Rust antivirus / EDR for Windows 10/11 x64 (hobby project, professional standards). Product name:
 **OpenAV** (D-96); the crate prefix stays `av-` ("Kalkan" was a placeholder and is **not** the name).
@@ -177,6 +190,7 @@ network sub-phase; the next audit follows three completed phases. Maintainer pro
 | **Win32 C ABI** | `windows-sys` / `windows` crates | Raw FFI to OS APIs (Windows-only code paths) | Rust bindings, no C compiler |
 | **C ABI exports** | `av-amsi` (cdylib) | COM entry points for the AMSI provider (hand-written vtables, D-48) | Cargo `cdylib` |
 | **Rust (kernel mode)** | `driver/` (own Cargo workspace: `av-flt-sys`, `av-driver`, `av-driver-logic`) | Phase 10 minifilter: pre-execution decision at image-section creation, filter communication port, handle protection; test-signing VM only | `cd driver && cargo build --release` on a Windows host with the WDK + LLVM (`windows-2022` CI job); `wdk-build` + bindgen over `fltKernel.h` at build time |
+| **HTML / CSS / JavaScript** (first-party) | `ui/av-desktop/web/` (Phase 12 WP E) | The desktop app's front end: draws the view models the Rust side computes; DOM only through `createElement`/`textContent`, strict CSP, no npm or framework (D-305) | Served by Tauri 2 from `ui/av-desktop` (own workspace `ui/`, Windows only); rules and checks in the `web-ui-safety` skill |
 | YARA rule language | `rules/yara/` (Phase 1) | Detection rules compiled by yara-x | yara-x at run time |
 | TOML / YAML / Markdown | config, `.github/workflows/`, docs; `rules/capa/` (third-party capa-rules YAML, Phase 6.5 WP D) | Build config, CI, documentation; capability rules (compiled into `av-scan` by `build.rs`, matched by `av-scan::capa`, D-114) | — |
 
@@ -223,7 +237,8 @@ paths, never re-resolved paths.
 | `av-rar-worker` | bin + lib (MIT OR Apache-2.0) | Separate RAR program: UnRAR (`unrar_sys`) + D-19/D-35 wrapper, own budget; no AGPL dependency (licence-boundary test); own fuzz workspace `crates/av-rar-worker/fuzz` |
 | `av-fs` | lib | Safe file primitives (`OBJ_DONT_REPARSE`, file IDs, POSIX delete) |
 | `av-ipc` | lib | ACL'd named-pipe IPC with client verification: bounded JSON frames, closed verb list, authorization table; Unix-socket development transport (D-168) |
-| `av-service` / `av-agent` | bin + lib | Windows service (`ServiceCore`, SCM host, watchdog, integrity monitor, default response, real-time protection; D-171..D-177; IPC admission D-230, install-location check and program digest records D-231; it does **not** host the guard, behaviour engine, memory scanner or driver dispatcher yet, D-233) / per-session alarm relay (D-179) |
+| `av-service` / `av-agent` | bin + lib | Windows service (`ServiceCore`, SCM host, watchdog, integrity monitor, default response, real-time protection; D-171..D-177; IPC admission D-230, install-location check and program digest records D-231; it does **not** host the guard, behaviour engine, memory scanner or driver dispatcher yet, D-233) / per-session alarm relay (D-179); `av-tray` (Phase 12): native Win32 tray, notifications and the elevated settings window over `set_config` (D-301..D-303) |
+| `av-desktop` / `av-desktop-model` | bin / lib (own workspace `ui/`) | The desktop app (Phase 12 WP E, D-305..D-310): Tauri 2 shell with the main window, tray popup and detection alert, an unprivileged agent-role IPC client; the elevated `av-cli` for administrator actions / platform-independent view models, formats, the decision line and the AV mark with the icons drawn from it |
 | `av-cli` | bin + lib | Command-line scanner (`scan`, `watch`, `quarantine`, `behave`, `amsi`, `memscan`, `rules check`, `hashdb`, `icon-hash`, `guard`, `recover`, `boot`, `service`, `tlog verify`, `consent`, `detonate`, `analyze`, `analysis-log`, `driver`, `version`), JSON Lines report |
 | `av-remote` | lib | Remote-analysis plumbing (Phase 11 WP A): endpoint validation, bounded HTTP transports (first-party HTTP/1.1, WinHTTP on Windows), secrets, consent scopes, hash-chained analysis log (D-180..D-183) |
 | `av-detonate` | lib | CAPE REST client (Phase 11 WP B): hash lookup first, upload with consent, bounded report subset, `Detonation` signals; CAPE itself stays a separate service (D-184, D-185) |
@@ -260,6 +275,10 @@ cargo +nightly fuzz run <target> -- -max_total_time=60                  # target
 (cd driver && cargo test -p av-driver-logic)                            # driver decisions on the host; the kernel crates build only on Windows with the WDK (D-200)
 cargo deny --manifest-path driver/Cargo.toml --config driver/deny.toml check
 (cd driver && cargo audit --deny warnings)                              # exceptions in driver/.cargo/audit.toml
+cargo test --manifest-path ui/Cargo.toml -p av-desktop-model            # desktop app view models + web-source guard (Linux and Windows)
+cargo clippy --manifest-path ui/Cargo.toml --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings  # the Tauri shell (Windows only)
+cargo deny --manifest-path ui/Cargo.toml --config ui/deny.toml check
+(cd ui && cargo audit --deny warnings)                                  # exceptions in ui/.cargo/audit.toml
 ```
 
 `cargo test --workspace` builds the `av-rar-worker` program; the RAR tests of `av-scan` and
@@ -421,10 +440,12 @@ Phase 9).
   in chat, or session links into any file, code comment, commit message or PR text. Describe
   decisions as project decisions. Never add files, images or screenshots shared in chat to the
   repository.
-- CI (`.github/workflows/ci.yml`) runs **only when triggered manually** (`workflow_dispatch`);
-  do not add push/PR triggers. Trigger it after meaningful code changes (new features, fixes that
-  need a Windows run, dependency or toolchain changes) or before a merge — not for documentation
-  or other trivial commits.
+- CI has two tiers (D-266). **Quick CI** (`.github/workflows/quick.yml`) runs on every push:
+  fmt, clippy, the workspace tests on Linux, a Windows build with clippy. **Full CI**
+  (`.github/workflows/ci.yml`: every job, long tests, acceptance steps, driver load) runs by
+  `workflow_dispatch` or a pushed `ci-full-*` tag — at phase closure and before every merge, in the public repository only (D-271). A
+  phase closes, and a branch merges, only on a green full run of that exact tree. Do not start
+  the full CI for documentation or other trivial commits; while it runs, work on something else.
 - `.github/workflows/focus.yml` (manual) re-runs only selected Windows builds, package tests and
   `#[ignored]` acceptance tests on a branch, to iterate on a CI failure without the full ~50-minute
   `ci.yml`. A focused run is **never** an acceptance result: before a phase counts as done or a

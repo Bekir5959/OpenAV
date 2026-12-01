@@ -12,9 +12,10 @@ serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
 getrandom = "0.4.3"
+zeroize = "1.8"
 
 [target.'cfg(windows)'.dependencies]
-# HTTPS through the OS stack (WinHTTP/SChannel, system certificate store and proxy; D-181).
+# HTTPS through the OS stack (WinHTTP/SChannel, system certificate store, no proxy; D-181, D-258).
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Networking_WinHttp"] }
 
 [dev-dependencies]

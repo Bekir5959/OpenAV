@@ -290,6 +290,8 @@ dependencies = [
  "av-tlog",
  "clap",
  "serde_json",
+ "toml",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -319,6 +321,7 @@ name = "av-boot"
 version = "0.0.1"
 dependencies = [
  "av-core",
+ "av-fs",
  "crc32fast",
  "getrandom 0.4.3",
  "hmac 0.12.1",
@@ -466,6 +469,7 @@ dependencies = [
 name = "av-ipc"
 version = "0.0.1"
 dependencies = [
+ "av-core",
  "av-tlog",
  "rustix 1.1.6",
  "serde",
@@ -555,6 +559,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -606,11 +611,17 @@ dependencies = [
 name = "av-service"
 version = "0.0.1"
 dependencies = [
+ "av-behavior",
  "av-cli",
  "av-core",
+ "av-device",
+ "av-driver-client",
+ "av-driver-proto",
  "av-fs",
  "av-ipc",
+ "av-memscan",
  "av-quarantine",
+ "av-ransom",
  "av-rt",
  "av-sandbox",
  "av-tlog",

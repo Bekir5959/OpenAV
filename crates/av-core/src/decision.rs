@@ -193,6 +193,97 @@ pub struct Decision {
 /// children (not the sum).
 #[must_use]
 pub fn decide(signals: &[Signal], policy: &Policy) -> Decision {
+    evaluate(signals, policy).0
+}
+
+/// [`decide`] together with how the score was built ([`Breakdown`]), computed in the same pass:
+/// the breakdown always adds up to the decision's score.
+#[must_use]
+pub fn explain(signals: &[Signal], policy: &Policy) -> (Decision, Breakdown) {
+    evaluate(signals, policy)
+}
+
+/// One signal's part in a score (after de-duplication by `(source, id)`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Contribution {
+    /// Source.
+    pub source: SignalSource,
+    /// Signal ID.
+    pub id: String,
+    /// Points before the source cap: positive for harmful, negative for benign, 0 for a
+    /// harmful signal without points.
+    pub points: i32,
+}
+
+/// One source's harmful points.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceTotal {
+    /// Source.
+    pub source: SignalSource,
+    /// Sum of its harmful contributions.
+    pub raw: i32,
+    /// Its cap (`None`: uncapped).
+    pub cap: Option<i32>,
+    /// What counted: `min(raw, cap)`.
+    pub counted: i32,
+}
+
+/// How a [`Decision`]'s score was built. `sum(sources.counted) - benign_reduction`, never below
+/// 0, is the score; on the decisive path the score is raised to the malicious threshold.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Breakdown {
+    /// Every harmful and benign contribution, sorted by source and ID.
+    pub contributions: Vec<Contribution>,
+    /// Harmful points per source, sorted by source.
+    pub sources: Vec<SourceTotal>,
+    /// The benign reduction applied (at most the policy's maximum).
+    pub benign_reduction: i32,
+    /// The signals that convicted on their own (decisive path), sorted.
+    pub decisive: Vec<String>,
+    /// The policy's suspicious threshold.
+    pub suspicious_threshold: i32,
+    /// The policy's malicious threshold.
+    pub malicious_threshold: i32,
+}
+
+/// One signal of the object that set the verdict, as the record page shows it (Phase 12 WP E1, D-307).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignalNote {
+    /// Producing layer.
+    pub source: SignalSource,
+    /// Signal id.
+    pub id: String,
+    /// Direction (`info` signals are listed too).
+    pub direction: Direction,
+    /// Confidence (0–100).
+    pub confidence: u8,
+    /// Score as reported by the layer.
+    pub score: i32,
+    /// The layer's own explanation.
+    pub reason: String,
+    /// MITRE ATT&CK technique IDs.
+    pub attack: Vec<String>,
+}
+
+/// How the verdict of the deciding object was reached: `av_core::explain` over its signals.
+/// Present only when recomputing gives exactly the engine's verdict and score for that object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Explanation {
+    /// The object's path inside containers (`/`-joined, empty for the file itself).
+    pub object: String,
+    /// The object's verdict.
+    pub verdict: Verdict,
+    /// The object's score.
+    pub score: i32,
+    /// How the score was built.
+    pub breakdown: Breakdown,
+    /// Every signal of the object (bounded).
+    pub signals: Vec<SignalNote>,
+}
+
+fn evaluate(signals: &[Signal], policy: &Policy) -> (Decision, Breakdown) {
     let mut decisive: BTreeSet<&str> = BTreeSet::new();
     // (source, id) → highest harmful score / highest benign reduction
     let mut harmful: BTreeMap<(SignalSource, &str), i32> = BTreeMap::new();
@@ -228,20 +319,56 @@ pub fn decide(signals: &[Signal], policy: &Policy) -> Decision {
             *e = e.saturating_add(*score);
         }
     }
-    let harmful_total = per_source
+    let sources: Vec<SourceTotal> = per_source
         .iter()
-        .map(|(src, sum)| (*sum).min(policy.cap_for(*src)))
+        .map(|(src, sum)| {
+            let cap = policy.cap_for(*src);
+            SourceTotal {
+                source: *src,
+                raw: *sum,
+                cap: (cap != i32::MAX).then_some(cap),
+                counted: (*sum).min(cap),
+            }
+        })
+        .collect();
+    let harmful_total = sources
+        .iter()
+        .map(|t| t.counted)
         .fold(0i32, i32::saturating_add);
     let benign_total = benign.values().fold(0i32, |a, b| a.saturating_add(*b));
     let reduction = benign_total.min(policy.max_benign_reduction.max(0));
     let score = harmful_total.saturating_sub(reduction).max(0);
 
+    let mut contributions: Vec<Contribution> = harmful
+        .iter()
+        .map(|((source, id), points)| Contribution {
+            source: *source,
+            id: (*id).to_string(),
+            points: *points,
+        })
+        .chain(benign.iter().map(|((source, id), points)| Contribution {
+            source: *source,
+            id: (*id).to_string(),
+            points: points.saturating_neg(),
+        }))
+        .collect();
+    contributions.sort_by(|a, b| (a.source, &a.id).cmp(&(b.source, &b.id)));
+    let breakdown = Breakdown {
+        contributions,
+        sources,
+        benign_reduction: reduction,
+        decisive: decisive.iter().map(|s| (*s).to_string()).collect(),
+        suspicious_threshold: policy.suspicious_threshold,
+        malicious_threshold: policy.malicious_threshold,
+    };
+
     if !decisive.is_empty() {
-        return Decision {
+        let decision = Decision {
             verdict: Verdict::Malicious,
             score: score.max(policy.malicious_threshold),
             reasons: decisive.into_iter().map(str::to_string).collect(),
         };
+        return (decision, breakdown);
     }
 
     let verdict = if score >= policy.malicious_threshold {
@@ -251,11 +378,12 @@ pub fn decide(signals: &[Signal], policy: &Policy) -> Decision {
     } else {
         Verdict::Clean
     };
-    Decision {
+    let decision = Decision {
         verdict,
         score,
         reasons: contributing.into_iter().map(str::to_string).collect(),
-    }
+    };
+    (decision, breakdown)
 }
 
 #[cfg(test)]
@@ -286,6 +414,98 @@ mod tests {
 
     fn sig_src(src: SignalSource, score: i32, id: &str) -> Signal {
         sig_full(src, Direction::Suspicious, 50, score, id)
+    }
+
+    /// The breakdown adds up to the score (Phase 12 WP E1, D-307).
+    fn assert_adds_up(signals: &[Signal], policy: &Policy) {
+        let (d, b) = explain(signals, policy);
+        assert_eq!(d, decide(signals, policy));
+        let harmful: i32 = b.sources.iter().map(|t| t.counted).sum();
+        let base = harmful.saturating_sub(b.benign_reduction).max(0);
+        if b.decisive.is_empty() {
+            assert_eq!(d.score, base, "{b:?}");
+        } else {
+            assert_eq!(d.score, base.max(policy.malicious_threshold), "{b:?}");
+            assert_eq!(d.reasons, b.decisive);
+        }
+        for t in &b.sources {
+            let raw: i32 = b
+                .contributions
+                .iter()
+                .filter(|c| c.source == t.source && c.points > 0)
+                .map(|c| c.points)
+                .sum();
+            assert_eq!(t.raw, raw);
+            assert_eq!(t.counted, t.cap.map_or(raw, |c| raw.min(c)));
+        }
+        assert!(b.benign_reduction <= policy.max_benign_reduction);
+    }
+
+    #[test]
+    fn breakdown_explains_caps_and_reductions() {
+        let p = Policy::default();
+        let signals = vec![
+            sig_src(SignalSource::Name, 25, "NAME-DOUBLE-EXT"),
+            sig_src(SignalSource::Pe, 25, "PE-ICON-MASQUERADE"),
+            sig_src(SignalSource::Pe, 25, "PE-PACKER-SECTION"),
+            sig_src(SignalSource::Pe, 10, "PE-PACKER-SECTION"),
+            sig_src(SignalSource::Ml, 15, "ML-MALWARE-MEDIUM"),
+            Signal::info(SignalSource::Signature, "SIG-UNSIGNED", "unsigned"),
+        ];
+        let (d, b) = explain(&signals, &p);
+        assert_eq!(d.verdict, Verdict::Suspicious);
+        assert_eq!(d.score, 75);
+        let pe = b
+            .sources
+            .iter()
+            .find(|t| t.source == SignalSource::Pe)
+            .unwrap();
+        assert_eq!((pe.raw, pe.cap, pe.counted), (50, Some(35), 35));
+        assert_eq!(b.contributions.len(), 4, "deduplicated, info left out");
+        assert_eq!((b.suspicious_threshold, b.malicious_threshold), (40, 100));
+        assert_adds_up(&signals, &p);
+    }
+
+    #[test]
+    fn breakdown_adds_up_for_random_signal_sets() {
+        let sources = [
+            SignalSource::Hash,
+            SignalSource::Yara,
+            SignalSource::Pe,
+            SignalSource::Name,
+            SignalSource::Ml,
+            SignalSource::Fuzzy,
+            SignalSource::Emulation,
+            SignalSource::Signature,
+        ];
+        let directions = [
+            Direction::Malicious,
+            Direction::Suspicious,
+            Direction::Benign,
+            Direction::Info,
+        ];
+        let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = |m: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % m
+        };
+        let policy = Policy::default();
+        for _ in 0..2000 {
+            let n = next(9);
+            let signals: Vec<Signal> = (0..n)
+                .map(|_| {
+                    let src = sources[usize::try_from(next(8)).unwrap()];
+                    let dir = directions[usize::try_from(next(4)).unwrap()];
+                    let conf = u8::try_from(next(101)).unwrap();
+                    let score = i32::try_from(next(160)).unwrap().saturating_sub(40);
+                    let id = format!("ID-{}", next(5));
+                    sig_full(src, dir, conf, score, &id)
+                })
+                .collect();
+            assert_adds_up(&signals, &policy);
+        }
     }
 
     /// D-60: evidence is report data only; `decide` ignores it.

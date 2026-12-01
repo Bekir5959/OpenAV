@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
+//! The driver dispatcher in the service (Phase 9.5 WP C) against a `MockPort`: EICAR is
+//! answered `Block` (enforce: the driver denies it; audit: the driver only records), with a
+//! record either way; a file that is not the one the driver named is allowed with a warning;
+//! the service's own worker is allowed at once; 100 requests against a fresh pool are all
+//! answered in time; a reconnect registers the protected pids again; a decided file is
+//! answered from the shared verdict cache.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::arithmetic_side_effects
+)]
+
+mod common;
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use av_driver_client::Port;
+use av_driver_client::mock::MockPort;
+use av_driver_proto::{Control, ExecFlags, ExecRequest, Mode, Verdict as Wire, WidePath};
+use av_service::Config;
+use av_service::driver::PortFactory;
+use av_tlog::Severity;
+use common::{Install, records, wait_until};
+
+/// Hands out the given ports one by one (the last one again when they run out).
+fn factory(ports: Vec<Arc<MockPort>>) -> PortFactory {
+    let ports = Arc::new(Mutex::new(ports));
+    PortFactory(Arc::new(move || {
+        let mut p = ports.lock().unwrap();
+        let port = if p.len() > 1 {
+            p.remove(0)
+        } else {
+            Arc::clone(&p[0])
+        };
+        Ok(port as Arc<dyn Port>)
+    }))
+}
+
+fn install(enforce: bool, workers: usize, ports: Vec<Arc<MockPort>>) -> Install {
+    let mut inst = Install::new();
+    let mut c = Config::default();
+    c.realtime.enabled = false;
+    c.driver.enabled = true;
+    c.driver.enforce = enforce;
+    c.driver.workers = workers;
+    std::fs::create_dir_all(inst.data.join("config")).unwrap();
+    std::fs::write(
+        inst.data.join("config").join("service.toml"),
+        c.render().unwrap(),
+    )
+    .unwrap();
+    inst.driver_port = Some(factory(ports));
+    inst
+}
+
+fn identity_of(path: &Path) -> (u64, [u8; 16]) {
+    std::fs::File::open(path)
+        .and_then(|f| av_fs::file_id(&f))
+        .map_or((0, [0; 16]), av_fs::FileId::to_file_id_info)
+}
+
+fn request(port: &MockPort, id: u64, pid: u64, path: &Path, identity: (u64, [u8; 16])) {
+    let units: Vec<u16> = path.to_string_lossy().encode_utf16().collect();
+    port.push_exec_request(&ExecRequest {
+        request_id: id,
+        pid,
+        process_create_time: 1,
+        volume_serial: identity.0,
+        file_id: identity.1,
+        flags: ExecFlags::IMAGE,
+        path: WidePath::Units(&units),
+    })
+    .unwrap();
+}
+
+fn verdict_of(port: &MockPort, id: u64) -> Option<(Wire, bool)> {
+    port.replies()
+        .into_iter()
+        .find(|r| r.verdict.request_id == id)
+        .map(|r| (r.verdict.verdict, r.in_time))
+}
+
+/// Starts the loops and waits for the dispatcher to connect.
+fn connected(core: &av_service::ServiceCore, port: &MockPort) -> av_service::host::Running {
+    let running = av_service::host::run(core);
+    wait_until(
+        Duration::from_secs(120),
+        "the dispatcher to connect",
+        || {
+            port.controls()
+                .iter()
+                .any(|c| matches!(c, Control::SetMode(_)))
+                && core.status().driver.is_some_and(|d| d.connected)
+        },
+    );
+    running
+}
+
+fn eicar_case(enforce: bool) {
+    let port = Arc::new(MockPort::new());
+    let inst = install(enforce, 2, vec![Arc::clone(&port)]);
+    let core = inst.start();
+    let running = connected(&core, &port);
+    let want = if enforce { Mode::Enforce } else { Mode::Audit };
+    assert!(port.controls().contains(&Control::SetMode(want)));
+    assert!(
+        port.controls()
+            .contains(&Control::ProtectPid(u64::from(std::process::id()))),
+        "the service protects itself"
+    );
+    let file = inst.tmp.path().join("eicar.com");
+    std::fs::write(&file, av_testkit::eicar()).unwrap();
+    request(&port, 1, 4321, &file, identity_of(&file));
+    wait_until(Duration::from_secs(30), "the verdict", || {
+        verdict_of(&port, 1).is_some()
+    });
+    assert_eq!(verdict_of(&port, 1), Some((Wire::Block, true)));
+    wait_until(Duration::from_secs(30), "the detection record", || {
+        records(&core).iter().any(|r| r.kind == "driver.detection")
+    });
+    let rec = records(&core)
+        .into_iter()
+        .find(|r| r.kind == "driver.detection")
+        .unwrap();
+    assert_eq!(rec.severity, Severity::Alarm);
+    assert_eq!(rec.fields["verdict"], "malicious");
+    assert_eq!(rec.fields["blocked"], enforce.to_string(), "{rec:?}");
+    running.stop();
+}
+
+#[test]
+fn eicar_is_blocked_in_enforce_mode_with_a_record() {
+    eicar_case(true);
+}
+
+#[test]
+fn eicar_is_only_recorded_in_audit_mode() {
+    eicar_case(false);
+}
+
+#[test]
+fn another_file_than_the_named_one_is_allowed_with_a_warning() {
+    let port = Arc::new(MockPort::new());
+    let inst = install(true, 1, vec![Arc::clone(&port)]);
+    let core = inst.start();
+    let running = connected(&core, &port);
+    let eicar = inst.tmp.path().join("eicar.com");
+    std::fs::write(&eicar, av_testkit::eicar()).unwrap();
+    let other = inst.tmp.path().join("other.txt");
+    std::fs::write(&other, b"another file").unwrap();
+    // The driver named a different file object than the one now at the path.
+    request(&port, 7, 4321, &eicar, identity_of(&other));
+    wait_until(Duration::from_secs(30), "the verdict", || {
+        verdict_of(&port, 7).is_some()
+    });
+    assert_eq!(verdict_of(&port, 7), Some((Wire::Allow, true)));
+    wait_until(Duration::from_secs(30), "the warning", || {
+        records(&core)
+            .iter()
+            .any(|r| r.kind == "driver.identity_mismatch" && r.severity == Severity::Warning)
+    });
+    assert!(!records(&core).iter().any(|r| r.kind == "driver.detection"));
+    running.stop();
+}
+
+#[test]
+fn the_services_own_worker_is_allowed_at_once() {
+    let port = Arc::new(MockPort::new());
+    let inst = install(true, 1, vec![Arc::clone(&port)]);
+    let core = inst.start();
+    let running = connected(&core, &port);
+    let worker = core.driver_pool().unwrap().pids()[0];
+    // Even a malicious file: the request comes from the service's own worker.
+    let file = inst.tmp.path().join("eicar.com");
+    std::fs::write(&file, av_testkit::eicar()).unwrap();
+    request(&port, 9, u64::from(worker), &file, identity_of(&file));
+    wait_until(Duration::from_secs(10), "the verdict", || {
+        verdict_of(&port, 9).is_some()
+    });
+    assert_eq!(verdict_of(&port, 9), Some((Wire::Allow, true)));
+    assert!(!records(&core).iter().any(|r| r.kind == "driver.detection"));
+    running.stop();
+}
+
+#[test]
+fn a_hundred_requests_against_a_fresh_pool_are_all_answered_in_time() {
+    let port = Arc::new(MockPort::new());
+    let inst = install(false, 1, vec![Arc::clone(&port)]);
+    let core = inst.start();
+    let running = connected(&core, &port);
+    let mut files = Vec::new();
+    for i in 0..10 {
+        let f = inst.tmp.path().join(format!("clean-{i}.txt"));
+        std::fs::write(&f, format!("clean file {i}")).unwrap();
+        files.push(f);
+    }
+    for id in 0..100u64 {
+        let f = &files[usize::try_from(id % 10).unwrap()];
+        request(&port, 100 + id, 4321, f, identity_of(f));
+    }
+    let replies = port.wait_replies(100, Duration::from_secs(60));
+    assert_eq!(replies.len(), 100);
+    assert!(
+        replies.iter().all(|r| r.in_time),
+        "every answer before the deadline"
+    );
+    assert!(replies.iter().all(|r| r.verdict.verdict == Wire::Allow));
+    running.stop();
+}
+
+#[test]
+fn a_reconnect_registers_the_protected_pids_again() {
+    let first = Arc::new(MockPort::new());
+    let second = Arc::new(MockPort::new());
+    let inst = install(true, 1, vec![Arc::clone(&first), Arc::clone(&second)]);
+    let core = inst.start();
+    let running = connected(&core, &first);
+    first.disconnect();
+    wait_until(Duration::from_secs(60), "the reconnect", || {
+        second
+            .controls()
+            .contains(&Control::ProtectPid(u64::from(std::process::id())))
+            && second.controls().contains(&Control::SetMode(Mode::Enforce))
+    });
+    wait_until(Duration::from_secs(30), "two connections", || {
+        core.status()
+            .driver
+            .is_some_and(|d| d.connects == 2 && d.connected)
+    });
+    assert!(
+        records(&core)
+            .iter()
+            .any(|r| r.kind == "driver.disconnected")
+    );
+    running.stop();
+}
+
+#[test]
+fn a_decided_file_is_answered_from_the_shared_cache() {
+    let port = Arc::new(MockPort::new());
+    let inst = install(false, 1, vec![Arc::clone(&port)]);
+    let core = inst.start();
+    let running = connected(&core, &port);
+    let f = inst.tmp.path().join("program.txt");
+    std::fs::write(&f, b"an ordinary file").unwrap();
+    // Real-time protection decided it already.
+    core.scan_file(&f).unwrap();
+    request(&port, 11, 4321, &f, identity_of(&f));
+    wait_until(Duration::from_secs(30), "the verdict", || {
+        verdict_of(&port, 11).is_some()
+    });
+    assert_eq!(verdict_of(&port, 11), Some((Wire::Allow, true)));
+    assert_eq!(core.status().driver.unwrap().cache_hits, 1);
+    running.stop();
+}

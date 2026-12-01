@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use crate::log::{AnalysisLog, LogError, LogRecord, Outcome, RecordKind};
 
 /// Version of the notice texts below; bump it whenever a text changes.
-pub const NOTICE_VERSION: u32 = 1;
+pub const NOTICE_VERSION: u32 = 2;
 
 /// What may be sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -72,7 +72,8 @@ any time."
                 "OpenAV will send a minimised evidence summary to the LLM provider named below: the \
 file's SHA-256, size and type, the scanner's verdict, score and signal identifiers with their \
 reasons (the scanned path and file name replaced by <file>), and, if available, a summary of the \
-sandbox report (signature names, ATT&CK techniques, network indicators, dropped-file hashes). \
+sandbox report (signature names, ATT&CK techniques, network indicators including HTTP request \
+lines, command lines of processes started in the sandbox, dropped-file hashes). \
 File contents are never sent. The exact data sent is shown and recorded in the local analysis \
 log. The provider may store it according to its own terms. You can revoke this consent at any \
 time."
