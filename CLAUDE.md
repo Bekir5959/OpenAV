@@ -33,7 +33,7 @@ Licence: **AGPL-3.0-or-later** with an AGPL v3 §7 additional permission (`LICEN
 | `docs/ML_REPORT.md`, `docs/ML_TRAINING.md` | Static ML: data, parameters and results of the committed models; how to retrain and test them on a local workstation |
 | `docs/CRYPTO_POLICY.md`, `docs/PRIVACY.md` | Approved algorithms and key management; privacy/transparency statement |
 
-**Status (2026-11-30):** Phase 1 (static CLI scanner) is implemented: `av-cli scan` with hash DB,
+**Status (2026-12-01):** Phase 1 (static CLI scanner) is implemented: `av-cli scan` with hash DB,
 YARA-X, file type, archives (zip/7z/tar/gz/rar), PE analysis, name tricks, Authenticode and a
 per-object JSON report; its System32 false-positive acceptance is met on the Windows CI runner
 (21,527 files, 0 Malicious, 0 Suspicious, D-45). CI runs on GitHub-hosted runners
@@ -83,9 +83,10 @@ agree) / `ML-MALWARE-MEDIUM` (15) with margin thresholds calibrated on the EMBER
 `av-train calibrate`, System32 ML distribution in the calibration step, D-130..D-133) are
 implemented; **Phase 7 is done** (Windows CI run 38: System32 0/0 with the models on, no object in
 either ML band).
-Phases 8 to 11 were developed in parallel lanes and are integrated on one tree (D-222); each lane
-was green on Windows CI on its own, and the integrated tree needs one full `ci.yml` run before any
-of them counts as done there.
+Phases 8 to 11 were developed in parallel lanes and are integrated on one tree (D-222). The
+independent audit after them (D-95, base 585f9aa, report `docs/audits/2026-11-30-phase8-11.md`)
+found 15 IMPORTANT issues, all fixed with the second reading's and Windows CI's follow-ups
+(D-224..D-245); **Phases 8, 9 and 11 are done** (Windows CI run 64: all 9 jobs green).
 Phase 8 (`docs/PHASE8_PLAN.md`, D-134..D-159, D-220, D-221) is implemented: behaviour rule pack 2
 (B-0007…B-0012), ransomware protection in `av-ransom` (detection with the signal source `Ransom`,
 backup cache, remediation journal, opt-in process response and WFP network block, rollback by
@@ -102,11 +103,15 @@ Phase 11 (`docs/PHASE11_PLAN.md`, D-180..D-189) is implemented: opt-in CAPE sand
 log (`av-remote`); `av-cli consent|detonate|analyze|analysis-log`.
 Phase 10 (`docs/PHASE10_PLAN.md`, D-200..D-214): the user-mode parts (`av-driver-proto`,
 `av-driver-client`, `av-cli driver`) and the build, lint, packaging and throw-away test signing of
-the minifilter driver (`driver/`, CI job `driver`) are implemented; the driver has **never been
-loaded** — the load and acceptance tests in the test-signing VM (`docs/VM_SETUP.md`,
-`docs/PHASE10_PLAN.md` §6) are pending at the maintainer, so Phase 10 is not done.
-Next: the full Windows CI run of the integrated tree, then the independent audit that follows
-Phase 8 (D-95). Maintainer protection goals are in
+the minifilter driver (`driver/`, CI job `driver`) are implemented. The CI job `driver-load`
+(D-223) loads the test-signed driver on a disposable runner (test altitude 324570.7, D-232) and
+passes §6 steps 1–4 and 7 (audit, enforce denial, fail-open, unload with a connected client,
+clean uninstall; run 64). Phase 10 is **not done**: handle protection with the service, Driver
+Verifier and the one-hour run (§6 steps 5–6) remain (maintainer's VM, or CI once Phase 9.5 WP C
+connects the service).
+Next: Phase 9.5 (service integration, `docs/PHASE9_5_PLAN.md`; the service does not yet host the
+guard, behaviour engine, memory feed or driver dispatcher, D-233), then Phase 12 (UI) and the
+network sub-phase; the next audit follows three completed phases. Maintainer protection goals are in
 `docs/PLAN_ADDENDUM_PROTECTION.md` (D-100, D-101).
 
 ## 2. Language map
@@ -336,9 +341,10 @@ Phase 9).
   `docs/audits/`, and the last audited commit is recorded there. Every phase still meets its own
   acceptance criterion and Windows CI before it counts as done. The old six-agent parallel review
   is not used. The review model may also be used for research and planning. No phase is shortened
-  or skipped to save time. Phases since the last audit (Phase 1.5): Phase 6.5, 7, 8, 9, 11 and the
-  implemented parts of Phase 10 → the audit that follows Phase 8 is due on the integrated tree
-  (D-222) before the next phase starts.
+  or skipped to save time. Last audit: Phases 8–11 and the implemented parts of Phase 10 on the
+  integrated tree (`docs/audits/2026-11-30-phase8-11.md`, diff 585f9aa..b6415e3, last audited
+  commit 41eaaae). Phases 6.5 and 7 (301cee4..585f9aa, after the Phase 1.5 audit) were outside
+  that diff and get their own audit before the next phase starts.
 - **Agents:** do small things yourself (reading, grep, edits, running tests, short research);
   delegate only broad code searches, long background research, escalations and audits. At most
   two agents run at a time, agents never start agents, and never two Fable agents at once. The
