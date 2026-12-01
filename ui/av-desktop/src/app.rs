@@ -241,7 +241,8 @@ fn move_to_vault(app: AppHandle, id: u64) -> Answer<()> {
 #[tauri::command(async)]
 fn show_in_folder(app: AppHandle, id: u64) -> Answer<()> {
     let f = record(&state(&app).service, id)?;
-    let path = f.summary.path;
+    // Explorer takes the DOS form, not the service's `\\?\` form (D-311).
+    let path = view::display_path(&f.summary.path);
     // Windows paths cannot contain quotes; anything else is refused rather than quoted.
     if path.contains('"') || path.is_empty() {
         return Err(failure("failed", "unusable path"));
@@ -782,10 +783,12 @@ fn wait_for_show(app: AppHandle, event: usize) {
 }
 
 /// Runs the app; `--background` starts with the tray only (the logon start, D-310);
-/// `--route PAGE` opens the main window on that page.
+/// `--route PAGE` opens the main window on that page; `--popup` also opens the tray popup at
+/// the bottom-right corner of the primary work area, as a click on the icon would (D-311).
 pub fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let background = args.iter().any(|a| a == "--background");
+    let popup = args.iter().any(|a| a == "--popup");
     let route: Option<String> = args
         .iter()
         .position(|a| a == "--route")
@@ -853,6 +856,12 @@ pub fn main() -> ExitCode {
                 }
             })
             .build(app)?;
+            if popup && let Ok(Some(m)) = app.primary_monitor() {
+                let area = m.work_area();
+                let right = f64::from(area.position.x) + f64::from(area.size.width);
+                let bottom = f64::from(area.position.y) + f64::from(area.size.height);
+                show_tray_popup(app.handle(), (right, bottom));
+            }
             if !background {
                 let w = main_window_on(app.handle(), route.as_deref())
                     .map_err(std::io::Error::other)?;

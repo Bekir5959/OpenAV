@@ -61,10 +61,29 @@ jobs:
           New-Item -ItemType Directory -Force $out, $watch, (Join-Path $data 'config') | Out-Null
 
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-          Add-Type -ReferencedAssemblies System.Drawing @"
+          Add-Type @"
           using System;
+          using System.Collections.Generic;
           using System.Runtime.InteropServices;
           public static class W {
+            public delegate bool EnumProc(IntPtr h, IntPtr l);
+            [DllImport("user32.dll")]
+            static extern bool EnumWindows(EnumProc f, IntPtr l);
+            [DllImport("user32.dll")]
+            static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+            [DllImport("user32.dll")]
+            static extern bool IsWindowVisible(IntPtr h);
+            // The visible top-level windows of one process.
+            public static IntPtr[] Visible(int pid) {
+              var found = new List<IntPtr>();
+              EnumWindows((h, l) => {
+                uint p;
+                GetWindowThreadProcessId(h, out p);
+                if (p == (uint)pid && IsWindowVisible(h)) found.Add(h);
+                return true;
+              }, IntPtr.Zero);
+              return found.ToArray();
+            }
             [DllImport("user32.dll", CharSet = CharSet.Unicode)]
             public static extern IntPtr FindWindow(string cls, string title);
             [DllImport("user32.dll")]
@@ -79,20 +98,6 @@ jobs:
             public static extern bool GetWindowRect(IntPtr h, out RECT r);
             [StructLayout(LayoutKind.Sequential)]
             public struct RECT { public int Left, Top, Right, Bottom; }
-            public static void Capture(IntPtr h, string path) {
-              RECT r;
-              if (!GetWindowRect(h, out r)) return;
-              int w = r.Right - r.Left, ht = r.Bottom - r.Top;
-              if (w <= 0 || ht <= 0) return;
-              using (var bmp = new System.Drawing.Bitmap(w, ht)) {
-                using (var g = System.Drawing.Graphics.FromImage(bmp)) {
-                  IntPtr dc = g.GetHdc();
-                  PrintWindow(h, dc, 2);
-                  g.ReleaseHdc(dc);
-                }
-                bmp.Save(path, System.Drawing.Imaging.ImageFormat.Png);
-              }
-            }
           }
           "@
           [W]::SetProcessDPIAware() | Out-Null
@@ -105,6 +110,21 @@ jobs:
             $bmp.Save((Join-Path $out "$name.png"), [System.Drawing.Imaging.ImageFormat]::Png)
             $g.Dispose(); $bmp.Dispose()
             Write-Host "captured $name.png"
+          }
+          # A whole window, also where it is larger than the screen (PrintWindow, full content).
+          function Capture([IntPtr] $h, [string] $path) {
+            $r = New-Object W+RECT
+            if (-not [W]::GetWindowRect($h, [ref] $r)) { return }
+            $w = $r.Right - $r.Left; $ht = $r.Bottom - $r.Top
+            if ($w -le 0 -or $ht -le 0) { return }
+            $bmp = New-Object System.Drawing.Bitmap $w, $ht
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $dc = $g.GetHdc()
+            [W]::PrintWindow($h, $dc, 2) | Out-Null
+            $g.ReleaseHdc($dc)
+            $bmp.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
+            $g.Dispose(); $bmp.Dispose()
+            Write-Host "captured $path"
           }
           function WaitWindow([string] $cls, [string] $title) {
             for ($i = 0; $i -lt 60; $i++) {
@@ -178,13 +198,35 @@ jobs:
 
           # The desktop app (Phase 12 WP E): each screen in its own start (`--route`), captured
           # as a whole window (PrintWindow) because the runner's screen is smaller than the
-          # design's 1280 px.
+          # design's 1280 px. The window is looked up among the process's visible windows by its
+          # width (the main window, the 520 px alert, the 340 px tray popup), since the process's
+          # "main window" may be one of the hidden helper windows; the first start also waits for
+          # the WebView2 runtime to initialise.
+          $missing = @()
+          function AppWindow($p, [int] $minW, [int] $maxW) {
+            for ($i = 0; $i -lt 90; $i++) {
+              if ($p.HasExited) { Write-Warning "av-desktop exited with $($p.ExitCode)"; return [IntPtr]::Zero }
+              foreach ($h in [W]::Visible($p.Id)) {
+                $r = New-Object W+RECT
+                if ([W]::GetWindowRect($h, [ref] $r)) {
+                  $w = $r.Right - $r.Left
+                  if ($w -ge $minW -and $w -le $maxW -and ($r.Bottom - $r.Top) -gt 60) { return $h }
+                }
+              }
+              Start-Sleep -Milliseconds 500
+            }
+            return [IntPtr]::Zero
+          }
+          function Grab($p, [int] $minW, [int] $maxW, [string] $name) {
+            $h = AppWindow $p $minW $maxW
+            if ($h -eq [IntPtr]::Zero) { $script:missing += $name; Write-Warning "no window for $name"; return }
+            Start-Sleep -Seconds 3   # let the page draw its data
+            Shot "$name-screen"
+            Capture $h (Join-Path $out "$name.png")
+          }
           function AppShot([string] $route, [string] $name) {
             $p = Start-Process -PassThru -FilePath (Join-Path $bin 'av-desktop.exe') -ArgumentList @('--route', $route)
-            Start-Sleep -Seconds 6
-            Shot "$name-screen"
-            $w = Get-Process -Id $p.Id -ErrorAction SilentlyContinue
-            if ($w -and $w.MainWindowHandle -ne [IntPtr]::Zero) { [W]::Capture($w.MainWindowHandle, (Join-Path $out "$name.png")) }
+            Grab $p 800 100000 $name
             if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
             Start-Sleep -Seconds 1
           }
@@ -200,20 +242,21 @@ jobs:
           $app = Start-Process -PassThru -FilePath (Join-Path $bin 'av-desktop.exe') -ArgumentList @('--background')
           Start-Sleep -Seconds 6
           [System.IO.File]::WriteAllText((Join-Path $watch 'eicar-second.txt'), $e)
-          Start-Sleep -Seconds 8
-          Shot '17-app-alert'
-          # The tray popup, opened through the icon's own callback (tray-icon: message 6002).
-          $ti = [W]::FindWindow('tray_icon_app', $null)
-          [W]::SetCursorPos($b.Width - 120, $b.Height - 20) | Out-Null
-          [W]::PostMessage($ti, 6002, [IntPtr]::Zero, [IntPtr]0x0202) | Out-Null
-          Start-Sleep -Seconds 4
-          Shot '18-app-tray'
+          Grab $app 400 700 '17-app-alert'
+          if (-not $app.HasExited) { Stop-Process -Id $app.Id -Force }
+          Start-Sleep -Seconds 2
+
+          # The tray popup, in a fresh start so the alert cannot cover it (`--popup` opens it
+          # where a click on the icon at the screen's corner would).
+          $app = Start-Process -PassThru -FilePath (Join-Path $bin 'av-desktop.exe') -ArgumentList @('--background', '--popup')
+          Grab $app 250 399 '18-app-tray'
           if (-not $app.HasExited) { Stop-Process -Id $app.Id -Force }
 
           foreach ($p in @($settings, $service)) {
             if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
           }
           Get-ChildItem $out
+          if ($missing.Count -gt 0) { throw "not captured: $($missing -join ', ')" }
       - name: Upload screenshots
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

@@ -399,6 +399,20 @@ pub fn decision(f: &FindingRecord) -> Decision {
     }
 }
 
+/// A path as the user knows it: the service reports NT-style paths (`\\?\C:\…`,
+/// `\\?\UNC\server\share\…`); shown, they lose the prefix (`C:\…`, `\\server\share\…`).
+/// Actions never use this form: they name findings, vault items and scans by id (D-311).
+#[must_use]
+pub fn display_path(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("\\\\?\\UNC\\") {
+        format!("\\\\{rest}")
+    } else if let Some(rest) = path.strip_prefix("\\\\?\\") {
+        rest.to_owned()
+    } else {
+        path.to_owned()
+    }
+}
+
 /// The last component of a path (Windows or `/` separators).
 #[must_use]
 pub fn file_name(path: &str) -> &str {
@@ -574,7 +588,7 @@ pub fn finding_page(f: &FindingRecord, now: i64, offset: i64) -> FindingPage {
         title: format!("{name} \\ OpenAV"),
         word: word(s.verdict, s.complete),
         name,
-        path: s.path.clone(),
+        path: display_path(&s.path),
         meta: meta.join(" \u{b7} "),
         decision: decision(f),
         means: means_text(s).to_owned(),
@@ -613,7 +627,7 @@ pub fn finding_row(f: &FindingSummary, now: i64, offset: i64) -> FindingRow {
         id: f.id,
         word: word(f.verdict, f.complete),
         name: file_name(&f.path).to_owned(),
-        folder: folder(&f.path).to_owned(),
+        folder: folder(&display_path(&f.path)).to_owned(),
         line: small_line(f.score, f.verdict),
         when: format::ago(f.at, now, offset),
         state: if f.in_vault {
@@ -901,7 +915,7 @@ pub fn scan_row(s: &ScanSummary, now: i64, offset: i64) -> ScanRow {
     ScanRow {
         when: format::stamp(s.started, now, offset),
         scope: match s.kind {
-            ScanKind::Folder => s.scope.clone(),
+            ScanKind::Folder => display_path(&s.scope),
             k => kind_name(k).to_owned(),
         },
         result: parts.join(" \u{b7} "),
@@ -981,7 +995,7 @@ pub fn vault_row(v: &VaultItem, now: i64, offset: i64) -> VaultRow {
         id: v.id.clone(),
         word: verdict,
         name: file_name(&v.original_path).to_owned(),
-        folder: folder(&v.original_path).to_owned(),
+        folder: folder(&display_path(&v.original_path)).to_owned(),
         when: parse_rfc3339(&v.quarantined_at).map_or_else(
             || v.quarantined_at.clone(),
             |t| format::stamp(t, now, offset),
@@ -1044,7 +1058,7 @@ fn attention_row(i: &ScanItem) -> AttentionRow {
     AttentionRow {
         word: w,
         name: file_name(&i.path).to_owned(),
-        folder: folder(&i.path).to_owned(),
+        folder: folder(&display_path(&i.path)).to_owned(),
         reason: i.reason.clone(),
         finding: i.finding,
     }
@@ -1076,7 +1090,7 @@ pub fn scan_page(s: &ScanState) -> ScanPage {
             ScanKind::Full => "full",
             ScanKind::Folder => "folder",
         },
-        scope: s.scope.clone(),
+        scope: display_path(&s.scope),
         phase,
         done: format::count(s.done),
         of: s.total.map_or_else(
@@ -1084,7 +1098,7 @@ pub fn scan_page(s: &ScanState) -> ScanPage {
             |t| format!("/ {}", format::files(t)),
         ),
         progress,
-        current: s.current.clone(),
+        current: display_path(&s.current),
         counters: vec![
             Figure {
                 value: format::count(s.clean),
@@ -1282,7 +1296,7 @@ pub fn alert(f: &FindingRecord) -> Alert {
         id: s.id,
         word: word(s.verdict, s.complete),
         name: file_name(&s.path).to_owned(),
-        path: s.path.clone(),
+        path: display_path(&s.path),
         text: what.map_or_else(|| acted.to_owned(), |w| format!("{w}. {acted}")),
         can_vault: !s.in_vault && !f.response_taken.starts_with("quarantine "),
         trust: TRUST_LINE,
@@ -1495,6 +1509,33 @@ mod tests {
         let a = alert(&f);
         assert_eq!(a.trust, TRUST_LINE);
         assert!(a.text.ends_with("OpenAV didn't touch the file."));
+    }
+
+    #[test]
+    fn shown_paths_lose_the_nt_prefix() {
+        assert_eq!(display_path("\\\\?\\D:\\a\\eicar.txt"), "D:\\a\\eicar.txt");
+        assert_eq!(
+            display_path("\\\\?\\UNC\\server\\share\\x.exe"),
+            "\\\\server\\share\\x.exe"
+        );
+        assert_eq!(display_path("C:\\plain.exe"), "C:\\plain.exe");
+        assert_eq!(display_path("\\\\server\\share"), "\\\\server\\share");
+        assert_eq!(display_path("/tmp/x"), "/tmp/x");
+        // Only a leading prefix is removed.
+        assert_eq!(display_path("C:\\\\?\\x"), "C:\\\\?\\x");
+
+        let mut f = example();
+        f.summary.path = "\\\\?\\UNC\\srv\\s\\Downloads\\a.pdf.exe".into();
+        assert_eq!(
+            finding_page(&f, NOW, 0).path,
+            "\\\\srv\\s\\Downloads\\a.pdf.exe"
+        );
+        assert_eq!(alert(&f).path, "\\\\srv\\s\\Downloads\\a.pdf.exe");
+        let row = finding_row(&f.summary, NOW, 0);
+        assert_eq!(
+            (row.name.as_str(), row.folder.as_str()),
+            ("a.pdf.exe", "\\\\srv\\s\\Downloads")
+        );
     }
 
     #[test]
