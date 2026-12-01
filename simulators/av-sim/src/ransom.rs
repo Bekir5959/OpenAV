@@ -480,7 +480,9 @@ pub fn verify(o: &Options) -> Result<String, String> {
     for (name, sha, _) in &entries {
         match fs::read(work.join(name)) {
             Ok(d) if sha_hex(&d) == *sha => {}
-            Ok(_) => problems.push(format!("{name}: content differs")),
+            // The size says what was left behind: 0 bytes is a file emptied and never
+            // written, anything else is foreign content.
+            Ok(d) => problems.push(format!("{name}: content differs ({} bytes)", d.len())),
             Err(e) => problems.push(format!("{name}: {e}")),
         }
     }

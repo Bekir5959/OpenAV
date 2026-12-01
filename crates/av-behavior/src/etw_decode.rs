@@ -45,6 +45,23 @@ pub fn u32_le(bytes: &[u8]) -> Option<u32> {
     <[u8; 4]>::try_from(bytes).ok().map(u32::from_le_bytes)
 }
 
+/// `FILE_OVERWRITE`: open an existing file and discard its content; fail if it does not exist
+/// (Win32 `TRUNCATE_EXISTING`).
+const FILE_OVERWRITE: u32 = 4;
+
+/// Whether the `CreateOptions` value of a `Microsoft-Windows-Kernel-File` `Create` event asks
+/// for an open that discards the content of an existing file and can never create one. The
+/// value is the I/O manager's create parameter: the create options in the low 24 bits and the
+/// **disposition in the high 8 bits**.
+///
+/// Only `FILE_OVERWRITE` qualifies. `FILE_OVERWRITE_IF` and `FILE_SUPERSEDE` also create
+/// missing files, which the open record alone cannot tell apart from emptying an existing
+/// one, and a new file must first be seen as created (`CreateNewFile`), not as written.
+#[must_use]
+pub fn overwrites_existing(create_options: u32) -> bool {
+    create_options >> 24 == FILE_OVERWRITE
+}
+
 /// Reads a pointer-sized value (4 or 8 bytes, as declared by the event header).
 #[must_use]
 pub fn pointer(bytes: &[u8], pointer_size: usize) -> Option<u64> {
@@ -515,6 +532,28 @@ mod tests {
         ];
         let s = locate_properties(&arr, &u32::MAX.to_le_bytes(), 4);
         assert_eq!(s, vec![Some((0, 4)), None]);
+    }
+
+    /// The disposition is the high byte of `CreateOptions`; only an overwrite that needs an
+    /// existing file counts, whatever the option bits below it are.
+    #[test]
+    fn only_the_overwrite_disposition_empties_an_existing_file() {
+        // FILE_WRITE_THROUGH | FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE
+        let options = 0x0000_0062;
+        let with = |disposition: u32| (disposition << 24) | options;
+        assert!(overwrites_existing(with(4)), "FILE_OVERWRITE");
+        assert!(overwrites_existing(4 << 24));
+        for (disposition, name) in [
+            (0, "FILE_SUPERSEDE"),
+            (1, "FILE_OPEN"),
+            (2, "FILE_CREATE"),
+            (3, "FILE_OPEN_IF"),
+            (5, "FILE_OVERWRITE_IF"),
+        ] {
+            assert!(!overwrites_existing(with(disposition)), "{name}");
+        }
+        // An option bit that happens to be 4 is not a disposition.
+        assert!(!overwrites_existing(0x0000_0004));
     }
 
     #[test]

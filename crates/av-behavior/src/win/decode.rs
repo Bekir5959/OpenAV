@@ -32,8 +32,8 @@ use windows_sys::core::GUID;
 use crate::etw::{KernelStart, ProcStart, RawEvent, RawKind};
 use crate::etw_decode::{
     MAX_COMMAND_LINE_CHARS, MAX_LAYOUT_PROPERTIES, MAX_STRING_CHARS, PropLayout, ansi_bounded,
-    integrity_from_label, ipv4, ipv6, locate_properties, port_be, registry_preview, sid_to_string,
-    u32_le, uint_le, utf16_bounded, wbem_sid,
+    integrity_from_label, ipv4, ipv6, locate_properties, overwrites_existing, port_be,
+    registry_preview, sid_to_string, u32_le, uint_le, utf16_bounded, wbem_sid,
 };
 use crate::event::{EventSource, Transport};
 
@@ -596,6 +596,8 @@ fn decode_wanted(rec: &EVENT_RECORD, p: &Props<'_>) -> Result<RawEvent, Bad> {
                 file_object: req_uint(p, "FileObject")?,
                 path: req_str(p, "FileName")?,
                 new_file: id == 30,
+                truncates: id == 12
+                    && opt_u32(p, "CreateOptions")?.is_some_and(overwrites_existing),
             },
             16 => RawKind::FileWrite {
                 file_object: req_uint(p, "FileObject")?,

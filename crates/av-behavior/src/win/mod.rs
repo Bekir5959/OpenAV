@@ -8,7 +8,7 @@
 //! | Session | Source | Gives |
 //! |---|---|---|
 //! | `<name>` | `Microsoft-Windows-Kernel-Process` (keywords PROCESS, IMAGE) | process start (full image, creation time, integrity label), stop, image load |
-//! | | `Microsoft-Windows-Kernel-File` (CREATE, WRITE, DELETE_PATH, RENAME_SETLINK_PATH, CREATE_NEW_FILE) | create (names file objects), write, delete, rename |
+//! | | `Microsoft-Windows-Kernel-File` (CREATE, WRITE, DELETE_PATH, RENAME_SETLINK_PATH, CREATE_NEW_FILE) | create (names file objects; an open that empties an existing file, disposition `FILE_OVERWRITE`, is reported as a write, D-244), write, delete, rename |
 //! | | `Microsoft-Windows-Kernel-Registry` (CreateKey, OpenKey, DeleteKey, SetValueKey, DeleteValueKey) | key create, value set (service-key values without captured data are read back when released, `registry`), key/value delete |
 //! | | `Microsoft-Windows-Kernel-Network` (IPV4, IPV6) | TCP connect attempts |
 //! | | `Microsoft-Windows-DNS-Client` (event 3008) | DNS queries |

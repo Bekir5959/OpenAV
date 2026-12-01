@@ -761,6 +761,12 @@ Scenarios a second independent reader found in the fixes of 3.37, and their hand
 | T-297 | **A spoofed `winlogon.exe` parent as a shield**: an elevated attacker starts a genuine `System32\svchost.exe` with `winlogon.exe` (not a protected process) as its parent and hollows it; any system parent granted name protection, so the response left it alone. | E | Each name-protected image is accepted only under the program that really starts it (D-239). Residual: `dwm.exe` and `fontdrvhost.exe` are started by `winlogon.exe`, so the spoof still works for those two images unless the sensor recorded the real creator (D-225). |
 | T-298 | **Rollback reports a file gone that it could not examine**: an access-denied or I/O error on a created file's path was journaled as `created-gone` (a done action), so the attacker's file stayed and no later run looked at it again. | F | Only "no such file" is gone; anything else is `failed` and reported (D-236 (b)). |
 
+### 3.39 Windows CI run 62: content destroyed without a write (2026-11-30)
+
+| # | Scenario | Q | Status / mitigation |
+|---|---|---|---|
+| T-299 | **Content destroyed without a write record**: an open with an overwriting disposition empties the file before the first write; a process stopped (or stopping itself) in between leaves an empty file that no sensor event names, so nothing attributes the change and the rollback leaves the file out — also a way to destroy files below the guard's view on purpose (open and close, never write). | B, E | `FILE_OVERWRITE` (`TRUNCATE_EXISTING`) opens are reported as writes of the opening process and rolled back like any change (D-244). **Open:** `FILE_OVERWRITE_IF` / `FILE_SUPERSEDE` opens that are never followed by a write, and truncation through `SetInformation` (end of file, allocation size); memory-mapped and cached fast-I/O writes stay as in T-85. A minifilter (Phase 10) sees all of them. |
+
 ## 4. Cross-cutting design decisions (derived from this model)
 
 1. **Liveness ≠ health.** T-01, T-02, T-04, T-05, T-06 and T-13 leave the agent "running". An independent component generates and verifies a **canary event** that must pass through the sensor → engine → log → UI pipeline within N seconds.

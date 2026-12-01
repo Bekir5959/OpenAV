@@ -73,6 +73,7 @@ fuzz_target!(|data: &[u8]| {
                 file_object: u64::from(b % 6),
                 path: name(a),
                 new_file: a & 1 == 0,
+                truncates: a & 2 == 0,
             },
             4 => RawKind::FileWrite {
                 file_object: u64::from(b % 6),

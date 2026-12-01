@@ -2512,6 +2512,132 @@ mod tests {
         assert_eq!(g.summary().rollback_failed, 0);
     }
 
+    /// Windows CI run 62: the tree was stopped while each worker was inside the open that
+    /// truncates its next file (`TRUNCATE_EXISTING`), before any write. The sensor reports
+    /// such an open as a write (the content is gone), so the rollback of the launcher's tree
+    /// restores the emptied files in place, next to the files that were encrypted and
+    /// renamed; the workers convicted on their own afterwards find nothing left to do.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn files_emptied_by_an_overwriting_open_are_rolled_back() {
+        let t = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(t.path()).unwrap();
+        let docs = base.join("docs");
+        std::fs::create_dir(&docs).unwrap();
+        let originals: Vec<(PathBuf, Vec<u8>)> = (0..4u8)
+            .map(|i| {
+                (
+                    docs.join(format!("avsim-doc-00{i}.txt")),
+                    format!("original text of document {i}\n")
+                        .repeat(40)
+                        .into_bytes(),
+                )
+            })
+            .collect();
+        for (p, data) in &originals {
+            std::fs::write(p, data).unwrap();
+        }
+        let mode = ResponseMode {
+            allow_suspend: true,
+            allow_terminate: true,
+            allow_quarantine: false,
+            allow_rollback: true,
+        };
+        let mut g = test_guard(&base, mode);
+        // Events must be younger than the baseline copies (plus the capture margin).
+        std::thread::sleep(Duration::from_millis(400));
+        let t0 = filetime_now();
+        // Not running any more when the guard responds (the tree was killed).
+        let key = |pid: u32, start_time: u64| ProcessKey { pid, start_time };
+        let launcher = key(999_990, t0 - 30);
+        let workers = [key(999_991, t0 - 20), key(999_992, t0 - 10)];
+        g.on_event(&start_event(launcher, ProcessKey::NONE));
+        for w in workers {
+            g.on_event(&start_event(w, launcher));
+        }
+        let file_event = |time: u64, process: ProcessKey, kind: EventKind| Event {
+            time,
+            process,
+            thread_id: None,
+            kind,
+            source: av_behavior::EventSource::Synthetic,
+        };
+        let shown = |p: &Path| av_fs::display_path(p);
+        let locked = |p: &Path| PathBuf::from(format!("{}.avsimlocked", p.display()));
+        // Each worker encrypts and renames one file (0, 1) and is stopped inside the
+        // truncating open of its next one (2, 3).
+        for (i, w) in workers.iter().enumerate() {
+            let n = u64::try_from(i).unwrap() * 1000;
+            let (done, _) = &originals[i];
+            std::fs::write(done, vec![0xA5 ^ u8::try_from(i).unwrap(); 4096]).unwrap();
+            std::fs::rename(done, locked(done)).unwrap();
+            let (emptied, _) = &originals[i + 2];
+            std::fs::File::create(emptied).unwrap();
+            g.on_event(&file_event(
+                t0 + n,
+                *w,
+                EventKind::FileWrite { path: shown(done) },
+            ));
+            g.on_event(&file_event(
+                t0 + n + 1,
+                *w,
+                EventKind::FileRename {
+                    from: shown(done),
+                    to: shown(&locked(done)),
+                },
+            ));
+            g.on_event(&file_event(
+                t0 + n + 2,
+                *w,
+                EventKind::FileWrite {
+                    path: shown(emptied),
+                },
+            ));
+        }
+        let listing = |dir: &Path| {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        let rollbacks = |out: &[GuardRecord]| -> Vec<Vec<StepResult>> {
+            out.iter()
+                .filter_map(|r| match r {
+                    GuardRecord::Rollback { steps, .. } => Some(steps.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // The family head first, then each worker on its own (as in the run).
+        let mut out = Vec::new();
+        g.convict(launcher, malicious(&g), &mut out);
+        for w in workers {
+            g.convict(w, malicious(&g), &mut out);
+        }
+        g.advance(filetime_now() + 100 * WATERMARK_MARGIN);
+        out.extend(g.tick());
+        let steps = rollbacks(&out);
+        assert_eq!(steps.len(), 3, "{out:#?}");
+        assert_eq!(steps[0].len(), 4, "{out:#?}");
+        assert!(
+            steps[0].iter().all(|s| s.ok && s.outcome == "restored"),
+            "{steps:#?}"
+        );
+        assert!(steps[1].is_empty() && steps[2].is_empty(), "{steps:#?}");
+        let names: Vec<String> = originals
+            .iter()
+            .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(listing(&docs), names);
+        for (p, data) in &originals {
+            assert_eq!(&std::fs::read(p).unwrap(), data, "{}", p.display());
+        }
+        assert_eq!(g.summary().rollback_failed, 0);
+    }
+
     #[test]
     fn exit_codes() {
         let mut s = GuardSummary::default();

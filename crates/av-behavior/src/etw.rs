@@ -346,6 +346,10 @@ pub enum RawKind {
         path: String,
         /// Whether a new file was created (`CreateNewFile`).
         new_file: bool,
+        /// Whether the open itself discards the content of an existing file and can never
+        /// create one (disposition `FILE_OVERWRITE`, Win32 `TRUNCATE_EXISTING`): reported as a
+        /// write, because no write record need follow it.
+        truncates: bool,
     },
     /// File write.
     FileWrite {
@@ -959,13 +963,19 @@ impl Normalizer {
                 file_object,
                 path,
                 new_file,
+                truncates,
             } => {
                 let ev = self.files.insert(file_object, path.clone());
                 self.stats.map_evictions = self.stats.map_evictions.saturating_add(ev);
-                if !new_file {
+                if new_file {
+                    EventKind::FileCreate { path }
+                } else if truncates {
+                    // The open empties the file before any write record: a process stopped
+                    // right after it has destroyed the content without ever writing.
+                    EventKind::FileWrite { path }
+                } else {
                     return;
                 }
-                EventKind::FileCreate { path }
             }
             RawKind::FileWrite {
                 file_object,
@@ -1337,7 +1347,68 @@ mod tests {
             file_object: fo,
             path: path.to_owned(),
             new_file,
+            truncates: false,
         }
+    }
+
+    /// An open that empties an existing file is a write by the opening process even when no
+    /// write record follows (the process was stopped right after it); a plain open is not.
+    #[test]
+    fn an_overwriting_open_is_reported_as_a_write() {
+        let mut n = norm();
+        let open = |fo: u64, path: &str, truncates: bool| RawKind::FileCreate {
+            file_object: fo,
+            path: path.to_owned(),
+            new_file: false,
+            truncates,
+        };
+        let out = run(
+            &mut n,
+            vec![
+                raw(1, 7, open(1, r"C:\d\read.txt", false)),
+                raw(2, 7, open(2, r"C:\d\emptied.txt", true)),
+                raw(3, 8, open(3, r"C:\d\rewritten.txt", true)),
+                raw(
+                    4,
+                    8,
+                    RawKind::FileWrite {
+                        file_object: 3,
+                        file_key: 9,
+                    },
+                ),
+            ],
+        );
+        let seen: Vec<(u64, u32, &EventKind)> = out
+            .iter()
+            .map(|e| (e.time, e.process.pid, &e.kind))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (
+                    2,
+                    7,
+                    &EventKind::FileWrite {
+                        path: r"C:\d\emptied.txt".to_owned()
+                    }
+                ),
+                (
+                    3,
+                    8,
+                    &EventKind::FileWrite {
+                        path: r"C:\d\rewritten.txt".to_owned()
+                    }
+                ),
+                (
+                    4,
+                    8,
+                    &EventKind::FileWrite {
+                        path: r"C:\d\rewritten.txt".to_owned()
+                    }
+                ),
+            ]
+        );
+        assert_eq!(n.stats().file_name_unknown, 0);
     }
 
     #[test]

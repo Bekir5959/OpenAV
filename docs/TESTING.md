@@ -528,7 +528,10 @@ The target CPU baseline is x86-64-v1 (SSE2). Release binaries must also run on o
   nothing) and for an incident split over two convictions that are not each other's
   descendants; `guard` test that a member convicted after an unstoppable head (unknown
   creation time) still gets its own response and is suspended and terminated, and (Linux) the
-  same children case through the guard's own events, journal samples and rollbacks. The Windows ETW cases share one session name and run one at a time (a lock in
+  same children case through the guard's own events, journal samples and rollbacks, and
+  `files_emptied_by_an_overwriting_open_are_rolled_back` (workers stopped inside the open that
+  empties their next file, Windows CI run 62, D-244; the sensor side is
+  `etw::tests::an_overwriting_open_is_reported_as_a_write`). The Windows ETW cases share one session name and run one at a time (a lock in
   the test).
 - `av-cli`: `ransom::tests::guard_run_on_linux_is_passive_and_reports` (start record, canaries
   planted and removed, user file untouched).
