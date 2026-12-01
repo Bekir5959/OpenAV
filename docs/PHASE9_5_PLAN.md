@@ -24,6 +24,7 @@ changes (WP 0) before anything is wired in.
 | WP | Content | Acceptance |
 |---|---|---|
 | 0 | **Library changes.** (a) `av-behavior`: an idle/tick callback from the ETW pump at least once a second (also fixes an existing bug: on Windows `guard run` never calls `Guard::tick`, so deferred rollbacks only move when the next event arrives); the session name from the configuration (a service-only name; the CLI never stops it). (b) `av-ransom`: the `Guard` built and owned on one thread (it is not `Send` on Windows: `NetworkBlock` holds raw handles) with a compile-time check in the Windows type-check; retention for weeks of running (`activities`, `files`, `by_path` caps with eviction; journal compaction while running); canary list persisted and reconciled at start; a behaviour-only mode (no protected folders); `Guard::external(subject, signals, memory_finding)` for results from other components; the quarantine store injected (one store with the service's); the judge with a short deadline and a SHA-256 cache prefetched when a subject becomes Suspicious (timeout = untrusted, Warning). (c) `av-worker`: a `Match { id, label, data }` request (YARA only, per-request deadline) with the `worker_proto` fuzz target extended. (d) `ServiceCore::scan_bytes`: a judge path without side effects (no `respond`, no real-time counters). | Linux tests for each item: ticks ≥ 1/s; 2 M synthetic activities stay within caps and a recent conviction still rolls back; leaked canaries cleaned at the next start; `external` memory signals cancel softening; a hung `Match` is killed at its own deadline; `scan_bytes` writes no detection record. Windows CI: existing behave/guard/ransom acceptance stays green. |
+| M | **Audit MINOR findings (D-256).** The MINOR findings of both audits listed in D-256 as "fixed in WP M", each with a test where testable; done first, in small commits, before WP 0. | Each item closed or moved to a recorded deferral; Linux checks green; Windows CI with the phase. |
 | 1 | **Component registry in `ServiceCore`.** Per component: state (starting, running, degraded with reason, disabled), its own progress counter and stall limit; the heartbeat advances only when every enabled component made progress (generalises the monitor stall check); panics and errors restart the component with doubling, capped back-off (`component.restarted` record). | A stalled component stops heartbeat progress and shows degraded; a panicking one restarts with back-off; `av-cli service status` lists the components. |
 | A | **Guard in the service.** The ETW thread feeds a bounded channel (full channel = counted `Lost`); one protection-hub thread owns the `Guard` and takes events, ticks, memscan results, external detections and control messages. A session stopped from outside is a `tamper.etw` alarm and the sensor restarts without restarting the `Guard`. The baseline runs on the component thread after the sensor started and counts as progress (SCM start timeout, watchdog). `GuardRecord`s map to log records within the `av-tlog` field budget: one summary record plus capped per-action records, full detail in the guard journal linked by an incident id; kinds `guard.started`, `behavior.alert`, `guard.indicator`, `guard.response`, `guard.rollback`, `guard.warning`; the per-kind rate limit never suppresses a response or rollback. `av-cli guard run` refuses while the service guard runs. | Linux, scripted sensor + real child processes writing into a protected tempdir: passive config → chain-verified indicator/response records, processes alive; opt-in config → processes stopped, files restored byte for byte; a sensor error restarts with the guard state kept; shutdown removes canaries. Windows CI, installed service with `[guard]`: the `av-sim` ransomware simulator stopped and rolled back by the service; `guard run` refuses; `logman stop <session> -ets` → `tamper.etw` and the sensor restarts. |
 | B | **Memory-scanner feed.** Triggered on **Suspicious** (so the result can still affect the response), PID and creation time verified before reading; regions read by the service, matched by a dedicated, budgeted worker through `Match`; results go to the guard through `external` and to the log (`memscan.finding` without memory contents). Region heuristics and the main-image check parse hostile bytes in the SYSTEM process: an accepted, recorded exception (both are fuzzed and deny indexing). | Linux: an `av-sim mem-decrypt` child + a scripted Suspicious alert → memscan finding Alarm and `memory_finding` in the guard facts; budget exhaustion → `memscan.skipped` with a count; worker crash → partial + Warning (never clean); wrong start time → skip. Windows CI: the same under the installed service. |
@@ -96,3 +97,67 @@ both the service host and the UI).
   with the service, Driver Verifier, one-hour run) remain; the MINOR lists of both audit reports
   await the maintainer.
 - **Last audited commit:** 183b58f (Phases 6.5 and 7); 41eaaae (Phases 8–11).
+
+### Progress (WP M)
+
+- WP M done on Linux (D-258; commits b1e9f3c, b7cb7fd, 60221d2 and the fuzz lock); full
+  `ci.yml` run 70 on OpenAV `golden/driver-load` is the Windows check. Deferred items of D-258
+  are assigned to WP 1 (M-06, M-42), WP A (M-15), WP C (M-26) and WP D (alarms across rotation).
+
+### Progress (WP 0)
+
+- (a) `run_etw_sensor_ticking` calls a tick at least once a second; `guard run` on Windows
+  ticks the guard (312ee4f). The session name was already configurable
+  (`EtwConfig::session_name`); the service sets its own in WP A.
+- (d) `ServiceCore::scan_bytes`, the judge path without side effects (10a6b66).
+- (c) worker `Match` request: YARA alone over a chunk, own deadline, `MatchReport`,
+  `WorkerPool::match_bytes`, fuzz target extended (b76c5e0).
+- CI run 70 (WP M tree): Linux failed `killed_and_frozen_services_are_restarted_with_an_alarm`;
+  fixed by recording a resent watchdog alarm once (D-259, 963f83c).
+- (b) the guard for the service: thread confinement check, retention caps and running journal
+  compaction, persisted canaries, behaviour-only mode, `Guard::external`, injected quarantine
+  store, judge deadline and cache (D-260, T-308, T-309).
+- WP 0 tree: local checks all green; full `ci.yml` run 71 dispatched (bbf81c0 on OpenAV
+  `golden/driver-load`).
+
+### Progress (WP 1)
+
+- Component registry, `ServiceCore::supervise` with back-off, monitor component, heartbeat
+  gating, `service status` listing; M-42 (sensors armed before `realtime.started`, through
+  `av_rt::Readiness`) and M-06 (data-directory owner) closed (D-261, T-310).
+
+### Progress (WP A)
+
+- The guard and behaviour engine in the service (`av-service::guard`), M-15 fixed, `[guard]`
+  configuration and installer `--protect`, `guard run` refusal, Linux acceptance
+  (`tests/guard.rs`: passive, policy with byte-for-byte restore, sensor restart, canaries) and
+  the Windows acceptance test `windows_guard` with its CI step (D-262, T-311, T-312).
+
+### Progress (WP B)
+
+- The memory-scanner feed (`av-service::memscan`), `ServiceCore::match_bytes` with a
+  dedicated pool, `guard.response` with `memory_finding`, Linux tests `tests/memscan.rs`
+  (finding to the guard, budget, failing worker, wrong creation time), `av-sim ransom-sim
+  --memory-payload` and the memory checks in the Windows guard acceptance (D-263, T-313).
+- CI run 72 (WP 1 + A + B tree) dispatched.
+
+### Progress (WP C)
+
+- Exec profile (`av-worker serve --profile exec`), warm pools with known pids
+  (`WorkerPool::warm`, `scan_idle`, `owns`), the dispatcher in the service
+  (`av-service::driver`), `[driver]` configuration and installer flags, driver line in
+  `service status`, Linux tests `tests/driver.rs`, `driver/vm/service-acceptance.ps1` in the
+  `driver-load` CI job (D-265, T-314). M-26 stays deferred (kernel change).
+- Full CI of the WP C tree: run on `dev` in the development repository (with the CI changes of
+  D-266).
+
+### Progress (WP D)
+
+- `set_config` (IPC verb, `av-cli service set-config`), configuration snapshot and counter,
+  integrity re-baseline under one lock, all configurable components supervised and restarted
+  on a change (real-time included), `Alarms.gap` with agent and CLI reporting (D-267).
+- Parallel work: Phase 12 (session B, branch `phase12`) and the network sub-phase (session C,
+  branch `net`) run in their own sessions from `dev`; status in `docs/sessions/`.
+- Next: WP E (phase acceptance: one green full CI of the WP A–D tree), then the rest of
+  Phase 10 (§6 steps 5–6).
+

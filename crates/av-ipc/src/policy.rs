@@ -230,10 +230,34 @@ impl Verifier {
 pub fn authorize(request: &Request, client: &ClientIdentity) -> Result<(), Denied> {
     let admin = client.peer.admin;
     let ok = match request {
-        Request::Status | Request::Ping | Request::Alarms { .. } => true,
-        Request::CheckIntegrity | Request::AuthoriseStop { .. } | Request::ApplyUpdate { .. } => {
-            admin && matches!(client.role, ClientRole::Cli)
+        Request::Status
+        | Request::Ping
+        | Request::Alarms { .. }
+        | Request::Findings { .. }
+        | Request::Finding { .. }
+        | Request::Vault
+        | Request::Activity
+        | Request::ScanStatus
+        | Request::Settings => true,
+        // Interactive clients (the app, the CLI) for the user's own actions: looking at a
+        // finding, moving a found file into the vault, scanning as themselves (Phase 12 WP E,
+        // D-308).
+        Request::ReviewFinding { .. }
+        | Request::QuarantineFinding { .. }
+        | Request::ScanStart { .. }
+        | Request::ScanControl { .. } => {
+            matches!(client.role, ClientRole::Cli | ClientRole::Agent)
         }
+        // Restoring or deleting a vault entry and trusting a file weaken protection:
+        // administrator CLI only (the app asks through a UAC prompt).
+        Request::VaultRestore { .. }
+        | Request::VaultDelete { .. }
+        | Request::TrustFinding { .. }
+        | Request::SetSwitch { .. } => admin && matches!(client.role, ClientRole::Cli),
+        Request::CheckIntegrity
+        | Request::AuthoriseStop { .. }
+        | Request::ApplyUpdate { .. }
+        | Request::SetConfig { .. } => admin && matches!(client.role, ClientRole::Cli),
         Request::ReportAlarm { .. } => admin && client.role == ClientRole::Watchdog,
     };
     if ok {
@@ -331,10 +355,62 @@ mod tests {
             kind: "k".into(),
             detail: "d".into(),
         };
+        // Phase 12 WP E (D-308).
+        let app_read = [
+            Request::Findings {
+                before: None,
+                max: 1,
+            },
+            Request::Finding { id: 1 },
+            Request::Vault,
+            Request::Activity,
+            Request::ScanStatus,
+            Request::Settings,
+        ];
+        let interactive = [
+            Request::ReviewFinding { id: 1 },
+            Request::QuarantineFinding { id: 1 },
+            Request::ScanStart {
+                kind: crate::app::ScanKind::Quick,
+                path: None,
+            },
+            Request::ScanControl {
+                action: crate::app::ScanAction::Stop,
+            },
+        ];
+        let weakening = [
+            Request::VaultRestore { id: "a".into() },
+            Request::VaultDelete { id: "a".into() },
+            Request::TrustFinding { id: 1 },
+            Request::SetConfig { text: "x".into() },
+            Request::SetSwitch {
+                switch: crate::app::Switch::Respond,
+                on: false,
+            },
+        ];
         for role in [ClientRole::Cli, ClientRole::Agent, ClientRole::Watchdog] {
             for admin in [false, true] {
                 for r in &read {
                     authorize(r, &id(role, admin)).unwrap();
+                }
+                for r in &app_read {
+                    authorize(r, &id(role, admin)).unwrap();
+                }
+                for r in &interactive {
+                    assert_eq!(
+                        authorize(r, &id(role, admin)).is_ok(),
+                        role != ClientRole::Watchdog,
+                        "{} {role:?} {admin}",
+                        r.verb()
+                    );
+                }
+                for r in &weakening {
+                    assert_eq!(
+                        authorize(r, &id(role, admin)).is_ok(),
+                        admin && role == ClientRole::Cli,
+                        "{} {role:?} {admin}",
+                        r.verb()
+                    );
                 }
                 for r in &admin_verbs {
                     assert_eq!(

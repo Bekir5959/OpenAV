@@ -425,6 +425,60 @@ enum ServiceCommand {
         /// The update directory (`manifest.bin` + artefacts).
         dir: PathBuf,
     },
+    /// Replace the service configuration (administrator): validated, applied and recorded by
+    /// the service, which restarts the affected components.
+    SetConfig {
+        /// The new configuration file (TOML, at most 64 KiB); `-` reads standard input.
+        file: PathBuf,
+    },
+    /// Restore a vault entry to its original place (administrator).
+    VaultRestore {
+        /// Entry identifier.
+        id: String,
+    },
+    /// Delete a vault entry for good (administrator).
+    VaultDelete {
+        /// Entry identifier.
+        id: String,
+    },
+    /// Trust a finding's SHA-256: later detections of the same content get no response
+    /// (administrator).
+    Trust {
+        /// Finding identifier.
+        id: u64,
+    },
+    /// Change one configuration switch (administrator): respond, terminate, rollback,
+    /// block-network.
+    SetSwitch {
+        /// The switch.
+        #[arg(value_enum)]
+        switch: SwitchArg,
+        /// `on` or `off`.
+        #[arg(value_enum)]
+        state: OnOff,
+    },
+}
+
+/// `service set-switch` names.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum SwitchArg {
+    /// Respond to malicious files (off: passive mode).
+    Respond,
+    /// Stop malicious processes.
+    Terminate,
+    /// Roll back ransomware changes (the guard).
+    Rollback,
+    /// Cut a suspicious process's network access.
+    BlockNetwork,
+}
+
+/// `on` / `off`.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum OnOff {
+    /// On.
+    On,
+    /// Off.
+    Off,
 }
 
 #[derive(Subcommand)]
@@ -689,6 +743,19 @@ fn main() -> ExitCode {
                     service::Action::AuthoriseStop { reason }
                 }
                 ServiceCommand::UpdateApply { dir } => service::Action::UpdateApply { dir },
+                ServiceCommand::SetConfig { file } => service::Action::SetConfig { file },
+                ServiceCommand::VaultRestore { id } => service::Action::VaultRestore { id },
+                ServiceCommand::VaultDelete { id } => service::Action::VaultDelete { id },
+                ServiceCommand::Trust { id } => service::Action::Trust { id },
+                ServiceCommand::SetSwitch { switch, state } => service::Action::SetSwitch {
+                    switch: match switch {
+                        SwitchArg::Respond => av_ipc::app::Switch::Respond,
+                        SwitchArg::Terminate => av_ipc::app::Switch::Terminate,
+                        SwitchArg::Rollback => av_ipc::app::Switch::Rollback,
+                        SwitchArg::BlockNetwork => av_ipc::app::Switch::BlockNetwork,
+                    },
+                    on: matches!(state, OnOff::On),
+                },
             };
             let target = match service::ServiceTarget::resolve(
                 data_dir.as_deref(),
@@ -745,6 +812,7 @@ fn main() -> ExitCode {
                 fuzzy_families,
                 icon_references,
                 limits: ScanLimits::default(),
+                exec_profile: false,
             };
             let engine = match build_engine(&opts) {
                 Ok(e) => e,
@@ -880,6 +948,7 @@ fn main() -> ExitCode {
                 fuzzy_families,
                 icon_references,
                 limits,
+                exec_profile: false,
             };
             let engine = match build_engine(&opts) {
                 Ok(e) => e,
@@ -1527,6 +1596,7 @@ fn run_driver_command(out: &mut impl Write, command: DriverCommand) -> ExitCode 
                 fuzzy_families: None,
                 icon_references: None,
                 limits: ScanLimits::default(),
+                exec_profile: false,
             };
             let engine = match build_engine(&opts) {
                 Ok(e) => Arc::new(e),
@@ -1659,6 +1729,16 @@ fn run_guard_command(out: &mut impl Write, command: GuardCommand) -> ExitCode {
             for_secs,
             quota_mb,
         } => {
+            // One guard per machine: the service's answers the processes when it runs.
+            if let Ok(target) = av_cli::service::ServiceTarget::resolve(None, None, None)
+                && av_cli::service::service_runs_guard(&target)
+            {
+                return fail(
+                    "the OpenAV service runs the ransomware guard; `guard run` would answer \
+                     the same processes a second time. Disable [guard] in the service \
+                     configuration (or stop the service) first",
+                );
+            }
             let engine = match build_engine(&EngineOptions::default()) {
                 Ok(e) => e,
                 Err(e) => return fail(&e),

@@ -7,7 +7,7 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$script:ServiceName = 'OpenAV'
+$script:ServiceName = 'OpenAVFilter'
 # The test altitude (not allocated by Microsoft; D-232). The same text is in openav.inf and in
 # av-driver-logic (altitude.rs), whose test compares the three.
 $script:Altitude = '324570.7'
@@ -24,7 +24,14 @@ function Assert-TestVm([switch]$Confirmed) {
     }
 }
 
+# Whether the running boot has test signing on. The kernel's own record of the boot options
+# (SystemStartOptions, e.g. "... TESTSIGNING ...") is language-independent; bcdedit's "Yes" is
+# localised, so it is only the fallback when the value cannot be read.
 function Test-TestSigning {
+    $options = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control' -Name SystemStartOptions -ErrorAction SilentlyContinue).SystemStartOptions
+    if ($null -ne $options) {
+        return (" $options " -match '(?i)\sTESTSIGNING\s')
+    }
     $out = & bcdedit.exe /enum '{current}' 2>&1 | Out-String
     if ($LASTEXITCODE -ne 0) { throw "bcdedit failed: $out" }
     return ($out -match '(?im)^\s*testsigning\s+Yes\s*$')

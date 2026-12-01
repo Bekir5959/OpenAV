@@ -1,0 +1,949 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
+//! The Tauri shell of the desktop app (Phase 12 WP E, D-305, D-308, D-309, D-310).
+//!
+//! The app is an unprivileged agent-role client of the service: every command below asks the
+//! verified service over the ACL'd IPC and turns the answer into a view model of
+//! `av-desktop-model`; the web front end only draws those. Actions that weaken protection run
+//! the verified `av-cli` next to this program elevated (UAC prompt) and report only whether it
+//! succeeded. Paths the app acts on (show in folder) come from the service, never from the
+//! web view; the web view can name findings and vault entries only by their identifiers.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use av_core::Verdict;
+use av_desktop_model::{mark, view};
+use av_ipc::app::{ScanAction, ScanKind};
+use av_ipc::{CallError, Endpoint, Request, Response};
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+
+/// How often the alert watcher looks for new Malicious findings.
+const WATCH_EVERY: Duration = Duration::from_secs(2);
+/// The per-session single-instance event.
+const SHOW_EVENT: &str = "Local\\OpenAV.Desktop.Show";
+
+/// Why a command could not answer.
+#[derive(Debug, Clone, Serialize)]
+pub struct Failure {
+    /// `unreachable`, `untrusted`, `refused`, `cancelled` or `failed`.
+    kind: &'static str,
+    /// Text for the log (the front end shows its own short sentence).
+    message: String,
+}
+
+fn failure(kind: &'static str, message: impl Into<String>) -> Failure {
+    Failure {
+        kind,
+        message: message.into(),
+    }
+}
+
+type Answer<T> = Result<T, Failure>;
+
+struct Service {
+    endpoint: Endpoint,
+    server: PathBuf,
+    install: PathBuf,
+}
+
+/// The app's state.
+struct AppState {
+    service: Service,
+    /// Malicious findings an alert was already shown for.
+    alerted: Mutex<BTreeSet<u64>>,
+    /// Findings up to this identifier existed when the app started (no alert for them).
+    baseline: AtomicU64,
+    /// Where the tray popup is anchored (physical pixels, the click point).
+    tray_anchor: Mutex<Option<(f64, f64)>>,
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+impl Service {
+    fn locate() -> Result<Self, String> {
+        let exe = std::env::current_exe().map_err(|e| format!("own path: {e}"))?;
+        let install = exe.parent().ok_or("own directory unknown")?.to_path_buf();
+        Ok(Self {
+            endpoint: Endpoint::default_for(Path::new("")),
+            server: install.join("av-service.exe"),
+            install,
+        })
+    }
+
+    fn call(&self, r: &Request) -> Answer<Response> {
+        match av_ipc::call(&self.endpoint, Some(&self.server), r) {
+            Ok(Response::Error { code, message }) => Err(failure(
+                if code == "denied" {
+                    "refused"
+                } else {
+                    "failed"
+                },
+                format!("{code}: {message}"),
+            )),
+            Ok(resp) => Ok(resp),
+            Err(CallError::WrongServer(e)) => Err(failure("untrusted", e)),
+            Err(e) => Err(failure("unreachable", e.to_string())),
+        }
+    }
+}
+
+fn unexpected(verb: &str) -> Failure {
+    failure("failed", format!("unexpected answer to {verb}"))
+}
+
+fn state(app: &AppHandle) -> tauri::State<'_, AppState> {
+    app.state::<AppState>()
+}
+
+/// The Overview screen.
+#[derive(Debug, Serialize)]
+struct Overview {
+    figures: Vec<view::Figure>,
+    review: Vec<view::FindingRow>,
+    protection: view::Protection,
+    scans: Vec<view::ScanRow>,
+    attention: bool,
+}
+
+fn activity(
+    s: &Service,
+) -> Answer<(
+    Vec<av_ipc::app::HourCounts>,
+    Vec<av_ipc::app::ScanSummary>,
+    u64,
+)> {
+    match s.call(&Request::Activity)? {
+        Response::Activity {
+            hours,
+            scans,
+            unreviewed,
+        } => Ok((hours, scans, unreviewed)),
+        _ => Err(unexpected("activity")),
+    }
+}
+
+fn status(s: &Service) -> Answer<av_ipc::ServiceStatus> {
+    match s.call(&Request::Status)? {
+        Response::Status(st) => Ok(st),
+        _ => Err(unexpected("status")),
+    }
+}
+
+fn switches(s: &Service) -> Answer<av_ipc::app::Switches> {
+    match s.call(&Request::Settings)? {
+        Response::Settings(sw) => Ok(sw),
+        _ => Err(unexpected("settings")),
+    }
+}
+
+fn page(
+    s: &Service,
+    before: Option<u64>,
+    max: u32,
+) -> Answer<(Vec<av_ipc::app::FindingSummary>, bool)> {
+    match s.call(&Request::Findings { before, max })? {
+        Response::Findings { items, more } => Ok((items, more)),
+        _ => Err(unexpected("findings")),
+    }
+}
+
+#[tauri::command(async)]
+fn overview(app: AppHandle, offset: i64) -> Answer<Overview> {
+    let st = state(&app);
+    let s = &st.service;
+    let (hours, scans, unreviewed) = activity(s)?;
+    let status = status(s)?;
+    let sw = switches(s)?;
+    let (items, _) = page(s, None, 50)?;
+    let t = now();
+    Ok(Overview {
+        figures: view::figures(&view::today(&hours, t, offset)),
+        review: items
+            .iter()
+            .filter(|f| !f.reviewed && !f.trusted)
+            .take(10)
+            .map(|f| view::finding_row(f, t, offset))
+            .collect(),
+        protection: view::protection(&status, &sw),
+        scans: scans
+            .iter()
+            .take(5)
+            .map(|x| view::scan_row(x, t, offset))
+            .collect(),
+        attention: unreviewed > 0,
+    })
+}
+
+#[derive(Debug, Serialize)]
+struct FindingList {
+    rows: Vec<view::FindingRow>,
+    next: Option<u64>,
+    attention: bool,
+}
+
+#[tauri::command(async)]
+fn findings(app: AppHandle, offset: i64, before: Option<u64>) -> Answer<FindingList> {
+    let st = state(&app);
+    let (items, more) = page(&st.service, before, 50)?;
+    let (_, _, unreviewed) = activity(&st.service)?;
+    let t = now();
+    Ok(FindingList {
+        next: if more {
+            items.last().map(|f| f.id)
+        } else {
+            None
+        },
+        rows: items
+            .iter()
+            .map(|f| view::finding_row(f, t, offset))
+            .collect(),
+        attention: unreviewed > 0,
+    })
+}
+
+fn record(s: &Service, id: u64) -> Answer<av_ipc::app::FindingRecord> {
+    match s.call(&Request::Finding { id })? {
+        Response::Finding(f) => Ok(*f),
+        _ => Err(unexpected("finding")),
+    }
+}
+
+#[tauri::command(async)]
+fn finding(app: AppHandle, id: u64, offset: i64) -> Answer<view::FindingPage> {
+    let st = state(&app);
+    // Opening a finding is looking at it.
+    st.service.call(&Request::ReviewFinding { id })?;
+    let f = record(&st.service, id)?;
+    Ok(view::finding_page(&f, now(), offset))
+}
+
+#[tauri::command(async)]
+fn move_to_vault(app: AppHandle, id: u64) -> Answer<()> {
+    match state(&app)
+        .service
+        .call(&Request::QuarantineFinding { id })?
+    {
+        Response::Done { .. } => Ok(()),
+        _ => Err(unexpected("quarantine_finding")),
+    }
+}
+
+#[tauri::command(async)]
+fn show_in_folder(app: AppHandle, id: u64) -> Answer<()> {
+    let f = record(&state(&app).service, id)?;
+    let path = f.summary.path;
+    // Windows paths cannot contain quotes; anything else is refused rather than quoted.
+    if path.contains('"') || path.is_empty() {
+        return Err(failure("failed", "unusable path"));
+    }
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new("explorer.exe")
+        .raw_arg(format!("/select,\"{path}\""))
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| failure("failed", e.to_string()))
+}
+
+#[derive(Debug, Serialize)]
+struct Vault {
+    rows: Vec<view::VaultRow>,
+    count: String,
+}
+
+#[tauri::command(async)]
+fn vault(app: AppHandle, offset: i64) -> Answer<Vault> {
+    match state(&app).service.call(&Request::Vault)? {
+        Response::Vault { items } => {
+            let t = now();
+            Ok(Vault {
+                count: av_desktop_model::format::files(u64::try_from(items.len()).unwrap_or(0)),
+                rows: items
+                    .iter()
+                    .map(|v| view::vault_row(v, t, offset))
+                    .collect(),
+            })
+        }
+        _ => Err(unexpected("vault")),
+    }
+}
+
+/// Runs `av-cli` next to this program elevated (a UAC prompt) with `args` and waits for it.
+fn elevated(s: &Service, args: &[&str]) -> Answer<()> {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, GetLastError};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, INFINITE, WaitForSingleObject,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+    // Arguments are fixed words, numbers and vault ids ([A-Za-z0-9-]): no quoting needed and
+    // nothing the web view could inject.
+    if !args
+        .iter()
+        .all(|a| !a.is_empty() && a.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+    {
+        return Err(failure("failed", "bad argument"));
+    }
+    let wide = |t: &str| -> Vec<u16> { t.encode_utf16().chain(std::iter::once(0)).collect() };
+    let cli = s.install.join("av-cli.exe");
+    let file = wide(&cli.to_string_lossy());
+    let params = wide(&args.join(" "));
+    let verb = wide("runas");
+    // SAFETY: SHELLEXECUTEINFOW is plain data; all zero is its empty value.
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = u32::try_from(std::mem::size_of::<SHELLEXECUTEINFOW>()).unwrap_or(0);
+    info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+    info.lpVerb = verb.as_ptr();
+    info.lpFile = file.as_ptr();
+    info.lpParameters = params.as_ptr();
+    info.nShow = SW_HIDE;
+    // SAFETY: `info` and the strings it points to live until the call returns.
+    if unsafe { ShellExecuteExW(&mut info) } == 0 {
+        // SAFETY: reads this thread's last error right after the call.
+        let e = unsafe { GetLastError() };
+        return Err(if e == ERROR_CANCELLED {
+            failure("cancelled", "the administrator prompt was cancelled")
+        } else {
+            failure("failed", format!("could not start the command line ({e})"))
+        });
+    }
+    if info.hProcess.is_null() {
+        return Err(failure("failed", "no process handle"));
+    }
+    let mut code = 1u32;
+    // SAFETY: a process handle returned by ShellExecuteExW (SEE_MASK_NOCLOSEPROCESS), closed
+    // once after waiting.
+    unsafe {
+        WaitForSingleObject(info.hProcess, INFINITE);
+        GetExitCodeProcess(info.hProcess, &mut code);
+        CloseHandle(info.hProcess);
+    }
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(failure(
+            "failed",
+            format!("the command line ended with {code}"),
+        ))
+    }
+}
+
+#[tauri::command(async)]
+fn trust(app: AppHandle, id: u64) -> Answer<()> {
+    elevated(&state(&app).service, &["service", "trust", &id.to_string()])
+}
+
+#[tauri::command(async)]
+fn vault_restore(app: AppHandle, id: String) -> Answer<()> {
+    elevated(&state(&app).service, &["service", "vault-restore", &id])
+}
+
+#[tauri::command(async)]
+fn vault_delete(app: AppHandle, id: String) -> Answer<()> {
+    elevated(&state(&app).service, &["service", "vault-delete", &id])
+}
+
+fn scan_state(s: &Service) -> Answer<Option<view::ScanPage>> {
+    match s.call(&Request::ScanStatus)? {
+        Response::Scan { state } => Ok(state.map(|x| view::scan_page(&x))),
+        _ => Err(unexpected("scan_status")),
+    }
+}
+
+#[tauri::command(async)]
+fn scan_status(app: AppHandle) -> Answer<Option<view::ScanPage>> {
+    scan_state(&state(&app).service)
+}
+
+#[tauri::command(async)]
+fn scan_start(
+    app: AppHandle,
+    kind: String,
+    path: Option<String>,
+) -> Answer<Option<view::ScanPage>> {
+    let kind = match kind.as_str() {
+        "quick" => ScanKind::Quick,
+        "full" => ScanKind::Full,
+        "folder" => ScanKind::Folder,
+        _ => return Err(failure("failed", "unknown scan kind")),
+    };
+    let s = &state(&app).service;
+    s.call(&Request::ScanStart { kind, path })?;
+    scan_state(s)
+}
+
+#[tauri::command(async)]
+fn scan_control(app: AppHandle, action: String) -> Answer<Option<view::ScanPage>> {
+    let action = match action.as_str() {
+        "pause" => ScanAction::Pause,
+        "resume" => ScanAction::Resume,
+        "stop" => ScanAction::Stop,
+        _ => return Err(failure("failed", "unknown scan action")),
+    };
+    let s = &state(&app).service;
+    s.call(&Request::ScanControl { action })?;
+    scan_state(s)
+}
+
+/// The Windows folder picker (on its own STA thread, owned by the main window).
+#[tauri::command(async)]
+fn choose_folder(app: AppHandle) -> Answer<Option<String>> {
+    let owner = app
+        .get_webview_window("main")
+        .and_then(|w| w.hwnd().ok())
+        .map(|h| h.0 as usize);
+    std::thread::spawn(move || pick_folder(owner))
+        .join()
+        .map_err(|_| failure("failed", "the folder picker failed"))?
+}
+
+fn pick_folder(owner: Option<usize>) -> Answer<Option<String>> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        CoTaskMemFree, CoUninitialize,
+    };
+    use windows::Win32::UI::Shell::{
+        FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
+    };
+    let fail = |e: windows::core::Error| failure("failed", e.to_string());
+    // SAFETY: COM initialised on this (new) thread and uninitialised before it ends; the
+    // dialog and the item are reference-counted COM objects released by `Drop`; the returned
+    // string is freed with CoTaskMemFree once copied.
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+            .ok()
+            .map_err(fail)?;
+        let result = (|| -> Answer<Option<String>> {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).map_err(fail)?;
+            let opts = dialog.GetOptions().map_err(fail)?;
+            dialog
+                .SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)
+                .map_err(fail)?;
+            let hwnd = owner.map(|h| HWND(h as *mut std::ffi::c_void));
+            if dialog.Show(hwnd).is_err() {
+                // Cancelled (or no owner): nothing chosen.
+                return Ok(None);
+            }
+            let item = dialog.GetResult().map_err(fail)?;
+            let name = item.GetDisplayName(SIGDN_FILESYSPATH).map_err(fail)?;
+            let text = name
+                .to_string()
+                .map_err(|e| failure("failed", e.to_string()));
+            CoTaskMemFree(Some(name.0 as *const std::ffi::c_void));
+            text.map(Some)
+        })();
+        CoUninitialize();
+        result
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct Log {
+    rows: Vec<view::LogRow>,
+}
+
+#[tauri::command(async)]
+fn event_log(app: AppHandle, offset: i64) -> Answer<Log> {
+    let s = &state(&app).service;
+    // The head first, then the warnings and alarms among the newest records.
+    let head = match s.call(&Request::Alarms {
+        since: u64::MAX,
+        max: 1,
+    })? {
+        Response::Alarms { head, .. } => head,
+        _ => return Err(unexpected("alarms")),
+    };
+    let mut rows = Vec::new();
+    let mut since = head.saturating_sub(5000);
+    let t = now();
+    for _ in 0..40 {
+        match s.call(&Request::Alarms { since, max: 256 })? {
+            Response::Alarms { records, .. } => {
+                let Some(last) = records.last().map(|r| r.seq) else {
+                    break;
+                };
+                rows.extend(records.iter().map(|r| view::log_row(r, t, offset)));
+                since = last;
+            }
+            _ => return Err(unexpected("alarms")),
+        }
+    }
+    rows.reverse();
+    rows.truncate(500);
+    Ok(Log { rows })
+}
+
+#[derive(Debug, Serialize)]
+struct Settings {
+    switches: Vec<view::SwitchRow>,
+    about: Vec<view::Detail>,
+}
+
+#[tauri::command(async)]
+fn settings(app: AppHandle) -> Answer<Settings> {
+    let s = &state(&app).service;
+    let sw = switches(s)?;
+    let st = status(s).ok();
+    Ok(Settings {
+        switches: view::switch_rows(&sw),
+        about: view::about(env!("CARGO_PKG_VERSION"), st.as_ref()),
+    })
+}
+
+#[tauri::command(async)]
+fn set_switch(app: AppHandle, key: String, on: bool) -> Answer<Settings> {
+    let key = match key.as_str() {
+        "respond" | "terminate" | "rollback" | "block-network" => key,
+        _ => return Err(failure("failed", "unknown switch")),
+    };
+    elevated(
+        &state(&app).service,
+        &["service", "set-switch", &key, if on { "on" } else { "off" }],
+    )?;
+    settings(app)
+}
+
+/// Opens the source link (a constant; the web view cannot name another address).
+#[tauri::command]
+fn open_source() -> Answer<()> {
+    std::process::Command::new("explorer.exe")
+        .arg(view::SOURCE_URL)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| failure("failed", e.to_string()))
+}
+
+#[derive(Debug, Serialize)]
+struct Tray {
+    last_scan: String,
+    finding: Option<view::FindingRow>,
+    problem: Option<view::ProtectionRow>,
+}
+
+#[tauri::command(async)]
+fn tray_view(app: AppHandle, offset: i64) -> Answer<Tray> {
+    let s = &state(&app).service;
+    let (_, scans, _) = activity(s)?;
+    let (items, _) = page(s, None, 20)?;
+    let st = status(s)?;
+    let sw = switches(s)?;
+    let t = now();
+    Ok(Tray {
+        last_scan: scans.first().map_or_else(
+            || "No scan yet".to_owned(),
+            |x| {
+                format!(
+                    "Last scan {}",
+                    av_desktop_model::format::stamp(x.ended, t, offset)
+                )
+            },
+        ),
+        finding: items
+            .iter()
+            .find(|f| !f.reviewed && !f.trusted)
+            .map(|f| view::finding_row(f, t, offset)),
+        problem: view::protection(&st, &sw)
+            .rows
+            .into_iter()
+            .find(|r| r.tone == "warn"),
+    })
+}
+
+#[tauri::command(async)]
+fn alert_view(app: AppHandle, id: u64) -> Answer<view::Alert> {
+    let f = record(&state(&app).service, id)?;
+    Ok(view::alert(&f))
+}
+
+#[derive(Debug, Serialize)]
+struct Brand {
+    path: &'static str,
+    version: &'static str,
+}
+
+/// The AV mark's path (the one source, D-306) and the version, for the title bar and About.
+#[tauri::command]
+fn brand() -> Brand {
+    Brand {
+        path: mark::PATH,
+        version: env!("CARGO_PKG_VERSION"),
+    }
+}
+
+/// Shows the main window on `route` (from the tray popup or an alert).
+#[tauri::command]
+fn open_main(app: AppHandle, route: String) -> Answer<()> {
+    let w = main_window(&app).map_err(|e| failure("failed", e))?;
+    let _ = w.show();
+    let _ = w.set_focus();
+    let _ = w.emit("navigate", route);
+    Ok(())
+}
+
+/// The tray popup measured itself: size it and put it above the click.
+#[tauri::command]
+fn tray_ready(app: AppHandle, height: f64) -> Answer<()> {
+    let Some(w) = app.get_webview_window("tray") else {
+        return Ok(());
+    };
+    let scale = w.scale_factor().unwrap_or(1.0);
+    let height = height.clamp(80.0, 600.0);
+    let _ = w.set_size(tauri::LogicalSize::new(340.0, height));
+    if let Some((x, y)) = *state(&app)
+        .tray_anchor
+        .lock()
+        .map_err(|_| failure("failed", "lock"))?
+    {
+        let wpx = 340.0 * scale;
+        let hpx = height * scale;
+        let _ = w.set_position(tauri::PhysicalPosition::new(
+            (x - wpx).max(0.0),
+            (y - hpx - 12.0 * scale).max(0.0),
+        ));
+    }
+    let _ = w.show();
+    let _ = w.set_focus();
+    Ok(())
+}
+
+/// The alert measured itself: size and centre it.
+#[tauri::command]
+fn alert_ready(window: WebviewWindow, height: f64) -> Answer<()> {
+    let _ = window.set_size(tauri::LogicalSize::new(520.0, height.clamp(120.0, 900.0)));
+    let _ = window.center();
+    let _ = window.show();
+    let _ = window.set_focus();
+    Ok(())
+}
+
+/// A page the app can be started on (`--route PAGE`): a fixed name or `finding/N`.
+fn valid_route(r: &str) -> bool {
+    matches!(
+        r,
+        "overview" | "findings" | "scan" | "vault" | "log" | "settings" | "settings/about"
+    ) || r
+        .strip_prefix("finding/")
+        .is_some_and(|n| !n.is_empty() && n.len() <= 20 && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn main_window(app: &AppHandle) -> Result<WebviewWindow, String> {
+    main_window_on(app, None)
+}
+
+fn main_window_on(app: &AppHandle, route: Option<&str>) -> Result<WebviewWindow, String> {
+    if let Some(w) = app.get_webview_window("main") {
+        return Ok(w);
+    }
+    let url = match route.filter(|r| valid_route(r)) {
+        Some(r) => format!("index.html?route={r}"),
+        None => "index.html".to_owned(),
+    };
+    WebviewWindowBuilder::new(app, "main", WebviewUrl::App(url.into()))
+        .title("Overview \\ OpenAV")
+        .inner_size(1280.0, 820.0)
+        .min_inner_size(900.0, 600.0)
+        .decorations(false)
+        .visible(false)
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+fn show_tray_popup(app: &AppHandle, at: (f64, f64)) {
+    if let Ok(mut a) = state(app).tray_anchor.lock() {
+        *a = Some(at);
+    }
+    if let Some(w) = app.get_webview_window("tray") {
+        let _ = w.emit("refresh", ());
+        return;
+    }
+    let built =
+        WebviewWindowBuilder::new(app, "tray", WebviewUrl::App("index.html?view=tray".into()))
+            .title("OpenAV")
+            .inner_size(340.0, 200.0)
+            .decorations(false)
+            .resizable(false)
+            .skip_taskbar(true)
+            .always_on_top(true)
+            .visible(false)
+            .build();
+    if let Ok(w) = built {
+        let handle = w.clone();
+        w.on_window_event(move |e| {
+            if let tauri::WindowEvent::Focused(false) = e {
+                let _ = handle.close();
+            }
+        });
+    }
+}
+
+fn open_alert(app: &AppHandle, id: u64) {
+    let label = format!("alert-{id}");
+    if app.get_webview_window(&label).is_some() {
+        return;
+    }
+    let _ = WebviewWindowBuilder::new(
+        app,
+        &label,
+        WebviewUrl::App(format!("index.html?view=alert&id={id}").into()),
+    )
+    .title("OpenAV")
+    .inner_size(520.0, 360.0)
+    .decorations(false)
+    .resizable(false)
+    .always_on_top(true)
+    .center()
+    .visible(false)
+    .build();
+}
+
+/// Opens an alert for each new Malicious finding (in passive mode as well; D-310).
+fn watch(app: AppHandle) {
+    loop {
+        std::thread::sleep(WATCH_EVERY);
+        let st = state(&app);
+        let Ok((items, _)) = page(&st.service, None, 20) else {
+            continue;
+        };
+        let base = st.baseline.load(Ordering::SeqCst);
+        if base == 0 {
+            // First answer: what exists already is not new.
+            let newest = items.first().map_or(1, |f| f.id);
+            st.baseline.store(newest.max(1), Ordering::SeqCst);
+            continue;
+        }
+        for f in items.iter().rev() {
+            let new = f.id > base && f.verdict == Verdict::Malicious && !f.reviewed && !f.trusted;
+            if !new {
+                continue;
+            }
+            let fresh = st
+                .alerted
+                .lock()
+                .map(|mut a| a.insert(f.id))
+                .unwrap_or(false);
+            if fresh {
+                let handle = app.clone();
+                let id = f.id;
+                let _ = app.run_on_main_thread(move || open_alert(&handle, id));
+            }
+        }
+    }
+}
+
+/// One app per session: a second start asks the first to show its window.
+fn single_instance() -> Option<usize> {
+    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
+    let name: Vec<u16> = SHOW_EVENT
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: a NUL-terminated name; default security; auto-reset, not signalled.
+    let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
+    // SAFETY: reads this thread's last error right after the call.
+    let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    if event.is_null() {
+        return None;
+    }
+    if existed {
+        // SAFETY: the event handle just opened.
+        unsafe { SetEvent(event) };
+        return None;
+    }
+    Some(event as usize)
+}
+
+fn wait_for_show(app: AppHandle, event: usize) {
+    use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+    loop {
+        // SAFETY: the event handle owned by this process for its whole life.
+        unsafe { WaitForSingleObject(event as windows_sys::Win32::Foundation::HANDLE, INFINITE) };
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Ok(w) = main_window(&handle) {
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+        });
+    }
+}
+
+/// Runs the app; `--background` starts with the tray only (the logon start, D-310);
+/// `--route PAGE` opens the main window on that page.
+pub fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().collect();
+    let background = args.iter().any(|a| a == "--background");
+    let route: Option<String> = args
+        .iter()
+        .position(|a| a == "--route")
+        .and_then(|i| args.get(i.saturating_add(1)))
+        .filter(|r| valid_route(r))
+        .cloned();
+    let Some(event) = single_instance() else {
+        return ExitCode::SUCCESS;
+    };
+    let service = match Service::locate() {
+        Ok(s) => s,
+        Err(_) => return ExitCode::from(1),
+    };
+    let tray_icon = mark::tile(32).ok();
+    let built = tauri::Builder::default()
+        .manage(AppState {
+            service,
+            alerted: Mutex::new(BTreeSet::new()),
+            baseline: AtomicU64::new(0),
+            tray_anchor: Mutex::new(None),
+        })
+        .invoke_handler(tauri::generate_handler![
+            brand,
+            overview,
+            findings,
+            finding,
+            move_to_vault,
+            show_in_folder,
+            vault,
+            trust,
+            vault_restore,
+            vault_delete,
+            scan_status,
+            scan_start,
+            scan_control,
+            choose_folder,
+            event_log,
+            settings,
+            set_switch,
+            open_source,
+            tray_view,
+            alert_view,
+            open_main,
+            tray_ready,
+            alert_ready
+        ])
+        .setup(move |app| {
+            let handle = app.handle().clone();
+            let mut tray = tauri::tray::TrayIconBuilder::with_id("openav").tooltip("OpenAV");
+            if let Some(t) = &tray_icon {
+                tray = tray.icon(tauri::image::Image::new_owned(
+                    t.data.clone(),
+                    t.size,
+                    t.size,
+                ));
+            }
+            tray.on_tray_icon_event(move |_tray, e| {
+                if let tauri::tray::TrayIconEvent::Click {
+                    position,
+                    button_state: tauri::tray::MouseButtonState::Up,
+                    ..
+                } = e
+                {
+                    show_tray_popup(&handle, (position.x, position.y));
+                }
+            })
+            .build(app)?;
+            if !background {
+                let w = main_window_on(app.handle(), route.as_deref())
+                    .map_err(std::io::Error::other)?;
+                w.show()?;
+            }
+            let watcher = app.handle().clone();
+            std::thread::spawn(move || watch(watcher));
+            let shower = app.handle().clone();
+            std::thread::spawn(move || wait_for_show(shower, event));
+            Ok(())
+        })
+        .on_window_event(|window, e| {
+            // Closing the main window hides it: the tray keeps running.
+            if let tauri::WindowEvent::CloseRequested { api, .. } = e
+                && window.label() == "main"
+            {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .build(tauri::generate_context!());
+    match built {
+        Ok(app) => {
+            app.run(|_, e| {
+                // The app lives in the tray: closing every window does not end it.
+                if let tauri::RunEvent::ExitRequested { api, code, .. } = e
+                    && code.is_none()
+                {
+                    api.prevent_exit();
+                }
+            });
+            ExitCode::SUCCESS
+        }
+        Err(_) => ExitCode::from(1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn nowhere() -> Service {
+        Service {
+            endpoint: Endpoint("\\\\.\\pipe\\OpenAV-test-no-such-pipe".into()),
+            server: PathBuf::from("C:\\no\\such\\av-service.exe"),
+            install: PathBuf::from("C:\\no\\such"),
+        }
+    }
+
+    /// No elevated command line is started with an argument the web view could have shaped.
+    #[test]
+    fn elevated_arguments_are_words_numbers_and_ids_only() {
+        let s = nowhere();
+        for bad in [
+            vec!["service", "trust", "1 & calc"],
+            vec!["service", "vault-restore", "..\\x"],
+            vec!["service", "set-switch", "respond", "on\""],
+            vec!["service", ""],
+        ] {
+            let e = elevated(&s, &bad).unwrap_err();
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                ("failed", "bad argument"),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn start_routes_are_a_closed_list() {
+        for ok in ["overview", "vault", "settings/about", "finding/42"] {
+            assert!(valid_route(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "finding/",
+            "finding/4a",
+            "../x",
+            "overview?x",
+            "https://x",
+            "finding/1/2",
+        ] {
+            assert!(!valid_route(bad), "{bad}");
+        }
+    }
+
+    /// A service that is not running is "unreachable" (the screen says so; never an empty
+    /// list).
+    #[test]
+    fn a_missing_service_is_unreachable() {
+        let e = nowhere().call(&Request::Status).unwrap_err();
+        assert_eq!(e.kind, "unreachable", "{}", e.message);
+    }
+}
