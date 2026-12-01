@@ -82,7 +82,8 @@ streamed, de-duplicated EMBER2024 sampling, `perpetual` 2.5.0 main and monotone 
 agree) / `ML-MALWARE-MEDIUM` (15) with margin thresholds calibrated on the EMBER2024 test split by
 `av-train calibrate`, System32 ML distribution in the calibration step, D-130..D-133) are
 implemented; **Phase 7 is done** (Windows CI run 38: System32 0/0 with the models on, no object in
-either ML band).
+either ML band). Phases 6.5 and 7 were audited afterwards (report
+`docs/audits/2026-12-01-phase6_5-7.md`, D-246..D-254; Windows CI run 68 green).
 Phases 8 to 11 were developed in parallel lanes and are integrated on one tree (D-222). The
 independent audit after them (D-95, base 585f9aa, report `docs/audits/2026-11-30-phase8-11.md`)
 found 15 IMPORTANT issues, all fixed with the second reading's and Windows CI's follow-ups
@@ -343,8 +344,8 @@ Phase 9).
   is not used. The review model may also be used for research and planning. No phase is shortened
   or skipped to save time. Last audit: Phases 8–11 and the implemented parts of Phase 10 on the
   integrated tree (`docs/audits/2026-11-30-phase8-11.md`, diff 585f9aa..b6415e3, last audited
-  commit 41eaaae). Phases 6.5 and 7 (301cee4..585f9aa, after the Phase 1.5 audit) were outside
-  that diff and get their own audit before the next phase starts.
+  commit 41eaaae), and Phases 6.5 and 7 (`docs/audits/2026-12-01-phase6_5-7.md`, diff
+  301cee4..585f9aa, last audited commit 183b58f). Phases since then: none.
 - **Agents and escalation:** see §8 "Working system". The scheduled review uses the
   `fable-auditor` agent (`.claude/agents/`, see the `audit` skill); the project's agent
   definitions and `.claude/settings.json` (model, agent limits) are versioned.
