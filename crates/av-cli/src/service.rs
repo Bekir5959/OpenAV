@@ -172,6 +172,31 @@ impl ServiceTarget {
     }
 }
 
+/// Whether a service status shows the ransomware guard running (any state but disabled).
+#[must_use]
+pub fn guard_running_in(status: &ServiceStatus) -> bool {
+    status
+        .components
+        .iter()
+        .any(|c| c.name == "guard" && c.state != "disabled")
+}
+
+/// Whether the service at `target` runs the ransomware guard (Phase 9.5 WP A): `guard run`
+/// refuses then, so that two guards never answer the same processes. A service that does not
+/// answer within two seconds (or is not there) counts as not running it.
+#[must_use]
+pub fn service_runs_guard(target: &ServiceTarget) -> bool {
+    matches!(
+        av_ipc::call_with_timeout(
+            &target.endpoint,
+            Some(&target.server),
+            &Request::Status,
+            std::time::Duration::from_secs(2),
+        ),
+        Ok(Response::Status(s)) if guard_running_in(&s)
+    )
+}
+
 /// Output of a command: lines for stdout, lines for stderr, the exit code.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Rendered {
@@ -253,6 +278,19 @@ pub fn status_lines(s: &ServiceStatus) -> Vec<String> {
             r.lost
         ),
     });
+    for c in &s.components {
+        lines.push(format!(
+            "component {}: {}{}, progress {}, restarts {}",
+            display_safe(&c.name),
+            display_safe(&c.state),
+            c.reason
+                .as_ref()
+                .map(|r| format!(" ({})", display_safe(r)))
+                .unwrap_or_default(),
+            c.progress,
+            c.restarts
+        ));
+    }
     lines
 }
 
@@ -559,6 +597,61 @@ mod tests {
         for l in lines {
             assert!(!l.chars().any(char::is_control), "{l:?}");
         }
+    }
+
+    /// Phase 9.5 WP A: `guard run` refuses while the service's guard is not disabled.
+    #[test]
+    fn a_running_service_guard_is_recognised() {
+        let mut s = ServiceStatus::default();
+        assert!(!guard_running_in(&s));
+        s.components.push(av_ipc::message::ComponentStatus {
+            name: "guard".into(),
+            state: "disabled".into(),
+            ..Default::default()
+        });
+        assert!(!guard_running_in(&s));
+        for state in ["starting", "running", "degraded"] {
+            s.components[0].state = state.into();
+            assert!(guard_running_in(&s), "{state}");
+        }
+    }
+
+    /// Phase 9.5 WP 1: the components are listed, their texts escaped.
+    #[test]
+    fn status_lists_the_components() {
+        let s = ServiceStatus {
+            integrity_ok: true,
+            components: vec![
+                av_ipc::message::ComponentStatus {
+                    name: "monitor".into(),
+                    state: "running".into(),
+                    reason: None,
+                    progress: 7,
+                    restarts: 0,
+                },
+                av_ipc::message::ComponentStatus {
+                    name: "realtime".into(),
+                    state: "degraded".into(),
+                    reason: Some("1 of 2 sensors armed\u{1b}[2J".into()),
+                    progress: 0,
+                    restarts: 1,
+                },
+            ],
+            ..ServiceStatus::default()
+        };
+        let r = render(&Action::Status, &Response::Status(s), false);
+        no_control(&r.out);
+        assert!(
+            r.out
+                .iter()
+                .any(|l| l == "component monitor: running, progress 7, restarts 0"),
+            "{:?}",
+            r.out
+        );
+        assert!(r.out.iter().any(|l| {
+            l.starts_with("component realtime: degraded (1 of 2 sensors armed")
+                && l.ends_with(", progress 0, restarts 1")
+        }));
     }
 
     #[test]

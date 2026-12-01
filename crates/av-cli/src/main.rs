@@ -1659,6 +1659,16 @@ fn run_guard_command(out: &mut impl Write, command: GuardCommand) -> ExitCode {
             for_secs,
             quota_mb,
         } => {
+            // One guard per machine: the service's answers the processes when it runs.
+            if let Ok(target) = av_cli::service::ServiceTarget::resolve(None, None, None)
+                && av_cli::service::service_runs_guard(&target)
+            {
+                return fail(
+                    "the OpenAV service runs the ransomware guard; `guard run` would answer \
+                     the same processes a second time. Disable [guard] in the service \
+                     configuration (or stop the service) first",
+                );
+            }
             let engine = match build_engine(&EngineOptions::default()) {
                 Ok(e) => e,
                 Err(e) => return fail(&e),

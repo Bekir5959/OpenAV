@@ -61,6 +61,33 @@ pub fn run(core: &ServiceCore) -> Running {
             Err(e) => core.alarm("service.thread_failed", &format!("watchdog guard: {e}")),
         }
     }
+    // The ransomware guard and behaviour engine (Phase 9.5 WP A).
+    if core.config().guard.enabled {
+        match core.supervise(
+            "guard",
+            Some(crate::guard::GUARD_STALL),
+            crate::guard::run_hub,
+        ) {
+            Ok(t) => threads.push(t),
+            Err(e) => core.alarm("service.thread_failed", &format!("guard: {e}")),
+        }
+        if core.config().guard.memory_scan {
+            match core.supervise(
+                "memscan",
+                Some(crate::memscan::MEMSCAN_STALL),
+                crate::memscan::run_memscan,
+            ) {
+                Ok(t) => threads.push(t),
+                Err(e) => core.alarm("service.thread_failed", &format!("memscan: {e}")),
+            }
+        }
+    } else {
+        core.components()
+            .register("guard", None)
+            .set(crate::components::State::Disabled(
+                "off in the configuration".into(),
+            ));
+    }
     let realtime = match Realtime::start(core) {
         Ok(r) => r,
         Err(e) => {

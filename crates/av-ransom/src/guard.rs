@@ -616,6 +616,22 @@ impl Guard {
         devices: DeviceMap,
         trust: Box<dyn ImageJudge + Send + Sync>,
     ) -> Result<(Self, Vec<GuardRecord>), String> {
+        Self::start_reporting(opts, rules, devices, trust, &mut || {})
+    }
+
+    /// [`Guard::start`] that calls `progress` while the baseline copies files (every 256
+    /// files), so an embedder that supervises its components sees the start making progress
+    /// (Phase 9.5 WP A).
+    ///
+    /// # Errors
+    /// As [`Guard::start`].
+    pub fn start_reporting(
+        opts: GuardOptions,
+        rules: RuleSet,
+        devices: DeviceMap,
+        trust: Box<dyn ImageJudge + Send + Sync>,
+        progress: &mut dyn FnMut(),
+    ) -> Result<(Self, Vec<GuardRecord>), String> {
         // No protected folder is the behaviour-only mode (Phase 9.5 WP 0): the behaviour rules
         // and the response run, no file is in scope (no baseline, journal activity or rollback).
         if opts.protect.is_empty() && opts.canaries {
@@ -732,7 +748,10 @@ impl Guard {
                     message: format!("baseline: {}: {e}", p.display()),
                 });
             }
-            for path in files {
+            for (n, path) in files.into_iter().enumerate() {
+                if n % 256 == 0 {
+                    progress();
+                }
                 let Some((id, state)) = identity_and_state(&path) else {
                     baseline_errors = baseline_errors.saturating_add(1);
                     continue;
@@ -1577,48 +1596,19 @@ impl Guard {
             p.checked = now;
             p.blockers
                 .retain(|k| process::inspect(*k, &self.ancestors).is_ok());
-            if p.blockers.is_empty() {
-                // Processes the blockers started meanwhile belong to the tree too. Only those
-                // new to the convicted set are looked at (members the response suspended stay
-                // suspended and must not block): they get the response's allowed stop; a
-                // running one that is not stopped becomes a blocker, one whose exit cannot be
-                // observed refuses the rollback.
-                let mut later: Vec<ProcessKey> = self.ransom.tree().descendants(&p.subject);
-                later.extend(self.ransom.family_members(&p.subject));
-                let mut unverifiable: Vec<ProcessKey> = Vec::new();
-                for k in later {
-                    if p.members.contains(&k) {
-                        continue;
-                    }
-                    p.members.push(k);
-                    let what = late_stop(k, p.stop, &self.ancestors);
-                    out.push(GuardRecord::Warning {
-                        message: format!(
-                            "process {}:{} started by the tree of {}:{} while its rollback was \
-                             deferred: {}",
-                            k.pid, k.start_time, p.subject.pid, p.subject.start_time, what.1
-                        ),
-                    });
-                    match what.0 {
-                        Late::Stopped => {}
-                        Late::Blocker => p.blockers.push(k),
-                        Late::Unverifiable => unverifiable.push(k),
-                    }
-                }
-                if !unverifiable.is_empty() {
-                    out.push(GuardRecord::Warning {
-                        message: format!(
-                            "rollback of {}:{} not started: process(es) {} of the tree are \
-                             running and cannot be verified; run `{}` once they have exited",
-                            p.subject.pid,
-                            p.subject.start_time,
-                            keys_text(&unverifiable),
-                            rollback_command(&self.opts.state_dir, p.subject, &p.members)
-                        ),
-                    });
-                    refused.push(index);
-                    continue;
-                }
+            if p.blockers.is_empty()
+                && take_late(
+                    &self.ransom,
+                    &self.ancestors,
+                    &self.opts.state_dir,
+                    p,
+                    "deferred",
+                    out,
+                )
+                .is_err()
+            {
+                refused.push(index);
+                continue;
             }
             if p.blockers.is_empty() {
                 p.due = now.checked_add(self.opts.drain).unwrap_or(now);
@@ -1647,12 +1637,48 @@ impl Guard {
         }
         let sensor_time = self.sensor_time;
         let delivered = |p: &Pending| sensor_time >= p.stopped_at.saturating_add(WATERMARK_MARGIN);
+        let is_due = |p: &Pending| {
+            p.blockers.is_empty() && (all || (p.due <= now && (delivered(p) || p.deadline <= now)))
+        };
+        // Audit M-15: right before a rollback runs, the processes its tree started that the
+        // response has not seen yet (their start arrived late) get the same handling as those
+        // found when the last blocker exits: stopped, a blocker, or the rollback is refused. A
+        // newly stopped one restarts the drain, so its writes up to its stop are delivered.
+        let mut refused: Vec<usize> = Vec::new();
+        for (index, p) in self.pending.iter_mut().enumerate() {
+            if !is_due(p) {
+                continue;
+            }
+            let before = p.members.len();
+            if take_late(
+                &self.ransom,
+                &self.ancestors,
+                &self.opts.state_dir,
+                p,
+                "pending",
+                out,
+            )
+            .is_err()
+            {
+                refused.push(index);
+                continue;
+            }
+            if p.members.len() > before && p.blockers.is_empty() && !all {
+                p.due = now.checked_add(self.opts.drain).unwrap_or(now);
+                p.stopped_at = filetime_now();
+                p.deadline = now
+                    .checked_add(self.opts.drain.max(self.opts.max_drain))
+                    .unwrap_or(now);
+            }
+        }
+        for index in refused.into_iter().rev() {
+            if index < self.pending.len() {
+                self.pending.remove(index);
+            }
+        }
         let (due, later): (Vec<Pending>, Vec<Pending>) = std::mem::take(&mut self.pending)
             .into_iter()
-            .partition(|p| {
-                p.blockers.is_empty()
-                    && (all || (p.due <= now && (delivered(p) || p.deadline <= now)))
-            });
+            .partition(|p| is_due(p));
         self.pending = later;
         for p in due {
             if !delivered(&p) {
@@ -1909,6 +1935,57 @@ fn read_prefix(path: &Path) -> Option<Vec<u8>> {
         .read_to_end(&mut buf)
         .ok()?;
     Some(buf)
+}
+
+/// Processes the tree of a pending rollback started that it does not know yet (descendants and
+/// family members not among `p.members`) get the response's allowed stop: stopped ones join the
+/// members, running ones that are not stopped become blockers. `Err` when one cannot be
+/// observed (the rollback is refused, with the offline command in a warning).
+fn take_late(
+    ransom: &RansomEngine,
+    ancestors: &[u32],
+    state_dir: &Path,
+    p: &mut Pending,
+    phase: &str,
+    out: &mut Vec<GuardRecord>,
+) -> Result<(), ()> {
+    // Only those new to the convicted set are looked at (members the response suspended stay
+    // suspended and must not block).
+    let mut later: Vec<ProcessKey> = ransom.tree().descendants(&p.subject);
+    later.extend(ransom.family_members(&p.subject));
+    let mut unverifiable: Vec<ProcessKey> = Vec::new();
+    for k in later {
+        if p.members.contains(&k) {
+            continue;
+        }
+        p.members.push(k);
+        let what = late_stop(k, p.stop, ancestors);
+        out.push(GuardRecord::Warning {
+            message: format!(
+                "process {}:{} started by the tree of {}:{} while its rollback was {phase}: {}",
+                k.pid, k.start_time, p.subject.pid, p.subject.start_time, what.1
+            ),
+        });
+        match what.0 {
+            Late::Stopped => {}
+            Late::Blocker => p.blockers.push(k),
+            Late::Unverifiable => unverifiable.push(k),
+        }
+    }
+    if unverifiable.is_empty() {
+        return Ok(());
+    }
+    out.push(GuardRecord::Warning {
+        message: format!(
+            "rollback of {}:{} not started: process(es) {} of the tree are running and cannot be \
+             verified; run `{}` once they have exited",
+            p.subject.pid,
+            p.subject.start_time,
+            keys_text(&unverifiable),
+            rollback_command(state_dir, p.subject, &p.members)
+        ),
+    });
+    Err(())
 }
 
 fn sha256_file(path: &Path) -> Option<[u8; 32]> {
@@ -2460,6 +2537,80 @@ mod tests {
             "{out:?}"
         );
         for child in [&mut subject, &mut sibling, &mut late] {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+    }
+
+    /// Audit M-15: a rollback without blockers looks for processes its tree started (their
+    /// start arrived after the response) right before it runs: they get the allowed stop and
+    /// the drain starts again, so the rollback does not race a process still writing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn late_processes_are_stopped_before_a_rollback_without_blockers() {
+        let t = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(t.path()).unwrap();
+        let mode = ResponseMode {
+            allow_suspend: true,
+            allow_rollback: true,
+            ..ResponseMode::default()
+        };
+        let mut g = test_guard(&base, mode);
+        let spawn = || {
+            std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap()
+        };
+        let (mut subject, mut late) = (spawn(), spawn());
+        let k = process::key_of(subject.id()).unwrap();
+        let n = process::key_of(late.id()).unwrap();
+        g.on_event(&start_event(k, ProcessKey::NONE));
+        let mut out = Vec::new();
+        g.respond(k, malicious(&g), &mut out);
+        assert_eq!(g.pending.len(), 1);
+        assert!(g.pending[0].blockers.is_empty());
+        // The sensor has delivered everything up to the stop: the rollback is due.
+        let stopped_at = g.pending[0].stopped_at;
+        // The start of a child of the subject arrives only now, before the rollback ran.
+        let mut late_start = start_event(n, k);
+        late_start.time = late_start.time.max(stopped_at + WATERMARK_MARGIN);
+        let out = g.on_event(&late_start);
+        assert!(
+            !out.iter()
+                .any(|r| matches!(r, GuardRecord::Rollback { .. })),
+            "the rollback waits for the late process's writes: {out:?}"
+        );
+        assert!(g.pending[0].members.contains(&n));
+        assert!(
+            g.pending[0].stopped_at > stopped_at,
+            "the drain starts again from the late stop"
+        );
+        assert!(
+            out.iter()
+                .any(|r| matches!(r, GuardRecord::Warning { message }
+                if message.contains("while its rollback was pending"))),
+            "{out:?}"
+        );
+        for _ in 0..200 {
+            if state_of(n.pid) == 'T' {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            state_of(n.pid),
+            'T',
+            "the late process got the allowed stop"
+        );
+        g.advance(filetime_now() + 2 * WATERMARK_MARGIN);
+        let out = g.tick();
+        assert!(
+            out.iter()
+                .any(|r| matches!(r, GuardRecord::Rollback { .. })),
+            "{out:?}"
+        );
+        for child in [&mut subject, &mut late] {
             child.kill().unwrap();
             child.wait().unwrap();
         }

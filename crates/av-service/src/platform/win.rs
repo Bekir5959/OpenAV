@@ -865,13 +865,21 @@ pub(crate) fn create_service(
 }
 
 /// Writes the initial configuration into a freshly created private data directory.
-fn write_config(data_dir: &Path, watch: &[PathBuf], passive: bool) -> Result<(), String> {
+fn write_config(
+    data_dir: &Path,
+    watch: &[PathBuf],
+    protect: &[PathBuf],
+    passive: bool,
+) -> Result<(), String> {
     let layout = Layout::new(data_dir);
     layout
         .create()
         .map_err(|e| format!("data directory: {e}"))?;
     let mut config = Config::default();
     config.realtime.roots = watch.to_vec();
+    // Protected folders turn the ransomware guard on (Phase 9.5 WP A).
+    config.guard.enabled = !protect.is_empty();
+    config.guard.protect = protect.to_vec();
     if passive {
         config.response = ResponseMode::Passive;
     }
@@ -884,7 +892,12 @@ fn write_config(data_dir: &Path, watch: &[PathBuf], passive: bool) -> Result<(),
 ///
 /// # Errors
 /// Any SCM or file error (a partly installed service is removed again).
-pub fn install(data_dir: &Path, watch: &[PathBuf], passive: bool) -> Result<(), String> {
+pub fn install(
+    data_dir: &Path,
+    watch: &[PathBuf],
+    protect: &[PathBuf],
+    passive: bool,
+) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("own path: {e}"))?;
     // Nothing is created before the location is known to be safe (D-231).
     check_install_location(&exe)?;
@@ -892,7 +905,7 @@ pub fn install(data_dir: &Path, watch: &[PathBuf], passive: bool) -> Result<(), 
         .parent()
         .ok_or_else(|| format!("{}: no directory", exe.display()))?;
     let data_dir = std::path::absolute(data_dir).map_err(|e| format!("data directory: {e}"))?;
-    write_config(&data_dir, watch, passive)?;
+    write_config(&data_dir, watch, protect, passive)?;
     crate::install::prepare(&Layout::new(&data_dir), install_dir)?;
     let scm = open_scm(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)?;
     // Removes what was created; what cannot be removed is said with the error.

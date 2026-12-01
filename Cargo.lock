@@ -619,11 +619,14 @@ dependencies = [
 name = "av-service"
 version = "0.0.1"
 dependencies = [
+ "av-behavior",
  "av-cli",
  "av-core",
  "av-fs",
  "av-ipc",
+ "av-memscan",
  "av-quarantine",
+ "av-ransom",
  "av-rt",
  "av-sandbox",
  "av-scan",

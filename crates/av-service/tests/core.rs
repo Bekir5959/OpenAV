@@ -224,3 +224,88 @@ fn scan_bytes_judges_without_side_effects() {
         .unwrap_or(0);
     assert_eq!(entries, 0, "nothing was quarantined");
 }
+
+/// Phase 9.5 WP 1: a supervised component that stops making progress stops the heartbeat's,
+/// shows degraded and raises an alarm; once it progresses again, so does the heartbeat.
+#[test]
+fn a_stalled_component_stops_the_heartbeat_and_shows_degraded() {
+    let inst = Install::new();
+    let core = inst.start();
+    let c = core
+        .components()
+        .register("test-stall", Some(Duration::from_millis(200)));
+    c.set(av_service::components::State::Running);
+    let p0 = core.progress();
+    core.heartbeat();
+    assert_eq!(core.progress(), p0 + 1);
+    std::thread::sleep(Duration::from_millis(300));
+    core.heartbeat();
+    core.heartbeat();
+    assert_eq!(
+        core.progress(),
+        p0 + 1,
+        "no progress while the component stalls"
+    );
+    let status = core.status();
+    let comp = status
+        .components
+        .iter()
+        .find(|c| c.name == "test-stall")
+        .unwrap();
+    assert_eq!(comp.state, "degraded");
+    assert_eq!(alarms_of(&core, "component.stalled").len(), 1);
+    c.progress();
+    core.heartbeat();
+    assert_eq!(core.progress(), p0 + 2);
+    let status = core.status();
+    let comp = status
+        .components
+        .iter()
+        .find(|c| c.name == "test-stall")
+        .unwrap();
+    assert_eq!(comp.state, "running");
+    assert!(status.components.iter().any(|c| c.name == "monitor"));
+}
+
+/// Phase 9.5 WP 1: a component that panics or fails is restarted with a doubling back-off and
+/// a `component.restarted` record each time; a clean return ends it.
+#[test]
+fn a_failing_component_is_restarted_with_back_off() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let inst = Install::new();
+    let core = inst.start();
+    let runs = std::sync::Arc::new(AtomicU32::new(0));
+    let counted = std::sync::Arc::clone(&runs);
+    let started = std::time::Instant::now();
+    let t = core
+        .supervise("test-crash", None, move |_core, component| {
+            let n = counted.fetch_add(1, Ordering::SeqCst);
+            component.set(av_service::components::State::Running);
+            match n {
+                0 => panic!("first run panics"),
+                1 => Err("second run fails".to_owned()),
+                _ => Ok(()),
+            }
+        })
+        .unwrap();
+    t.join().unwrap();
+    assert_eq!(runs.load(Ordering::SeqCst), 3);
+    // Back-off: 1 s after the panic, 2 s after the failure.
+    assert!(started.elapsed() >= Duration::from_secs(3));
+    let restarted: Vec<_> = records(&core)
+        .into_iter()
+        .filter(|r| r.kind == "component.restarted")
+        .collect();
+    assert_eq!(restarted.len(), 2, "{restarted:?}");
+    assert!(restarted[0].detail.contains("first run panics"));
+    assert_eq!(restarted[0].fields["backoff_secs"], "1");
+    assert!(restarted[1].detail.contains("second run fails"));
+    assert_eq!(restarted[1].fields["backoff_secs"], "2");
+    let status = core.status();
+    let comp = status
+        .components
+        .iter()
+        .find(|c| c.name == "test-crash")
+        .unwrap();
+    assert_eq!((comp.state.as_str(), comp.restarts), ("disabled", 2));
+}

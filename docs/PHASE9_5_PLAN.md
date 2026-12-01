@@ -117,5 +117,28 @@ both the service host and the UI).
 - (b) the guard for the service: thread confinement check, retention caps and running journal
   compaction, persisted canaries, behaviour-only mode, `Guard::external`, injected quarantine
   store, judge deadline and cache (D-260, T-308, T-309).
-- Next: a full `ci.yml` run of the WP 0 tree; then WP 1 (component registry; also M-06, M-42).
+- WP 0 tree: local checks all green; full `ci.yml` run 71 dispatched (bbf81c0 on OpenAV
+  `golden/driver-load`).
+
+### Progress (WP 1)
+
+- Component registry, `ServiceCore::supervise` with back-off, monitor component, heartbeat
+  gating, `service status` listing; M-42 (sensors armed before `realtime.started`, through
+  `av_rt::Readiness`) and M-06 (data-directory owner) closed (D-261, T-310).
+
+### Progress (WP A)
+
+- The guard and behaviour engine in the service (`av-service::guard`), M-15 fixed, `[guard]`
+  configuration and installer `--protect`, `guard run` refusal, Linux acceptance
+  (`tests/guard.rs`: passive, policy with byte-for-byte restore, sensor restart, canaries) and
+  the Windows acceptance test `windows_guard` with its CI step (D-262, T-311, T-312).
+
+### Progress (WP B)
+
+- The memory-scanner feed (`av-service::memscan`), `ServiceCore::match_bytes` with a
+  dedicated pool, `guard.response` with `memory_finding`, Linux tests `tests/memscan.rs`
+  (finding to the guard, budget, failing worker, wrong creation time), `av-sim ransom-sim
+  --memory-payload` and the memory checks in the Windows guard acceptance (D-263, T-313).
+- Next: a full `ci.yml` run of the WP 1 + A + B tree; then WP C (driver dispatcher, also
+  M-26).
 

@@ -13,6 +13,11 @@ av-quarantine = { path = "../av-quarantine" }
 # The platform sensors and the MotW probe of `av-cli watch` (Phase 9 WP I, D-174).
 av-cli = { path = "../av-cli" }
 av-rt = { path = "../av-rt" }
+# The ransomware guard and the behaviour engine on the protection hub (Phase 9.5 WP A).
+av-ransom = { path = "../av-ransom" }
+av-behavior = { path = "../av-behavior" }
+# The memory-scanner feed (Phase 9.5 WP B): regions read here, YARA in the worker.
+av-memscan = { path = "../av-memscan" }
 av-fs = { path = "../av-fs" }
 av-ipc = { path = "../av-ipc" }
 av-tlog = { path = "../av-tlog" }

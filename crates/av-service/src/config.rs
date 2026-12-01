@@ -23,6 +23,19 @@ roots = []
 devices = false
 workers = 2
 initial_scan = false
+
+[guard]
+enabled = false
+protect = []
+canaries = false
+baseline = true
+baseline_max_files = 200000
+backup_quota_mb = 1024
+terminate = false
+quarantine_image = false
+block_network = false
+memory_scan = true
+memory_scans_per_minute = 6
 ";
 
 /// How the service responds to detections (D-173).
@@ -65,6 +78,55 @@ impl Default for RealtimeConfig {
     }
 }
 
+/// Ransomware guard and behaviour engine settings (Phase 9.5 WP A, D-262). With the response
+/// mode `policy` the guard may suspend a convicted process tree and roll its changes back
+/// (both reversible); terminating, quarantining the image and blocking the network are
+/// separate opt-ins. With `passive` it only detects and reports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct GuardConfig {
+    /// On or off.
+    pub enabled: bool,
+    /// Protected folders (baseline backup, rollback scope); empty: behaviour rules only.
+    pub protect: Vec<PathBuf>,
+    /// Plant canary files in the protected folders.
+    pub canaries: bool,
+    /// Copy the protected folders into the backup cache at start.
+    pub baseline: bool,
+    /// Files the baseline walks at most.
+    pub baseline_max_files: usize,
+    /// Backup cache quota in MiB.
+    pub backup_quota_mb: u64,
+    /// Allow terminating a convicted process tree (opt-in).
+    pub terminate: bool,
+    /// Allow quarantining the image of a convicted process (opt-in).
+    pub quarantine_image: bool,
+    /// Block the network of a convicted image (opt-in, Windows).
+    pub block_network: bool,
+    /// Scan the memory of a process the guard finds suspicious (Phase 9.5 WP B).
+    pub memory_scan: bool,
+    /// Memory scans per minute at most; further requests are skipped and counted.
+    pub memory_scans_per_minute: u32,
+}
+
+impl Default for GuardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            protect: Vec::new(),
+            canaries: false,
+            baseline: true,
+            baseline_max_files: 200_000,
+            backup_quota_mb: 1024,
+            terminate: false,
+            quarantine_image: false,
+            block_network: false,
+            memory_scan: true,
+            memory_scans_per_minute: 6,
+        }
+    }
+}
+
 /// The service configuration (`config/service.toml`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -77,6 +139,8 @@ pub struct Config {
     pub monitor_interval_secs: u64,
     /// Real-time protection.
     pub realtime: RealtimeConfig,
+    /// Ransomware guard and behaviour engine.
+    pub guard: GuardConfig,
 }
 
 impl Default for Config {
@@ -86,6 +150,7 @@ impl Default for Config {
             channel: "stable".to_string(),
             monitor_interval_secs: 30,
             realtime: RealtimeConfig::default(),
+            guard: GuardConfig::default(),
         }
     }
 }
@@ -108,6 +173,18 @@ impl Config {
         }
         if c.realtime.roots.len() > 64 {
             return Err("at most 64 real-time roots".into());
+        }
+        if c.guard.protect.len() > 64 {
+            return Err("at most 64 protected folders".into());
+        }
+        if !(1..=5_000_000).contains(&c.guard.baseline_max_files) {
+            return Err("guard.baseline_max_files must be 1..=5000000".into());
+        }
+        if !(1..=1_048_576).contains(&c.guard.backup_quota_mb) {
+            return Err("guard.backup_quota_mb must be 1..=1048576".into());
+        }
+        if !(1..=600).contains(&c.guard.memory_scans_per_minute) {
+            return Err("guard.memory_scans_per_minute must be 1..=600".into());
         }
         Ok(c)
     }
@@ -190,6 +267,12 @@ impl Layout {
         self.data.join("quarantine")
     }
 
+    /// `guard/` (the guard's backup cache, journal, canary list and incident details).
+    #[must_use]
+    pub fn guard_dir(&self) -> PathBuf {
+        self.data.join("guard")
+    }
+
     /// `worker/` (the workers' private temporary directory).
     #[must_use]
     pub fn worker_dir(&self) -> PathBuf {
@@ -202,10 +285,13 @@ impl Layout {
         self.data.join("run")
     }
 
-    /// Creates the data directory (private) and its subdirectories.
+    /// Creates the data directory (private) and its subdirectories. An existing data directory
+    /// is adopted only if its owner is the service's account (Unix: the effective user;
+    /// Windows: the current user, SYSTEM or Administrators): an owner can always rewrite the
+    /// permissions, so a directory someone else created beforehand is refused (audit M-06).
     ///
     /// # Errors
-    /// I/O errors, a link anywhere in the path.
+    /// I/O errors, a link anywhere in the path, a data directory with another owner.
     pub fn create(&self) -> std::io::Result<()> {
         match std::fs::create_dir_all(&self.data) {
             Ok(()) => {}
@@ -215,6 +301,8 @@ impl Layout {
         let root = av_fs::open_dir_no_follow(&self.data)
             .map_err(|e| std::io::Error::other(format!("data directory: {e}")))?;
         root.make_private()?;
+        root.verify_private()
+            .map_err(|e| std::io::Error::new(e.kind(), format!("data directory: {e}")))?;
         for sub in ["config", "keys", "log", "worker", "run"] {
             match std::fs::create_dir(self.data.join(sub)) {
                 Ok(()) => {}
@@ -231,6 +319,38 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit M-06: an existing data directory open to others is made private and adopted.
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_open_data_directory_is_made_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let data = t.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let layout = Layout::new(&data);
+        layout.create().unwrap();
+        let mode = std::fs::metadata(&data).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+
+    /// Audit M-06: a data directory created beforehand by another account is refused.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "needs root: gives the data directory another owner"]
+    fn a_data_directory_owned_by_another_account_is_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let data = t.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        std::os::unix::fs::chown(&data, Some(65534), Some(65534)).unwrap();
+        let e = Layout::new(&data).create().unwrap_err();
+        assert!(e.to_string().contains("owned by uid 65534"), "{e}");
+        assert!(
+            !data.join("config").exists(),
+            "nothing is created inside it"
+        );
+    }
 
     #[test]
     fn config_defaults_and_validation() {

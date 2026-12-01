@@ -27,6 +27,7 @@ use av_rt::{
 };
 use av_tlog::{Entry, Severity};
 
+use crate::components::{Component, State};
 use crate::core::{Inner, ServiceCore};
 
 /// The prefixes the service never scans: its data directory and its program directory, each as
@@ -190,6 +191,65 @@ pub struct Realtime {
     notes: Option<JoinHandle<()>>,
     /// Directories the sensor could not watch (Linux inotify limits).
     unwatched: Option<Arc<AtomicU64>>,
+    /// The `realtime` component.
+    component: Component,
+    /// Waits for the sensors to be armed.
+    armed: Option<JoinHandle<()>>,
+}
+
+/// How long the sensors may take to be armed before the component shows degraded.
+pub const ARM_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Waits until every sensor is armed, then reports `realtime.started` and the component as
+/// running; past [`ARM_TIMEOUT`] the component is degraded with a warning (and still becomes
+/// running if the sensors arm later). Ends at shutdown.
+fn wait_armed(
+    weak: &Weak<Inner>,
+    readiness: &av_rt::Readiness,
+    component: &Component,
+    roots: usize,
+    workers: usize,
+) {
+    let begun = std::time::Instant::now();
+    let mut warned = false;
+    loop {
+        let Some(inner) = weak.upgrade() else { return };
+        let core = ServiceCore { inner };
+        if readiness.all_armed() {
+            let (armed, _) = readiness.counts();
+            component.set(State::Running);
+            core.record(
+                Entry::new(
+                    Severity::Info,
+                    "realtime.started",
+                    "realtime",
+                    "real-time protection on",
+                )
+                .field("roots", roots)
+                .field("workers", workers)
+                .field("sensors", armed),
+            );
+            return;
+        }
+        if !warned && begun.elapsed() >= ARM_TIMEOUT {
+            warned = true;
+            let (armed, sensors) = readiness.counts();
+            let why = format!(
+                "{armed} of {sensors} sensors armed after {} s",
+                ARM_TIMEOUT.as_secs()
+            );
+            component.set(State::Degraded(why.clone()));
+            core.record(Entry::new(
+                Severity::Warning,
+                "realtime.not_armed",
+                "realtime",
+                &format!("real-time protection is not fully on: {why}"),
+            ));
+        }
+        if core.sleep(Duration::from_millis(50)) {
+            return;
+        }
+    }
 }
 
 impl std::fmt::Debug for Realtime {
@@ -241,6 +301,7 @@ impl Realtime {
         for s in sensors {
             builder = builder.sensor(s);
         }
+        let component = core.components().register("realtime", None);
         let pipeline = builder
             .start()
             .map_err(|e| format!("real-time pipeline: {e}"))?;
@@ -250,20 +311,24 @@ impl Realtime {
             }
         }
         core.inner.rt.active.store(true, Ordering::Relaxed);
-        core.record(
-            Entry::new(
-                Severity::Info,
-                "realtime.started",
-                "realtime",
-                "real-time protection on",
-            )
-            .field("roots", roots.len())
-            .field("workers", rt.workers.max(1)),
-        );
+        // "Started" only once every sensor is armed (audit M-42): until then the component is
+        // starting, and after ARM_TIMEOUT degraded with a warning.
+        let armed = {
+            let readiness = pipeline.readiness();
+            let weak = Arc::downgrade(&core.inner);
+            let component = component.clone();
+            let (roots, workers) = (roots.len(), rt.workers.max(1));
+            std::thread::Builder::new()
+                .name("av-service-realtime-armed".into())
+                .spawn(move || wait_armed(&weak, &readiness, &component, roots, workers))
+                .map_err(|e| format!("real-time armed thread: {e}"))?
+        };
         Ok(Some(Self {
             pipeline,
             notes: Some(notes),
             unwatched,
+            component,
+            armed: Some(armed),
         }))
     }
 
@@ -273,6 +338,8 @@ impl Realtime {
             pipeline,
             notes,
             unwatched,
+            component,
+            armed,
         } = self;
         let m = pipeline.shutdown(DrainPolicy::Finish {
             timeout: Duration::from_secs(10),
@@ -281,6 +348,11 @@ impl Realtime {
             let _ = t.join();
         }
         core.inner.rt.active.store(false, Ordering::Relaxed);
+        // The armed thread ends at shutdown (the core is shutting down when this runs).
+        if let Some(t) = armed {
+            let _ = t.join();
+        }
+        component.set(State::Disabled("stopped".into()));
         core.record(
             Entry::new(
                 Severity::Info,

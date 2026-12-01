@@ -54,6 +54,8 @@ pub struct Install {
     pub endpoint: Endpoint,
     pub signer: SigningKey,
     pub keyset: Keyset,
+    /// The guard's event source (Phase 9.5 WP A tests); `None`: the platform sensor.
+    pub guard_sensor: Option<av_service::guard::SensorFactory>,
 }
 
 impl Install {
@@ -75,6 +77,7 @@ impl Install {
             endpoint,
             signer,
             keyset,
+            guard_sensor: None,
         }
     }
 
@@ -98,6 +101,7 @@ impl Install {
             root_keyset: Some(self.keyset.clone()),
             worker_program: Some(self.worker.clone()),
             scm_names: None,
+            guard_sensor: self.guard_sensor.clone(),
         }
     }
 

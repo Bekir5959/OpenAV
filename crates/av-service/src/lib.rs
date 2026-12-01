@@ -2,11 +2,16 @@
 // SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! The OpenAV service (Phase 9, `docs/PHASE9_PLAN.md`, D-160..D-179).
 //!
+//! * [`components`]: the supervised components — state, progress, stall limit, restarts with
+//!   back-off (Phase 9.5 WP 1).
 //! * [`admission`]: which IPC connections are served at a time (slots reserved for
 //!   administrators and the watchdog, limits per process and user), D-230.
 //! * [`core`]: the platform-neutral core — data layout, configuration, the tamper-evident
 //!   event log (`av-tlog`), the definition store (`av-update`), the sandboxed worker pool
 //!   (`av-worker`/`av-sandbox`) and the IPC verbs (`av-ipc`).
+//! * [`guard`]: the ransomware guard and behaviour engine on the protection-hub thread, its
+//!   sensor with restarts, and its log records (Phase 9.5 WP A).
+//! * [`memscan`]: the memory-scanner feed for suspicious processes (Phase 9.5 WP B).
 //! * [`host`]: starts and stops the service's loops (console mode and the Windows service)
 //!   and runs the watchdog loop.
 //! * [`install`]: what an installation guarantees about its programs — an install directory
@@ -30,11 +35,14 @@
 #![deny(clippy::indexing_slicing)]
 
 pub mod admission;
+pub mod components;
 pub mod config;
 pub mod core;
+pub mod guard;
 pub mod host;
 pub mod install;
 pub mod integrity;
+pub mod memscan;
 pub mod platform;
 pub mod realtime;
 pub mod response;

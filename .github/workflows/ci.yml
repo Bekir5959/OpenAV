@@ -155,6 +155,16 @@ jobs:
         run: |
           cargo build -p av-service -p av-worker -p av-cli --locked
           cargo test -p av-service --locked --test windows_scm -- --ignored --nocapture --test-threads=1
+      # Phase 9.5 WP A acceptance (D-262): the installed service with a protected folder suspends
+      # `av-sim ransom-sim` and rolls its changes back through its own ETW sensor (the
+      # simulator's byte-for-byte verifier), `av-cli guard run` refuses while the service runs
+      # the guard, and `logman stop` of the guard's session raises tamper.etw and the sensor
+      # runs again without a guard restart; the memory feed finds the simulator's in-memory
+      # payload (--memory-payload, Phase 9.5 WP B, D-263). Blocking.
+      - name: Service guard acceptance (ransomware guard in the service)
+        run: |
+          cargo build -p av-service -p av-worker -p av-cli -p av-sim --locked
+          cargo test -p av-service --locked --test windows_guard -- --ignored --nocapture --test-threads=1
 
   driver:
     # Phase 10 minifilter (docs/PHASE10_PLAN.md, D-207). BUILDS, lints, packages and test-signs

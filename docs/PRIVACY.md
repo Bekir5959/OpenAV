@@ -17,6 +17,17 @@ the software as it is today, not a legal compliance claim.
 - Quarantined files are stored locally, encrypted with a per-store key, and can be restored or
   purged by you.
 
+## The ransomware guard's backup copies (service)
+
+When the service's ransomware guard is turned on with protected folders (`[guard]` in the
+service configuration, off by default), it copies the files of those folders into its backup
+cache in the service's private data directory (`guard/`, readable only by SYSTEM and
+Administrators), encrypted and integrity-checked like quarantined files, within a quota
+(`backup_quota_mb`, 1 GiB by default; the oldest copies go first). These copies exist so that
+files a convicted process encrypted can be restored; they never leave the machine. The guard's
+journal and incident file there record file paths and process ids, never file contents.
+Turning the guard off stops the copying; the copies stay until the data directory is removed.
+
 ## Local alarms and other users of the same machine
 
 The service's tamper-evident event log records detections and alarms with the file paths

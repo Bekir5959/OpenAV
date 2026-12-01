@@ -103,6 +103,22 @@ pub struct RealtimeStatus {
     pub lost: u64,
 }
 
+/// One supervised component of the service in [`ServiceStatus`] (Phase 9.5 WP 1).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComponentStatus {
+    /// Component name (`monitor`, `realtime`, …).
+    pub name: String,
+    /// `starting`, `running`, `degraded` or `disabled`.
+    pub state: String,
+    /// Why it is degraded or disabled.
+    pub reason: Option<String>,
+    /// Its progress counter.
+    pub progress: u64,
+    /// Restarts after a failure or panic since the service started.
+    pub restarts: u64,
+}
+
 /// The answer to [`Request::Status`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -125,6 +141,9 @@ pub struct ServiceStatus {
     pub integrity_ok: bool,
     /// Real-time protection (`None` when off).
     pub realtime: Option<RealtimeStatus>,
+    /// The supervised components.
+    #[serde(default)]
+    pub components: Vec<ComponentStatus>,
 }
 
 /// The answer to a request.
