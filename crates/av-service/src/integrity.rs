@@ -497,6 +497,15 @@ impl IntegrityMonitor {
         Ok(())
     }
 
+    /// Moves the baseline of the content item `name` to `digest` (an authorised change of the
+    /// file, Phase 9.5 WP D). An unknown name changes nothing.
+    pub fn rebaseline(&self, name: &str, digest: [u8; 32]) {
+        let mut items = crate::core::lock(&self.items);
+        if let Some((_, seen)) = items.iter_mut().find(|(i, _)| i.name == name) {
+            *seen = Seen::Digest(digest);
+        }
+    }
+
     /// Names of the protected items.
     #[must_use]
     pub fn items(&self) -> Vec<String> {

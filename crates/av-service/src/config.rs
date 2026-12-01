@@ -36,6 +36,12 @@ quarantine_image = false
 block_network = false
 memory_scan = true
 memory_scans_per_minute = 6
+
+[driver]
+enabled = false
+enforce = false
+block_suspicious = false
+workers = 2
 ";
 
 /// How the service responds to detections (D-173).
@@ -127,6 +133,68 @@ impl Default for GuardConfig {
     }
 }
 
+/// Minifilter driver dispatcher settings (Phase 9.5 WP C, D-265). Off by default; the driver
+/// stays in audit mode unless `enforce` is set, and suspicious images are blocked only with
+/// `block_suspicious`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct DriverConfig {
+    /// Connect to the driver's port.
+    pub enabled: bool,
+    /// Enforce mode (the driver denies what the service answers `Block`).
+    pub enforce: bool,
+    /// Answer `Block` for suspicious images too.
+    pub block_suspicious: bool,
+    /// Pre-warmed exec-profile workers (= concurrent scans).
+    pub workers: usize,
+}
+
+impl Default for DriverConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            enforce: false,
+            block_suspicious: false,
+            workers: 2,
+        }
+    }
+}
+
+/// What the installer writes into the first configuration (`av-service install`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InstallChoices {
+    /// Real-time roots.
+    pub watch: Vec<PathBuf>,
+    /// Folders the ransomware guard protects (turns the guard on).
+    pub protect: Vec<PathBuf>,
+    /// Connect to the minifilter driver.
+    pub driver: bool,
+    /// Enforce mode for the driver.
+    pub enforce: bool,
+    /// Block suspicious images too.
+    pub block_suspicious: bool,
+    /// Passive response mode.
+    pub passive: bool,
+}
+
+impl InstallChoices {
+    /// The configuration these choices give.
+    #[must_use]
+    pub fn config(&self) -> Config {
+        let mut c = Config::default();
+        c.realtime.roots.clone_from(&self.watch);
+        c.guard.enabled = !self.protect.is_empty();
+        c.guard.protect.clone_from(&self.protect);
+        c.driver.enabled = self.driver;
+        c.driver.enforce = self.driver && self.enforce;
+        c.driver.block_suspicious = self.driver && self.block_suspicious;
+        if self.passive {
+            c.response = ResponseMode::Passive;
+        }
+        c
+    }
+}
+
 /// The service configuration (`config/service.toml`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -141,6 +209,8 @@ pub struct Config {
     pub realtime: RealtimeConfig,
     /// Ransomware guard and behaviour engine.
     pub guard: GuardConfig,
+    /// Minifilter driver dispatcher.
+    pub driver: DriverConfig,
 }
 
 impl Default for Config {
@@ -151,6 +221,7 @@ impl Default for Config {
             monitor_interval_secs: 30,
             realtime: RealtimeConfig::default(),
             guard: GuardConfig::default(),
+            driver: DriverConfig::default(),
         }
     }
 }
@@ -182,6 +253,9 @@ impl Config {
         }
         if !(1..=1_048_576).contains(&c.guard.backup_quota_mb) {
             return Err("guard.backup_quota_mb must be 1..=1048576".into());
+        }
+        if !(1..=16).contains(&c.driver.workers) {
+            return Err("driver.workers must be 1..=16".into());
         }
         if !(1..=600).contains(&c.guard.memory_scans_per_minute) {
             return Err("guard.memory_scans_per_minute must be 1..=600".into());
@@ -350,6 +424,30 @@ mod tests {
             !data.join("config").exists(),
             "nothing is created inside it"
         );
+    }
+
+    #[test]
+    fn install_choices_give_the_configuration() {
+        let c = InstallChoices {
+            protect: vec![PathBuf::from("/p")],
+            driver: true,
+            enforce: true,
+            ..InstallChoices::default()
+        }
+        .config();
+        assert!(c.guard.enabled && c.driver.enabled && c.driver.enforce);
+        assert!(!c.driver.block_suspicious);
+        assert_eq!(c.response, ResponseMode::Policy);
+        // Enforce without the driver turns nothing on.
+        let c = InstallChoices {
+            enforce: true,
+            passive: true,
+            ..InstallChoices::default()
+        }
+        .config();
+        assert!(!c.driver.enabled && !c.driver.enforce && !c.guard.enabled);
+        assert_eq!(c.response, ResponseMode::Passive);
+        assert_eq!(Config::parse(&c.render().unwrap()).unwrap(), c);
     }
 
     #[test]

@@ -8,6 +8,7 @@
 //! broke the protocol is discarded; the pool starts a fresh one for the next file.
 
 use av_core::Verdict;
+use std::collections::BTreeSet;
 use std::fmt;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -81,6 +82,8 @@ pub struct WorkerClient {
     next_id: u64,
     scan_timeout: Duration,
     healthy: bool,
+    /// The pool's set of live worker pids (this one is removed on drop).
+    registry: Option<Arc<Mutex<BTreeSet<u32>>>>,
 }
 
 impl fmt::Debug for WorkerClient {
@@ -130,6 +133,7 @@ impl WorkerClient {
             next_id: 1,
             scan_timeout: spec.scan_timeout,
             healthy: false,
+            registry: None,
         };
         match client.rx.recv_timeout(spec.ready_timeout) {
             Ok(Ok(Response::Ready(fp))) => {
@@ -151,6 +155,12 @@ impl WorkerClient {
     #[must_use]
     pub fn fingerprint(&self) -> [u8; 32] {
         self.fingerprint
+    }
+
+    /// The worker's process id.
+    #[must_use]
+    pub fn pid(&self) -> u32 {
+        self.control.lock().map_or(0, |c| c.pid())
     }
 
     /// Whether the worker can take another request.
@@ -272,6 +282,11 @@ impl WorkerClient {
 
 impl Drop for WorkerClient {
     fn drop(&mut self) {
+        if let Some(r) = &self.registry
+            && let Ok(mut pids) = r.lock()
+        {
+            pids.remove(&self.pid());
+        }
         if self.healthy
             && let Ok(body) = proto::encode_request(&Request::Shutdown)
         {
@@ -315,6 +330,8 @@ pub struct WorkerPool {
     pub started: AtomicU64,
     /// Workers discarded after a crash, timeout or protocol error.
     pub discarded: AtomicU64,
+    /// Process ids of the pool's live workers.
+    pids: Arc<Mutex<BTreeSet<u32>>>,
 }
 
 impl WorkerPool {
@@ -323,14 +340,87 @@ impl WorkerPool {
     /// # Errors
     /// The first worker does not start.
     pub fn new(spec: WorkerSpec) -> Result<Self, WorkerError> {
-        let first = WorkerClient::start(&spec)?;
+        let mut first = WorkerClient::start(&spec)?;
+        let pids = Arc::new(Mutex::new(BTreeSet::new()));
+        Self::register(&pids, &mut first);
         Ok(Self {
             fingerprint: first.fingerprint(),
             spec,
             idle: Mutex::new(vec![first]),
             started: AtomicU64::new(1),
             discarded: AtomicU64::new(0),
+            pids,
         })
+    }
+
+    fn register(pids: &Arc<Mutex<BTreeSet<u32>>>, client: &mut WorkerClient) {
+        if let Ok(mut set) = pids.lock() {
+            set.insert(client.pid());
+        }
+        client.registry = Some(Arc::clone(pids));
+    }
+
+    /// Whether `pid` is one of the pool's live workers (the driver dispatcher answers the
+    /// service's own workers at once, Phase 9.5 WP C).
+    #[must_use]
+    pub fn owns(&self, pid: u32) -> bool {
+        self.pids.lock().is_ok_and(|s| s.contains(&pid))
+    }
+
+    /// Process ids of the pool's live workers.
+    #[must_use]
+    pub fn pids(&self) -> Vec<u32> {
+        self.pids
+            .lock()
+            .map_or_else(|_| Vec::new(), |s| s.iter().copied().collect())
+    }
+
+    /// Workers waiting for a request.
+    #[must_use]
+    pub fn idle_count(&self) -> usize {
+        self.idle.lock().map_or(0, |v| v.len())
+    }
+
+    /// Starts workers until `n` are idle (a pre-warmed pool for requests that must never wait
+    /// for a worker start).
+    ///
+    /// # Errors
+    /// A worker that does not start, or reports other definitions.
+    pub fn warm(&self, n: usize) -> Result<(), WorkerError> {
+        while self.idle_count() < n {
+            let c = self.start_one()?;
+            if let Ok(mut v) = self.idle.lock() {
+                v.push(c);
+            }
+        }
+        Ok(())
+    }
+
+    /// Scans with an idle worker only: when none is idle the request fails at once (a caller
+    /// with a short deadline never waits for a worker start; [`WorkerPool::warm`] refills).
+    ///
+    /// # Errors
+    /// [`WorkerError::Failed`] when no worker is idle, else see [`WorkerError`].
+    pub fn scan_idle(&self, name: &str, data: &[u8]) -> Result<WorkerReport, WorkerError> {
+        let Some(mut client) = self.idle.lock().ok().and_then(|mut v| v.pop()) else {
+            return Err(WorkerError::Failed("no idle worker".into()));
+        };
+        let result = client.scan(name, data);
+        let reusable = matches!(&result, Ok(r) if r.verdict == Verdict::Clean && r.complete);
+        self.give_back(client, reusable);
+        result
+    }
+
+    fn start_one(&self) -> Result<WorkerClient, WorkerError> {
+        let mut c = WorkerClient::start(&self.spec)?;
+        Self::register(&self.pids, &mut c);
+        self.started.fetch_add(1, Ordering::Relaxed);
+        if c.fingerprint() != self.fingerprint {
+            return Err(WorkerError::Protocol(
+                "a new worker reports other definitions".into(),
+            ));
+        }
+        Ok(c)
     }
 
     /// The definitions fingerprint (the same for every worker of the pool).
@@ -377,14 +467,7 @@ impl WorkerPool {
         if let Some(c) = self.idle.lock().ok().and_then(|mut v| v.pop()) {
             return Ok(c);
         }
-        let c = WorkerClient::start(&self.spec)?;
-        self.started.fetch_add(1, Ordering::Relaxed);
-        if c.fingerprint() != self.fingerprint {
-            return Err(WorkerError::Protocol(
-                "a new worker reports other definitions".into(),
-            ));
-        }
-        Ok(c)
+        self.start_one()
     }
 
     fn give_back(&self, client: WorkerClient, reusable: bool) {

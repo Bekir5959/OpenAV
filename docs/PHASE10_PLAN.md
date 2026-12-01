@@ -128,7 +128,7 @@ A1 → (B1) → A2 → A3 → A4; 10b runs B1 first, then B2..B5. Each WP: commi
 
 ## 6. Acceptance (maintainer, in the VM)
 
-1. `driver/vm/install.ps1` installs and loads; `fltmc filters` lists `OpenAV` at 324570.7 (D-232);
+1. `driver/vm/install.ps1` installs and loads; `fltmc filters` lists `OpenAVFilter` at 324570.7 (D-232);
    `fltmc instances` shows instances on the system volume.
 2. With the 10b client in `Audit`: starting `notepad.exe` and loading a DLL produce requests and
    are allowed; counters show no drops.

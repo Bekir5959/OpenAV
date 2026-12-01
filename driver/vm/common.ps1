@@ -7,7 +7,7 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$script:ServiceName = 'OpenAV'
+$script:ServiceName = 'OpenAVFilter'
 # The test altitude (not allocated by Microsoft; D-232). The same text is in openav.inf and in
 # av-driver-logic (altitude.rs), whose test compares the three.
 $script:Altitude = '324570.7'

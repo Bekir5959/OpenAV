@@ -622,6 +622,8 @@ dependencies = [
  "av-behavior",
  "av-cli",
  "av-core",
+ "av-driver-client",
+ "av-driver-proto",
  "av-fs",
  "av-ipc",
  "av-memscan",

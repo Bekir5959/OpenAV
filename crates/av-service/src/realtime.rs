@@ -258,6 +258,36 @@ impl std::fmt::Debug for Realtime {
     }
 }
 
+/// One run of the `realtime` component: real-time protection with the current configuration
+/// until shutdown or a configuration change (Phase 9.5 WP D).
+///
+/// # Errors
+/// The sensors or the pipeline did not start (`realtime.unavailable`; the supervisor tries
+/// again with back-off).
+pub fn run_realtime(core: &ServiceCore, component: &Component) -> Result<(), String> {
+    let epoch = core.config_epoch();
+    let rt = match Realtime::start(core) {
+        Ok(Some(rt)) => rt,
+        Ok(None) => {
+            component.set(State::Disabled(
+                "off in the configuration or no roots".into(),
+            ));
+            core.wait_reconfigured(epoch);
+            return Ok(());
+        }
+        Err(e) => {
+            core.alarm(
+                "realtime.unavailable",
+                &format!("real-time protection could not start: {e}"),
+            );
+            return Err(e);
+        }
+    };
+    core.wait_reconfigured(epoch);
+    rt.stop(core);
+    Ok(())
+}
+
 impl Realtime {
     /// Starts real-time protection on the configured roots (`None` when it is off or has no
     /// roots).

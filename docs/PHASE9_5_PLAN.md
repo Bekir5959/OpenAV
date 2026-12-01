@@ -139,6 +139,25 @@ both the service host and the UI).
   dedicated pool, `guard.response` with `memory_finding`, Linux tests `tests/memscan.rs`
   (finding to the guard, budget, failing worker, wrong creation time), `av-sim ransom-sim
   --memory-payload` and the memory checks in the Windows guard acceptance (D-263, T-313).
-- Next: a full `ci.yml` run of the WP 1 + A + B tree; then WP C (driver dispatcher, also
-  M-26).
+- CI run 72 (WP 1 + A + B tree) dispatched.
+
+### Progress (WP C)
+
+- Exec profile (`av-worker serve --profile exec`), warm pools with known pids
+  (`WorkerPool::warm`, `scan_idle`, `owns`), the dispatcher in the service
+  (`av-service::driver`), `[driver]` configuration and installer flags, driver line in
+  `service status`, Linux tests `tests/driver.rs`, `driver/vm/service-acceptance.ps1` in the
+  `driver-load` CI job (D-265, T-314). M-26 stays deferred (kernel change).
+- Full CI of the WP C tree: run on `dev` in the development repository (with the CI changes of
+  D-266).
+
+### Progress (WP D)
+
+- `set_config` (IPC verb, `av-cli service set-config`), configuration snapshot and counter,
+  integrity re-baseline under one lock, all configurable components supervised and restarted
+  on a change (real-time included), `Alarms.gap` with agent and CLI reporting (D-267).
+- Parallel work: Phase 12 (session B, branch `phase12`) and the network sub-phase (session C,
+  branch `net`) run in their own sessions from `dev`; status in `docs/sessions/`.
+- Next: WP E (phase acceptance: one green full CI of the WP A–D tree), then the rest of
+  Phase 10 (§6 steps 5–6).
 

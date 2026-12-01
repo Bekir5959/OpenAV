@@ -61,6 +61,11 @@ pub enum Action {
         /// The update directory.
         dir: PathBuf,
     },
+    /// `service set-config FILE`: replace the service configuration (Phase 9.5 WP D).
+    SetConfig {
+        /// The new configuration file (TOML).
+        file: PathBuf,
+    },
 }
 
 impl Action {
@@ -73,6 +78,7 @@ impl Action {
             Self::Check => "check",
             Self::AuthoriseStop { .. } => "authorise_stop",
             Self::UpdateApply { .. } => "update_apply",
+            Self::SetConfig { .. } => "set_config",
         }
     }
 
@@ -104,6 +110,12 @@ impl Action {
                 Request::ApplyUpdate {
                     dir: strip_verbatim(text).to_string(),
                 }
+            }
+            Self::SetConfig { file } => {
+                let bytes = crate::ransom::read_bounded(file, av_ipc::message::MAX_CONFIG_TEXT)?;
+                let text = String::from_utf8(bytes)
+                    .map_err(|_| format!("{} is not UTF-8", file.display()))?;
+                Request::SetConfig { text }
             }
         };
         r.validate()?;
@@ -278,6 +290,26 @@ pub fn status_lines(s: &ServiceStatus) -> Vec<String> {
             r.lost
         ),
     });
+    if let Some(d) = &s.driver {
+        lines.push(format!(
+            "driver: {}, {}, received {}, blocks {}, fallbacks {}, cache hits {}, connects {}, \
+             latency p50/p95/p99 {}/{}/{} ms",
+            if d.connected {
+                "connected"
+            } else {
+                "not connected"
+            },
+            display_safe(&d.mode),
+            d.received,
+            d.blocks,
+            d.fallbacks,
+            d.cache_hits,
+            d.connects,
+            d.p50_ms,
+            d.p95_ms,
+            d.p99_ms
+        ));
+    }
     for c in &s.components {
         lines.push(format!(
             "component {}: {}{}, progress {}, restarts {}",
@@ -339,8 +371,18 @@ pub fn render(action: &Action, response: &Response, json: bool) -> Rendered {
                 r.out = status_lines(s);
             }
         }
-        (Action::Alarms { since, .. }, Response::Alarms { records, head }) => {
+        (Action::Alarms { since, .. }, Response::Alarms { records, head, gap }) => {
             let next = records.iter().map(|x| x.seq).max().unwrap_or(*since);
+            if *gap {
+                r.out.push(if json {
+                    json!({"type": "service_alarms_gap", "since": since}).to_string()
+                } else {
+                    format!(
+                        "records after {since} were in a sealed (rotated) log segment and are not \
+                         listed; check it with `av-cli tlog verify`"
+                    )
+                });
+            }
             for rec in records {
                 r.out.push(if json {
                     json!({"type": "service_alarm", "record": rec}).to_string()
@@ -376,7 +418,10 @@ pub fn render(action: &Action, response: &Response, json: bool) -> Rendered {
                     .extend(findings.iter().map(|f| format!("  {}", display_safe(f))));
             }
         }
-        (Action::AuthoriseStop { .. } | Action::UpdateApply { .. }, Response::Done { message }) => {
+        (
+            Action::AuthoriseStop { .. } | Action::UpdateApply { .. } | Action::SetConfig { .. },
+            Response::Done { message },
+        ) => {
             r.out.push(if json {
                 json!({"type": "service_done", "action": name, "message": message}).to_string()
             } else {
@@ -639,8 +684,25 @@ mod tests {
             ],
             ..ServiceStatus::default()
         };
+        let mut s = s;
+        s.driver = Some(Box::new(av_ipc::message::DriverStatus {
+            connected: true,
+            mode: "enforce".into(),
+            received: 5,
+            blocks: 1,
+            p95_ms: 12,
+            ..Default::default()
+        }));
         let r = render(&Action::Status, &Response::Status(s), false);
         no_control(&r.out);
+        assert!(
+            r.out.iter().any(
+                |l| l.starts_with("driver: connected, enforce, received 5, blocks 1")
+                    && l.contains("p50/p95/p99 0/12/0 ms")
+            ),
+            "{:?}",
+            r.out
+        );
         assert!(
             r.out
                 .iter()
@@ -689,6 +751,7 @@ mod tests {
                 record(9, "alarm", "line\nbreak"),
             ],
             head: 12,
+            gap: false,
         };
         let r = render(&action, &resp, false);
         assert_eq!(r.exit, EXIT_OK);
@@ -705,6 +768,7 @@ mod tests {
         let empty = Response::Alarms {
             records: Vec::new(),
             head: 12,
+            gap: false,
         };
         let r = render(&action, &empty, true);
         let last: serde_json::Value = serde_json::from_str(&r.out[0]).unwrap();

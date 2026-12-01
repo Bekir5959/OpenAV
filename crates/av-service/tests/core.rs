@@ -96,8 +96,9 @@ fn ipc_status_ping_and_alarms() {
     );
     core.alarm("test.alarm", "an alarm for the alarms verb");
     match call(&inst.endpoint, &Request::Alarms { since: 0, max: 256 }) {
-        Response::Alarms { records, head } => {
+        Response::Alarms { records, head, gap } => {
             assert!(head > 0);
+            assert!(!gap, "one segment: nothing was rotated out");
             assert!(records.iter().any(|r| r.kind == "test.alarm"));
             assert!(records.iter().all(|r| r.severity >= Severity::Warning));
         }
@@ -308,4 +309,147 @@ fn a_failing_component_is_restarted_with_back_off() {
         .find(|c| c.name == "test-crash")
         .unwrap();
     assert_eq!((comp.state.as_str(), comp.restarts), ("disabled", 2));
+}
+
+fn admin_cli() -> av_ipc::policy::ClientIdentity {
+    av_ipc::policy::ClientIdentity {
+        peer: av_ipc::PeerInfo {
+            pid: std::process::id(),
+            image: std::env::current_exe().unwrap(),
+            user: "test".into(),
+            admin: true,
+            session: None,
+        },
+        role: av_ipc::policy::ClientRole::Cli,
+    }
+}
+
+/// Phase 9.5 WP D: `set_config` validates, writes, re-baselines the configuration item (no
+/// tamper.config for the authorised change, while a manual edit still raises it), records
+/// `config.changed` and restarts the affected component with the new values.
+#[test]
+fn set_config_applies_and_restarts_the_component_without_a_tamper_alarm() {
+    let inst = Install::new();
+    let core = inst.start();
+    let running = host::run(&core);
+    let state_of = |core: &av_service::ServiceCore, name: &str| {
+        core.status()
+            .components
+            .into_iter()
+            .find(|c| c.name == name)
+            .map(|c| c.state)
+    };
+    common::wait_until(Duration::from_secs(30), "the guard component", || {
+        state_of(&core, "guard").as_deref() == Some("disabled")
+    });
+    let bad = core.handle(
+        Request::SetConfig {
+            text: "monitor_interval_secs = 0\n".into(),
+        },
+        &admin_cli(),
+    );
+    assert!(
+        matches!(bad, Response::Error { ref code, .. } if code == "invalid"),
+        "{bad:?}"
+    );
+    assert!(records(&core).iter().all(|r| r.kind != "config.changed"));
+    let docs = inst.tmp.path().join("docs");
+    std::fs::create_dir(&docs).unwrap();
+    let mut c = (*core.config()).clone();
+    c.guard.enabled = true;
+    c.guard.protect = vec![docs];
+    let text = c.render().unwrap();
+    let ok = core.handle(Request::SetConfig { text: text.clone() }, &admin_cli());
+    assert!(matches!(ok, Response::Done { .. }), "{ok:?}");
+    assert!(core.config().guard.enabled);
+    assert_eq!(
+        std::fs::read_to_string(core.layout().config_file()).unwrap(),
+        text
+    );
+    common::wait_until(Duration::from_secs(60), "the guard to run", || {
+        state_of(&core, "guard").as_deref() == Some("running")
+    });
+    let recs = records(&core);
+    let changed = recs.iter().find(|r| r.kind == "config.changed").unwrap();
+    assert_eq!(changed.fields["user"], "test");
+    assert!(
+        recs.iter()
+            .any(|r| r.kind == "component.reconfigured" && r.fields["component"] == "guard"),
+        "{recs:?}"
+    );
+    assert!(
+        core.check_integrity()
+            .iter()
+            .all(|f| !f.starts_with("tamper.config")),
+        "an authorised change is no tampering"
+    );
+    // A manual edit is still tampering.
+    let mut edited = text;
+    edited.push_str("# edited by hand\n");
+    std::fs::write(core.layout().config_file(), edited).unwrap();
+    assert!(
+        core.check_integrity()
+            .iter()
+            .any(|f| f.starts_with("tamper.config")),
+        "a manual edit raises tamper.config"
+    );
+    running.stop();
+}
+
+/// Phase 9.5 WP D: `set_config` is for administrators of the CLI only.
+#[test]
+fn set_config_is_refused_to_others() {
+    use av_ipc::policy::{ClientRole, authorize};
+    let request = Request::SetConfig {
+        text: "response = \"passive\"\n".into(),
+    };
+    let mut client = admin_cli();
+    assert!(authorize(&request, &client).is_ok());
+    client.peer.admin = false;
+    assert!(authorize(&request, &client).is_err());
+    client.peer.admin = true;
+    for role in [ClientRole::Agent, ClientRole::Watchdog] {
+        client.role = role;
+        assert!(authorize(&request, &client).is_err(), "{role:?}");
+    }
+}
+
+/// Phase 9.5 WP D (audit M-10 of 8–11): records sealed into an older segment since the last poll
+/// are announced as a gap instead of being skipped silently.
+#[test]
+fn alarms_announce_records_sealed_by_a_rotation() {
+    let inst = Install::new();
+    let core = inst.start();
+    let since = core.status().log.head_seq;
+    for i in 0..3 {
+        core.alarm("test.before_rotation", &format!("alarm {i}"));
+    }
+    // An edit of the log seals it; a new segment starts.
+    let log = core.layout().log_dir().join(av_tlog::LOG_FILE);
+    let text = std::fs::read_to_string(&log).unwrap();
+    std::fs::write(&log, text.replacen("alarm 1", "alarm X", 1)).unwrap();
+    assert!(
+        core.check_integrity()
+            .iter()
+            .any(|f| f.starts_with("tamper.log: "))
+    );
+    match core.handle(Request::Alarms { since, max: 256 }, &admin_cli()) {
+        Response::Alarms { records, gap, .. } => {
+            assert!(gap, "the three alarms are in the sealed segment");
+            assert!(records.iter().all(|r| r.kind != "test.before_rotation"));
+        }
+        other => panic!("{other:?}"),
+    }
+    // A client that is up to date sees no gap.
+    let head = core.status().log.head_seq;
+    match core.handle(
+        Request::Alarms {
+            since: head,
+            max: 256,
+        },
+        &admin_cli(),
+    ) {
+        Response::Alarms { gap, .. } => assert!(!gap),
+        other => panic!("{other:?}"),
+    }
 }

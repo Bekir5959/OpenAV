@@ -302,3 +302,41 @@ fn a_hung_match_is_killed_at_its_own_deadline() {
     assert!(started.elapsed() < Duration::from_secs(10));
     assert_eq!(pool.discarded.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
+
+/// Phase 9.5 WP C: a pre-warmed pool knows its workers' pids, serves `scan_idle` only from
+/// idle workers and fails at once when none is idle.
+#[test]
+fn a_warm_pool_knows_its_workers_and_never_starts_one_for_scan_idle() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let tmp = tempfile::tempdir().unwrap();
+    let pool = WorkerPool::new(spec(worker(tmp.path()), vec!["serve".into()], tmp.path())).unwrap();
+    pool.warm(2).unwrap();
+    assert_eq!(pool.idle_count(), 2);
+    assert_eq!(pool.started.load(Relaxed), 2);
+    assert!(!pool.owns(std::process::id()));
+    let pids = pool.pids();
+    assert_eq!(pids.len(), 2);
+    assert!(pids.iter().all(|p| pool.owns(*p)));
+    // A detection retires its worker; the other one serves, then none is idle.
+    let r = pool.scan_idle("eicar.com", &av_testkit::eicar()).unwrap();
+    assert_eq!(r.verdict, Verdict::Malicious);
+    assert_eq!(pool.idle_count(), 1);
+    let r = pool.scan_idle("eicar.com", &av_testkit::eicar()).unwrap();
+    assert_eq!(r.verdict, Verdict::Malicious);
+    assert_eq!(pool.idle_count(), 0);
+    assert!(pool.pids().is_empty(), "retired workers leave the set");
+    assert!(matches!(
+        pool.scan_idle("a.txt", b"hello"),
+        Err(WorkerError::Failed(_))
+    ));
+    assert_eq!(
+        pool.started.load(Relaxed),
+        2,
+        "no worker was started for scan_idle"
+    );
+    pool.warm(1).unwrap();
+    assert_eq!(
+        pool.scan_idle("a.txt", b"hello").unwrap().verdict,
+        Verdict::Clean
+    );
+}

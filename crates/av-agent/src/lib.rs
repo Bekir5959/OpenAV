@@ -70,6 +70,13 @@ pub enum Event {
         /// The new head.
         head: u64,
     },
+    /// Records after `since` were in a log segment the service sealed (rotated) since the last
+    /// poll; they are not relayed (Phase 9.5 WP D, audit M-10 of 8–11): read them with
+    /// `av-cli tlog verify` on the sealed segment.
+    Rotated {
+        /// The last sequence number relayed before the gap.
+        since: u64,
+    },
 }
 
 /// Connection state, so each interruption is reported once.
@@ -147,13 +154,16 @@ fn poll(
 ) -> (bool, Polled) {
     let request = Request::Alarms { since, max: BATCH };
     match av_ipc::call(&target.endpoint, Some(&target.server), &request) {
-        Ok(Response::Alarms { records, head }) => {
+        Ok(Response::Alarms { records, head, gap }) => {
             if *state != State::Up {
                 sink(Event::Connected { head });
                 *state = State::Up;
             }
             if since == u64::MAX {
                 return (false, Polled::Head(head));
+            }
+            if gap {
+                sink(Event::Rotated { since });
             }
             let full = records.len() >= usize::try_from(BATCH).unwrap_or(usize::MAX);
             let last = records.iter().map(|r| r.seq).max();
@@ -275,6 +285,10 @@ pub fn event_line(e: &Event) -> String {
         Event::Reset { head } => {
             format!("the service's log restarted its numbering (head {head}); relaying from there")
         }
+        Event::Rotated { since } => format!(
+            "WARNING records after {since} were in a log segment the service sealed since the last \
+             poll and are not shown here; check the sealed segment with `av-cli tlog verify`"
+        ),
     }
 }
 
@@ -289,6 +303,7 @@ pub fn event_json(e: &Event) -> String {
         Event::UntrustedServer(m) => json!({"type": "agent_untrusted_server", "message": m}),
         Event::Refused(m) => json!({"type": "agent_refused", "message": m}),
         Event::Reset { head } => json!({"type": "agent_reset", "head": head}),
+        Event::Rotated { since } => json!({"type": "agent_rotated", "since": since}),
     }
     .to_string()
 }

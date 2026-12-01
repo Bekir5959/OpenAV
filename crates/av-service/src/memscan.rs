@@ -234,13 +234,20 @@ fn scan_one(core: &ServiceCore, subject: ProcessKey) {
 /// # Errors
 /// None so far (the signature is the supervisor's).
 pub fn run_memscan(core: &ServiceCore, component: &Component) -> Result<(), String> {
+    let epoch = core.config_epoch();
+    let config = core.config();
+    if !(config.guard.enabled && config.guard.memory_scan) {
+        component.set(State::Disabled("off in the configuration".into()));
+        core.wait_reconfigured(epoch);
+        return Ok(());
+    }
     let (tx, rx) = mpsc::sync_channel::<ProcessKey>(QUEUE);
     core.inner.memscan_inbox.set(Some(tx));
     component.set(State::Running);
     let per_minute = core.config().guard.memory_scans_per_minute.max(1);
     let mut window = (Instant::now(), 0u32);
     let mut recent: VecDeque<ProcessKey> = VecDeque::new();
-    while !core.is_shutting_down() {
+    while !core.must_stop(epoch) {
         match rx.recv_timeout(Duration::from_secs(1)) {
             Ok(subject) => {
                 if recent.contains(&subject) {

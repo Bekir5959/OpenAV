@@ -100,6 +100,9 @@ pub struct CoreOptions {
     /// The guard's event source; `None`: the platform sensor (ETW on Windows, the directory
     /// poller elsewhere). Tests pass a scripted one.
     pub guard_sensor: Option<crate::guard::SensorFactory>,
+    /// The driver's port; `None`: the minifilter's communication port (Windows). Tests pass a
+    /// `MockPort`.
+    pub driver_port: Option<crate::driver::PortFactory>,
 }
 
 impl CoreOptions {
@@ -119,6 +122,7 @@ impl CoreOptions {
             worker_program: None,
             scm_names: None,
             guard_sensor: None,
+            driver_port: None,
         })
     }
 }
@@ -185,7 +189,13 @@ const WATCHDOG_SEEN: usize = 64;
 pub(crate) struct Inner {
     pub(crate) opts: CoreOptions,
     pub(crate) layout: Layout,
-    pub(crate) config: Config,
+    /// The configuration in force (replaced by `set_config`, Phase 9.5 WP D).
+    config: std::sync::RwLock<Arc<Config>>,
+    /// Grows with every configuration change; components restart when it moved.
+    config_epoch: AtomicU64,
+    /// Held while the configuration file is replaced and while the integrity monitor checks,
+    /// so a check never sees the new file against the old baseline.
+    config_lock: Mutex<()>,
     key: LogKey,
     pub(crate) log: Mutex<Log>,
     pub(crate) store: Mutex<DefinitionStore>,
@@ -217,6 +227,15 @@ pub(crate) struct Inner {
     memscan_pool: Mutex<Option<Arc<WorkerPool>>>,
     /// When the last attempt to start the memory-scanner pool was made.
     memscan_retry: Mutex<Option<Instant>>,
+    /// Verdicts of complete scans by file identity and state (Phase 9.5 WP C).
+    pub(crate) verdicts: crate::driver::VerdictCache,
+    /// The driver dispatcher's state for `status`.
+    pub(crate) driver: crate::driver::DriverRuntime,
+    /// The driver dispatcher's pre-warmed exec-profile pool, with the main pool's definitions
+    /// fingerprint it was started for (the exec profile has its own fingerprint).
+    driver_pool: Mutex<Option<(Arc<WorkerPool>, [u8; 32])>>,
+    /// When the last attempt to start the exec pool was made.
+    driver_retry: Mutex<Option<Instant>>,
     /// The newest watchdog alarms recorded (kind, detail): the watchdog delivers at least once
     /// and resends an alarm whose answer timed out, so the same alarm is recorded once (D-259).
     watchdog_seen: Mutex<std::collections::VecDeque<(String, String)>>,
@@ -300,7 +319,9 @@ impl ServiceCore {
             inner: Arc::new(Inner {
                 opts,
                 layout,
-                config,
+                config: std::sync::RwLock::new(Arc::new(config)),
+                config_epoch: AtomicU64::new(0),
+                config_lock: Mutex::new(()),
                 key,
                 log: Mutex::new(log),
                 store: Mutex::new(store),
@@ -324,6 +345,10 @@ impl ServiceCore {
                 memscan_inbox: crate::memscan::Inbox::default(),
                 memscan_pool: Mutex::new(None),
                 memscan_retry: Mutex::new(None),
+                verdicts: crate::driver::VerdictCache::default(),
+                driver: crate::driver::DriverRuntime::default(),
+                driver_pool: Mutex::new(None),
+                driver_retry: Mutex::new(None),
                 quarantine: Mutex::new(None),
                 rt: RtStats::default(),
                 integrity_ok: AtomicBool::new(true),
@@ -375,7 +400,7 @@ impl ServiceCore {
                 "service running",
             )
             .field("pid", std::process::id())
-            .field("response", core.inner.config.response.name())
+            .field("response", core.config().response.name())
             .field(
                 "definitions",
                 defs.active
@@ -412,8 +437,80 @@ impl ServiceCore {
 
     /// The configuration.
     #[must_use]
-    pub fn config(&self) -> &Config {
-        &self.inner.config
+    pub fn config(&self) -> Arc<Config> {
+        Arc::clone(
+            &self
+                .inner
+                .config
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    /// Replaces the configuration (Phase 9.5 WP D, the `set_config` verb): the text is
+    /// validated, written to the configuration file (aside, then renamed), the integrity
+    /// monitor's baseline of that file moves to the new digest in the same step (no
+    /// `tamper.config` for an authorised change; a manual edit still raises it),
+    /// `config.changed` is recorded and the configuration counter moves, which restarts the
+    /// components that read it.
+    ///
+    /// # Errors
+    /// Invalid text, or the file could not be written (nothing changes then).
+    pub fn set_config(&self, text: &str, client: &ClientIdentity) -> Result<(), String> {
+        let config = Config::parse(text)?;
+        let path = self.inner.layout.config_file();
+        let digest = crate::integrity::sha256(text.as_bytes());
+        {
+            let _held = lock(&self.inner.config_lock);
+            let tmp = path.with_extension("toml.new");
+            {
+                use std::io::Write;
+                let mut f =
+                    std::fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+                f.write_all(text.as_bytes())
+                    .and_then(|()| f.sync_all())
+                    .map_err(|e| format!("{}: {e}", tmp.display()))?;
+            }
+            std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+            self.inner.integrity.rebaseline("configuration", digest);
+            *self
+                .inner
+                .config
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(config);
+            self.inner.config_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+        self.record(
+            Entry::new(
+                Severity::Warning,
+                "config.changed",
+                "service",
+                "the configuration was replaced through set_config",
+            )
+            .field("sha256", av_update::hex(&digest))
+            .field("pid", client.peer.pid)
+            .field("user", &client.peer.user),
+        );
+        Ok(())
+    }
+
+    /// Waits until the configuration changes or the service shuts down (a component that is off
+    /// in the configuration, Phase 9.5 WP D).
+    pub fn wait_reconfigured(&self, epoch: u64) {
+        while self.config_epoch() == epoch && !self.sleep(Duration::from_millis(500)) {}
+    }
+
+    /// Whether the component that started at `epoch` must stop: shutdown or a new
+    /// configuration.
+    #[must_use]
+    pub fn must_stop(&self, epoch: u64) -> bool {
+        self.is_shutting_down() || self.config_epoch() != epoch
+    }
+
+    /// The configuration change counter (components restart when it moved since they started).
+    #[must_use]
+    pub fn config_epoch(&self) -> u64 {
+        self.inner.config_epoch.load(Ordering::Acquire)
     }
 
     /// The options the core was started with.
@@ -692,7 +789,7 @@ impl ServiceCore {
             version: env!("CARGO_PKG_VERSION").to_string(),
             pid: std::process::id(),
             uptime_secs: self.inner.started.elapsed().as_secs(),
-            response_mode: self.inner.config.response.name().to_string(),
+            response_mode: self.config().response.name().to_string(),
             definitions: self.definitions_status(),
             log: LogStatus {
                 head_seq: head,
@@ -705,8 +802,7 @@ impl ServiceCore {
                 let rt = &self.inner.rt;
                 RealtimeStatus {
                     roots: self
-                        .inner
-                        .config
+                        .config()
                         .realtime
                         .roots
                         .iter()
@@ -718,6 +814,7 @@ impl ServiceCore {
                 }
             }),
             components: self.inner.components.snapshot(),
+            driver: self.inner.driver.status(),
         }
     }
 
@@ -760,7 +857,11 @@ impl ServiceCore {
             }
         }
         // Binaries, configuration, key, data directory, SCM registration (D-176).
-        current.extend(self.inner.integrity.check());
+        {
+            // Not while set_config replaces the configuration file and its baseline.
+            let _held = lock(&self.inner.config_lock);
+            current.extend(self.inner.integrity.check());
+        }
         self.report_findings(current)
     }
 
@@ -781,7 +882,7 @@ impl ServiceCore {
 
     /// Runs [`ServiceCore::check_integrity`] every `monitor_interval_secs` until shutdown.
     pub fn run_monitor(&self) {
-        let interval = Duration::from_secs(self.inner.config.monitor_interval_secs);
+        let interval = Duration::from_secs(self.config().monitor_interval_secs);
         self.inner.monitor.set(State::Running);
         while !self.sleep(interval) {
             let now = u64::try_from(now_unix()).unwrap_or(0).max(1);
@@ -965,6 +1066,7 @@ impl ServiceCore {
                 let mut backoff = RESTART_BACKOFF_FIRST;
                 loop {
                     let started = Instant::now();
+                    let epoch = core.config_epoch();
                     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         body(&core, &component)
                     }));
@@ -972,6 +1074,22 @@ impl ServiceCore {
                         break;
                     }
                     let why = match run {
+                        // The configuration changed: start again with it, at once (D-267).
+                        Ok(Ok(())) if core.config_epoch() != epoch => {
+                            core.record(
+                                Entry::new(
+                                    Severity::Info,
+                                    "component.reconfigured",
+                                    "service",
+                                    &format!(
+                                        "component {name} restarted with the new configuration"
+                                    ),
+                                )
+                                .field("component", name),
+                            );
+                            component.set(State::Starting);
+                            continue;
+                        }
                         Ok(Ok(())) => break,
                         Ok(Err(e)) => e,
                         Err(p) => format!("panic: {}", panic_text(p.as_ref())),
@@ -1009,7 +1127,7 @@ impl ServiceCore {
         }
         let limit = MONITOR_STALL
             .as_secs()
-            .saturating_add(self.inner.config.monitor_interval_secs.saturating_mul(4));
+            .saturating_add(self.config().monitor_interval_secs.saturating_mul(4));
         u64::try_from(now_unix()).unwrap_or(0).saturating_sub(since) > limit
     }
 
@@ -1177,14 +1295,22 @@ impl ServiceCore {
                 let log = lock(&self.inner.log);
                 let head = log.head().0;
                 match log.read_current() {
-                    Ok(all) => Response::Alarms {
-                        records: all
-                            .into_iter()
-                            .filter(|r| r.seq > since && r.severity >= Severity::Warning)
-                            .take(max)
-                            .collect(),
-                        head,
-                    },
+                    Ok(all) => {
+                        // Records between `since` and the first one of the current segment were
+                        // sealed into an older segment by a rotation (audit M-10 of 8–11).
+                        let gap = all
+                            .first()
+                            .is_some_and(|first| first.seq > since.saturating_add(1));
+                        Response::Alarms {
+                            records: all
+                                .into_iter()
+                                .filter(|r| r.seq > since && r.severity >= Severity::Warning)
+                                .take(max)
+                                .collect(),
+                            head,
+                            gap,
+                        }
+                    }
                     Err(t) => Response::Error {
                         code: "failed".into(),
                         message: format!("the event log does not verify: {t}"),
@@ -1218,6 +1344,15 @@ impl ServiceCore {
                 Err(message) => Response::Error {
                     code: "failed".into(),
                     message,
+                },
+            },
+            Request::SetConfig { text } => match self.set_config(&text, client) {
+                Ok(()) => Response::Done {
+                    message: "configuration applied".into(),
+                },
+                Err(e) => Response::Error {
+                    code: "invalid".into(),
+                    message: e,
                 },
             },
             Request::ReportAlarm { kind, detail } => {
@@ -1412,6 +1547,13 @@ impl ServiceCore {
             .unwrap_or_default();
         let mut report = self.scan_bytes(&name, &data)?;
         report.sha256 = full_sha256;
+        // Real-time results answer later execute requests for the same file (Phase 9.5 WP C).
+        if report.complete
+            && !truncated
+            && let Some(key) = crate::driver::CacheKey::of(file.file(), self.fingerprint())
+        {
+            self.inner.verdicts.put(key, report.verdict);
+        }
         if truncated {
             report.complete = false;
             report.reasons.push(format!(
@@ -1454,6 +1596,54 @@ impl ServiceCore {
         let pool = self.memscan_pool()?;
         pool.match_bytes(label, data, timeout)
             .map_err(|e| e.to_string())
+    }
+
+    /// Whether `pid` is one of the service's own worker processes (any pool).
+    #[must_use]
+    pub fn owns_worker(&self, pid: u32) -> bool {
+        self.pool().is_some_and(|p| p.owns(pid))
+            || lock(&self.inner.memscan_pool)
+                .as_ref()
+                .is_some_and(|p| p.owns(pid))
+            || lock(&self.inner.driver_pool)
+                .as_ref()
+                .is_some_and(|(p, _)| p.owns(pid))
+    }
+
+    /// The driver dispatcher's exec-profile pool (Phase 9.5 WP C): `av-worker serve --profile
+    /// exec`, following the main pool's definitions; started again at most every
+    /// [`WORKER_RETRY`].
+    ///
+    /// # Errors
+    /// No worker could be started.
+    pub fn driver_pool(&self) -> Result<Arc<WorkerPool>, String> {
+        let main = self.fingerprint();
+        let mut slot = lock(&self.inner.driver_pool);
+        if let Some((pool, started_for)) = slot.as_ref()
+            && (main == [0; 32] || *started_for == main)
+        {
+            return Ok(Arc::clone(pool));
+        }
+        {
+            let mut last = lock(&self.inner.driver_retry);
+            if last.is_some_and(|t| t.elapsed() < WORKER_RETRY) {
+                return Err("no exec worker is running (the next start attempt is pending)".into());
+            }
+            *last = Some(Instant::now());
+        }
+        let dir = lock(&self.inner.store)
+            .active()
+            .ok()
+            .flatten()
+            .map(|a| a.dir);
+        let mut spec = self.worker_spec(dir.as_deref());
+        spec.command.args.push("--profile".into());
+        spec.command.args.push("exec".into());
+        let pool = Arc::new(
+            WorkerPool::new(spec).map_err(|e| format!("the exec worker does not start: {e}"))?,
+        );
+        *slot = Some((Arc::clone(&pool), main));
+        Ok(pool)
     }
 
     fn memscan_pool(&self) -> Result<Arc<WorkerPool>, String> {
@@ -1565,7 +1755,7 @@ impl ServiceCore {
             listed_signer: report.listed_signer,
             hash_mismatch: report.hash_mismatch,
         };
-        let plan = plan_file(self.inner.config.response, &facts);
+        let plan = plan_file(self.config().response, &facts);
         if !plan.alert {
             return Responded {
                 planned: plan.action,
@@ -1733,6 +1923,7 @@ mod tests {
             worker_program: Some(tmp.path().join("no-worker")),
             scm_names: None,
             guard_sensor: None,
+            driver_port: None,
         })
         .unwrap();
         let n = RATE_LIMIT_PER_MINUTE as usize + 5;
@@ -1777,6 +1968,7 @@ mod tests {
             worker_program: Some(tmp.path().join("no-worker")),
             scm_names: None,
             guard_sensor: None,
+            driver_port: None,
         })
         .unwrap();
         let p0 = core.progress();

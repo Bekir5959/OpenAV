@@ -58,7 +58,7 @@ host or on a real machine.
    Before the load it prints `fltmc filters` and stops when a loaded filter already uses the
    test altitude `324570.7` (not allocated by Microsoft, D-232; two filters cannot share an
    altitude — the first test altitude was Microsoft Defender's and did not load next to it).
-3. `.\vm\verify.ps1 -IAmInTheTestVm`: `fltmc filters` lists `OpenAV` at 324570.7 (D-232) and there is an
+3. `.\vm\verify.ps1 -IAmInTheTestVm`: `fltmc filters` lists `OpenAVFilter` at 324570.7 (D-232) and there is an
    instance on the system volume.
 4. Acceptance steps of `docs/PHASE10_PLAN.md` §6: steps 2–4 (audit, enforce, fail-open with
    the user-mode client) and the unload with a connected client (D-232: the unload must not

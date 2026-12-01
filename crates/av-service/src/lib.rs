@@ -11,6 +11,8 @@
 //!   (`av-worker`/`av-sandbox`) and the IPC verbs (`av-ipc`).
 //! * [`guard`]: the ransomware guard and behaviour engine on the protection-hub thread, its
 //!   sensor with restarts, and its log records (Phase 9.5 WP A).
+//! * [`driver`]: the minifilter driver dispatcher with the shared verdict cache, the exec
+//!   pool and reconnects (Phase 9.5 WP C).
 //! * [`memscan`]: the memory-scanner feed for suspicious processes (Phase 9.5 WP B).
 //! * [`host`]: starts and stops the service's loops (console mode and the Windows service)
 //!   and runs the watchdog loop.
@@ -38,6 +40,7 @@ pub mod admission;
 pub mod components;
 pub mod config;
 pub mod core;
+pub mod driver;
 pub mod guard;
 pub mod host;
 pub mod install;

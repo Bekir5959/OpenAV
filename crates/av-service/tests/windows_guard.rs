@@ -183,6 +183,9 @@ fn windows_service_guard_acceptance() {
         .arg(&test)
         .arg("--wait-stdin")
         .arg("--memory-payload")
+        // The same pace as the CLI guard's suspended case (`ransom_acceptance.rs`): unpaced, the
+        // simulator encrypts every file before the first indicator window closes and exits.
+        .args(["--pace-ms", "100"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()

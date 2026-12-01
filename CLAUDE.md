@@ -434,10 +434,12 @@ Phase 9).
   in chat, or session links into any file, code comment, commit message or PR text. Describe
   decisions as project decisions. Never add files, images or screenshots shared in chat to the
   repository.
-- CI (`.github/workflows/ci.yml`) runs **only when triggered manually** (`workflow_dispatch`);
-  do not add push/PR triggers. Trigger it after meaningful code changes (new features, fixes that
-  need a Windows run, dependency or toolchain changes) or before a merge — not for documentation
-  or other trivial commits.
+- CI has two tiers (D-266). **Quick CI** (`.github/workflows/quick.yml`) runs on every push:
+  fmt, clippy, the workspace tests on Linux, a Windows build with clippy. **Full CI**
+  (`.github/workflows/ci.yml`: every job, long tests, acceptance steps, driver load) runs by
+  `workflow_dispatch` or a pushed `ci-full-*` tag — at phase closure and before every merge, in the public repository only (D-271). A
+  phase closes, and a branch merges, only on a green full run of that exact tree. Do not start
+  the full CI for documentation or other trivial commits; while it runs, work on something else.
 - `.github/workflows/focus.yml` (manual) re-runs only selected Windows builds, package tests and
   `#[ignored]` acceptance tests on a branch, to iterate on a CI failure without the full ~50-minute
   `ci.yml`. A focused run is **never** an acceptance result: before a phase counts as done or a

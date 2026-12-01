@@ -659,6 +659,12 @@ fn suspicious_subjects(records: &[GuardRecord]) -> Vec<ProcessKey> {
 /// # Errors
 /// The guard could not start (it is restarted by the supervisor).
 pub fn run_hub(core: &ServiceCore, component: &Component) -> Result<(), String> {
+    let epoch = core.config_epoch();
+    if !core.config().guard.enabled {
+        component.set(State::Disabled("off in the configuration".into()));
+        core.wait_reconfigured(epoch);
+        return Ok(());
+    }
     let (tx, rx) = mpsc::sync_channel::<HubMsg>(INBOX_CAPACITY);
     let lost = Arc::new(AtomicU64::new(0));
     let stop = Arc::new(AtomicBool::new(false));
@@ -709,7 +715,7 @@ pub fn run_hub(core: &ServiceCore, component: &Component) -> Result<(), String> 
     core.inner.guard_inbox.set(Some(tx));
     component.set(State::Running);
     let mut last_tick = Instant::now();
-    while !core.is_shutting_down() {
+    while !core.must_stop(epoch) {
         let out = match rx.recv_timeout(Duration::from_secs(1)) {
             Ok(HubMsg::Event(ev)) => guard.on_event(&ev),
             Ok(HubMsg::Advance(t)) => {

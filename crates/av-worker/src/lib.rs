@@ -123,7 +123,7 @@ mod tests {
 
     #[test]
     fn serve_scans_bytes_and_ends_on_shutdown() {
-        let engine = engine::build_engine(None).unwrap();
+        let engine = engine::build_engine(None, false).unwrap();
         let mut input = Vec::new();
         for (id, data) in [(1u64, av_testkit::eicar()), (2, b"hello".to_vec())] {
             let body = proto::encode_request(&Request::Scan {
@@ -162,7 +162,7 @@ mod tests {
 
     #[test]
     fn match_runs_the_rules_alone() {
-        let engine = engine::build_engine(None).unwrap();
+        let engine = engine::build_engine(None, false).unwrap();
         let mut input = Vec::new();
         for (id, data) in [(1u64, av_testkit::eicar()), (2, b"hello".to_vec())] {
             let body = proto::encode_match(id, "pid 1 region 0x1000", 2000, &data).unwrap();
@@ -199,7 +199,7 @@ mod tests {
 
     #[test]
     fn malformed_request_is_answered_and_ends_the_session() {
-        let engine = engine::build_engine(None).unwrap();
+        let engine = engine::build_engine(None, false).unwrap();
         let mut input = Vec::new();
         proto::write_frame(&mut input, &[9, 9]).unwrap();
         let mut output = Vec::new();
