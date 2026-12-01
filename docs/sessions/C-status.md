@@ -53,10 +53,15 @@ the numbering).
   path and never matched (fixed at the source in `av-ransom::netblock`, D-408; first fix
   attempt).
 
+- Public full CI 46732318778 on `07f8c44`: "Network telemetry acceptance" passed (containment
+  fix D-408 confirmed on Windows); all other jobs green except the old service guard
+  acceptance (coordinator's test, fixed by D-273).
+- Public full CI 46750797512 on `40acd6f`: running (result relayed by the coordinator).
+
 ## CI requested
 
-- The tip of `net` with the D-408 fix and the merge of `dev` f52396a (the commit that adds this
-  line; it supersedes the requests for `dd7503c`, `e12970d` and `07f8c44`/`2d6f3b8`) — full
+- The tip of `net` with the D-408 fix and the merge of `dev` 9768b4e (the commit that adds this
+  line; it supersedes the requests for `dd7503c`, `e12970d`, `07f8c44`/`2d6f3b8` and `40acd6f`) — full
   `ci.yml`, to be run by the coordinator in the public repository (D-271). The new step
   "Network telemetry acceptance (ETW, NDIS capture, WFP containment, exposure)" in the Windows
   job is this sub-phase's acceptance. Local checks: fmt, clippy (Linux and the Windows target)

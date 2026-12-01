@@ -238,6 +238,7 @@ pub(crate) struct Inner {
     driver_retry: Mutex<Option<Instant>>,
     /// The newest watchdog alarms recorded (kind, detail): the watchdog delivers at least once
     /// and resends an alarm whose answer timed out, so the same alarm is recorded once (D-259).
+    /// Seeded from the log at start: the resend may reach the next service instance (D-274).
     watchdog_seen: Mutex<std::collections::VecDeque<(String, String)>>,
     quarantine: Mutex<Option<av_quarantine::Store>>,
     pub(crate) rt: RtStats,
@@ -245,6 +246,26 @@ pub(crate) struct Inner {
     log_intact: AtomicBool,
     admission: crate::admission::Admission,
     integrity: IntegrityMonitor,
+}
+
+/// The newest watchdog alarms (kind, detail) of the current log segment, oldest first, at
+/// most [`WATCHDOG_SEEN`]: a resend of an alarm an earlier service instance recorded but whose
+/// answer the watchdog never got is recognised after a restart (D-274). An unreadable segment
+/// seeds nothing (the log's own check reports it).
+fn watchdog_alarms_in(log: &Log) -> std::collections::VecDeque<(String, String)> {
+    let mut seen = std::collections::VecDeque::new();
+    if let Ok(records) = log.read_current() {
+        for r in records
+            .into_iter()
+            .filter(|r| r.source == "watchdog" && r.severity == Severity::Alarm)
+        {
+            if seen.len() >= WATCHDOG_SEEN {
+                seen.pop_front();
+            }
+            seen.push_back((r.kind, r.detail));
+        }
+    }
+    seen
 }
 
 impl std::fmt::Debug for Inner {
@@ -315,6 +336,7 @@ impl ServiceCore {
         let components = Arc::new(Registry::default());
         // Its stall is judged by `monitor_stalled` (a check running too long; idle is fine).
         let monitor = components.register("monitor", None);
+        let watchdog_seen = watchdog_alarms_in(&log);
         let core = Self {
             inner: Arc::new(Inner {
                 opts,
@@ -338,7 +360,7 @@ impl ServiceCore {
                 wake: (Mutex::new(false), Condvar::new()),
                 limiter: Mutex::new(Limiter::default()),
                 quarantines: Mutex::new((Instant::now(), 0)),
-                watchdog_seen: Mutex::new(std::collections::VecDeque::new()),
+                watchdog_seen: Mutex::new(watchdog_seen),
                 components,
                 monitor,
                 guard_inbox: crate::guard::Inbox::default(),
