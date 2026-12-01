@@ -47,10 +47,16 @@ the numbering).
   not cancelled): audit, deny, MSRV, SBOM, driver build green at the time of writing; Linux,
   fuzz, Windows and driver-load jobs still running.
 
+- Run 46704071885 (private, superseded) reached the network step: 4 of 5 acceptance tests
+  passed on Windows (live watch with JA4 attribution, exposure, svchost refusal, probe helper);
+  `contain_blocks_and_releases_a_process` failed — the block used the app id of an 8.3 short
+  path and never matched (fixed at the source in `av-ransom::netblock`, D-408; first fix
+  attempt).
+
 ## CI requested
 
-- The tip of `net` after the merge of `dev` 3783af6 (the commit that adds this line; it supersedes
-  the request for `dd7503c`, which was the merge of 7a764ab) — full
+- The tip of `net` with the D-408 fix (the commit that adds this line; it supersedes the requests
+  for `dd7503c` and `e12970d`) — full
   `ci.yml`, to be run by the coordinator in the public repository (D-271). The new step
   "Network telemetry acceptance (ETW, NDIS capture, WFP containment, exposure)" in the Windows
   job is this sub-phase's acceptance. Local checks: fmt, clippy (Linux and the Windows target)
@@ -66,6 +72,8 @@ the numbering).
 - `fuzz/Cargo.toml`, `fuzz/Cargo.lock` — `av-net` dependency and the `net_*` fuzz targets.
 - `crates/av-core` — `SignalSource::Network` and its cap line in `Policy::default` plus one test
   (D-403).
+- `crates/av-ransom/src/netblock.rs` — the WFP block expands 8.3 short paths before taking the
+  app id (D-408; also fixes the guard's opt-in block).
 - `crates/av-testkit` — new module `net` (test data builders; additive).
 - `crates/av-cli` — new module `net.rs`, `Net` subcommand in `main.rs`, `av-net` dependency,
   test `tests/net.rs`.
