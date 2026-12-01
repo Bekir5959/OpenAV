@@ -61,6 +61,11 @@ pub enum Action {
         /// The update directory.
         dir: PathBuf,
     },
+    /// `service set-config FILE`: replace the service configuration (Phase 9.5 WP D).
+    SetConfig {
+        /// The new configuration file (TOML).
+        file: PathBuf,
+    },
 }
 
 impl Action {
@@ -73,6 +78,7 @@ impl Action {
             Self::Check => "check",
             Self::AuthoriseStop { .. } => "authorise_stop",
             Self::UpdateApply { .. } => "update_apply",
+            Self::SetConfig { .. } => "set_config",
         }
     }
 
@@ -104,6 +110,12 @@ impl Action {
                 Request::ApplyUpdate {
                     dir: strip_verbatim(text).to_string(),
                 }
+            }
+            Self::SetConfig { file } => {
+                let bytes = crate::ransom::read_bounded(file, av_ipc::message::MAX_CONFIG_TEXT)?;
+                let text = String::from_utf8(bytes)
+                    .map_err(|_| format!("{} is not UTF-8", file.display()))?;
+                Request::SetConfig { text }
             }
         };
         r.validate()?;
@@ -170,6 +182,31 @@ impl ServiceTarget {
     pub fn call(&self, request: &Request) -> Result<Response, String> {
         av_ipc::call(&self.endpoint, Some(&self.server), request).map_err(|e| e.to_string())
     }
+}
+
+/// Whether a service status shows the ransomware guard running (any state but disabled).
+#[must_use]
+pub fn guard_running_in(status: &ServiceStatus) -> bool {
+    status
+        .components
+        .iter()
+        .any(|c| c.name == "guard" && c.state != "disabled")
+}
+
+/// Whether the service at `target` runs the ransomware guard (Phase 9.5 WP A): `guard run`
+/// refuses then, so that two guards never answer the same processes. A service that does not
+/// answer within two seconds (or is not there) counts as not running it.
+#[must_use]
+pub fn service_runs_guard(target: &ServiceTarget) -> bool {
+    matches!(
+        av_ipc::call_with_timeout(
+            &target.endpoint,
+            Some(&target.server),
+            &Request::Status,
+            std::time::Duration::from_secs(2),
+        ),
+        Ok(Response::Status(s)) if guard_running_in(&s)
+    )
 }
 
 /// Output of a command: lines for stdout, lines for stderr, the exit code.
@@ -253,6 +290,39 @@ pub fn status_lines(s: &ServiceStatus) -> Vec<String> {
             r.lost
         ),
     });
+    if let Some(d) = &s.driver {
+        lines.push(format!(
+            "driver: {}, {}, received {}, blocks {}, fallbacks {}, cache hits {}, connects {}, \
+             latency p50/p95/p99 {}/{}/{} ms",
+            if d.connected {
+                "connected"
+            } else {
+                "not connected"
+            },
+            display_safe(&d.mode),
+            d.received,
+            d.blocks,
+            d.fallbacks,
+            d.cache_hits,
+            d.connects,
+            d.p50_ms,
+            d.p95_ms,
+            d.p99_ms
+        ));
+    }
+    for c in &s.components {
+        lines.push(format!(
+            "component {}: {}{}, progress {}, restarts {}",
+            display_safe(&c.name),
+            display_safe(&c.state),
+            c.reason
+                .as_ref()
+                .map(|r| format!(" ({})", display_safe(r)))
+                .unwrap_or_default(),
+            c.progress,
+            c.restarts
+        ));
+    }
     lines
 }
 
@@ -301,8 +371,18 @@ pub fn render(action: &Action, response: &Response, json: bool) -> Rendered {
                 r.out = status_lines(s);
             }
         }
-        (Action::Alarms { since, .. }, Response::Alarms { records, head }) => {
+        (Action::Alarms { since, .. }, Response::Alarms { records, head, gap }) => {
             let next = records.iter().map(|x| x.seq).max().unwrap_or(*since);
+            if *gap {
+                r.out.push(if json {
+                    json!({"type": "service_alarms_gap", "since": since}).to_string()
+                } else {
+                    format!(
+                        "records after {since} were in a sealed (rotated) log segment and are not \
+                         listed; check it with `av-cli tlog verify`"
+                    )
+                });
+            }
             for rec in records {
                 r.out.push(if json {
                     json!({"type": "service_alarm", "record": rec}).to_string()
@@ -338,7 +418,10 @@ pub fn render(action: &Action, response: &Response, json: bool) -> Rendered {
                     .extend(findings.iter().map(|f| format!("  {}", display_safe(f))));
             }
         }
-        (Action::AuthoriseStop { .. } | Action::UpdateApply { .. }, Response::Done { message }) => {
+        (
+            Action::AuthoriseStop { .. } | Action::UpdateApply { .. } | Action::SetConfig { .. },
+            Response::Done { message },
+        ) => {
             r.out.push(if json {
                 json!({"type": "service_done", "action": name, "message": message}).to_string()
             } else {
@@ -561,6 +644,78 @@ mod tests {
         }
     }
 
+    /// Phase 9.5 WP A: `guard run` refuses while the service's guard is not disabled.
+    #[test]
+    fn a_running_service_guard_is_recognised() {
+        let mut s = ServiceStatus::default();
+        assert!(!guard_running_in(&s));
+        s.components.push(av_ipc::message::ComponentStatus {
+            name: "guard".into(),
+            state: "disabled".into(),
+            ..Default::default()
+        });
+        assert!(!guard_running_in(&s));
+        for state in ["starting", "running", "degraded"] {
+            s.components[0].state = state.into();
+            assert!(guard_running_in(&s), "{state}");
+        }
+    }
+
+    /// Phase 9.5 WP 1: the components are listed, their texts escaped.
+    #[test]
+    fn status_lists_the_components() {
+        let s = ServiceStatus {
+            integrity_ok: true,
+            components: vec![
+                av_ipc::message::ComponentStatus {
+                    name: "monitor".into(),
+                    state: "running".into(),
+                    reason: None,
+                    progress: 7,
+                    restarts: 0,
+                },
+                av_ipc::message::ComponentStatus {
+                    name: "realtime".into(),
+                    state: "degraded".into(),
+                    reason: Some("1 of 2 sensors armed\u{1b}[2J".into()),
+                    progress: 0,
+                    restarts: 1,
+                },
+            ],
+            ..ServiceStatus::default()
+        };
+        let mut s = s;
+        s.driver = Some(Box::new(av_ipc::message::DriverStatus {
+            connected: true,
+            mode: "enforce".into(),
+            received: 5,
+            blocks: 1,
+            p95_ms: 12,
+            ..Default::default()
+        }));
+        let r = render(&Action::Status, &Response::Status(s), false);
+        no_control(&r.out);
+        assert!(
+            r.out.iter().any(
+                |l| l.starts_with("driver: connected, enforce, received 5, blocks 1")
+                    && l.contains("p50/p95/p99 0/12/0 ms")
+            ),
+            "{:?}",
+            r.out
+        );
+        assert!(
+            r.out
+                .iter()
+                .any(|l| l == "component monitor: running, progress 7, restarts 0"),
+            "{:?}",
+            r.out
+        );
+        assert!(r.out.iter().any(|l| {
+            l.starts_with("component realtime: degraded (1 of 2 sensors armed")
+                && l.ends_with(", progress 0, restarts 1")
+        }));
+    }
+
     #[test]
     fn status_exit_code_follows_integrity_and_log() {
         let mut s = ServiceStatus {
@@ -596,6 +751,7 @@ mod tests {
                 record(9, "alarm", "line\nbreak"),
             ],
             head: 12,
+            gap: false,
         };
         let r = render(&action, &resp, false);
         assert_eq!(r.exit, EXIT_OK);
@@ -612,6 +768,7 @@ mod tests {
         let empty = Response::Alarms {
             records: Vec::new(),
             head: 12,
+            gap: false,
         };
         let r = render(&action, &empty, true);
         let last: serde_json::Value = serde_json::from_str(&r.out[0]).unwrap();

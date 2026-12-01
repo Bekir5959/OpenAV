@@ -57,7 +57,7 @@ use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_TERMINATE, TerminateProcess,
 };
 
-use crate::config::{Config, Layout, ResponseMode};
+use crate::config::{InstallChoices, Layout};
 use crate::core::{CoreOptions, ServiceCore};
 use crate::host::{Supervisor, WatchdogTarget, run_watchdog};
 use crate::install::{Allow, Role, Security, offending};
@@ -446,6 +446,16 @@ pub fn run_service(data_dir: &Path) -> Result<(), String> {
 /// Not started by the SCM.
 pub fn run_watchdog_service(data_dir: &Path) -> Result<(), String> {
     dispatch(WATCHDOG_NAME, Mode::Watchdog, data_dir)
+}
+
+/// The process id of the running service `name` (`None` when it is not running or cannot be
+/// queried).
+#[must_use]
+pub fn service_pid(name: &str) -> Option<u32> {
+    let scm = open_scm(SC_MANAGER_CONNECT).ok()?;
+    let svc = open_service(&scm, name, SERVICE_QUERY_STATUS).ok()?;
+    let s = query_status(&svc).ok()?;
+    (s.dwCurrentState == SERVICE_RUNNING && s.dwProcessId != 0).then_some(s.dwProcessId)
 }
 
 /// Starts service `name` when it is not running (the service keeps its watchdog alive):
@@ -865,17 +875,12 @@ pub(crate) fn create_service(
 }
 
 /// Writes the initial configuration into a freshly created private data directory.
-fn write_config(data_dir: &Path, watch: &[PathBuf], passive: bool) -> Result<(), String> {
+fn write_config(data_dir: &Path, choices: &InstallChoices) -> Result<(), String> {
     let layout = Layout::new(data_dir);
     layout
         .create()
         .map_err(|e| format!("data directory: {e}"))?;
-    let mut config = Config::default();
-    config.realtime.roots = watch.to_vec();
-    if passive {
-        config.response = ResponseMode::Passive;
-    }
-    let text = config.render()?;
+    let text = choices.config().render()?;
     std::fs::write(layout.config_file(), text).map_err(|e| format!("configuration: {e}"))
 }
 
@@ -884,7 +889,7 @@ fn write_config(data_dir: &Path, watch: &[PathBuf], passive: bool) -> Result<(),
 ///
 /// # Errors
 /// Any SCM or file error (a partly installed service is removed again).
-pub fn install(data_dir: &Path, watch: &[PathBuf], passive: bool) -> Result<(), String> {
+pub fn install(data_dir: &Path, choices: &InstallChoices) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("own path: {e}"))?;
     // Nothing is created before the location is known to be safe (D-231).
     check_install_location(&exe)?;
@@ -892,7 +897,7 @@ pub fn install(data_dir: &Path, watch: &[PathBuf], passive: bool) -> Result<(), 
         .parent()
         .ok_or_else(|| format!("{}: no directory", exe.display()))?;
     let data_dir = std::path::absolute(data_dir).map_err(|e| format!("data directory: {e}"))?;
-    write_config(&data_dir, watch, passive)?;
+    write_config(&data_dir, choices)?;
     crate::install::prepare(&Layout::new(&data_dir), install_dir)?;
     let scm = open_scm(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)?;
     // Removes what was created; what cannot be removed is said with the error.

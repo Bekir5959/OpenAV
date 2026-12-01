@@ -64,14 +64,19 @@ fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-/// The engine for the definition set in `set` (`None`: the compiled-in definitions only).
+/// The engine for the definition set in `set` (`None`: the compiled-in definitions only);
+/// `exec` selects the fast execute-time profile of the driver dispatcher
+/// (`av_cli::EngineOptions::exec_profile`).
 ///
 /// # Errors
 /// An unreadable manifest, a rule that does not compile, a database, list or model the loaders
 /// reject.
-pub fn build_engine(set: Option<&Path>) -> Result<Engine, String> {
+pub fn build_engine(set: Option<&Path>, exec: bool) -> Result<Engine, String> {
     let Some(dir) = set else {
-        return av_cli::build_engine(&EngineOptions::default());
+        return av_cli::build_engine(&EngineOptions {
+            exec_profile: exec,
+            ..EngineOptions::default()
+        });
     };
     let manifest = SignedManifest::parse(&read_bounded(
         &dir.join(MANIFEST_FILE),
@@ -86,7 +91,10 @@ pub fn build_engine(set: Option<&Path>) -> Result<Engine, String> {
             .find(|a| a.kind == kind)
             .map(|a| dir.join(&a.name))
     };
-    let mut opts = EngineOptions::default();
+    let mut opts = EngineOptions {
+        exec_profile: exec,
+        ..EngineOptions::default()
+    };
     if manifest
         .artefacts
         .iter()
@@ -142,9 +150,32 @@ mod tests {
         );
     }
 
+    /// Phase 9.5 WP C: the exec profile still decides by hash, YARA and ML; it has no
+    /// emulation stage.
+    #[test]
+    fn exec_profile_builds_and_detects() {
+        let e = build_engine(None, true).unwrap();
+        assert!(e.config().emulation.is_none());
+        assert!(
+            build_engine(None, false)
+                .unwrap()
+                .config()
+                .emulation
+                .is_some()
+        );
+        let mut scanner = e.scanner();
+        let origin = av_scan::engine::Origin {
+            path: None,
+            file: None,
+            parent_dir: None,
+        };
+        let r = e.scan_bytes(&mut scanner, "eicar.com", &av_testkit::eicar(), origin);
+        assert_eq!(r.verdict, av_core::Verdict::Malicious);
+    }
+
     #[test]
     fn compiled_in_definitions_build() {
-        let e = build_engine(None).unwrap();
+        let e = build_engine(None, false).unwrap();
         assert_ne!(e.definitions_fingerprint(), [0; 32]);
     }
 }

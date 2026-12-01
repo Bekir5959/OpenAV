@@ -12,6 +12,8 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_ALARMS: u32 = 256;
 /// Longest free text in a request (reason, detail).
 pub const MAX_TEXT: usize = 1024;
+/// Longest configuration text of [`Request::SetConfig`] (the service's own limit is the same).
+pub const MAX_CONFIG_TEXT: usize = 64 * 1024;
 /// Longest path in a request.
 pub const MAX_PATH_TEXT: usize = 4096;
 
@@ -43,6 +45,13 @@ pub enum Request {
     ApplyUpdate {
         /// The update directory (`manifest.bin` + artefacts).
         dir: String,
+    },
+    /// Replace the service configuration (administrator CLI; Phase 9.5 WP D): validated,
+    /// written, re-baselined in the integrity monitor, `config.changed` recorded and the
+    /// affected components restarted.
+    SetConfig {
+        /// The whole configuration file (TOML).
+        text: String,
     },
     /// An alarm observed by the watchdog while the service was unreachable (watchdog image
     /// only).
@@ -103,6 +112,48 @@ pub struct RealtimeStatus {
     pub lost: u64,
 }
 
+/// One supervised component of the service in [`ServiceStatus`] (Phase 9.5 WP 1).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComponentStatus {
+    /// Component name (`monitor`, `realtime`, …).
+    pub name: String,
+    /// `starting`, `running`, `degraded` or `disabled`.
+    pub state: String,
+    /// Why it is degraded or disabled.
+    pub reason: Option<String>,
+    /// Its progress counter.
+    pub progress: u64,
+    /// Restarts after a failure or panic since the service started.
+    pub restarts: u64,
+}
+
+/// The driver dispatcher in [`ServiceStatus`] (Phase 9.5 WP C).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DriverStatus {
+    /// Connected to the driver's port.
+    pub connected: bool,
+    /// `audit` or `enforce`.
+    pub mode: String,
+    /// Requests received.
+    pub received: u64,
+    /// Verdicts that said `Block`.
+    pub blocks: u64,
+    /// Fallback `Allow` answers (timeout, overload, error).
+    pub fallbacks: u64,
+    /// Answers from the shared verdict cache.
+    pub cache_hits: u64,
+    /// Connections made (reconnects included).
+    pub connects: u64,
+    /// Decision latency percentiles over the recent requests (milliseconds).
+    pub p50_ms: u64,
+    /// 95th percentile.
+    pub p95_ms: u64,
+    /// 99th percentile.
+    pub p99_ms: u64,
+}
+
 /// The answer to [`Request::Status`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -125,6 +176,12 @@ pub struct ServiceStatus {
     pub integrity_ok: bool,
     /// Real-time protection (`None` when off).
     pub realtime: Option<RealtimeStatus>,
+    /// The supervised components.
+    #[serde(default)]
+    pub components: Vec<ComponentStatus>,
+    /// The driver dispatcher (`None` when it is off).
+    #[serde(default)]
+    pub driver: Option<Box<DriverStatus>>,
 }
 
 /// The answer to a request.
@@ -146,6 +203,10 @@ pub enum Response {
         records: Vec<av_tlog::Record>,
         /// Sequence number of the last record in the log (poll with `since` = this).
         head: u64,
+        /// Records after `since` were in a log segment that was sealed (rotated) since, and are
+        /// not in this answer: the client says so instead of skipping them silently.
+        #[serde(default)]
+        gap: bool,
     },
     /// [`Request::CheckIntegrity`]: one line per finding (empty: intact).
     Integrity {
@@ -184,6 +245,10 @@ impl Request {
                 Err("bad update directory".into())
             }
             Self::ApplyUpdate { .. } => Ok(()),
+            Self::SetConfig { text } if text.is_empty() || text.len() > MAX_CONFIG_TEXT => {
+                Err("bad configuration text".into())
+            }
+            Self::SetConfig { .. } => Ok(()),
             Self::ReportAlarm { kind, detail } => {
                 if kind.is_empty() || kind.len() > 64 || detail.len() > MAX_TEXT {
                     Err("bad alarm report".into())
@@ -204,6 +269,7 @@ impl Request {
             Self::CheckIntegrity => "check_integrity",
             Self::AuthoriseStop { .. } => "authorise_stop",
             Self::ApplyUpdate { .. } => "apply_update",
+            Self::SetConfig { .. } => "set_config",
             Self::ReportAlarm { .. } => "report_alarm",
         }
     }
@@ -332,6 +398,7 @@ mod tests {
             Response::Alarms {
                 records: Vec::new(),
                 head: 4,
+                gap: true,
             },
             Response::Integrity {
                 findings: vec!["x".into()],
