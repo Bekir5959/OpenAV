@@ -259,6 +259,10 @@ pub struct Journal {
     file: Option<av_fs::SafeFile>,
     unsynced: u32,
     max_bytes: u64,
+    /// A compaction failed after its commit point: the commit file, not the journal, holds the
+    /// complete content, and a record appended now would be replaced by it at the next read.
+    /// Appends are refused until [`Journal::read`] has recovered (D-258).
+    recovery_pending: std::cell::Cell<bool>,
 }
 
 /// Replaces the content of `journal` (open for writing, locked by the caller) by the content
@@ -315,6 +319,7 @@ impl Journal {
             file: None,
             unsynced: 0,
             max_bytes: MAX_JOURNAL_BYTES,
+            recovery_pending: std::cell::Cell::new(false),
         }
     }
 
@@ -339,6 +344,11 @@ impl Journal {
     /// # Errors
     /// I/O errors, or a record that would exceed [`MAX_LINE`].
     pub fn append(&mut self, r: &Record) -> io::Result<()> {
+        if self.recovery_pending.get() {
+            return Err(io::Error::other(
+                "the journal awaits recovery from an interrupted compaction; nothing is appended",
+            ));
+        }
         let mut line = serde_json::to_vec(r).map_err(io::Error::other)?;
         if line.len() > MAX_LINE {
             return Err(io::Error::new(
@@ -395,6 +405,8 @@ impl Journal {
     /// I/O errors.
     pub fn read(&self) -> io::Result<Parsed> {
         self.recover()?;
+        // The commit file (if any) has been applied: appends are safe again.
+        self.recovery_pending.set(false);
         let f = match self.dir.open_child(&OsString::from(JOURNAL_FILE), false) {
             Ok(f) => f,
             Err(e) if not_found(&e) => return Ok(Parsed::default()),
@@ -586,7 +598,12 @@ impl Journal {
         // The commit point.
         tmp.rename_no_replace(&self.dir, &OsString::from(COMMIT_FILE))?;
         self.dir.sync()?;
-        replace_content(&journal, &tmp)?;
+        if let Err(e) = replace_content(&journal, &tmp) {
+            // The journal may be half rewritten; the commit file is the complete copy and the
+            // next read applies it. Until then nothing may be appended, or it would be lost.
+            self.recovery_pending.set(true);
+            return Err(e);
+        }
         parsed.bytes = journal.file().metadata()?.len();
         // Still under the lock: nobody has appended to the compacted journal yet.
         let retired = retire_commit(tmp);

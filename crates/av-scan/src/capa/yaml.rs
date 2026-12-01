@@ -22,6 +22,8 @@ use saphyr_parser::{Event, Parser, ScalarStyle};
 pub const MAX_DEPTH: usize = 64;
 /// Most nodes (scalars and collections) in one document.
 pub const MAX_NODES: usize = 100_000;
+/// Keys in one mapping at most (capa rules use a handful; bounds the duplicate-key check, D-258).
+pub const MAX_MAPPING_KEYS: usize = 1024;
 
 /// A loaded YAML node.
 #[derive(Debug, Clone, PartialEq)]
@@ -235,6 +237,10 @@ fn push(stack: &mut [Frame], root: &mut Option<Yaml>, value: Yaml) -> Result<(),
             Some(key) => {
                 if let Some(slot) = entries.iter_mut().find(|(k, _)| *k == key) {
                     slot.1 = value;
+                } else if entries.len() >= MAX_MAPPING_KEYS {
+                    return Err(format!(
+                        "more than {MAX_MAPPING_KEYS} keys in one YAML mapping"
+                    ));
                 } else {
                     entries.push((key, value));
                 }

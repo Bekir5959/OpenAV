@@ -47,9 +47,13 @@ host or on a real machine.
    `verifier /standard /driver openav.sys` and reboot (Driver Verifier).
 2. Copy the artifact into the VM (e.g. `C:\avtest\openav-driver`), then in an elevated
    PowerShell: `Set-ExecutionPolicy -Scope Process Bypass` and
-   `.\vm\install.ps1 -Package . -Snapshot C:\avtest\state-before.json -IAmInTheTestVm`.
+   `.\vm\install.ps1 -Package . -Snapshot C:\avtest\state-before.json -ExpectedThumbprint <T> -IAmInTheTestVm`,
+   where `<T>` is the "Test certificate thumbprint of this build" line of the CI `driver` job
+   (so a swapped artifact is not trusted as a root).
    The script refuses to run without the switch, without Administrator rights or with test
-   signing off; it records the pre-install state, trusts only this build's certificate
+   signing off (read from the boot options, language-independent); it requires a `Valid`
+   signature on `openav.sys`, removes what it installed when any later step fails, records the
+   pre-install state, trusts only this build's certificate
    (`LocalMachine\Root` and `TrustedPublisher`), installs from the INF and runs `fltmc load`.
    Before the load it prints `fltmc filters` and stops when a loaded filter already uses the
    test altitude `324570.7` (not allocated by Microsoft, D-232; two filters cannot share an
@@ -61,7 +65,12 @@ host or on a real machine.
    hang, the filter loads again; the script ends with the filter **unloaded**) run with
    `.\vm\acceptance.ps1 -AvCli <path>\av-cli.exe -WorkDir C:\avtest\acceptance -IAmInTheTestVm`
    (the CI job `driver-load` runs the same script on a disposable runner, D-223); then handle
-   protection and one hour of use.
+   protection and one hour of use. For handle protection also check (D-256): stopping and
+   restarting the protected service through the SCM, logging off and shutting down work with
+   Driver Verifier on (system processes such as csrss, lsass, services.exe and WER are not
+   exempted from the rights stripping yet; anything that breaks is a finding), and
+   `av-cli driver status` shows the `failures` and `not_sent` counters after the run (requests
+   whose name or identity could not be read are allowed and counted, D-202).
 5. `.\vm\uninstall.ps1 -Package . -IAmInTheTestVm` (unload, INF uninstall, explicit removal of
    anything left, removal of the test certificate), then
    `.\vm\clean-check.ps1 -Before C:\avtest\state-before.json -IAmInTheTestVm` must print `CLEAN`

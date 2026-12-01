@@ -36,6 +36,11 @@ pub const STOP_AUTHORISATION: Duration = Duration::from_secs(60);
 /// Most records per kind per minute (the excess is counted and reported in the next admitted
 /// record of that kind, never dropped silently).
 const RATE_LIMIT_PER_MINUTE: u32 = 30;
+
+/// Automatic quarantines per minute at most; beyond that a detection is alerted but its file is
+/// left in place (D-258: a compromised worker cannot make the service move a flood of user
+/// files).
+const QUARANTINES_PER_MINUTE: u32 = 20;
 /// File in `run/` the service writes when it stops on request (authorised or system shutdown):
 /// the watchdog then leaves it stopped. Removed at every start.
 pub const STOP_MARKER: &str = "stopped-on-request";
@@ -134,6 +139,21 @@ impl Limiter {
         slot.1 = slot.1.saturating_add(1);
         Some(std::mem::take(&mut slot.2))
     }
+
+    /// Takes the suppressed counts of every kind whose window has ended (all of them when
+    /// `all`), so they are written even when no later record of that kind comes.
+    fn take_pending(&mut self, all: bool) -> Vec<(String, u64)> {
+        let now = Instant::now();
+        let mut out = Vec::new();
+        for (kind, slot) in &mut self.windows {
+            let ended = now.duration_since(slot.0) >= Duration::from_secs(60);
+            if slot.2 > 0 && (all || ended) {
+                out.push((kind.clone(), std::mem::take(&mut slot.2)));
+            }
+        }
+        out.sort();
+        out
+    }
 }
 
 /// Real-time counters (status).
@@ -168,6 +188,8 @@ pub(crate) struct Inner {
     shutdown: AtomicBool,
     wake: (Mutex<bool>, Condvar),
     limiter: Mutex<Limiter>,
+    /// Automatic quarantines in the current minute (window start, count), D-258.
+    quarantines: Mutex<(Instant, u32)>,
     quarantine: Mutex<Option<av_quarantine::Store>>,
     pub(crate) rt: RtStats,
     integrity_ok: AtomicBool,
@@ -261,6 +283,7 @@ impl ServiceCore {
                 shutdown: AtomicBool::new(false),
                 wake: (Mutex::new(false), Condvar::new()),
                 limiter: Mutex::new(Limiter::default()),
+                quarantines: Mutex::new((Instant::now(), 0)),
                 quarantine: Mutex::new(None),
                 rt: RtStats::default(),
                 integrity_ok: AtomicBool::new(true),
@@ -359,23 +382,44 @@ impl ServiceCore {
         &self.inner.opts
     }
 
-    /// Appends a record (rate-limited per kind; a record that cannot be written is counted by
-    /// the log and reported through its fallback). Alarms are counted.
+    /// Appends a record (a record that cannot be written is counted by the log and reported
+    /// through its fallback). Alarms are counted and never rate-limited; every other kind is
+    /// rate-limited per kind, and what was suppressed is written later as a count (D-258).
     pub fn record(&self, entry: Entry) {
-        let Some(suppressed) = lock(&self.inner.limiter).admit(&entry.kind) else {
-            return;
-        };
-        let entry = if suppressed > 0 {
-            entry.field("suppressed_before", suppressed)
-        } else {
-            entry
-        };
-        if entry.severity == Severity::Alarm {
+        let entry = if entry.severity == Severity::Alarm {
             self.inner.alarms.fetch_add(1, Ordering::Relaxed);
-        }
+            entry
+        } else {
+            let Some(suppressed) = lock(&self.inner.limiter).admit(&entry.kind) else {
+                return;
+            };
+            if suppressed > 0 {
+                entry.field("suppressed_before", suppressed)
+            } else {
+                entry
+            }
+        };
         // An error is counted, carried into the next record and handed to the fallback by the
         // log itself (D-161): nothing to add here.
         let _ = lock(&self.inner.log).append(entry);
+    }
+
+    /// Writes one `log.suppressed` record per kind whose rate-limit window ended with records
+    /// suppressed (`all`: every kind with a count, at shutdown), so a burst is never only an
+    /// unwritten number (D-258).
+    pub fn flush_suppressed(&self, all: bool) {
+        let pending = lock(&self.inner.limiter).take_pending(all);
+        for (kind, count) in pending {
+            let e = Entry::new(
+                Severity::Warning,
+                "log.suppressed",
+                "service",
+                "records suppressed by the per-kind rate limit",
+            )
+            .field("suppressed_kind", &kind)
+            .field("count", count);
+            let _ = lock(&self.inner.log).append(e);
+        }
     }
 
     /// Records an alarm.
@@ -386,9 +430,19 @@ impl ServiceCore {
     /// The update state's counter must not be below the highest counter the log saw applied
     /// (a restored older state file next to an intact log).
     fn cross_check_counter(&self) {
-        let logged = lock(&self.inner.log)
-            .read_current()
-            .unwrap_or_default()
+        let records = match lock(&self.inner.log).read_current() {
+            Ok(r) => r,
+            Err(t) => {
+                // Without a verifiable log there is nothing to compare the state with: that is
+                // itself a finding, never a silent pass (D-258).
+                self.alarm(
+                    "tamper.update_state",
+                    &format!("the event log cannot be verified for the update counter check: {t}"),
+                );
+                return;
+            }
+        };
+        let logged = records
             .iter()
             .filter(|r| r.kind == "update.applied")
             .filter_map(|r| r.fields.get("counter").and_then(|c| c.parse::<u64>().ok()))
@@ -777,6 +831,7 @@ impl ServiceCore {
 
     /// Asks every loop to end (after a stop or a system shutdown).
     pub fn shutdown(&self) {
+        self.flush_suppressed(true);
         self.inner.shutdown.store(true, Ordering::Release);
         let (m, cv) = &self.inner.wake;
         *lock(m) = true;
@@ -803,6 +858,7 @@ impl ServiceCore {
     /// counter grows. The watchdog requires this progress, not just an answer (T-01).
     pub fn heartbeat(&self) {
         drop(lock(&self.inner.log));
+        self.flush_suppressed(false);
         if self.monitor_stalled() {
             // A monitor check that hangs stops the progress: the watchdog restarts the service
             // (D-172) instead of a service whose self-protection silently stopped checking.
@@ -1185,16 +1241,16 @@ impl ServiceCore {
             .read_to_end(&mut data)
             .map_err(|e| e.to_string())?;
         let truncated = data.len() > limit;
-        // A larger file: the worker sees a prefix, but the SHA-256 that a quarantine checks
-        // must be the whole file's, read through the same handle.
-        let full_sha256 = if truncated {
+        // The SHA-256 a quarantine checks is the whole file's, computed here over the bytes
+        // read through the same handle — never the worker's report (sandbox output, D-258).
+        let full_sha256 = {
             use sha2::{Digest, Sha256};
             let mut h = Sha256::new();
             h.update(&data);
-            std::io::copy(&mut handle, &mut h).map_err(|e| e.to_string())?;
-            Some(av_update::hex(&h.finalize()))
-        } else {
-            None
+            if truncated {
+                std::io::copy(&mut handle, &mut h).map_err(|e| e.to_string())?;
+            }
+            av_update::hex(&h.finalize())
         };
         data.truncate(limit);
         let pool = self.pool_or_restart()?;
@@ -1203,8 +1259,8 @@ impl ServiceCore {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let mut report = pool.scan(&name, &data).map_err(|e| e.to_string())?;
-        if let Some(sha) = full_sha256 {
-            report.sha256 = sha;
+        report.sha256 = full_sha256;
+        if truncated {
             report.complete = false;
             report.reasons.push(format!(
                 "file larger than the worker limit ({limit} bytes): only a prefix was scanned"
@@ -1226,6 +1282,20 @@ impl ServiceCore {
             *guard = Some(store);
         }
         Ok(guard)
+    }
+
+    /// Whether one more automatic quarantine fits into the current minute.
+    fn admit_quarantine(&self) -> bool {
+        let mut w = lock(&self.inner.quarantines);
+        let now = Instant::now();
+        if now.duration_since(w.0) >= Duration::from_secs(60) {
+            *w = (now, 0);
+        }
+        if w.1 >= QUARANTINES_PER_MINUTE {
+            return false;
+        }
+        w.1 = w.1.saturating_add(1);
+        true
     }
 
     /// Quarantines `path` (reversible); the file must still have the scanned content.
@@ -1287,6 +1357,9 @@ impl ServiceCore {
             };
         }
         let taken = match plan.action {
+            Action::Quarantine if !self.admit_quarantine() => {
+                "alert only: automatic quarantine limit reached".to_string()
+            }
             Action::Quarantine => self.quarantine(path, report),
             other => other.name().to_string(),
         };
@@ -1400,6 +1473,70 @@ fn verdict_name(v: av_core::Verdict) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suppressed_counts_are_taken_once_their_window_ended_or_at_shutdown() {
+        let mut l = Limiter::default();
+        for _ in 0..RATE_LIMIT_PER_MINUTE {
+            assert_eq!(l.admit("x"), Some(0));
+        }
+        assert_eq!(l.admit("x"), None);
+        assert_eq!(l.admit("x"), None);
+        // The window has not ended: nothing pending unless everything is taken (shutdown).
+        assert!(l.take_pending(false).is_empty());
+        assert_eq!(l.take_pending(true), vec![("x".to_string(), 2)]);
+        assert!(l.take_pending(true).is_empty());
+        // An ended window hands its count over without a later record of that kind.
+        assert_eq!(l.admit("x"), None);
+        if let Some(slot) = l.windows.get_mut("x") {
+            slot.0 = Instant::now()
+                .checked_sub(Duration::from_secs(61))
+                .unwrap_or(slot.0);
+        }
+        assert_eq!(l.take_pending(false), vec![("x".to_string(), 1)]);
+    }
+
+    #[test]
+    fn alarms_are_never_rate_limited_and_suppressed_counts_are_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let core = ServiceCore::start(CoreOptions {
+            data_dir: data.clone(),
+            install_dir: tmp.path().join("install"),
+            endpoint: Endpoint::default_for(&data),
+            clients: Some(Vec::new()),
+            root_keyset: None,
+            worker_program: Some(tmp.path().join("no-worker")),
+            scm_names: None,
+        })
+        .unwrap();
+        let n = RATE_LIMIT_PER_MINUTE as usize + 5;
+        for i in 0..n {
+            core.alarm("test.alarm", &format!("alarm {i}"));
+            core.record(Entry::new(
+                Severity::Warning,
+                "test.warning",
+                "service",
+                "w",
+            ));
+        }
+        core.flush_suppressed(true);
+        let records = lock(&core.inner.log).read_current().unwrap();
+        let alarms = records.iter().filter(|r| r.kind == "test.alarm").count();
+        assert_eq!(alarms, n, "every alarm is written");
+        let warnings = records.iter().filter(|r| r.kind == "test.warning").count();
+        assert_eq!(warnings, RATE_LIMIT_PER_MINUTE as usize);
+        let flushed: Vec<_> = records
+            .iter()
+            .filter(|r| r.kind == "log.suppressed")
+            .filter(|r| r.fields.get("suppressed_kind").map(String::as_str) == Some("test.warning"))
+            .collect();
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(
+            flushed[0].fields.get("count").map(String::as_str),
+            Some("5")
+        );
+    }
 
     #[test]
     fn a_hung_monitor_check_stops_the_heartbeat_progress() {

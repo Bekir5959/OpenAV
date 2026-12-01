@@ -7,6 +7,7 @@
 //! and the error says so (never a silent clean result). A worker that crashed, timed out or
 //! broke the protocol is discarded; the pool starts a fresh one for the next file.
 
+use av_core::Verdict;
 use std::fmt;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -312,7 +313,11 @@ impl WorkerPool {
             }
         };
         let result = client.scan(name, data);
-        if client.healthy() {
+        // A worker that saw anything but a clean, complete file is not reused (D-258): if that
+        // input compromised it, it must not decide about the next files. Clean results keep
+        // the worker, so the normal case costs no extra start.
+        let reusable = matches!(&result, Ok(r) if r.verdict == Verdict::Clean && r.complete);
+        if client.healthy() && reusable {
             if let Ok(mut v) = self.idle.lock() {
                 v.push(client);
             }

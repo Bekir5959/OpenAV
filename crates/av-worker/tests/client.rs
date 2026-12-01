@@ -73,6 +73,45 @@ fn pool_scans_with_compiled_in_definitions() {
     assert_ne!(pool.fingerprint(), [0; 32]);
 }
 
+/// D-258: a worker that saw a non-clean file is not reused; clean files keep their worker.
+#[test]
+fn a_worker_is_not_reused_after_a_detection() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let tmp = tempfile::tempdir().unwrap();
+    let pool = WorkerPool::new(spec(worker(tmp.path()), vec!["serve".into()], tmp.path())).unwrap();
+    assert_eq!(
+        pool.scan("a.txt", b"hello").unwrap().verdict,
+        Verdict::Clean
+    );
+    let started0 = pool.started.load(Relaxed);
+    assert_eq!(
+        pool.scan("b.txt", b"world").unwrap().verdict,
+        Verdict::Clean
+    );
+    assert_eq!(
+        pool.started.load(Relaxed),
+        started0,
+        "clean files reuse the worker"
+    );
+    assert_eq!(pool.discarded.load(Relaxed), 0);
+    let r = pool.scan("eicar.com", &av_testkit::eicar()).unwrap();
+    assert_eq!(r.verdict, Verdict::Malicious);
+    assert_eq!(
+        pool.discarded.load(Relaxed),
+        1,
+        "the worker that saw the detection is retired"
+    );
+    assert_eq!(
+        pool.scan("c.txt", b"again").unwrap().verdict,
+        Verdict::Clean
+    );
+    assert_eq!(
+        pool.started.load(Relaxed),
+        started0 + 1,
+        "a fresh worker scans the next file"
+    );
+}
+
 #[test]
 fn worker_loads_a_definition_set() {
     let tmp = tempfile::tempdir().unwrap();

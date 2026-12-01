@@ -326,6 +326,7 @@ name = "av-boot"
 version = "0.0.1"
 dependencies = [
  "av-core",
+ "av-fs",
  "av-testkit",
  "crc32fast",
  "getrandom 0.4.3",
@@ -561,6 +562,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

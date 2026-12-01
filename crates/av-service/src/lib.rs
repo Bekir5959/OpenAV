@@ -25,6 +25,10 @@
 //! (T-206..T-230): an administrator can stop, kill, patch or unregister all of this; the
 //! service makes such tampering evident and recovers what it can.
 
+// Crate handles untrusted input (IPC requests and configuration, driver messages): use `get`
+// instead of slice indexing (D-258).
+#![deny(clippy::indexing_slicing)]
+
 pub mod admission;
 pub mod config;
 pub mod core;

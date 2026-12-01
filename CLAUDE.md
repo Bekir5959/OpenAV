@@ -5,33 +5,47 @@
 Mandatory working rules. They come before every other section of this file, the skills and the
 plans; where anything below or elsewhere disagrees, these rules win.
 
+### Autonomy
+- Work fully autonomously: do not ask questions and do not wait for approval. Where a decision is
+  needed, choose the most reasonable option, record it with its rationale in `docs/DECISIONS.md`
+  and continue.
+- The only exception is irreversible actions: deleting data, deleting branches, force-pushing to
+  `main`, deploying to production. Do not do them; skip them and note them in the report — still
+  without asking.
+- Fix MINOR audit findings too; if a fix is expensive, record the deferral in `docs/DECISIONS.md`
+  and move on.
+
 ### Default: do it yourself
 Handing work to a sub-agent means writing a brief, waiting and reading the result; that has a
 cost. Do work you can do yourself in a few steps (reading files, grep, edits, running tests, short
-research) YOURSELF.
+research) YOURSELF. Keep the context small: never read whole CI or test logs, only filter the
+error lines; read only the relevant part of a file; hand broad searches to `Explore`.
 
 ### Sub-agents
 Only `Explore`, `researcher`, `fable-solver` and `fable-auditor` are used. At most two agents run
 at a time. Agents do not start agents. Two Fable agents never run at the same time. No review
-that runs several agents in parallel. `general-purpose` is denied and `fable-solver` asks the
-maintainer for approval on every call (`.claude/settings.json`); if the maintainer does not
-approve, ask or stop.
+that runs several agents in parallel. `general-purpose` is denied (`.claude/settings.json`).
+`fable-solver` and `fable-auditor` run with effort medium and at most 20 turns.
 
-### Escalation
-If the same error comes back three times, or three different approaches fail, write
-`.claude/escalations/<date>-<topic>.md` (goal, error output, what was tried and why it did not
-work, relevant files) and request `fable-solver`. At most one `fable-solver` call per phase. If
-Fable cannot solve it either, stop and ask the maintainer.
+### Fixing failures (Fable workflow)
+- When CI or a test fails, the main agent tries to fix it once. If the same failure comes back,
+  do not try a second time: write `.claude/escalations/<date>-<topic>.md` (goal, error lines,
+  what was tried and why it did not work, relevant files) and let `fable-solver` fix it.
+- CRITICAL and IMPORTANT findings of an audit are not fixed by the main agent: all of them go in
+  one brief to `fable-solver`, which fixes them and verifies until CI is green.
+- Limits: at most two `fable-solver` calls per phase; audit fixes do not count against this and
+  get one call per audit. When the limit is reached, record the problem in the handoff note and in
+  `docs/DECISIONS.md` and move on to the next independent work; if none is left, write the status
+  in the report and stop. Do not ask.
 
 ### Audit
 Only after every third completed phase, at the end of the work (remaining phases fewer than three
 go into the final audit) and for a phase the maintainer marks "audit now": call `fable-auditor`
 with the commit before the first audited phase and the phases to audit (D-95). There is no audit
 per phase. Record the last audited commit in the audit report under `docs/audits/` and in the
-audit line of §5. Fix CRITICAL and IMPORTANT findings and commit the fixes; list MINOR findings and
-ask the maintainer. Do not move to the next phase before the fixes are done.
+audit line of §5. Do not move to the next phase before the CRITICAL/IMPORTANT fixes are done.
 
-### Task flow and sessions
+### Task flow and handoff
 - For every non-trivial task write a plan: numbered phases, each with its acceptance criterion and
   how it is tested. This repository's plans are `docs/PHASE*_PLAN.md` (`.claude/plan.md` only for
   work outside the phase plans). Keep the task list in line with it.
@@ -40,17 +54,16 @@ ask the maintainer. Do not move to the next phase before the fixes are done.
   of every phase, following the commit rules (§7).
 - When a phase is done, write a handoff note at the end of that phase's plan file (section
   "Handoff": work done, next work, open problems, last audited commit; no personal information,
-  chat content or session links), commit it, then tell the maintainer "faz bitti, yeni oturum
-  aç". The first thing in a new session is to read the latest handoff note (the plan file named
-  under "Next" in the status paragraph of §1).
+  chat content or session links) and commit it, so that work can resume after an automatic
+  context compaction. Then go on to the next phase without waiting. After a compaction, first read
+  the latest handoff note (the plan file named under "Next" in the status paragraph of §1).
 
 ### Quality line
 - Apply the smallest correct solution. No unrequested features, new dependencies or unnecessary
   layers. Do not touch unrelated code.
 - Leave no half-done work: no placeholders, fake implementations, swallowed errors, deleted or
   skipped tests, or hard-coding to pass a test.
-- Write down the assumptions you make. Ask before irreversible actions (deleting data, force push,
-  production).
+- Write down the assumptions you make.
 
 Rust antivirus / EDR for Windows 10/11 x64 (hobby project, professional standards). Product name:
 **OpenAV** (D-96); the crate prefix stays `av-` ("Kalkan" was a placeholder and is **not** the name).

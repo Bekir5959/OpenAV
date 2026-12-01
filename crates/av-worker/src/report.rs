@@ -155,6 +155,21 @@ impl WorkerReport {
         if self.complete && !self.reasons.is_empty() {
             return Err("complete report with reasons".into());
         }
+        // The flags the service acts on must agree with the signals (D-258): a report that
+        // claims a decisive detection without a decisive Malicious signal, or a non-clean
+        // verdict without any harmful signal, is refused.
+        if self.decisive {
+            let decisive_sources = av_core::Policy::default().decisive_sources;
+            let backed = self.signals.iter().any(|s| {
+                s.direction == Direction::Malicious && decisive_sources.contains(&s.source)
+            });
+            if self.verdict != Verdict::Malicious || !backed {
+                return Err("decisive flag without a decisive Malicious signal".into());
+            }
+        }
+        if self.verdict != Verdict::Clean && self.signals.is_empty() {
+            return Err("non-clean verdict without a harmful signal".into());
+        }
         Ok(())
     }
 
@@ -186,6 +201,32 @@ impl WorkerReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flags_that_contradict_the_signals_are_refused() {
+        assert!(WorkerReport::example().validate().is_ok());
+        // Decisive without a decisive Malicious signal.
+        let mut r = WorkerReport::example();
+        r.signals.clear();
+        assert!(r.validate().is_err());
+        let mut r = WorkerReport::example();
+        for s in &mut r.signals {
+            s.source = SignalSource::Pe;
+        }
+        assert!(r.validate().is_err());
+        // Decisive on a non-Malicious verdict.
+        let mut r = WorkerReport::example();
+        r.verdict = Verdict::Suspicious;
+        assert!(r.validate().is_err());
+        // A non-clean verdict without any harmful signal.
+        let mut r = WorkerReport::example();
+        r.decisive = false;
+        r.signals.clear();
+        assert!(r.validate().is_err());
+        // A clean report needs no signals.
+        r.verdict = Verdict::Clean;
+        assert!(r.validate().is_ok());
+    }
 
     #[test]
     fn validation_bounds() {

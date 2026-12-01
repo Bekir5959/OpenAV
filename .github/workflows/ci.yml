@@ -23,12 +23,12 @@ jobs:
     name: Linux (fmt, clippy, test)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Toolchain (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
@@ -60,12 +60,12 @@ jobs:
     name: Windows (clippy, test)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Toolchain (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked --no-fail-fast
       # Phase 1 acceptance (D-22): no Malicious and no unlisted Suspicious result on System32.
@@ -178,7 +178,7 @@ jobs:
       - name: Keep the committed line endings
         working-directory: ${{ github.workspace }}
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Toolchain (rust-toolchain.toml)
@@ -238,6 +238,8 @@ jobs:
               if ($LASTEXITCODE -ne 0) { throw "signtool failed for $file ($LASTEXITCODE)" }
             }
             Set-Content -Path (Join-Path $pkg 'openav-test.thumbprint') -Value $cert.Thumbprint
+            # For the VM procedure: install.ps1 -ExpectedThumbprint <this value> (docs/VM_SETUP.md §5).
+            Write-Output "Test certificate thumbprint of this build: $($cert.Thumbprint)"
           } finally {
             Remove-Item -Path "Cert:\CurrentUser\My\$($cert.Thumbprint)" -DeleteKey
           }
@@ -253,7 +255,7 @@ jobs:
             if ($errors) { $failed = $true; $errors | ForEach-Object { Write-Output "$($script.Name): $_" } }
           }
           if ($failed) { throw 'VM script parse errors' }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: openav-driver-test-signed
           path: openav-driver
@@ -272,15 +274,15 @@ jobs:
     # the client takes most of the time; the driver steps take a few minutes.
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Toolchain (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # The client and the two worker programs the engine starts from beside av-cli.exe.
       - run: cargo build --release --locked -p av-cli -p av-emu-worker -p av-rar-worker
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: openav-driver-test-signed
           path: openav-driver
@@ -312,7 +314,7 @@ jobs:
           & .\openav-driver\vm\uninstall.ps1 -Package .\openav-driver -IAmInTheTestVm
           & .\openav-driver\vm\clean-check.ps1 -Before "$env:RUNNER_TEMP\state-before.json" -IAmInTheTestVm
           if ($LASTEXITCODE -ne 0) { throw 'clean-check found leftovers' }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: openav-driver-acceptance-logs
@@ -323,7 +325,7 @@ jobs:
     name: MSRV 1.95 (check)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - run: rustup toolchain install 1.95 --profile minimal
@@ -333,16 +335,16 @@ jobs:
     name: cargo-deny
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:
           command: check
           arguments: --all-features
       # The separate fuzz/ workspace has its own config: the root policy plus an NCSA exception for
       # libfuzzer-sys only (fuzz/deny.toml, docs/DECISIONS.md D-70).
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-deny
       - name: cargo-deny (fuzz workspace)
@@ -358,10 +360,10 @@ jobs:
     name: cargo-audit
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-audit
       # Ignored advisories live in .cargo/audit.toml, each with its justification: the libmwemu
@@ -377,11 +379,11 @@ jobs:
     name: Fuzz targets (build + 30 s smoke run each)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - run: rustup toolchain install nightly --profile minimal
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-fuzz
       # Explicit target: the prebuilt cargo-fuzz binary otherwise defaults to its own (musl) host
@@ -411,7 +413,7 @@ jobs:
           done
       - name: Upload crash artifacts
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: fuzz-artifacts
           path: |
@@ -423,14 +425,14 @@ jobs:
     name: SBOM (CycloneDX)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-cyclonedx
       - run: cargo cyclonedx --all --format json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sbom-cyclonedx
           path: "**/*.cdx.json"

@@ -17,6 +17,14 @@ the software as it is today, not a legal compliance claim.
 - Quarantined files are stored locally, encrypted with a per-store key, and can be restored or
   purged by you.
 
+## Local alarms and other users of the same machine
+
+The service's tamper-evident event log records detections and alarms with the file paths
+involved. Its alarm feed (the `alarms` IPC verb that `av-agent` polls) is readable by every interactive
+user of the machine, so one user can see the paths of files detected in another user's profile
+(D-258). Only warning and alarm records are served (never informational records), and nothing
+leaves the machine; a per-session filter is planned with the settings work of Phase 12.
+
 ## Transparency commitments
 
 - No undocumented backdoors, hidden functionality, remote control or "test detection" behaviour.
@@ -42,8 +50,9 @@ The commands `av-cli detonate` and `av-cli analyze` can send data to servers **y
 - **Consent** is recorded in the hash-chained analysis log (`[log] path`), per scope **and exact
   endpoint**, together with the version and SHA-256 of the notice text you were shown
   (`av-cli consent --config CFG grant <scope>` prints the notice and records nothing without
-  `--accept`; `revoke` withdraws it; `status` shows it). `--consent-once` records a consent for a
-  single run. Without consent nothing is sent and the refusal is logged.
+  `--accept`; `revoke` withdraws it; `status` shows it). One-run consents are per scope
+  and cover a single run: `--consent-once` the hash lookup only, `--consent-once-upload` the
+  upload and `--consent-once-llm` the evidence summary for the LLM (D-258). Without consent nothing is sent and the refusal is logged.
 - **Hash first:** detonation always asks for an existing report by SHA-256 before it uploads, and
   `--lookup-only` never uploads.
 - **Transparency:** the exact evidence sent to the LLM is printed and stored in the log;
