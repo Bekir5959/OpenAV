@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use av_driver_client::client::{self, ControlError};
-use av_driver_client::mock::MockPort;
+use av_driver_client::mock::{MockPort, STATS_NOT_PICKED_UP};
 use av_driver_client::{
     Answer, Dispatcher, DispatcherConfig, Fallback, Incident, Port, PortError, ScanOutcome,
     ScanRequest, ScanService, StartError,
@@ -553,4 +553,56 @@ fn controls_and_stats_without_a_dispatcher() {
         silent.get_message(&mut buf, Duration::ZERO),
         Err(PortError::Disconnected)
     );
+}
+
+/// The driver sends the statistics from inside the `QueryStats` call and waits about a second
+/// for a `get_message` to pick them up (Windows CI run 63: `av-cli driver status` sent the
+/// control message before it read the port and failed with `0x80070079`).
+#[test]
+fn a_stats_request_nobody_reads_for_fails_like_the_driver() {
+    let port = MockPort::new();
+    port.set_stats(stats());
+    port.set_stats_pickup_timeout(Duration::from_millis(100));
+    assert_eq!(STATS_NOT_PICKED_UP, PortError::Os(-2_147_024_775)); // 0x80070079
+    assert_eq!(
+        client::request_stats(&port),
+        Err(ControlError::Port(STATS_NOT_PICKED_UP))
+    );
+    // The message the driver gave up on is gone: a later reader does not get stale statistics.
+    assert_eq!(port.pending_messages(), 0);
+    // The same port answers a caller that reads while it asks.
+    assert_eq!(client::read_stats(&port, LONG).unwrap().stats, stats());
+    assert_eq!(port.controls(), vec![Control::QueryStats; 2]);
+}
+
+/// A refused request ends `read_stats` with the driver's answer, long before the wait is over;
+/// so does a port that disconnects while it waits.
+#[test]
+fn read_stats_reports_a_refused_request_and_a_lost_port_at_once() {
+    let port = MockPort::new();
+    port.set_stats(stats());
+    port.set_control_handler(Box::new(|_| Err(PortError::AccessDenied)));
+    let started = Instant::now();
+    assert_eq!(
+        client::read_stats(&port, LONG),
+        Err(ControlError::Port(PortError::AccessDenied))
+    );
+    assert!(started.elapsed() < LONG / 2, "{:?}", started.elapsed());
+    assert_eq!(port.pending_messages(), 0);
+
+    let lost = Arc::new(MockPort::new());
+    let unload = {
+        let lost = lost.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            lost.disconnect();
+        })
+    };
+    let started = Instant::now();
+    assert_eq!(
+        client::read_stats(lost.as_ref(), LONG),
+        Err(ControlError::Port(PortError::Disconnected))
+    );
+    assert!(started.elapsed() < LONG / 2, "{:?}", started.elapsed());
+    unload.join().unwrap();
 }

@@ -796,7 +796,10 @@ decodes replies and control messages with the driver's own entry points (`decode
   reply each with the right message and request IDs; a refused mode or a bad setting (zero
   threads, a deadline at or above the driver timeout) prevents start; controls and `read_stats`
   without a dispatcher (requests meanwhile answered `Allow` and counted, driver refusals passed
-  on, no statistics → error).
+  on, no statistics → error); the mock delivers statistics like the driver (inside the
+  `QueryStats` call, withdrawn with `0x80070079` when no `get_message` picks them up: a
+  `request_stats` nobody reads for fails, `read_stats` on the same port succeeds; Windows CI
+  run 63, D-245); a refused request or a lost port ends `read_stats` at once.
 - Windows-only unit tests (`av-driver-client::windows`, Windows CI runner):
   `FILTER_MESSAGE_HEADER` / `FILTER_REPLY_HEADER` sizes and offsets match the protocol's
   statement; connecting to a port that does not exist fails cleanly; `HRESULT_FROM_NT` and Win32

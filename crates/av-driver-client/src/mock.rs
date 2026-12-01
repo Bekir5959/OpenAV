@@ -9,7 +9,10 @@
 //! `ERROR_FLT_NO_WAITER_FOR_REPLY`. Replies are decoded with the driver's own entry point
 //! (`decode_exec_verdict`, after stripping the Filter Manager header) and control messages
 //! with `decode_control`; controls are answered by a handler (default: accept), and a
-//! `QueryStats` makes the mock queue the configured `Stats` message, as the driver does.
+//! `QueryStats` makes the mock send the configured `Stats` message as the driver does: from
+//! inside the control call, which returns only when a `get_message` has picked the message up
+//! and fails with [`STATS_NOT_PICKED_UP`] when none does within
+//! [`MockPort::set_stats_pickup_timeout`] (default [`DRIVER_STATS_PICKUP_MS`]).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
@@ -22,6 +25,15 @@ use av_driver_proto::{
 };
 
 use crate::port::{Port, PortError};
+
+/// How long the driver's message callback waits for a `Stats` message to be picked up
+/// (`STATS_SEND_TIMEOUT_MS` in `driver/av-driver/src/port.rs`), in milliseconds.
+pub const DRIVER_STATS_PICKUP_MS: u64 = 1_000;
+
+/// What `FilterSendMessage` reports when the driver's `Stats` message was not picked up in
+/// time: the driver returns `STATUS_IO_TIMEOUT`, which arrives as
+/// `HRESULT_FROM_WIN32(ERROR_SEM_TIMEOUT)`, `0x80070079` (seen on the Windows CI runner).
+pub const STATS_NOT_PICKED_UP: PortError = PortError::Os(0x8007_0079_u32.cast_signed());
 
 /// `now + wait`, capped at a day from now (the mock never waits that long).
 fn after(wait: Duration) -> Instant {
@@ -48,7 +60,8 @@ pub struct MockReply {
 
 #[derive(Default)]
 struct State {
-    inbox: VecDeque<Vec<u8>>,
+    /// Queued messages with their Filter Manager message ID (0 for raw bytes).
+    inbox: VecDeque<(u64, Vec<u8>)>,
     waiting: HashMap<u64, Instant>,
     replies: Vec<MockReply>,
     bad_replies: usize,
@@ -57,6 +70,7 @@ struct State {
     next_id: u64,
     disconnected: bool,
     timeout: Duration,
+    stats_pickup: Duration,
     stats: Option<Stats>,
 }
 
@@ -87,6 +101,7 @@ impl MockPort {
             state: Mutex::new(State {
                 next_id: 1,
                 timeout: Duration::from_millis(u64::from(DRIVER_REPLY_TIMEOUT_MS)),
+                stats_pickup: Duration::from_millis(DRIVER_STATS_PICKUP_MS),
                 ..State::default()
             }),
             changed: Condvar::new(),
@@ -106,6 +121,11 @@ impl MockPort {
     /// How long the (mock) driver waits for each reply.
     pub fn set_driver_timeout(&self, timeout: Duration) {
         self.lock().timeout = timeout;
+    }
+
+    /// How long a `QueryStats` call waits for a `get_message` to pick its `Stats` message up.
+    pub fn set_stats_pickup_timeout(&self, timeout: Duration) {
+        self.lock().stats_pickup = timeout;
     }
 
     /// The statistics the mock sends when it receives `QueryStats`.
@@ -131,7 +151,7 @@ impl MockPort {
             let deadline = after(state.timeout);
             state.waiting.insert(id, deadline);
         }
-        state.inbox.push_back(buf);
+        state.inbox.push_back((id, buf));
         drop(state);
         self.changed.notify_all();
         Ok(id)
@@ -155,7 +175,7 @@ impl MockPort {
 
     /// Queues raw bytes as one `FilterGetMessage` result (header included), e.g. garbage.
     pub fn push_raw(&self, bytes: Vec<u8>) {
-        self.lock().inbox.push_back(bytes);
+        self.lock().inbox.push_back((0, bytes));
         self.changed.notify_all();
     }
 
@@ -203,6 +223,32 @@ impl MockPort {
         state.replies.clone()
     }
 
+    /// Waits, as the driver's `FltSendMessage` without a reply buffer does, until a
+    /// `get_message` has taken message `id` out of the queue. A message nobody took within the
+    /// pick-up timeout is removed again and the call fails with [`STATS_NOT_PICKED_UP`].
+    fn wait_picked_up(&self, id: u64) -> Result<(), PortError> {
+        let mut state = self.lock();
+        let end = after(state.stats_pickup);
+        loop {
+            if !state.inbox.iter().any(|(queued, _)| *queued == id) {
+                return Ok(());
+            }
+            if state.disconnected {
+                return Err(PortError::Disconnected);
+            }
+            let now = Instant::now();
+            if now >= end {
+                state.inbox.retain(|(queued, _)| *queued != id);
+                return Err(STATS_NOT_PICKED_UP);
+            }
+            state = self
+                .changed
+                .wait_timeout(state, end.saturating_duration_since(now))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
     /// Number of queued messages nobody has fetched yet.
     pub fn pending_messages(&self) -> usize {
         self.lock().inbox.len()
@@ -217,7 +263,10 @@ impl Port for MockPort {
             if state.disconnected {
                 return Err(PortError::Disconnected);
             }
-            if let Some(msg) = state.inbox.pop_front() {
+            if let Some((_, msg)) = state.inbox.pop_front() {
+                drop(state);
+                // A `QueryStats` call may be waiting for this pick-up.
+                self.changed.notify_all();
                 let dest = buf.get_mut(..msg.len()).ok_or(PortError::BufferTooSmall)?;
                 dest.copy_from_slice(&msg);
                 return Ok(Some(msg.len()));
@@ -296,7 +345,8 @@ impl Port for MockPort {
         if control == Control::QueryStats {
             let stats = self.lock().stats;
             if let Some(stats) = stats {
-                self.push_stats(&stats).map_err(|_| PortError::Invalid)?;
+                let id = self.push_stats(&stats).map_err(|_| PortError::Invalid)?;
+                return self.wait_picked_up(id);
             }
         }
         Ok(())

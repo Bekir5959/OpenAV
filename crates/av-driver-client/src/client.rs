@@ -5,9 +5,11 @@
 //! The driver answers only through the call's status (D-210): success, malformed
 //! ([`PortError::Invalid`]), not the connected client ([`PortError::AccessDenied`]) or the
 //! protected-PID table is full ([`PortError::ResourcesExhausted`]). Statistics are not an
-//! answer: [`request_stats`] makes the driver queue a `Stats` message, which arrives through
+//! answer: [`request_stats`] makes the driver send a `Stats` message, which arrives through
 //! `FilterGetMessage` like a request (the [`crate::Dispatcher`] hands it to
-//! [`crate::ScanService::stats`]; [`read_stats`] waits for it when no dispatcher runs).
+//! [`crate::ScanService::stats`]; [`read_stats`] waits for it when no dispatcher runs). The
+//! driver sends it from inside the control call and waits about a second for it to be picked
+//! up, so [`request_stats`] succeeds only while another thread reads the port.
 
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -29,6 +31,8 @@ pub enum ControlError {
     Port(PortError),
     /// No statistics arrived in time.
     NoStats,
+    /// The thread that sends the request could not be started.
+    Thread(std::io::ErrorKind),
 }
 
 impl fmt::Display for ControlError {
@@ -37,6 +41,7 @@ impl fmt::Display for ControlError {
             ControlError::Invalid(e) => write!(f, "invalid control message: {e}"),
             ControlError::Port(e) => write!(f, "control message failed: {e}"),
             ControlError::NoStats => f.write_str("the driver sent no statistics in time"),
+            ControlError::Thread(kind) => write!(f, "request thread not started: {kind}"),
         }
     }
 }
@@ -69,6 +74,11 @@ pub fn unprotect_pid(port: &dyn Port, pid: u64) -> Result<(), ControlError> {
 }
 
 /// Asks the driver to send a `Stats` message (it arrives through `get_message`).
+///
+/// The call returns when the message was picked up: the driver's message callback sends it and
+/// waits about a second for a `get_message`, then fails the call (`0x80070079`, a timeout).
+/// Another thread must therefore be reading the port, as the [`crate::Dispatcher`]'s receivers
+/// do; a caller without one uses [`read_stats`].
 pub fn request_stats(port: &dyn Port) -> Result<(), ControlError> {
     send(port, Control::QueryStats)
 }
@@ -107,52 +117,73 @@ pub struct StatsReading {
     pub undecodable: u64,
 }
 
+/// How long one `get_message` of [`read_stats`] waits before the result of the request is
+/// looked at again (a refused request then ends the wait at once).
+const STATS_POLL: Duration = Duration::from_millis(100);
+
 /// Requests the driver's statistics and waits up to `wait` for them, for a client that runs
 /// no [`crate::Dispatcher`] (e.g. `av-cli driver status`). Requests that arrive meanwhile are
 /// answered `Allow` at once, so the driver never waits for this caller; they are counted.
+///
+/// The request is sent from a second thread while this one reads the port: the driver
+/// delivers the statistics from inside the control call (see [`request_stats`]), so a caller
+/// that only starts reading after that call returned never gets them.
 pub fn read_stats(port: &dyn Port, wait: Duration) -> Result<StatsReading, ControlError> {
-    request_stats(port)?;
     let start = Instant::now();
-    let mut buf = vec![0u8; GET_BUFFER_LEN];
-    let (mut answered, mut reply_failures, mut undecodable) = (0u64, 0u64, 0u64);
-    loop {
-        let left = wait.saturating_sub(start.elapsed());
-        if left.is_zero() {
-            return Err(ControlError::NoStats);
-        }
-        buf.fill(0);
-        let Some(got) = port
-            .get_message(&mut buf, left)
-            .map_err(ControlError::Port)?
-        else {
-            continue;
-        };
-        let len = effective_len(&buf, got);
-        let Some(bytes) = buf.get(..len) else {
-            continue;
-        };
-        let decoded = MessageHeader::split(bytes)
-            .and_then(|(header, rest)| Message::decode_from_driver(rest).map(|m| (header, m)));
-        match decoded {
-            Ok((_, Message::Stats(stats))) => {
-                return Ok(StatsReading {
-                    stats,
-                    answered,
-                    reply_failures,
-                    undecodable,
-                });
-            }
-            Ok((header, Message::ExecRequest(request))) => {
-                answered = answered.saturating_add(1);
-                let verdict = ExecVerdict {
-                    request_id: request.request_id,
-                    verdict: Verdict::Allow,
-                };
-                if reply(port, header.message_id, verdict).is_err() {
-                    reply_failures = reply_failures.saturating_add(1);
+    std::thread::scope(|scope| {
+        let mut sender = Some(
+            std::thread::Builder::new()
+                .name("av-driver-stats".to_owned())
+                .spawn_scoped(scope, || request_stats(port))
+                .map_err(|e| ControlError::Thread(e.kind()))?,
+        );
+        let mut buf = vec![0u8; GET_BUFFER_LEN];
+        let (mut answered, mut reply_failures, mut undecodable) = (0u64, 0u64, 0u64);
+        loop {
+            if let Some(finished) = sender.take_if(|s| s.is_finished()) {
+                match finished.join() {
+                    Ok(sent) => sent?,
+                    Err(panic) => std::panic::resume_unwind(panic),
                 }
             }
-            Ok(_) | Err(_) => undecodable = undecodable.saturating_add(1),
+            let left = wait.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                return Err(ControlError::NoStats);
+            }
+            buf.fill(0);
+            let Some(got) = port
+                .get_message(&mut buf, left.min(STATS_POLL))
+                .map_err(ControlError::Port)?
+            else {
+                continue;
+            };
+            let len = effective_len(&buf, got);
+            let Some(bytes) = buf.get(..len) else {
+                continue;
+            };
+            let decoded = MessageHeader::split(bytes)
+                .and_then(|(header, rest)| Message::decode_from_driver(rest).map(|m| (header, m)));
+            match decoded {
+                Ok((_, Message::Stats(stats))) => {
+                    return Ok(StatsReading {
+                        stats,
+                        answered,
+                        reply_failures,
+                        undecodable,
+                    });
+                }
+                Ok((header, Message::ExecRequest(request))) => {
+                    answered = answered.saturating_add(1);
+                    let verdict = ExecVerdict {
+                        request_id: request.request_id,
+                        verdict: Verdict::Allow,
+                    };
+                    if reply(port, header.message_id, verdict).is_err() {
+                        reply_failures = reply_failures.saturating_add(1);
+                    }
+                }
+                Ok(_) | Err(_) => undecodable = undecodable.saturating_add(1),
+            }
         }
-    }
+    })
 }

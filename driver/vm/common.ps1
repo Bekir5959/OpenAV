@@ -30,8 +30,18 @@ function Test-TestSigning {
     return ($out -match '(?im)^\s*testsigning\s+Yes\s*$')
 }
 
+# Runs a program and returns its exit code and its output (stdout and stderr) as text.
+#
+# Windows PowerShell 5.1 turns every stderr line of a native program whose stderr is redirected
+# into an error record, and under $ErrorActionPreference = 'Stop' the first such record ends the
+# script at this line: the caller never sees the exit code or the text (CI run 63: a failing
+# `av-cli driver status` ended the acceptance script here, not at the caller's check), and a
+# program that succeeds with a note on stderr would end the script as well. Inside this function
+# stderr is data: the preference is 'Continue' for this scope only, and every record is turned
+# into its text.
 function Invoke-Checked([string]$File, [string[]]$Arguments) {
-    $output = & $File @Arguments 2>&1 | Out-String
+    $ErrorActionPreference = 'Continue'
+    $output = & $File @Arguments 2>&1 | ForEach-Object { "$_" } | Out-String
     $code = $LASTEXITCODE
     return [pscustomobject]@{ Code = $code; Output = $output.Trim() }
 }
