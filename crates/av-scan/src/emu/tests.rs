@@ -148,6 +148,14 @@ impl WorkerControl for FakeControl {
 
 impl EmuWorkerLauncher for Scripted {
     fn launch(&self) -> io::Result<WorkerConnection> {
+        self.launch_with(false)
+    }
+}
+
+impl Scripted {
+    /// Starts the fake worker; with `accept` it takes the handshake, the request and the
+    /// sample before the script runs.
+    fn launch_with(&self, accept: bool) -> io::Result<WorkerConnection> {
         let (to_worker_r, to_worker_w) = std::io::pipe()?;
         let (from_worker_r, from_worker_w) = std::io::pipe()?;
         let killed = Arc::new(AtomicBool::new(false));
@@ -160,6 +168,9 @@ impl EmuWorkerLauncher for Scripted {
                 killed: flag,
                 received: None,
             };
+            if accept {
+                assert!(fake.accept());
+            }
             script(&mut fake);
         });
         Ok(WorkerConnection {
@@ -170,6 +181,17 @@ impl EmuWorkerLauncher for Scripted {
                 handle: Some(handle),
             }),
         })
+    }
+}
+
+/// Like [`Scripted`], but the handshake, the request and the sample are accepted before the
+/// script runs.
+#[derive(Debug)]
+struct Accepting(Script);
+
+impl EmuWorkerLauncher for Accepting {
+    fn launch(&self) -> io::Result<WorkerConnection> {
+        Scripted(self.0).launch_with(true)
     }
 }
 
@@ -621,6 +643,190 @@ fn unsupported_faulted_and_failed_are_partial() {
         w.done(EmuStatus::Failed, 0);
     });
     assert_eq!(reasons(&failed_bare), ["emulation failed".to_owned()]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Handover to the unpacked program (D-253)
+// ---------------------------------------------------------------------------------------------
+
+/// Start and length of the region the scripted sample "unpacks" and runs.
+const UNPACKED: (u64, usize) = (0x5000, 64);
+
+impl FakeWorker {
+    /// The write → execute fact of the unpacked region (`size` bytes long, as reported).
+    fn unpacked(&mut self, size: u64) {
+        self.send(FromWorker::Event(EmuEvent::WriteExecute {
+            address: UNPACKED.0 + 8,
+            size,
+        }));
+    }
+
+    /// An unimplemented API whose call returns to `address`.
+    fn api_stop(&mut self, address: u64) {
+        self.send(FromWorker::Event(EmuEvent::Unsupported {
+            what: EmuUnsupported::Api,
+            address,
+            name: "RtlFlsGetValue2".to_owned(),
+        }));
+    }
+
+    /// The dump of the whole unpacked region.
+    fn unpacked_dump(&mut self) {
+        self.dump(UNPACKED.0, &[0x90; UNPACKED.1]);
+    }
+}
+
+#[test]
+fn a_run_stopped_by_the_unpacked_program_calling_an_api_handed_over() {
+    let outcome = run(|w| {
+        assert!(w.accept());
+        // The stub patches and runs one byte of itself first (as UPX does).
+        w.send(FromWorker::Event(EmuEvent::WriteExecute {
+            address: 0x9000,
+            size: 1,
+        }));
+        w.send(FromWorker::Event(EmuEvent::SelfModification {
+            address: 0x9000,
+            size: 1,
+        }));
+        w.unpacked(64);
+        w.api_stop(0x5010);
+        w.api_stop(0x503f);
+        w.dump(0x9000, &[0xfc]);
+        w.unpacked_dump();
+        w.done(EmuStatus::Unsupported, 10);
+    });
+    assert_eq!(
+        reasons(&outcome),
+        ["emulation hit an unsupported API: RtlFlsGetValue2".to_owned()]
+    );
+    assert!(!outcome.is_complete());
+    // The unpacked code is at least as large as the sample: the program, not a stub.
+    assert!(outcome.handed_over(3));
+    assert!(outcome.handed_over(64));
+    assert!(!outcome.handed_over(65));
+}
+
+#[test]
+fn other_stops_never_count_as_a_handover() {
+    let cases: [(&str, Script); 12] = [
+        ("the call returns behind the dump", |w| {
+            w.unpacked(64);
+            w.api_stop(0x5040);
+            w.unpacked_dump();
+            w.done(EmuStatus::Unsupported, 10);
+        }),
+        ("the call returns in front of the dump", |w| {
+            w.unpacked(64);
+            w.api_stop(0x4fff);
+            w.unpacked_dump();
+            w.done(EmuStatus::Unsupported, 10);
+        }),
+        ("a second call comes from outside the dump", |w| {
+            w.unpacked(64);
+            w.api_stop(0x5010);
+            w.api_stop(0x40_1000);
+            w.unpacked_dump();
+            w.done(EmuStatus::Unsupported, 10);
+        }),
+        ("the call has no return address", |w| {
+            w.unpacked(64);
+            w.api_stop(0);
+            w.unpacked_dump();
+            w.done(EmuStatus::Unsupported, 10);
+        }),
+        ("nothing unsupported was reported", |w| {
+            w.unpacked(64);
+            w.unpacked_dump();
+            w.done(EmuStatus::Unsupported, 10);
+        }),
+        ("an unsupported instruction as well", |w| {
+            w.unpacked(64);
+            w.api_stop(0x5010);
+            w.send(FromWorker::Event(EmuEvent::Unsupported {
+                what: EmuUnsupported::Instruction,
+                address: 0x5020,
+                name: "vpgatherdd".to_owned(),
+            }));
+            w.unpacked_dump();
+            w.done(EmuStatus::Unsupported, 10);
+        }),
+        ("a budget ran out as well", |w| {
+            w.unpacked(64);
+            w.api_stop(0x5010);
+            w.send(FromWorker::Event(EmuEvent::BudgetExhausted(
+                EmuBudget::Trace,
+            )));
+            w.unpacked_dump();
+            w.done(EmuStatus::Unsupported, 10);
+        }),
+        ("the run ended at the instruction budget", |w| {
+            w.unpacked(64);
+            w.send(FromWorker::Event(EmuEvent::BudgetExhausted(
+                EmuBudget::Instructions,
+            )));
+            w.unpacked_dump();
+            w.done(EmuStatus::BudgetExhausted, 10);
+        }),
+        ("the run faulted after the call", |w| {
+            w.unpacked(64);
+            w.api_stop(0x5010);
+            w.unpacked_dump();
+            w.done(EmuStatus::Faulted, 10);
+        }),
+        ("the dump is shorter than the region that ran", |w| {
+            w.unpacked(65);
+            w.api_stop(0x5010);
+            w.unpacked_dump();
+            w.done(EmuStatus::Unsupported, 10);
+        }),
+        ("the dumped bytes were written but never run", |w| {
+            w.send(FromWorker::Event(EmuEvent::WriteExecute {
+                address: 0x7000,
+                size: 64,
+            }));
+            w.api_stop(0x5010);
+            w.unpacked_dump();
+            w.done(EmuStatus::Unsupported, 10);
+        }),
+        ("there is no dump", |w| {
+            w.unpacked(64);
+            w.api_stop(0x5010);
+            w.done(EmuStatus::Unsupported, 10);
+        }),
+    ];
+    for (what, script) in cases {
+        // Every script starts with the handshake, the request and the sample.
+        let outcome = emulate(
+            &EmuWorker::Launcher(Arc::new(Accepting(script))),
+            b"\x90\x90\xc3",
+            &request(),
+        );
+        assert!(!outcome.is_complete(), "{what}");
+        assert!(!outcome.handed_over(3), "{what}: {outcome:?}");
+    }
+    // A run that ended by itself is complete; it needs no handover and is none.
+    let exited = run(|w| {
+        assert!(w.accept());
+        w.unpacked(64);
+        w.unpacked_dump();
+        w.done(EmuStatus::Exited, 10);
+    });
+    assert!(exited.is_complete());
+    assert!(!exited.handed_over(3));
+    // A worker that broke the protocol after its `Done`-like facts never hands over.
+    let violation = run(|w| {
+        assert!(w.accept());
+        w.unpacked(64);
+        w.api_stop(0x5010);
+        w.unpacked_dump();
+        w.send(FromWorker::HelloAck {
+            version: VERSION,
+            worker_version: String::new(),
+        });
+    });
+    assert!(has_reason(&violation, "protocol violation"));
+    assert!(!violation.handed_over(3));
 }
 
 #[test]

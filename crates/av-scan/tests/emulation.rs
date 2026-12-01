@@ -844,6 +844,245 @@ fn incomplete_emulation_does_not_cap_the_packer_indicators() {
     }
 }
 
+/// Where the fake worker says the unpacked program starts (the image's first section).
+const UNPACKED_AT: u64 = 0x1_4000_1000;
+/// Where the fake packer stub patches and runs one byte of itself (as the UPX stub does).
+const STUB_PATCH_AT: u64 = 0x1_4003_c604;
+
+/// A harmless "unpacked program" of `len` bytes.
+fn unpacked_program(len: usize) -> Vec<u8> {
+    b"the unpacked program: nothing to see here\n"
+        .iter()
+        .copied()
+        .cycle()
+        .take(len)
+        .collect()
+}
+
+/// The facts of a run like the real UPX one (Windows CI run 66): the stub patches one byte of
+/// itself and runs it, unpacks a program of `len` bytes over the image and jumps into it; the
+/// unpacked program then calls `RtlFlsGetValue2`, which the emulator does not implement, from
+/// `caller` (the return address), and the emulator stops there.
+fn unpacks_then_calls_an_unimplemented_api(len: usize, caller: u64) -> Facts {
+    Facts {
+        events: vec![
+            Event::WriteExecute {
+                address: STUB_PATCH_AT,
+                size: 1,
+            },
+            Event::SelfModification {
+                address: STUB_PATCH_AT,
+                size: 1,
+            },
+            Event::WriteExecute {
+                address: UNPACKED_AT + 0x400,
+                size: len as u64,
+            },
+            Event::Unsupported {
+                what: av_emu_proto::Unsupported::Api,
+                address: caller,
+                name: "RtlFlsGetValue2".to_owned(),
+            },
+        ],
+        dumps: vec![
+            (STUB_PATCH_AT, vec![0xfc]),
+            (UNPACKED_AT, unpacked_program(len)),
+        ],
+        trace: Vec::new(),
+        status: Some(av_scan::emu::EmuStatus::Unsupported),
+    }
+}
+
+/// The UPX-like run: the unpacked program is larger than the packed file and makes the call.
+fn handover(sample: &[u8]) -> Facts {
+    unpacks_then_calls_an_unimplemented_api(sample.len() + 0x1000, UNPACKED_AT + 0x800)
+}
+
+/// The E-2 decoy: a tiny harmless stub is written and run, and it calls the unimplemented API
+/// itself — before anything of the size of the file was unpacked.
+fn tiny_stub_calls_an_unimplemented_api(_sample: &[u8]) -> Facts {
+    let mut facts = clean_dump(&[]);
+    facts.events.push(Event::Unsupported {
+        what: av_emu_proto::Unsupported::Api,
+        address: DUMP_AT + 8,
+        name: "RtlFlsGetValue2".to_owned(),
+    });
+    facts.status = Some(av_scan::emu::EmuStatus::Unsupported);
+    facts
+}
+
+/// A full-size clean region is written and run, but the unimplemented API is called from the
+/// packer's own code in the file (outside every dump): the unpacked program did not take over.
+fn the_packer_itself_calls_an_unimplemented_api(sample: &[u8]) -> Facts {
+    unpacks_then_calls_an_unimplemented_api(sample.len() + 0x1000, STUB_PATCH_AT + 0x40)
+}
+
+/// A full-size clean region, then the instruction budget inside it.
+fn handover_then_out_of_instructions(sample: &[u8]) -> Facts {
+    let mut facts = handover(sample);
+    facts.events.pop();
+    facts
+        .events
+        .push(Event::BudgetExhausted(EmuBudget::Instructions));
+    facts.status = Some(av_scan::emu::EmuStatus::BudgetExhausted);
+    facts
+}
+
+/// A full-size clean region, then a fault inside it.
+fn handover_then_fault(sample: &[u8]) -> Facts {
+    let mut facts = handover(sample);
+    facts.events.pop();
+    facts.events.push(Event::Exception {
+        address: UNPACKED_AT + 0x800,
+        code: 0xC000_0005,
+    });
+    facts.status = Some(av_scan::emu::EmuStatus::Faulted);
+    facts
+}
+
+/// The unimplemented API is called from the unpacked region, but that region is twice as long
+/// as its dump: part of what was unpacked and run was never scanned.
+fn handover_with_a_cut_dump(sample: &[u8]) -> Facts {
+    let len = sample.len() + 0x1000;
+    let mut facts = unpacks_then_calls_an_unimplemented_api(len, UNPACKED_AT + 0x800);
+    for event in &mut facts.events {
+        if let Event::WriteExecute { address, size } = event
+            && *address != STUB_PATCH_AT
+        {
+            *size = 2 * len as u64;
+        }
+    }
+    facts
+}
+
+/// D-253 (amends D-246 (b), Windows CI run 66): an emulation that stopped only because the
+/// program it unpacked called an API the emulator does not implement has shown the unpacking.
+/// The run of a UPX-packed program looks like this — the stub unpacks a clean program larger
+/// than the packed file, jumps into it, and the program's start-up code calls
+/// `RtlFlsGetValue2` — and its packer indicators are capped although the object stays
+/// `Partial` with the reason.
+#[test]
+fn a_run_that_hands_over_to_the_unpacked_program_caps_the_packer_indicators() {
+    let upx = upx_named_pe();
+    let static_only = scan(
+        &Engine::new(
+            EngineConfig::default(),
+            RuleSet::builtin().unwrap(),
+            HashDb::new(),
+        )
+        .unwrap(),
+        "u.exe",
+        &upx,
+    );
+    assert_eq!(
+        (static_only.verdict, static_only.score),
+        (Verdict::Clean, 35)
+    );
+
+    let (worker, count) = fake_worker(handover);
+    let r = scan(&engine(worker, 4), "u.exe", &upx);
+    assert_eq!(launched(&count), 1);
+    assert_eq!(
+        r.status,
+        ScanStatus::partial("emulation hit an unsupported API: RtlFlsGetValue2")
+    );
+    assert_eq!(
+        packer_points(&r),
+        i32::from(UNPACKED_CLEAN_PACKER_CAP),
+        "{:?}",
+        r.signals
+    );
+    assert_eq!(
+        (r.verdict, r.score),
+        (Verdict::Clean, i32::from(UNPACKED_CLEAN_PACKER_CAP))
+    );
+    let info = r
+        .signals
+        .iter()
+        .find(|s| s.id == EMU_UNPACKED_CLEAN_ID)
+        .unwrap_or_else(|| panic!("{:?}", r.signals));
+    assert_eq!((info.direction, info.score), (Direction::Info, 0));
+    assert!(
+        info.reason
+            .contains("called by the unpacked program itself")
+            && info.reason.contains("count at most 10 points together"),
+        "{}",
+        info.reason
+    );
+    assert!(ids(&r).contains(&EMU_WX_EXEC_ID));
+    assert_eq!(r.children.len(), 2);
+    assert_eq!(r.children[1].name, format!("<emu-dump:0x{UNPACKED_AT:X}>"));
+    assert_eq!(r.children[1].size, (upx.len() + 0x1000) as u64);
+    for child in &r.children {
+        assert_eq!(child.verdict, Verdict::Clean, "{}", child.name);
+        assert!(child.status.is_complete(), "{}", child.name);
+    }
+}
+
+/// D-253, the other side (audit E-2 stays closed): a run that stops at an unimplemented API
+/// lowers nothing unless the unpacked program itself made the call. The decoy of E-2 — a tiny
+/// harmless stub that calls the API before the real payload is unpacked —, a call from the
+/// packer's own code, a budget or a fault after a full-size region, and a call from a part of
+/// the region that was never dumped all keep every packer point.
+#[test]
+fn a_stop_that_is_not_a_handover_does_not_cap_the_packer_indicators() {
+    let upx = upx_named_pe();
+    let static_only = scan(
+        &Engine::new(
+            EngineConfig::default(),
+            RuleSet::builtin().unwrap(),
+            HashDb::new(),
+        )
+        .unwrap(),
+        "u.exe",
+        &upx,
+    );
+    assert!(packer_points(&static_only) > 35);
+    let responders: [(fake_emu::Respond, &str, usize); 5] = [
+        (tiny_stub_calls_an_unimplemented_api, "tiny stub", 1),
+        (
+            the_packer_itself_calls_an_unimplemented_api,
+            "call from the packer",
+            2,
+        ),
+        (handover_then_out_of_instructions, "budget", 2),
+        (handover_then_fault, "fault", 2),
+        (handover_with_a_cut_dump, "cut dump", 2),
+    ];
+    for (respond, what, dumps) in responders {
+        let (worker, count) = fake_worker(respond);
+        let r = scan(&engine(worker, 4), "u.exe", &upx);
+        assert_eq!(launched(&count), 1, "{what}");
+        assert!(!r.status.is_complete(), "{what}: {:?}", r.status);
+        assert_eq!(
+            packer_points(&r),
+            packer_points(&static_only),
+            "{what}: {:?}",
+            r.signals
+        );
+        assert_eq!((r.verdict, r.score), (Verdict::Clean, 35), "{what}");
+        assert!(
+            r.signals.iter().all(|s| !s.reason.contains("counted")),
+            "{what}: {:?}",
+            r.signals
+        );
+        let info = r
+            .signals
+            .iter()
+            .find(|s| s.id == EMU_UNPACKED_CLEAN_ID)
+            .unwrap_or_else(|| panic!("{what}: {:?}", r.signals));
+        assert!(
+            info.reason.contains("the emulation did not complete"),
+            "{what}: {}",
+            info.reason
+        );
+        assert_eq!(r.children.len(), dumps, "{what}");
+        for child in &r.children {
+            assert_eq!(child.verdict, Verdict::Clean, "{what}: {}", child.name);
+        }
+    }
+}
+
 /// Second reading R-1 (D-251): an export table over the parsing bound (70,000 name pointers
 /// sharing one 1,000-byte name) is left out of the parse and nothing else: the file keeps its
 /// packer indicators, its entry point is emulated and the unpacked EICAR convicts it. Before,
@@ -1287,7 +1526,10 @@ fn real_worker_program_off_windows_is_partial_with_the_platform_reason() {
 /// The scan is repeated with the bundled ML models on, as `av-cli` runs it, and must be Clean
 /// there too: since D-246 a packed program whose emulation does not end by itself keeps its
 /// packer points (35), and an `ML-MALWARE-MEDIUM` vote (15) on top would make it Suspicious
-/// (T-301). The test prints whether the emulation ended by itself and the ML result.
+/// (T-301). The real run does not end by itself (Windows CI run 66: the unpacked program's
+/// start-up code calls `RtlFlsGetValue2`, which the emulator does not implement); it counts as
+/// unpacked because it handed over to the unpacked program (D-253). The test prints whether
+/// the emulation ended by itself, whether the packer indicators were capped and the ML result.
 /// Blocking Windows CI step (pinned, checksum-verified upx); PE emulation is Windows-only.
 #[test]
 #[ignore = "needs the upx tool"]

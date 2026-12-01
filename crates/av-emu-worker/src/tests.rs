@@ -436,6 +436,48 @@ fn dump_budgets_are_enforced() {
     );
 }
 
+/// D-253: a written range that runs over adjacent maps (an image's sections are separate
+/// maps, and an in-place unpacker writes across them) is dumped whole, not only up to the end
+/// of its first map; only unmapped memory ends a dump early.
+#[test]
+fn a_dump_follows_its_range_across_adjacent_maps() {
+    use libmwemu::maps::mem64::Permission;
+    use std::cell::RefCell;
+
+    const A: u64 = 0x0010_0000;
+    let mut emu = libmwemu::emu64();
+    for (name, base) in [("a", A), ("b", A + 0x1000), ("d", A + 0x3000)] {
+        emu.maps
+            .create_map(name, base, 0x1000, Permission::READ_WRITE_EXECUTE)
+            .unwrap();
+    }
+    let pattern: Vec<u8> = (0..0x2000_u32).map(|i| (i % 251) as u8).collect();
+    assert!(emu.maps.write_bytes(A, &pattern));
+    assert!(emu.maps.write_bytes(A + 0x3000, &pattern[..0x1000]));
+
+    // One range over the maps "a" and "b", first executed in "b".
+    let collector = RefCell::new(Collector::new(4, 4, 1 << 20, 1 << 20));
+    crate::emulator::dump(&emu, &collector, A + 0x1800, A + 0x800, A + 0x1c00);
+    // A range that runs into unmapped memory ends there.
+    crate::emulator::dump(&emu, &collector, A + 0x1e00, A + 0x1c00, A + 0x3400);
+    let (events, _, dumps) = collector.into_inner().finish();
+    assert_eq!(events, vec![]);
+    assert_eq!(dumps.len(), 2);
+    assert_eq!(dumps[0].address, A + 0x800);
+    assert_eq!(dumps[0].data, &pattern[0x800..0x1c00]);
+    assert_eq!(dumps[1].address, A + 0x1c00);
+    assert_eq!(dumps[1].data, &pattern[0x1c00..0x2000]);
+
+    // The dump budget still bounds what is read: a window around the executed address.
+    let collector = RefCell::new(Collector::new(4, 4, 0x400, 1 << 20));
+    crate::emulator::dump(&emu, &collector, A + 0x1800, A + 0x800, A + 0x1c00);
+    let (events, _, dumps) = collector.into_inner().finish();
+    assert_eq!(events, vec![Event::BudgetExhausted(Budget::DumpBytes)]);
+    assert_eq!(dumps.len(), 1);
+    assert_eq!(dumps[0].address, A + 0x1600);
+    assert_eq!(dumps[0].data, &pattern[0x1600..0x1a00]);
+}
+
 #[test]
 fn images_and_other_formats() {
     // Not a PE.

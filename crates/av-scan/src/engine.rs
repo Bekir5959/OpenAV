@@ -141,7 +141,8 @@
 //! but never emulated again (nor anything below it). `EMU-WX-EXEC` (source `Emulation`, Info)
 //! marks write → execute; `EMU-UNPACKED-CLEAN` (Info), when every dump scanned clean, caps the
 //! packer indicators at [`emu::UNPACKED_CLEAN_PACKER_CAP`] points — only when every emulation
-//! of the object ended by itself (D-246). A candidate that cannot be
+//! of the object ended by itself (D-246) or handed over to the program it unpacked
+//! ([`emu::EmuOutcome::handed_over`], D-253). A candidate that cannot be
 //! emulated (cap, deadline, no PE emulation on this host, worker missing, budget, unsupported)
 //! is `Partial` with the reason. Emulation results are content results: a duplicate (D-59) takes
 //! them over and is charged its emulations under the cap.
@@ -2234,8 +2235,11 @@ impl Engine {
     /// scanned by the full pipeline (without emulation), and when every dump scanned `Clean`
     /// and complete (and none was cut by the dump budgets) `EMU-UNPACKED-CLEAN` is reported; it
     /// caps the PE packer indicators ([`cap_packer_signals`]; never `VIRUS-SELF-DECRYPT`) only
-    /// when every run that was due ran and ended by itself — an emulation cut by a budget, an
-    /// unsupported API or a fault, or a candidate search that was cut, lowers nothing (D-246).
+    /// when every run that was due ran and either ended by itself or handed over to the
+    /// program it unpacked ([`emu::EmuOutcome::handed_over`]: it stopped only at an
+    /// unimplemented API called from a dump that is at least as large as the object, D-253) —
+    /// an emulation cut by a budget or a fault, stopped at an unsupported API anywhere else,
+    /// or a candidate search that was cut, lowers nothing (D-246).
     fn stage_emulation(
         &self,
         walk: &mut Walk<'_, '_>,
@@ -2294,10 +2298,11 @@ impl Engine {
         };
         let mut dumps: Vec<emu::EmuDump> = Vec::new();
         let mut dumps_cut = false;
-        // Whether every run that was due ran and ended by itself (D-246): only then may clean
-        // dumps lower the packer indicators. A candidate search that was cut may have missed
-        // a run that was due.
+        // Whether every run that was due ran and ended by itself (D-246) or handed over to
+        // the program it unpacked (D-253): only then may clean dumps lower the packer
+        // indicators. A candidate search that was cut may have missed a run that was due.
         let mut emulation_complete = infector.incomplete.is_none();
+        let mut handed_over = false;
         for candidate in runs {
             let label = candidate.map(|c| infector.describe(c));
             let prefix = candidate.map_or_else(String::new, |c| {
@@ -2357,7 +2362,16 @@ impl Engine {
                 start_rva: candidate.map(|c| c.rva),
             };
             let outcome = emu::emulate(&self.config.emu_worker, data, &request);
-            emulation_complete &= outcome.is_complete();
+            if !outcome.is_complete() {
+                // A run that stopped only because the program it unpacked called an API the
+                // emulator does not implement has shown the unpacking (D-253); the object
+                // stays `Partial` with the reason either way.
+                if outcome.handed_over(data.len()) {
+                    handed_over = true;
+                } else {
+                    emulation_complete = false;
+                }
+            }
             for reason in outcome.status.reasons() {
                 node.partial(format!("{prefix}{reason}"));
             }
@@ -2450,11 +2464,17 @@ impl Engine {
         }
         if all_clean {
             // Clean dumps lower the packer indicators only when every run that was due ran and
-            // ended by itself: a run cut by a budget, an unsupported API or a fault may have
-            // stopped before the real payload was written (D-246).
+            // ended by itself or handed over to the program it unpacked: a run cut by a
+            // budget or a fault, or stopped at an unsupported API anywhere else, may have
+            // stopped before the real payload was written (D-246, D-253).
+            let unpacking = match (emulation_complete, handed_over) {
+                (false, _) => emu::Unpacking::Incomplete,
+                (true, true) => emu::Unpacking::HandedOver,
+                (true, false) => emu::Unpacking::Complete,
+            };
             node.signals
-                .push(emu::unpacked_clean_signal(dumps.len(), emulation_complete));
-            if emulation_complete {
+                .push(emu::unpacked_clean_signal(dumps.len(), unpacking));
+            if unpacking.caps_packer_indicators() {
                 cap_packer_signals(&mut node.signals);
             }
         }

@@ -78,10 +78,11 @@ pub const MAX_REASONS: usize = 32;
 pub const EMU_WX_EXEC_ID: &str = "EMU-WX-EXEC";
 /// Info (Phase 6.5 WP C, D-110, H-14): emulation dumped what the sample wrote and then ran,
 /// and every dump scanned `Clean` and complete; when every emulation of the object also ended
-/// by itself (no budget, unsupported API, fault or run that could not start, D-246), the
-/// packer indicators of the PE analysis are capped together at [`UNPACKED_CLEAN_PACKER_CAP`]
-/// points. Never lowers a signal of
-/// another source and never turns a Malicious or Suspicious child into anything else.
+/// by itself (no budget, unsupported API, fault or run that could not start, D-246) or handed
+/// over to the program it unpacked ([`EmuOutcome::handed_over`], D-253), the packer indicators
+/// of the PE analysis are capped together at [`UNPACKED_CLEAN_PACKER_CAP`] points. Never lowers
+/// a signal of another source and never turns a Malicious or Suspicious child into anything
+/// else.
 pub const EMU_UNPACKED_CLEAN_ID: &str = "EMU-UNPACKED-CLEAN";
 /// Most points the PE packer indicators ([`crate::pe::PACKER_SECTION_ID`],
 /// [`crate::pe::HIGH_ENTROPY_CODE_ID`], [`crate::pe::FEW_IMPORTS_ID`],
@@ -137,14 +138,43 @@ pub fn wx_exec_signal(regions: usize, first: u64) -> av_core::Signal {
     .with_attack(["T1027.002", "T1140"])
 }
 
-/// `EMU-UNPACKED-CLEAN` for `dumps` dumps that all scanned clean. `complete` says whether every
-/// emulation of the object ended by itself; only then are the packer indicators capped (D-246).
+/// What the emulations of one object showed about its unpacking: whether clean dumps may lower
+/// the packer indicators (D-246, D-253).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unpacking {
+    /// Every emulation that was due ran and ended by itself.
+    Complete,
+    /// Every emulation that was due ran, and each one that did not end by itself handed over
+    /// to the program it unpacked ([`EmuOutcome::handed_over`]).
+    HandedOver,
+    /// Anything else: a run was cut, stopped elsewhere, failed or did not start.
+    Incomplete,
+}
+
+impl Unpacking {
+    /// Whether clean dumps cap the packer indicators.
+    #[must_use]
+    pub fn caps_packer_indicators(self) -> bool {
+        self != Self::Incomplete
+    }
+}
+
+/// `EMU-UNPACKED-CLEAN` for `dumps` dumps that all scanned clean. `unpacking` says what the
+/// emulations of the object showed; the packer indicators are capped only when it
+/// [`Unpacking::caps_packer_indicators`] (D-246, D-253).
 #[must_use]
-pub fn unpacked_clean_signal(dumps: usize, complete: bool) -> av_core::Signal {
-    let effect = if complete {
-        format!("the packer indicators count at most {UNPACKED_CLEAN_PACKER_CAP} points together")
-    } else {
-        "the emulation did not complete, so the packer indicators keep their points".to_owned()
+pub fn unpacked_clean_signal(dumps: usize, unpacking: Unpacking) -> av_core::Signal {
+    let capped =
+        format!("the packer indicators count at most {UNPACKED_CLEAN_PACKER_CAP} points together");
+    let effect = match unpacking {
+        Unpacking::Complete => capped,
+        Unpacking::HandedOver => format!(
+            "the emulation stopped only at an API the emulator does not implement, called by \
+             the unpacked program itself, so {capped}"
+        ),
+        Unpacking::Incomplete => {
+            "the emulation did not complete, so the packer indicators keep their points".to_owned()
+        }
     };
     av_core::Signal::info(
         av_core::SignalSource::Emulation,
@@ -354,6 +384,75 @@ impl EmuOutcome {
             _ => None,
         })
     }
+
+    /// Whether an emulation that did not end by itself **handed over to the program it
+    /// unpacked** (D-253, amends D-246 (b)): the unpacker finished, the unpacked program ran,
+    /// and what ended the run is the emulator's API coverage, not the sample's unpacking. All
+    /// of this must hold:
+    ///
+    /// 1. *Only unimplemented API calls stopped the run.* The worker's final status is
+    ///    `Unsupported`, every unsupported thing it reported is an API call with a known
+    ///    return address, no budget ran out, and the outcome has no other reason (no fault,
+    ///    failure, lost worker or protocol violation).
+    /// 2. *The unpacked code made those calls.* Every one of them returns into one dump of
+    ///    this run: the calling code is code the sample wrote and then executed, and it is
+    ///    scanned as that dump. The dump is a whole write → execute region (as long as the
+    ///    region the worker reported, so no part of the unpacked code went unscanned).
+    /// 3. *That dump is the program, not a stub.* It is at least as large as the sample
+    ///    (`sample_len` bytes): an unpacker's output is larger than the packed file it came
+    ///    from, while a first stage, or a decoy in front of a payload that is still packed in
+    ///    the file, is smaller than that file.
+    ///
+    /// A stop in the packer's own code, a budget, a fault, an unsupported instruction, a small
+    /// stub, a dump that was cut, or a call from memory that was not dumped never qualifies.
+    /// The caller still has to scan the dumps: this only says which run counts as having
+    /// unpacked the program.
+    #[must_use]
+    pub fn handed_over(&self, sample_len: usize) -> bool {
+        if self.final_status != Some(EmuStatus::Unsupported) {
+            return false;
+        }
+        let mut callers = Vec::new();
+        let mut expected = Vec::new();
+        for event in &self.events {
+            match event {
+                EmuEvent::Unsupported {
+                    what: what @ EmuUnsupported::Api,
+                    address,
+                    name,
+                } if *address != 0 => {
+                    callers.push(*address);
+                    expected.push(unsupported_reason(*what, name));
+                }
+                EmuEvent::Unsupported { .. } | EmuEvent::BudgetExhausted(_) => return false,
+                EmuEvent::WriteExecute { .. }
+                | EmuEvent::SelfModification { .. }
+                | EmuEvent::Exception { .. } => {}
+            }
+        }
+        if callers.is_empty() || !self.status.reasons().iter().all(|r| expected.contains(r)) {
+            return false;
+        }
+        self.dumps.iter().any(|dump| {
+            let len = u64::try_from(dump.data.len()).unwrap_or(u64::MAX);
+            let end = dump.address.saturating_add(len);
+            let inside = |address: u64| address >= dump.address && address < end;
+            dump.data.len() >= sample_len
+                && callers.iter().all(|caller| inside(*caller))
+                && self
+                    .write_execute()
+                    .any(|(executed, size)| inside(executed) && size == len)
+        })
+    }
+}
+
+/// The `Partial` reason for something the emulator does not handle.
+fn unsupported_reason(what: EmuUnsupported, name: &str) -> String {
+    if name.is_empty() {
+        format!("emulation hit an unsupported {what}")
+    } else {
+        format!("emulation hit an unsupported {what}: {name}")
+    }
 }
 
 /// How the conversation with the worker ended.
@@ -497,11 +596,7 @@ impl EmuOutcome {
                 }
                 EmuEvent::Unsupported { what, name, .. } => {
                     unsupported_reported = true;
-                    reasons.push(if name.is_empty() {
-                        format!("emulation hit an unsupported {what}")
-                    } else {
-                        format!("emulation hit an unsupported {what}: {name}")
-                    });
+                    reasons.push(unsupported_reason(*what, name));
                 }
                 EmuEvent::WriteExecute { .. }
                 | EmuEvent::SelfModification { .. }

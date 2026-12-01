@@ -254,6 +254,15 @@ The target CPU baseline is x86-64-v1 (SSE2). Release binaries must also run on o
   of a packed file runs with the entry-point limits
   (`an_entry_point_candidate_of_a_packed_file_gets_the_entry_point_limits`); the UPX acceptance
   scans a second time with the bundled ML models and must be Clean in both scans.
+- **Handover to the unpacked program (D-253):** a run shaped like the real UPX one (the stub
+  runs a patched byte, unpacks a clean region larger than the file, the unpacked code calls an
+  unimplemented API) caps the packer indicators and stays `Partial`
+  (`a_run_that_hands_over_to_the_unpacked_program_caps_the_packer_indicators`); a tiny stub that
+  makes the call, a call from the packer's own code, a budget or a fault after a full-size
+  region, and a dump shorter than its region keep every point
+  (`a_stop_that_is_not_a_handover_does_not_cap_the_packer_indicators`); the predicate itself in
+  `emu::tests` (`other_stops_never_count_as_a_handover`); the worker dumps a range across
+  adjacent maps (`av-emu-worker` `a_dump_follows_its_range_across_adjacent_maps`).
 - **Real worker, Windows only** (`#[cfg(windows)]`, normal test step): the testkit write → execute
   PE (x64 and x86) is Malicious with the EICAR detection at `x.exe / <emu-dump:0x…>`. Debug
   builds of the emulator are slow, so these tests raise the wall clock to 60 s and the memory to
