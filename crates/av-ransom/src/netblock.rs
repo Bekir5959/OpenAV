@@ -113,7 +113,7 @@ mod imp {
 
     /// The long form of `path` (8.3 short components expanded, e.g. `C:\Users\RUNNER~1` →
     /// `C:\Users\runneradmin`). The ALE layer matches the long-name image path, so an app id
-    /// taken from a short path would never match the process (D-406); a path that cannot be
+    /// taken from a short path would never match the process (D-408); a path that cannot be
     /// expanded is an error, never a silent no-op block.
     fn long_path(path: &Path) -> Result<Vec<u16>, String> {
         let short: Vec<u16> = path

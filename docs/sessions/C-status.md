@@ -55,8 +55,8 @@ the numbering).
 
 ## CI requested
 
-- The tip of `net` with the D-408 fix (the commit that adds this line; it supersedes the requests
-  for `dd7503c` and `e12970d`) — full
+- The tip of `net` with the D-408 fix and the merge of `dev` f52396a (the commit that adds this
+  line; it supersedes the requests for `dd7503c`, `e12970d` and `07f8c44`/`2d6f3b8`) — full
   `ci.yml`, to be run by the coordinator in the public repository (D-271). The new step
   "Network telemetry acceptance (ETW, NDIS capture, WFP containment, exposure)" in the Windows
   job is this sub-phase's acceptance. Local checks: fmt, clippy (Linux and the Windows target)

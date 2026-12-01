@@ -4,6 +4,12 @@
 >
 > Numbering note: D-67, D-68 and D-69 were never assigned (no entry, no reference); the numbers are not reused.
 
+## 2026-12-01 (j) — the service guard acceptance runs the stopped case's workload
+
+| # | Decision | Rationale |
+|---|---|---|
+| D-273 | **`windows_service_guard_acceptance` prepares 200 files, as the CLI guard's stopped case does, and asserts the suspend action itself.** The test prepared the simulator's default 30 files; at `--pace-ms 100` the simulator is done in about 3 s. The ETW sensor releases an event only after the reorder holdback (`EtwConfig::reorder_holdback`, 3 s) plus the session's flush second and the hub's tick, so the guard saw the first write when the simulator had already exited: `taken_stop = "suspend"` records the stop the policy allows, not that a process was suspended, and `child.try_wait()` reported the exit (runs 46686546923 and 46724413116). Thirty files at 100 ms is exactly the CLI acceptance's "finished before detection" case (`ransom_sim_that_finished_before_detection_is_rolled_back_with_etw`); its stopped case uses `--files 200` for this reason. The service test now uses `--prepare --files 200` (the pace is unchanged) and additionally requires a `guard.action` record of the response's incident with `action = "suspend"`, `ok = true` and the simulator's process id as target. No assertion is removed or loosened; the rollback now has to restore 200 files instead of 30. The delivery delay itself is not shortened: the holdback is what orders the events of the two ETW sessions (`av-behavior::etw`, reorder buffer). | The failure was a test workload shorter than the sensor's designed delivery delay, not a slow or mis-targeted response; pacing was never the missing piece. The new assertion separates "planned" from "done", which the old one could not. |
+
 ## 2026-12-01 (i) — CI runs only in the public repository; the filter's service name
 
 | # | Decision | Rationale |
