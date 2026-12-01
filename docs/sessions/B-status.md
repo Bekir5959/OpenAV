@@ -65,6 +65,10 @@ Branch: `phase12` (from `dev`). Plan: `docs/PHASE12_PLAN.md`. Decisions D-300…
 
 ## CI requested
 
+- Newest tip of `phase12`: D-312 (the tray popup no longer closes on the focus change of its own
+  start; `--popup` keeps it open) after ui-screens run 46741774993 on 7ae08b1 missed
+  `18-app-tray`; this commit is the tip. Full `ci.yml` and `ui-screens.yml` requested on it.
+
 - Newest tip of `phase12`: the D-311 fixes after the first screenshot run (one dark theme, DOS
   paths in the app, overview and tray-popup captures); this commit is the tip. Full `ci.yml` and
   `ui-screens.yml` requested on it.
