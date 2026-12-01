@@ -80,3 +80,19 @@ dialog; not Tauri, because the UI renders attacker-controlled strings and WebVie
 HTML/JS injection class and a large supply chain; needs a decision since the brief names Tauri)
 → the D-95 audit (three phases) → the network sub-phase (new detection logic that benefits from
 both the service host and the UI).
+
+## Handoff (2026-12-01, before Phase 9.5 starts)
+
+- **Work done:** Phases 8, 9 and 11 are done on the integrated tree; Phases 6.5–11 are audited
+  (`docs/audits/2026-11-30-phase8-11.md`, `docs/audits/2026-12-01-phase6_5-7.md`); all CRITICAL and
+  IMPORTANT findings are fixed (D-224..D-254). Windows CI run 68 is green on all 9 jobs, including
+  the driver load and acceptance job (D-223) and the UPX emulation acceptance with the ML models.
+  The working rules ("KESİN KURALLAR" in `CLAUDE.md`) and the agent permissions in
+  `.claude/settings.json` were tightened.
+- **Next work:** Phase 9.5 as planned above, starting with WP 0, once the maintainer gives the
+  go-ahead; refresh this plan against the code first (CLAUDE.md §5).
+- **Open problems:** M-2 of the Phase 6.5/7 audit (whether the infector finder requires an
+  executable last section) awaits a maintainer decision; Phase 10 §6 steps 5–6 (handle protection
+  with the service, Driver Verifier, one-hour run) remain; the MINOR lists of both audit reports
+  await the maintainer.
+- **Last audited commit:** 183b58f (Phases 6.5 and 7); 41eaaae (Phases 8–11).

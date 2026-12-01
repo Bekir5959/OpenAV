@@ -104,8 +104,8 @@ Run **one** read-only review on a different model than the one that wrote the co
    `docs/DECISIONS.md`), and the Stage 1 tool results. Ask for its standard format
    `[CRITICAL/IMPORTANT/MINOR] file:line — problem — why it is wrong — proposed fix`, with unsure
    items marked "suspected", and "clean" if there is nothing.
-2. Only if that agent cannot be loaded, call `general-purpose` with `model: fable` and the same
-   brief, read-only (no edits, commits or pushes; scratch `CARGO_TARGET_DIR` under the scratchpad).
+2. If that agent cannot be loaded, stop and tell the maintainer; do not substitute another agent
+   (`general-purpose` is denied in `.claude/settings.json`).
 
 The brief always includes these checks: tests weakened, deleted, skipped or hard-coded to pass
 (CLAUDE.md §5 "Test integrity" — report as High/IMPORTANT), leftover placeholders/TODO/fake code,

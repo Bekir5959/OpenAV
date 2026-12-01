@@ -6,5 +6,13 @@
     "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH": "1",
     "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "0",
     "CLAUDE_CODE_GOAL_CHECKIN_MINUTES": "0"
+  },
+  "permissions": {
+    "deny": [
+      "Agent(general-purpose)"
+    ],
+    "ask": [
+      "Agent(fable-solver)"
+    ]
   }
 }

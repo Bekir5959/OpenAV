@@ -1,7 +1,8 @@
 # Builder Check Prompt
 
-Dispatch a fresh general-purpose subagent with this prompt once the
-written design exists. Fill in the domain and the document path.
+Work through this prompt yourself once the written design exists (no
+sub-agent: `general-purpose` agents are denied in this repository). Fill in
+the domain and the document path.
 
 ```
 You are a talented [DOMAIN, e.g. "software engineer", "event planner",
