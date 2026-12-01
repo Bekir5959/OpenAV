@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use av_core::Verdict;
@@ -27,6 +27,9 @@ use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindo
 const WATCH_EVERY: Duration = Duration::from_secs(2);
 /// The per-session single-instance event.
 const SHOW_EVENT: &str = "Local\\OpenAV.Desktop.Show";
+/// How long the tray popup waits after a focus loss before it closes: showing a window moves the
+/// focus from the web view to the window and back, which reports a loss that is over at once.
+const TRAY_BLUR_GRACE: Duration = Duration::from_millis(250);
 
 /// Why a command could not answer.
 #[derive(Debug, Clone, Serialize)]
@@ -61,6 +64,11 @@ struct AppState {
     baseline: AtomicU64,
     /// Where the tray popup is anchored (physical pixels, the click point).
     tray_anchor: Mutex<Option<(f64, f64)>>,
+    /// The tray popup is on screen (`tray_ready` showed it); focus changes before that belong
+    /// to the hidden window's start and never close it (D-312).
+    tray_shown: AtomicBool,
+    /// The tray popup's last reported focus state.
+    tray_focused: AtomicBool,
 }
 
 fn now() -> i64 {
@@ -615,6 +623,9 @@ fn tray_ready(app: AppHandle, height: f64) -> Answer<()> {
             (y - hpx - 12.0 * scale).max(0.0),
         ));
     }
+    let st = state(&app);
+    st.tray_focused.store(true, Ordering::SeqCst);
+    st.tray_shown.store(true, Ordering::SeqCst);
     let _ = w.show();
     let _ = w.set_focus();
     Ok(())
@@ -662,7 +673,10 @@ fn main_window_on(app: &AppHandle, route: Option<&str>) -> Result<WebviewWindow,
         .map_err(|e| e.to_string())
 }
 
-fn show_tray_popup(app: &AppHandle, at: (f64, f64)) {
+/// Opens the tray popup anchored at `at`. A popup opened by a click closes when it loses focus;
+/// a `pinned` one (`--popup`) stays until Escape or one of its buttons, because a start from
+/// another program does not make this one the foreground program (D-312).
+fn show_tray_popup(app: &AppHandle, at: (f64, f64), pinned: bool) {
     if let Ok(mut a) = state(app).tray_anchor.lock() {
         *a = Some(at);
     }
@@ -680,14 +694,36 @@ fn show_tray_popup(app: &AppHandle, at: (f64, f64)) {
             .always_on_top(true)
             .visible(false)
             .build();
-    if let Ok(w) = built {
-        let handle = w.clone();
-        w.on_window_event(move |e| {
-            if let tauri::WindowEvent::Focused(false) = e {
-                let _ = handle.close();
-            }
-        });
+    let Ok(w) = built else {
+        return;
+    };
+    state(app).tray_shown.store(false, Ordering::SeqCst);
+    if pinned {
+        return;
     }
+    let handle = w.clone();
+    w.on_window_event(move |e| {
+        let tauri::WindowEvent::Focused(focused) = e else {
+            return;
+        };
+        let st = state(handle.app_handle());
+        // The web view takes the focus while the window is still hidden and gives it up
+        // when the window is shown; only a loss after that is the user's.
+        if !st.tray_shown.load(Ordering::SeqCst) {
+            return;
+        }
+        st.tray_focused.store(*focused, Ordering::SeqCst);
+        if !*focused {
+            let closing = handle.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(TRAY_BLUR_GRACE);
+                let st = state(closing.app_handle());
+                if st.tray_shown.load(Ordering::SeqCst) && !st.tray_focused.load(Ordering::SeqCst) {
+                    let _ = closing.close();
+                }
+            });
+        }
+    });
 }
 
 fn open_alert(app: &AppHandle, id: u64) {
@@ -784,7 +820,8 @@ fn wait_for_show(app: AppHandle, event: usize) {
 
 /// Runs the app; `--background` starts with the tray only (the logon start, D-310);
 /// `--route PAGE` opens the main window on that page; `--popup` also opens the tray popup at
-/// the bottom-right corner of the primary work area, as a click on the icon would (D-311).
+/// the bottom-right corner of the primary work area, as a click on the icon would (D-311), and
+/// keeps it open when it loses focus (D-312).
 pub fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let background = args.iter().any(|a| a == "--background");
@@ -809,6 +846,8 @@ pub fn main() -> ExitCode {
             alerted: Mutex::new(BTreeSet::new()),
             baseline: AtomicU64::new(0),
             tray_anchor: Mutex::new(None),
+            tray_shown: AtomicBool::new(false),
+            tray_focused: AtomicBool::new(false),
         })
         .invoke_handler(tauri::generate_handler![
             brand,
@@ -852,7 +891,7 @@ pub fn main() -> ExitCode {
                     ..
                 } = e
                 {
-                    show_tray_popup(&handle, (position.x, position.y));
+                    show_tray_popup(&handle, (position.x, position.y), false);
                 }
             })
             .build(app)?;
@@ -860,7 +899,7 @@ pub fn main() -> ExitCode {
                 let area = m.work_area();
                 let right = f64::from(area.position.x) + f64::from(area.size.width);
                 let bottom = f64::from(area.position.y) + f64::from(area.size.height);
-                show_tray_popup(app.handle(), (right, bottom));
+                show_tray_popup(app.handle(), (right, bottom), true);
             }
             if !background {
                 let w = main_window_on(app.handle(), route.as_deref())

@@ -571,6 +571,8 @@ async function trayPopup() {
   document.body.classList.add("popup");
   const root = document.getElementById("root");
   const open = (r) => invoke("open_main", { route: r }).then(() => current.close());
+  // A click on the icon while the popup is open asks it to show fresh data.
+  tauri.event.listen("refresh", () => location.reload());
   let v;
   try {
     v = await invoke("tray_view", { offset });

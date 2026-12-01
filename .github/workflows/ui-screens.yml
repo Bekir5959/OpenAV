@@ -247,7 +247,8 @@ jobs:
           Start-Sleep -Seconds 2
 
           # The tray popup, in a fresh start so the alert cannot cover it (`--popup` opens it
-          # where a click on the icon at the screen's corner would).
+          # where a click on the icon at the screen's corner would and keeps it open without
+          # the focus, which a program started from this script need not get; D-312).
           $app = Start-Process -PassThru -FilePath (Join-Path $bin 'av-desktop.exe') -ArgumentList @('--background', '--popup')
           Grab $app 250 399 '18-app-tray'
           if (-not $app.HasExited) { Stop-Process -Id $app.Id -Force }
