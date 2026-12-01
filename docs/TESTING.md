@@ -244,7 +244,16 @@ The target CPU baseline is x86-64-v1 (SSE2). Release binaries must also run on o
   `capabilities.rs::import_table_over_the_parsing_bound_is_partial` with the testkit fixtures
   `host_with_shared_import_table` / `host_with_shared_export_name` (many descriptors sharing one
   table, many names sharing one string); the `pe_analyze` fuzz target asserts that goblin never
-  returns more imports than the bound.
+  returns more imports than the bound. An export table over its bound is left out of the parse
+  and nothing else (D-251: `export_names_over_the_bound_are_left_out_of_the_parse` compares the
+  facts and signals with the same image carrying one export name;
+  `declared_export_counts_are_bounded`; `lookup_work_is_bounded_and_imports_are_walked_only_on_request`;
+  `emulation.rs::oversized_export_table_does_not_turn_off_packer_signals_or_emulation`).
+- **Second reading of the emulation fixes (D-252):** a cut candidate search keeps every packer
+  point (`a_cut_candidate_search_does_not_cap_the_packer_indicators`), an entry-point candidate
+  of a packed file runs with the entry-point limits
+  (`an_entry_point_candidate_of_a_packed_file_gets_the_entry_point_limits`); the UPX acceptance
+  scans a second time with the bundled ML models and must be Clean in both scans.
 - **Real worker, Windows only** (`#[cfg(windows)]`, normal test step): the testkit write → execute
   PE (x64 and x86) is Malicious with the EICAR detection at `x.exe / <emu-dump:0x…>`. Debug
   builds of the emulator are slow, so these tests raise the wall clock to 60 s and the memory to

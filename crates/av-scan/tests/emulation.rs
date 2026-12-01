@@ -87,7 +87,11 @@ fn packed_pe(tag: u8) -> Vec<u8> {
 /// [`packed_pe`] whose section is named `UPX0`: packer section, W+X section and few imports,
 /// together above the PE source's cap of 35.
 fn upx_named_pe() -> Vec<u8> {
-    let mut pe = packed_pe(0);
+    upx_named(packed_pe(0))
+}
+
+/// `pe` with its first section renamed to `UPX0`.
+fn upx_named(mut pe: Vec<u8>) -> Vec<u8> {
     let lfanew = u32::from_le_bytes(pe[0x3c..0x40].try_into().unwrap()) as usize;
     let opt_size = u16::from_le_bytes(pe[lfanew + 20..lfanew + 22].try_into().unwrap()) as usize;
     let section = lfanew + 24 + opt_size;
@@ -840,6 +844,147 @@ fn incomplete_emulation_does_not_cap_the_packer_indicators() {
     }
 }
 
+/// Second reading R-1 (D-251): an export table over the parsing bound (70,000 name pointers
+/// sharing one 1,000-byte name) is left out of the parse and nothing else: the file keeps its
+/// packer indicators, its entry point is emulated and the unpacked EICAR convicts it. Before,
+/// the whole PE analysis failed (`PE-MALFORMED`, no packing indication, no emulation).
+#[test]
+fn oversized_export_table_does_not_turn_off_packer_signals_or_emulation() {
+    let pe = upx_named(tk::emu::host_with_shared_export_name(70_000, 1000));
+    let plain = upx_named(tk::emu::host_with_shared_export_name(1, 1000));
+    let static_only = Engine::new(
+        EngineConfig::default(),
+        RuleSet::builtin().unwrap(),
+        HashDb::new(),
+    )
+    .unwrap();
+    let expected = scan(&static_only, "p.exe", &plain);
+    assert!(expected.status.is_complete(), "{:?}", expected.status);
+    assert!(ids(&expected).contains(&pe::PACKER_SECTION_ID));
+
+    let (worker, count) = fake_worker_to(decrypts_from_the_entry_point_only);
+    let r = scan(&engine(worker, 4), "p.exe", &pe);
+    assert_eq!(launched(&count), 1);
+    assert!(!ids(&r).contains(&pe::MALFORMED_ID), "{:?}", r.signals);
+    assert_eq!(packer_points(&r), packer_points(&expected));
+    for id in ids(&expected) {
+        assert!(ids(&r).contains(&id), "{id}: {:?}", r.signals);
+    }
+    assert!(ids(&r).contains(&EMU_WX_EXEC_ID), "{:?}", r.signals);
+    assert_eq!(
+        found_eicar(&r),
+        [format!("p.exe / <emu-dump:0x{DUMP_AT:X}>")]
+    );
+    assert_eq!(r.verdict, Verdict::Malicious);
+    assert_eq!(
+        r.status,
+        ScanStatus::partial(
+            "PE analysis: export table not parsed: the export table names more than 16777216 \
+             bytes of names"
+        )
+    );
+}
+
+/// A clean dump from the entry point only (`start_rva` absent).
+fn clean_dump_from_the_entry_point_only(request: &Request, _sample: &[u8]) -> Facts {
+    if request.start_rva.is_none() {
+        clean_dump(&[])
+    } else {
+        Facts::default()
+    }
+}
+
+/// Second reading R-4 (D-246 (b)): a candidate search that was cut (more candidates than the
+/// finder keeps) means that not every run that was due ran, so clean dumps lower nothing —
+/// exactly as when a run was cut. The same host with a complete search is the control.
+#[test]
+fn a_cut_candidate_search_does_not_cap_the_packer_indicators() {
+    let static_engine = Engine::new(
+        EngineConfig::default(),
+        RuleSet::builtin().unwrap(),
+        HashDb::new(),
+    )
+    .unwrap();
+    let complete = host_with_decoy_calls(2);
+    let static_only = scan(&static_engine, "host.exe", &complete);
+    assert!(packer_points(&static_only) > i32::from(UNPACKED_CLEAN_PACKER_CAP));
+    let (worker, count) = fake_worker_to(clean_dump_from_the_entry_point_only);
+    let r = scan(&engine(worker, 8), "host.exe", &complete);
+    assert_eq!(launched(&count), 4);
+    assert!(r.status.is_complete(), "{:?}", r.status);
+    assert_eq!(packer_points(&r), i32::from(UNPACKED_CLEAN_PACKER_CAP));
+
+    let cut = host_with_decoy_calls(6);
+    let static_only = scan(&static_engine, "host.exe", &cut);
+    assert!(packer_points(&static_only) > i32::from(UNPACKED_CLEAN_PACKER_CAP));
+    let (worker, count) = fake_worker_to(clean_dump_from_the_entry_point_only);
+    let r = scan(&engine(worker, 8), "host.exe", &cut);
+    assert_eq!(launched(&count), 5);
+    assert!(
+        reasons(&r).contains("further candidate(s) beyond the limit"),
+        "{}",
+        reasons(&r)
+    );
+    assert_eq!(
+        packer_points(&r),
+        packer_points(&static_only),
+        "{:?}",
+        r.signals
+    );
+    assert!(r.signals.iter().all(|s| !s.reason.contains("counted")));
+    let info = r
+        .signals
+        .iter()
+        .find(|s| s.id == EMU_UNPACKED_CLEAN_ID)
+        .unwrap_or_else(|| panic!("{:?}", r.signals));
+    assert_eq!((info.direction, info.score), (Direction::Info, 0));
+    assert!(
+        info.reason.contains("the emulation did not complete"),
+        "{}",
+        info.reason
+    );
+}
+
+/// A clean dump whose address is the request's instruction budget.
+fn dump_at_the_instruction_budget(request: &Request, _sample: &[u8]) -> Facts {
+    let mut facts = Facts::unpacked(request.limits.max_instructions, b"harmless bytes");
+    facts.events.clear();
+    facts
+}
+
+/// Second reading R-5: a candidate that is the entry point stands in for the entry-point run a
+/// packing indication owes, so it gets that run's limits ([`EmulationConfig::limits`]) and not
+/// the tight infector limits; a branch candidate keeps the infector limits, and the owed
+/// entry-point run after it the full ones.
+#[test]
+fn an_entry_point_candidate_of_a_packed_file_gets_the_entry_point_limits() {
+    let config = EmulationConfig::default();
+    let full = config.limits.max_instructions;
+    let tight = config.infector_limits.max_instructions;
+    assert!(tight < full);
+    let dump_names =
+        |r: &ObjectReport| -> Vec<String> { r.children.iter().map(|c| c.name.clone()).collect() };
+
+    let host = tk::emu::infected_host(Bits::Pe64, Infection::EntryPoint);
+    let (worker, count) = fake_worker_to(dump_at_the_instruction_budget);
+    let r = scan(&engine(worker, 4), "host.exe", &host);
+    assert!(ids(&r).contains(&pe::WX_SECTION_ID), "{:?}", r.signals);
+    assert_eq!(launched(&count), 1);
+    assert_eq!(dump_names(&r), [format!("<emu-dump:0x{full:X}>")]);
+
+    let host = tk::emu::infected_host(Bits::Pe64, Infection::Epo);
+    let (worker, count) = fake_worker_to(dump_at_the_instruction_budget);
+    let r = scan(&engine(worker, 4), "host.exe", &host);
+    assert_eq!(launched(&count), 2);
+    assert_eq!(
+        dump_names(&r),
+        [
+            format!("<emu-dump:0x{tight:X}>"),
+            format!("<emu-dump:0x{full:X}>")
+        ]
+    );
+}
+
 /// Audit M-1 (D-247): a dump is charged to the per-file budget like an archive member (one
 /// entry and its bytes). A dump that does not fit is not scanned; the object is `Partial` with
 /// the limit, nothing is lowered and nothing is raised (D-112).
@@ -1035,6 +1180,12 @@ fn known_files_are_not_infector_candidates() {
 /// `tests/binary.rs`); the default limits run in the release System32 calibration.
 #[cfg(windows)]
 fn real_engine() -> Engine {
+    real_engine_with(EngineConfig::default())
+}
+
+/// [`real_engine`] over `base` (e.g. with the ML models on).
+#[cfg(windows)]
+fn real_engine_with(base: EngineConfig) -> Engine {
     let mut emulation = EmulationConfig::default();
     emulation.limits.max_wall_ms = 60_000;
     emulation.limits.max_memory = 1 << 30;
@@ -1047,7 +1198,7 @@ fn real_engine() -> Engine {
             max_duration: std::time::Duration::from_secs(300),
             ..ScanLimits::default()
         },
-        ..EngineConfig::default()
+        ..base
     };
     Engine::new(config, RuleSet::builtin().unwrap(), HashDb::new()).unwrap()
 }
@@ -1133,6 +1284,10 @@ fn real_worker_program_off_windows_is_partial_with_the_platform_reason() {
 /// source) is packed with the official `upx` at test time (never committed; `AV_UPX` names the
 /// tool, otherwise `upx` from `PATH`), emulated by the real worker, and its unpacked image
 /// scans clean: `EMU-UNPACKED-CLEAN`, and no Suspicious from the packer heuristics alone.
+/// The scan is repeated with the bundled ML models on, as `av-cli` runs it, and must be Clean
+/// there too: since D-246 a packed program whose emulation does not end by itself keeps its
+/// packer points (35), and an `ML-MALWARE-MEDIUM` vote (15) on top would make it Suspicious
+/// (T-301). The test prints whether the emulation ended by itself and the ML result.
 /// Blocking Windows CI step (pinned, checksum-verified upx); PE emulation is Windows-only.
 #[test]
 #[ignore = "needs the upx tool"]
@@ -1174,14 +1329,39 @@ fn upx_packed_test_program_unpacks_clean() {
     );
     #[cfg(windows)]
     {
-        assert!(ids(&r).contains(&EMU_WX_EXEC_ID), "{:?}", r.signals);
-        assert!(ids(&r).contains(&EMU_UNPACKED_CLEAN_ID), "{:?}", r.signals);
-        assert!(
-            r.children
-                .iter()
-                .any(|c| c.name.starts_with("<emu-dump:0x"))
-        );
-        assert_eq!(r.verdict, Verdict::Clean, "{:?}", r.reasons);
+        let with_ml = real_engine_with(EngineConfig {
+            ml: Some(av_scan::ml::MlModels::bundled().unwrap()),
+            ..EngineConfig::default()
+        });
+        let m = scan(&with_ml, "packed.exe", &data);
+        println!("{}", serde_json::to_string_pretty(&m).unwrap());
+        for (what, r) in [("without ML", &r), ("with ML", &m)] {
+            let unpacked_clean = r.signals.iter().find(|s| s.id == EMU_UNPACKED_CLEAN_ID);
+            println!(
+                "UPX acceptance {what}: emulation ended by itself (exited): {}; packer \
+                 indicators capped: {}; status: {:?}; ML: {:?}; score {} ({:?})",
+                r.status.is_complete(),
+                unpacked_clean.is_some_and(|s| !s.reason.contains("did not complete")),
+                r.status,
+                r.ml,
+                r.score,
+                r.verdict
+            );
+            assert!(ids(r).contains(&EMU_WX_EXEC_ID), "{what}: {:?}", r.signals);
+            assert!(
+                ids(r).contains(&EMU_UNPACKED_CLEAN_ID),
+                "{what}: {:?}",
+                r.signals
+            );
+            assert!(
+                r.children
+                    .iter()
+                    .any(|c| c.name.starts_with("<emu-dump:0x")),
+                "{what}"
+            );
+            assert_eq!(r.verdict, Verdict::Clean, "{what}: {:?}", r.reasons);
+        }
+        assert!(m.ml.is_some(), "the ML stage ran: {:?}", m.status);
     }
 }
 

@@ -109,7 +109,7 @@ pub fn pe_facts(data: &[u8]) -> PeFacts {
 
 fn pe_facts_inner(data: &[u8]) -> PeFacts {
     // goblin's import and export walks are unbounded: checked first (D-248).
-    let table_bounds = crate::pe::bounds::check(data);
+    let table_bounds = crate::pe::bounds::check(data, true);
     if let Some(why) = table_bounds.exports.or(table_bounds.imports) {
         return PeFacts::OverBound(why);
     }

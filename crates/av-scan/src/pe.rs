@@ -52,6 +52,7 @@ pub mod bounds;
 pub mod infector;
 pub mod resources;
 
+use std::borrow::Cow;
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -203,14 +204,43 @@ enum Depth {
     NoImports,
 }
 
+/// An image as goblin is given it: its import and export tables checked against the bounds
+/// of [`bounds`] once for every parse of the object (D-248, D-251).
+struct Source<'a> {
+    /// The image; a copy without the export directory when the export table is over its
+    /// bound ([`bounds::without_exports`]).
+    data: Cow<'a, [u8]>,
+    /// Why the import table must not be parsed (only checked when `imports` was asked for).
+    imports_over: Option<String>,
+    /// Why the export table was left out.
+    exports_over: Option<String>,
+}
+
+impl<'a> Source<'a> {
+    /// Checks the tables of `data`; `imports`: whether a parse with the import table will be
+    /// asked for (otherwise that table is not walked).
+    fn new(data: &'a [u8], imports: bool) -> Self {
+        let table_bounds = bounds::check(data, imports);
+        let stripped = table_bounds
+            .exports
+            .as_ref()
+            .and_then(|_| bounds::without_exports(data));
+        Self {
+            data: stripped.map_or(Cow::Borrowed(data), Cow::Owned),
+            imports_over: table_bounds.imports,
+            exports_over: table_bounds.exports,
+        }
+    }
+}
+
 /// Runs goblin inside `catch_unwind`; a panic is reported as an error.
-fn parse(data: &[u8], depth: Depth) -> Result<Parsed, String> {
+fn parse(source: &Source<'_>, depth: Depth) -> Result<Parsed, String> {
     // `&[u8]` is unwind-safe; the wrapper only silences the closure-capture check.
-    catch_unwind(AssertUnwindSafe(|| parse_inner(data, depth)))
+    catch_unwind(AssertUnwindSafe(|| parse_inner(source, depth)))
         .unwrap_or_else(|_| Err("the PE parser panicked".to_owned()))
 }
 
-fn parse_inner(data: &[u8], depth: Depth) -> Result<Parsed, String> {
+fn parse_inner(source: &Source<'_>, depth: Depth) -> Result<Parsed, String> {
     let mut opts = ParseOptions::default();
     // Certificates are located through the security data directory only; resources are not
     // needed (and resource trees are a classic parser-stress vector).
@@ -221,16 +251,18 @@ fn parse_inner(data: &[u8], depth: Depth) -> Result<Parsed, String> {
         Depth::Full => ParseMode::Strict,
         Depth::Permissive | Depth::NoImports => ParseMode::Permissive,
     };
-    // goblin's import and export walks are unbounded: checked first (D-248).
-    let table_bounds = bounds::check(data);
-    if let Some(why) = table_bounds.exports {
-        return Err(format!("{why}; not parsed"));
-    }
+    // goblin's import and export walks are unbounded: checked first (D-248). An export table
+    // over its bound is not in `source.data` any more; an image whose export directory could
+    // not be taken out is not given to goblin.
     if opts.parse_imports
-        && let Some(why) = table_bounds.imports
+        && let Some(why) = &source.imports_over
     {
         return Err(format!("{why}; not parsed"));
     }
+    if let (Some(why), Cow::Borrowed(_)) = (&source.exports_over, &source.data) {
+        return Err(format!("{why}; not parsed"));
+    }
+    let data: &[u8] = &source.data;
     let pe = PE::parse_with_opts(data, &opts).map_err(|e| truncate(&e.to_string()))?;
     let optional = pe
         .header
@@ -677,14 +709,15 @@ pub fn analyze_pe_layout(data: &[u8], limits: &ScanLimits) -> (PeReport, Option<
         ));
     }
 
-    let mut attempt = parse(data, Depth::Full);
+    let source = Source::new(data, true);
+    let mut attempt = parse(&source, Depth::Full);
     if let Err(strict_error) = &attempt {
         let strict_error = strict_error.clone();
-        attempt = parse(data, Depth::Permissive).inspect(|_| {
+        attempt = parse(&source, Depth::Permissive).inspect(|_| {
             partial.push(format!("malformed PE tables ({strict_error})"));
         });
         if attempt.is_err() {
-            attempt = parse(data, Depth::NoImports).inspect(|_| {
+            attempt = parse(&source, Depth::NoImports).inspect(|_| {
                 partial.push(format!("import table could not be parsed ({strict_error})"));
             });
         }
@@ -714,6 +747,10 @@ pub fn analyze_pe_layout(data: &[u8], limits: &ScanLimits) -> (PeReport, Option<
         }
     };
 
+    if let Some(why) = &source.exports_over {
+        // Everything else of the image is analyzed (D-251).
+        partial.push(format!("export table not parsed: {why}"));
+    }
     let (facts, signals) = evaluate(data, &parsed, &mut partial);
     let status = partial
         .into_iter()
@@ -1025,7 +1062,7 @@ pub fn mapped_image_end(head: &[u8]) -> Option<u64> {
 /// parsed). Never more than `data.len()`, never zero for non-empty `data`.
 #[must_use]
 pub fn image_extent(data: &[u8]) -> Option<usize> {
-    let parsed = parse(data, Depth::NoImports).ok()?;
+    let parsed = parse(&Source::new(data, false), Depth::NoImports).ok()?;
     let end = image_end_of(data, &parsed);
     let end = match cert_range(data, &parsed) {
         Some(cert) if cert.start >= end => cert.end,

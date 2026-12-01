@@ -30,7 +30,7 @@ use iced_x86::{Code, Decoder, DecoderOptions, Instruction};
 
 use super::{
     CODE_ENTROPY_THRESHOLD, Depth, MAX_SECTIONS, MIN_ENTROPY_LEN, PACKER_SECTIONS, Parsed,
-    SCN_CNT_CODE, SCN_MEM_EXECUTE, Section, clamped, entropy, parse, to_usize,
+    SCN_CNT_CODE, SCN_MEM_EXECUTE, Section, Source, clamped, entropy, parse, to_usize,
 };
 
 /// Most candidates per object (the entry point included).
@@ -105,7 +105,9 @@ impl InfectorScan {
 /// Never panics; an image that does not parse, does not have the shape or looks packed has no
 /// candidates. `keep_going` returning `false` stops the sweep (the result says so).
 pub fn find_candidates(data: &[u8], keep_going: &mut dyn FnMut() -> bool) -> InfectorScan {
-    let Ok(parsed) = parse(data, Depth::Full).or_else(|_| parse(data, Depth::Permissive)) else {
+    let source = Source::new(data, true);
+    let Ok(parsed) = parse(&source, Depth::Full).or_else(|_| parse(&source, Depth::Permissive))
+    else {
         return InfectorScan::default();
     };
     find_in(data, &parsed, keep_going)

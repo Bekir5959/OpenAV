@@ -2211,8 +2211,10 @@ impl Engine {
     ///
     /// - from each of its **file-infector candidates** ([`pe::infector::find_candidates`]: the
     ///   entry point in the last section, or a host `call`/`jmp rel32` into it, in a host that
-    ///   does not look packed), in the order found, with [`EmulationConfig::infector_limits`],
-    ///   until one self-decrypts; and
+    ///   does not look packed), in the order found, with [`EmulationConfig::infector_limits`]
+    ///   (a candidate at the entry point of an object with a packing indication stands in for
+    ///   the entry-point run below and gets [`EmulationConfig::limits`]), until one
+    ///   self-decrypts; and
     /// - once from its entry point when the PE analysis found a packing indication
     ///   ([`packing_indicated`]), with [`EmulationConfig::limits`], unless a candidate is the
     ///   entry point or a candidate run self-decrypted. Candidate runs never replace this run
@@ -2233,7 +2235,7 @@ impl Engine {
     /// and complete (and none was cut by the dump budgets) `EMU-UNPACKED-CLEAN` is reported; it
     /// caps the PE packer indicators ([`cap_packer_signals`]; never `VIRUS-SELF-DECRYPT`) only
     /// when every run that was due ran and ended by itself — an emulation cut by a budget, an
-    /// unsupported API or a fault lowers nothing (D-246).
+    /// unsupported API or a fault, or a candidate search that was cut, lowers nothing (D-246).
     fn stage_emulation(
         &self,
         walk: &mut Walk<'_, '_>,
@@ -2293,8 +2295,9 @@ impl Engine {
         let mut dumps: Vec<emu::EmuDump> = Vec::new();
         let mut dumps_cut = false;
         // Whether every run that was due ran and ended by itself (D-246): only then may clean
-        // dumps lower the packer indicators.
-        let mut emulation_complete = true;
+        // dumps lower the packer indicators. A candidate search that was cut may have missed
+        // a run that was due.
+        let mut emulation_complete = infector.incomplete.is_none();
         for candidate in runs {
             let label = candidate.map(|c| infector.describe(c));
             let prefix = candidate.map_or_else(String::new, |c| {
@@ -2328,7 +2331,11 @@ impl Engine {
                 }
                 candidate_runs_left = candidate_runs_left.saturating_sub(1);
             }
-            let configured = if candidate.is_some() {
+            // A candidate at the entry point of an object with a packing indication is also
+            // the entry-point run that indication owes: it gets that run's limits.
+            let stands_in =
+                packed && candidate.is_some_and(|c| c.hook == pe::infector::Hook::EntryPoint);
+            let configured = if candidate.is_some() && !stands_in {
                 config.infector_limits
             } else {
                 config.limits
