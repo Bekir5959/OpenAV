@@ -862,7 +862,7 @@ fn unpacked_program(len: usize) -> Vec<u8> {
 /// The facts of a run like the real UPX one (Windows CI run 66): the stub patches one byte of
 /// itself and runs it, unpacks a program of `len` bytes over the image and jumps into it; the
 /// unpacked program then calls `RtlFlsGetValue2`, which the emulator does not implement, from
-/// `caller` (the return address), and the emulator stops there.
+/// `caller` (the address of the calling instruction), and the emulator stops there.
 fn unpacks_then_calls_an_unimplemented_api(len: usize, caller: u64) -> Facts {
     Facts {
         events: vec![
@@ -911,8 +911,44 @@ fn tiny_stub_calls_an_unimplemented_api(_sample: &[u8]) -> Facts {
     facts
 }
 
+/// Audit H-1: the E-2 decoy padded up to the size of the file. A harmless stub half as large
+/// as the file is written, `padding` fills the region to the size the UPX-like run has, the
+/// stub runs and calls the unimplemented API from inside the region.
+fn padded_stub(sample: &[u8], padding: fn(usize) -> Vec<u8>) -> Facts {
+    let len = sample.len() + 0x1000;
+    let stub = sample.len() / 2;
+    let mut facts = unpacks_then_calls_an_unimplemented_api(len, UNPACKED_AT + 0x80);
+    let mut region = unpacked_program(stub);
+    region.extend(padding(len - stub));
+    assert_eq!(region.len(), len);
+    facts.dumps[1].1 = region;
+    facts
+}
+
+/// The stub padded with zeros.
+fn stub_padded_with_zeros(sample: &[u8]) -> Facts {
+    padded_stub(sample, |len| vec![0; len])
+}
+
+/// The stub padded with data that is still packed (noise, as an encrypted payload looks).
+fn stub_padded_with_packed_data(sample: &[u8]) -> Facts {
+    padded_stub(sample, |len| {
+        let mut x = 0x2545_f491_4f6c_dd1d_u64;
+        std::iter::repeat_with(|| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 32) as u8
+        })
+        .take(len)
+        .collect()
+    })
+}
+
 /// A full-size clean region is written and run, but the unimplemented API is called from the
 /// packer's own code in the file (outside every dump): the unpacked program did not take over.
+/// This is also what a forged return address looks like since D-254 (audit M-1): the packer's
+/// `push <address in the dump>; jmp [API]` is reported at the `jmp`, in the packer's code.
 fn the_packer_itself_calls_an_unimplemented_api(sample: &[u8]) -> Facts {
     unpacks_then_calls_an_unimplemented_api(sample.len() + 0x1000, STUB_PATCH_AT + 0x40)
 }
@@ -1019,11 +1055,13 @@ fn a_run_that_hands_over_to_the_unpacked_program_caps_the_packer_indicators() {
     }
 }
 
-/// D-253, the other side (audit E-2 stays closed): a run that stops at an unimplemented API
-/// lowers nothing unless the unpacked program itself made the call. The decoy of E-2 — a tiny
-/// harmless stub that calls the API before the real payload is unpacked —, a call from the
-/// packer's own code, a budget or a fault after a full-size region, and a call from a part of
-/// the region that was never dumped all keep every packer point.
+/// D-253 and D-254, the other side: a run that stops at an unimplemented API lowers nothing
+/// unless the unpacked program itself made the call. The decoy of E-2 — a tiny harmless stub
+/// that calls the API before the real payload is unpacked —, the same stub padded up to the
+/// size of the file with zeros or with data that is still packed (audit H-1: the region is as
+/// large as the UPX-like one, but it holds no program of that size), a call from the packer's
+/// own code, a budget or a fault after a full-size region, and a call from a part of the
+/// region that was never dumped all keep every packer point.
 #[test]
 fn a_stop_that_is_not_a_handover_does_not_cap_the_packer_indicators() {
     let upx = upx_named_pe();
@@ -1038,8 +1076,14 @@ fn a_stop_that_is_not_a_handover_does_not_cap_the_packer_indicators() {
         &upx,
     );
     assert!(packer_points(&static_only) > 35);
-    let responders: [(fake_emu::Respond, &str, usize); 5] = [
+    let responders: [(fake_emu::Respond, &str, usize); 7] = [
         (tiny_stub_calls_an_unimplemented_api, "tiny stub", 1),
+        (stub_padded_with_zeros, "stub padded with zeros", 2),
+        (
+            stub_padded_with_packed_data,
+            "stub padded with packed data",
+            2,
+        ),
         (
             the_packer_itself_calls_an_unimplemented_api,
             "call from the packer",
@@ -1080,6 +1124,73 @@ fn a_stop_that_is_not_a_handover_does_not_cap_the_packer_indicators() {
         for child in &r.children {
             assert_eq!(child.verdict, Verdict::Clean, "{what}: {}", child.name);
         }
+    }
+}
+
+/// A clean dump whose region is one byte longer than the dump; the sample then exits.
+fn exits_after_a_region_with_a_short_dump(_sample: &[u8]) -> Facts {
+    let mut facts = clean_dump(&[]);
+    for event in &mut facts.events {
+        if let Event::WriteExecute { size, .. } = event {
+            *size += 1;
+        }
+    }
+    facts
+}
+
+/// A region was written and run, the sample exits, and nothing of the region was dumped.
+fn exits_after_a_region_without_a_dump(_sample: &[u8]) -> Facts {
+    let mut facts = clean_dump(&[]);
+    facts.events.push(Event::WriteExecute {
+        address: UNPACKED_AT,
+        size: 0x2000,
+    });
+    facts
+}
+
+/// Audit H-2 (D-254): a run that ended by itself caps the packer indicators only when every
+/// region it wrote and ran was dumped whole. A sample that makes the tail of its payload
+/// unreadable for the dump (execute-only or unmapped pages) and exits kept a clean prefix as
+/// its only dump and earned the cap; now the object is `Partial` with the reason and keeps
+/// every packer point.
+#[test]
+fn a_dump_shorter_than_the_region_that_ran_does_not_cap_the_packer_indicators() {
+    let upx = upx_named_pe();
+    let responders: [(fake_emu::Respond, &str, String); 2] = [
+        (
+            exits_after_a_region_with_a_short_dump,
+            "short dump",
+            format!("emulation dump shorter than the region that ran at 0x{DUMP_AT:X}"),
+        ),
+        (
+            exits_after_a_region_without_a_dump,
+            "missing dump",
+            format!("emulation dump shorter than the region that ran at 0x{UNPACKED_AT:X}"),
+        ),
+    ];
+    for (respond, what, reason) in responders {
+        let (worker, count) = fake_worker(respond);
+        let r = scan(&engine(worker, 4), "u.exe", &upx);
+        assert_eq!(launched(&count), 1, "{what}");
+        assert_eq!(r.status, ScanStatus::partial(reason), "{what}");
+        assert_eq!((r.verdict, r.score), (Verdict::Clean, 35), "{what}");
+        assert!(
+            r.signals.iter().all(|s| !s.reason.contains("counted")),
+            "{what}: {:?}",
+            r.signals
+        );
+        let info = r
+            .signals
+            .iter()
+            .find(|s| s.id == EMU_UNPACKED_CLEAN_ID)
+            .unwrap_or_else(|| panic!("{what}: {:?}", r.signals));
+        assert!(
+            info.reason.contains("the emulation did not complete"),
+            "{what}: {}",
+            info.reason
+        );
+        assert_eq!(r.children.len(), 1, "{what}");
+        assert_eq!(r.children[0].verdict, Verdict::Clean, "{what}");
     }
 }
 

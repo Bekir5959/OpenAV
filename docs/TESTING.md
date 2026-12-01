@@ -263,6 +263,18 @@ The target CPU baseline is x86-64-v1 (SSE2). Release binaries must also run on o
   (`a_stop_that_is_not_a_handover_does_not_cap_the_packer_indicators`); the predicate itself in
   `emu::tests` (`other_stops_never_count_as_a_handover`); the worker dumps a range across
   adjacent maps (`av-emu-worker` `a_dump_follows_its_range_across_adjacent_maps`).
+- **Second reading of the handover rule (D-254):** a stub padded up to the size of the file
+  with zeros, one repeated byte or packed data is no handover
+  (`emu::tests::a_padded_stub_never_counts_as_a_handover`, thresholds pinned in
+  `program_bytes_counts_only_blocks_that_look_like_a_program`; engine:
+  `a_stop_that_is_not_a_handover_does_not_cap_the_packer_indicators`); a region that ran
+  without its whole dump is `Partial` and caps nothing
+  (`emu::tests::a_region_that_ran_without_its_whole_dump_is_partial`,
+  `a_dump_shorter_than_the_region_that_ran_does_not_cap_the_packer_indicators`); the worker
+  dumps pages the sample made execute-only or inaccessible
+  (`av-emu-worker` `a_dump_does_not_depend_on_the_guest_read_permission`) and reports an API
+  stop at the calling instruction, not at the return address on the emulated stack
+  (`an_api_stop_is_reported_at_the_transferring_instruction`).
 - **Real worker, Windows only** (`#[cfg(windows)]`, normal test step): the testkit write → execute
   PE (x64 and x86) is Malicious with the EICAR detection at `x.exe / <emu-dump:0x…>`. Debug
   builds of the emulator are slow, so these tests raise the wall clock to 60 s and the memory to

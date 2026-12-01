@@ -661,7 +661,7 @@ impl FakeWorker {
         }));
     }
 
-    /// An unimplemented API whose call returns to `address`.
+    /// An unimplemented API called by the instruction at `address`.
     fn api_stop(&mut self, address: u64) {
         self.send(FromWorker::Event(EmuEvent::Unsupported {
             what: EmuUnsupported::Api,
@@ -670,10 +670,39 @@ impl FakeWorker {
         }));
     }
 
-    /// The dump of the whole unpacked region.
+    /// The dump of the whole unpacked region: one repeated byte (no program content).
     fn unpacked_dump(&mut self) {
         self.dump(UNPACKED.0, &[0x90; UNPACKED.1]);
     }
+
+    /// The dump of the whole unpacked region with content that looks like a program.
+    fn unpacked_program_dump(&mut self) {
+        self.dump(UNPACKED.0, &program_like(UNPACKED.1, 0));
+    }
+}
+
+/// A deterministic byte stream (xorshift64) for dump contents.
+fn stream(len: usize, seed: u64) -> impl Iterator<Item = u8> {
+    let mut x = seed | 1;
+    std::iter::repeat_with(move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 32) as u8
+    })
+    .take(len)
+}
+
+/// `len` bytes in the entropy range of code and its tables (64 byte values: 6 bits per byte).
+fn program_like(len: usize, seed: u64) -> Vec<u8> {
+    stream(len, 0x9e37_79b9_7f4a_7c15 ^ seed)
+        .map(|b| b & 0x3f)
+        .collect()
+}
+
+/// `len` bytes that look like packed or encrypted data (close to 8 bits per byte).
+fn packed_like(len: usize) -> Vec<u8> {
+    stream(len, 0x0123_4567_89ab_cdef).collect()
 }
 
 #[test]
@@ -693,7 +722,7 @@ fn a_run_stopped_by_the_unpacked_program_calling_an_api_handed_over() {
         w.api_stop(0x5010);
         w.api_stop(0x503f);
         w.dump(0x9000, &[0xfc]);
-        w.unpacked_dump();
+        w.unpacked_program_dump();
         w.done(EmuStatus::Unsupported, 10);
     });
     assert_eq!(
@@ -710,34 +739,34 @@ fn a_run_stopped_by_the_unpacked_program_calling_an_api_handed_over() {
 #[test]
 fn other_stops_never_count_as_a_handover() {
     let cases: [(&str, Script); 12] = [
-        ("the call returns behind the dump", |w| {
+        ("the call is made behind the dump", |w| {
             w.unpacked(64);
             w.api_stop(0x5040);
-            w.unpacked_dump();
+            w.unpacked_program_dump();
             w.done(EmuStatus::Unsupported, 10);
         }),
-        ("the call returns in front of the dump", |w| {
+        ("the call is made in front of the dump", |w| {
             w.unpacked(64);
             w.api_stop(0x4fff);
-            w.unpacked_dump();
+            w.unpacked_program_dump();
             w.done(EmuStatus::Unsupported, 10);
         }),
         ("a second call comes from outside the dump", |w| {
             w.unpacked(64);
             w.api_stop(0x5010);
             w.api_stop(0x40_1000);
-            w.unpacked_dump();
+            w.unpacked_program_dump();
             w.done(EmuStatus::Unsupported, 10);
         }),
-        ("the call has no return address", |w| {
+        ("the call has no known call site", |w| {
             w.unpacked(64);
             w.api_stop(0);
-            w.unpacked_dump();
+            w.unpacked_program_dump();
             w.done(EmuStatus::Unsupported, 10);
         }),
         ("nothing unsupported was reported", |w| {
             w.unpacked(64);
-            w.unpacked_dump();
+            w.unpacked_program_dump();
             w.done(EmuStatus::Unsupported, 10);
         }),
         ("an unsupported instruction as well", |w| {
@@ -748,7 +777,7 @@ fn other_stops_never_count_as_a_handover() {
                 address: 0x5020,
                 name: "vpgatherdd".to_owned(),
             }));
-            w.unpacked_dump();
+            w.unpacked_program_dump();
             w.done(EmuStatus::Unsupported, 10);
         }),
         ("a budget ran out as well", |w| {
@@ -757,7 +786,7 @@ fn other_stops_never_count_as_a_handover() {
             w.send(FromWorker::Event(EmuEvent::BudgetExhausted(
                 EmuBudget::Trace,
             )));
-            w.unpacked_dump();
+            w.unpacked_program_dump();
             w.done(EmuStatus::Unsupported, 10);
         }),
         ("the run ended at the instruction budget", |w| {
@@ -765,19 +794,19 @@ fn other_stops_never_count_as_a_handover() {
             w.send(FromWorker::Event(EmuEvent::BudgetExhausted(
                 EmuBudget::Instructions,
             )));
-            w.unpacked_dump();
+            w.unpacked_program_dump();
             w.done(EmuStatus::BudgetExhausted, 10);
         }),
         ("the run faulted after the call", |w| {
             w.unpacked(64);
             w.api_stop(0x5010);
-            w.unpacked_dump();
+            w.unpacked_program_dump();
             w.done(EmuStatus::Faulted, 10);
         }),
         ("the dump is shorter than the region that ran", |w| {
             w.unpacked(65);
             w.api_stop(0x5010);
-            w.unpacked_dump();
+            w.unpacked_program_dump();
             w.done(EmuStatus::Unsupported, 10);
         }),
         ("the dumped bytes were written but never run", |w| {
@@ -786,7 +815,7 @@ fn other_stops_never_count_as_a_handover() {
                 size: 64,
             }));
             w.api_stop(0x5010);
-            w.unpacked_dump();
+            w.unpacked_program_dump();
             w.done(EmuStatus::Unsupported, 10);
         }),
         ("there is no dump", |w| {
@@ -827,6 +856,174 @@ fn other_stops_never_count_as_a_handover() {
     });
     assert!(has_reason(&violation, "protocol violation"));
     assert!(!violation.handed_over(3));
+}
+
+/// Audit H-1 (D-254): the size of the dump alone does not make it the unpacked program. A
+/// stub that pads its decoy up to the size of the file — with zeros, with one repeated byte,
+/// or with a copy of data that is still packed — and calls an unimplemented API from there
+/// satisfied "at least as large as the sample" at no cost. Only bytes in blocks that look like
+/// a program count towards that size.
+#[test]
+fn a_padded_stub_never_counts_as_a_handover() {
+    const AT: u64 = 0x1_4000_1000;
+    const LEN: usize = 0x6000;
+    const REST: usize = LEN - PROGRAM_BLOCK;
+    /// What the region holds.
+    type Content = fn() -> Vec<u8>;
+    /// A run whose one region is `LEN` bytes of `content`, with the stop called from it.
+    fn padded(content: Content) -> EmuOutcome {
+        let data = content();
+        assert_eq!(data.len(), LEN);
+        let mut outcome = EmuOutcome::new();
+        outcome.events = vec![
+            EmuEvent::WriteExecute {
+                address: AT + 0x10,
+                size: LEN as u64,
+            },
+            EmuEvent::Unsupported {
+                what: EmuUnsupported::Api,
+                address: AT + 0x20,
+                name: "RtlFlsGetValue2".to_owned(),
+            },
+        ];
+        outcome.dumps = vec![EmuDump { address: AT, data }];
+        outcome.final_status = Some(EmuStatus::Unsupported);
+        outcome.apply_final_status("");
+        outcome
+    }
+    /// A harmless decoy of one block in front of `padding`.
+    fn decoy_then(padding: Vec<u8>) -> Vec<u8> {
+        let mut data = program_like(PROGRAM_BLOCK, 1);
+        data.extend(padding);
+        data
+    }
+    // The program: every block counts, so a sample of up to LEN bytes handed over.
+    let program = padded(|| program_like(LEN, 2));
+    assert_eq!(program_bytes(&program.dumps[0].data), LEN);
+    assert!(program.handed_over(LEN));
+    assert!(!program.handed_over(LEN + 1));
+    // The paddings: the dump is as large as before, at most the decoy block counts.
+    let paddings: [(&str, Content); 5] = [
+        ("zeros", || decoy_then(vec![0; REST])),
+        ("one repeated byte", || decoy_then(vec![0xcc; REST])),
+        ("still-packed data", || decoy_then(packed_like(REST))),
+        ("zeros with a few bytes set", || {
+            let mut padding = vec![0; REST];
+            for (i, byte) in padding.iter_mut().enumerate().step_by(16) {
+                *byte = (i / 16) as u8;
+            }
+            decoy_then(padding)
+        }),
+        ("packed data from the first byte", || packed_like(LEN)),
+    ];
+    for (what, content) in paddings {
+        let outcome = padded(content);
+        assert_eq!(outcome.dumps[0].data.len(), LEN, "{what}");
+        let counted = program_bytes(&outcome.dumps[0].data);
+        assert!(counted <= PROGRAM_BLOCK, "{what}: {counted}");
+        // Under the size rule alone every one of these handed over for a LEN-byte sample.
+        assert!(!outcome.handed_over(LEN), "{what}");
+        assert!(!outcome.handed_over(PROGRAM_BLOCK + 1), "{what}");
+    }
+}
+
+/// The content check of D-254: which blocks count as a program, and the pinned thresholds.
+#[test]
+fn program_bytes_counts_only_blocks_that_look_like_a_program() {
+    assert_eq!(Entropy::new(3.0), Some(PROGRAM_ENTROPY_MIN));
+    assert_eq!(Entropy::new(7.2), Some(PROGRAM_ENTROPY_MAX));
+    assert_eq!(PROGRAM_BLOCK, 4096);
+    assert_eq!(program_bytes(&[]), 0);
+    assert_eq!(program_bytes(&vec![0; 3 * PROGRAM_BLOCK]), 0);
+    assert_eq!(program_bytes(&packed_like(3 * PROGRAM_BLOCK)), 0);
+    assert_eq!(
+        program_bytes(&program_like(3 * PROGRAM_BLOCK + 100, 3)),
+        3 * PROGRAM_BLOCK + 100
+    );
+    // Text counts as well; each block is judged on its own.
+    let text: Vec<u8> = b"the unpacked program: nothing to see here\n"
+        .iter()
+        .copied()
+        .cycle()
+        .take(2 * PROGRAM_BLOCK)
+        .collect();
+    assert_eq!(program_bytes(&text), 2 * PROGRAM_BLOCK);
+    let mut mixed = program_like(PROGRAM_BLOCK, 4);
+    mixed.extend(vec![0; PROGRAM_BLOCK]);
+    mixed.extend(packed_like(PROGRAM_BLOCK));
+    mixed.extend(program_like(10, 5));
+    assert_eq!(program_bytes(&mixed), PROGRAM_BLOCK + 10);
+}
+
+/// Audit H-2 (D-254): a write → execute region must come with its whole dump. A sample that
+/// keeps part of what it ran out of the dump (memory the worker could not read to the end of
+/// the region) no longer leaves a run that "ended by itself" complete on a clean prefix.
+#[test]
+fn a_region_that_ran_without_its_whole_dump_is_partial() {
+    const SHORT: &str = "emulation dump shorter than the region that ran at 0x5008";
+    // The dump is one byte shorter than the region.
+    let short = run(|w| {
+        assert!(w.accept());
+        w.unpacked(65);
+        w.unpacked_dump();
+        w.done(EmuStatus::Exited, 10);
+    });
+    assert_eq!(reasons(&short), [SHORT.to_owned()]);
+    assert!(!short.is_complete());
+    assert_eq!(short.dumps.len(), 1);
+    // No dump at all (nothing of the region could be read).
+    let missing = run(|w| {
+        assert!(w.accept());
+        w.unpacked(64);
+        w.done(EmuStatus::Exited, 10);
+    });
+    assert_eq!(reasons(&missing), [SHORT.to_owned()]);
+    // A dump of the right size that does not hold the executed address.
+    let elsewhere = run(|w| {
+        assert!(w.accept());
+        w.unpacked(64);
+        w.dump(0x7000, &[0x90; 64]);
+        w.done(EmuStatus::Exited, 10);
+    });
+    assert_eq!(reasons(&elsewhere), [SHORT.to_owned()]);
+    // Two regions, one whole and one cut: the cut one is named.
+    let one_of_two = run(|w| {
+        assert!(w.accept());
+        w.unpacked(64);
+        w.send(FromWorker::Event(EmuEvent::WriteExecute {
+            address: 0x9000,
+            size: 0x2000,
+        }));
+        w.unpacked_dump();
+        w.dump(0x9000, &[0x90; 0x1000]);
+        w.done(EmuStatus::Exited, 10);
+    });
+    assert_eq!(
+        reasons(&one_of_two),
+        ["emulation dump shorter than the region that ran at 0x9000".to_owned()]
+    );
+    // The whole region: complete.
+    let whole = run(|w| {
+        assert!(w.accept());
+        w.unpacked(64);
+        w.unpacked_dump();
+        w.done(EmuStatus::Exited, 10);
+    });
+    assert!(whole.is_complete(), "{whole:?}");
+    // A dump cut by the dump budget keeps its budget reason and gets no second one.
+    let budget = run(|w| {
+        assert!(w.accept());
+        w.unpacked(65);
+        w.send(FromWorker::Event(EmuEvent::BudgetExhausted(
+            EmuBudget::DumpBytes,
+        )));
+        w.unpacked_dump();
+        w.done(EmuStatus::Exited, 10);
+    });
+    assert_eq!(
+        reasons(&budget),
+        ["emulation budget exhausted: dump size limit".to_owned()]
+    );
 }
 
 #[test]

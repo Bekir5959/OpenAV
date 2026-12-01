@@ -179,6 +179,67 @@ fn libmwemu_diagnostics_become_facts() {
 
 // --- configuration pins (D-98 (a), D-105, D-107) -------------------------------------------
 
+/// Audit M-1 (D-254): the unimplemented API that stops a run is reported at the instruction
+/// that transferred to it. libmwemu's diagnostic carries the return address it popped from the
+/// emulated stack, which the sample chooses (`push <address in its dump>; jmp [API]` from the
+/// packer's own code), so that address must not reach the client.
+#[test]
+fn an_api_stop_is_reported_at_the_transferring_instruction() {
+    const FORGED_RETURN: u64 = 0x1_4000_1800; // "inside the dump"
+    const CALL_SITE: u64 = 0x1_4003_c640; // the packer's own code
+    assert!(crate::logcap::install());
+    let stop = |pc: Option<u64>| {
+        crate::logcap::reset();
+        if let Some(pc) = pc {
+            crate::logcap::executing(pc);
+        }
+        log::error!(
+            target: "libmwemu::api::windows::common::fallback",
+            "stopping at unimplemented API 0x7ffe1234 RtlFlsGetValue2 at 0x{FORGED_RETURN:x}: \
+             skipping is disabled or the stack cleanup is unknown"
+        );
+        crate::logcap::take()
+    };
+    let api_at = |address| {
+        vec![Captured::Fact(Event::Unsupported {
+            what: Unsupported::Api,
+            address,
+            name: "RtlFlsGetValue2".to_owned(),
+        })]
+    };
+    assert_eq!(stop(Some(CALL_SITE)), api_at(CALL_SITE));
+    // Before any instruction ran there is no call site: no address, never the forged one.
+    assert_eq!(stop(None), api_at(0));
+    // `reset` forgets the address of the previous emulation.
+    crate::logcap::executing(CALL_SITE);
+    assert_eq!(stop(None), api_at(0));
+
+    // The other diagnostics keep the address they carry (a target in library code, or none).
+    crate::logcap::reset();
+    crate::logcap::executing(CALL_SITE);
+    log::error!(
+        target: "libmwemu",
+        "jump into library code at 0x7ffe0010 that no winapi stub can serve — stopping"
+    );
+    log::warn!(target: "libmwemu", "unhandled import foo.dll!Bar");
+    assert_eq!(
+        crate::logcap::take(),
+        vec![
+            Captured::Fact(Event::Unsupported {
+                what: Unsupported::Api,
+                address: 0x7ffe_0010,
+                name: String::new(),
+            }),
+            Captured::Fact(Event::Unsupported {
+                what: Unsupported::Api,
+                address: 0,
+                name: "foo.dll!Bar".to_owned(),
+            }),
+        ]
+    );
+    crate::logcap::reset();
+}
+
 #[test]
 fn configuration_never_sets_a_windows_version_and_stays_passive() {
     let mut emu = libmwemu::emu64();
@@ -476,6 +537,53 @@ fn a_dump_follows_its_range_across_adjacent_maps() {
     assert_eq!(dumps.len(), 1);
     assert_eq!(dumps[0].address, A + 0x1600);
     assert_eq!(dumps[0].data, &pattern[0x1600..0x1a00]);
+}
+
+/// Audit H-2 (D-254): a dump is an analysis read of the bytes that ran, not a guest read. A
+/// sample that takes the read permission away from part of its payload (`VirtualProtect` to
+/// `PAGE_EXECUTE` is execute-only in libmwemu, `PAGE_NOACCESS` is nothing) still gets the
+/// whole range dumped; before, the dump ended silently at the first such page (or was empty
+/// and dropped), and the clean prefix was all the scanner saw.
+#[test]
+fn a_dump_does_not_depend_on_the_guest_read_permission() {
+    use libmwemu::maps::mem64::Permission;
+    use std::cell::RefCell;
+
+    const A: u64 = 0x0020_0000;
+    let mut emu = libmwemu::emu64();
+    for (name, base) in [("a", A), ("b", A + 0x3000)] {
+        emu.maps
+            .create_map(name, base, 0x3000, Permission::READ_WRITE_EXECUTE)
+            .unwrap();
+    }
+    let pattern: Vec<u8> = (0..0x6000_u32).map(|i| (i % 253) as u8).collect();
+    assert!(emu.maps.write_bytes(A, &pattern));
+    // The second page of "a" becomes execute-only, the third no-access; the whole map "b"
+    // becomes execute-only (a permission of the map, not of a subrange).
+    let a = emu.maps.get_mem_mut("a");
+    assert!(a.set_permission_range(A + 0x1000, 0x1000, Permission::EXECUTE));
+    assert!(a.set_permission_range(A + 0x2000, 0x1000, Permission::NONE));
+    emu.maps
+        .get_mem_mut("b")
+        .set_permission(Permission::EXECUTE);
+    // The guest cannot read there (this is what cut the dump before).
+    assert_eq!(emu.maps.read_byte(A + 0x800), Some(pattern[0x800]));
+    for unreadable in [A + 0x1000, A + 0x2000, A + 0x3000] {
+        assert_eq!(emu.maps.read_byte(unreadable), None, "{unreadable:#x}");
+    }
+
+    // The range starts in the readable page and is first executed in the execute-only one.
+    let collector = RefCell::new(Collector::new(4, 4, 1 << 20, 1 << 20));
+    crate::emulator::dump(&emu, &collector, A + 0x1800, A + 0x800, A + 0x5800);
+    // A range that lies in unreadable memory altogether.
+    crate::emulator::dump(&emu, &collector, A + 0x5900, A + 0x5800, A + 0x6000);
+    let (events, _, dumps) = collector.into_inner().finish();
+    assert_eq!(events, vec![]);
+    assert_eq!(dumps.len(), 2);
+    assert_eq!(dumps[0].address, A + 0x800);
+    assert_eq!(dumps[0].data, &pattern[0x800..0x5800]);
+    assert_eq!(dumps[1].address, A + 0x5800);
+    assert_eq!(dumps[1].data, &pattern[0x5800..0x6000]);
 }
 
 #[test]

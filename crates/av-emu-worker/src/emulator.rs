@@ -17,9 +17,12 @@
 //! - **Facts** come from libmwemu's hooks: CPU writes (`on_memory_write`) and executed
 //!   addresses (`on_pre_instruction`) give write → execute and self-modification
 //!   ([`crate::tracker`]); a written-then-executed range is dumped when it is first executed,
-//!   across the maps it spans ([`read_range`]);
+//!   across the maps it spans and whatever protection the sample gave its pages
+//!   ([`read_range`]);
 //!   exceptions (`on_exception`) and API calls (`on_winapi_call`) are recorded; unimplemented
-//!   APIs/instructions and missing DLLs come from libmwemu's diagnostics ([`crate::logcap`]).
+//!   APIs/instructions and missing DLLs come from libmwemu's diagnostics ([`crate::logcap`]);
+//!   the unimplemented API that stops a run is reported at the instruction that transferred to
+//!   it (D-254).
 //! - **Budgets**: libmwemu stops at the instruction limit; the worker checks the wall clock and
 //!   the emulated memory every [`CHECK_EVERY`] instructions and stops the emulation itself.
 //! - **Panics** (libmwemu has many `unwrap`s) are contained with `catch_unwind`: the outcome is
@@ -412,6 +415,8 @@ fn install_hooks(emu: &mut Emu, eff: &Effective, started: Instant, watch: &Watch
     let max_memory = eff.max_memory;
     let executed = Rc::clone(&watch.executed);
     emu.hooks.on_pre_instruction(move |emu, pc, _ins, _size| {
+        // An unimplemented API met while this instruction executes is reported at `pc`.
+        logcap::executing(pc);
         let region = collector.borrow_mut().on_execute(pc);
         if let Some((start, end)) = region {
             dump(emu, &collector, pc, start, end);
@@ -530,7 +535,12 @@ pub(crate) fn dump(emu: &Emu, collector: &RefCell<Collector>, pc: u64, start: u6
 /// Reads up to `len` bytes of emulated memory at `from`, map after map: every section of an
 /// image is a map of its own, and an in-place unpacker (UPX) writes one range across them, so
 /// a read that ended with the first map left the rest of what was unpacked unscanned (D-253).
-/// Ends early only at the first byte that is not mapped or not readable.
+///
+/// This is an analysis read of the maps' backing bytes, not a guest read: the protection the
+/// sample gave a page does not apply (D-254). libmwemu maps `PAGE_EXECUTE` to execute-only
+/// and `PAGE_NOACCESS` to nothing, so a guest read ended at the first such page and a sample
+/// could keep the tail of what it ran out of its dump. Ends early only at the first byte that
+/// is not mapped; the client then sees a dump shorter than the region that ran.
 fn read_range(emu: &Emu, from: u64, len: u64) -> Vec<u8> {
     let mut bytes = Vec::new();
     let mut at = from;
@@ -544,11 +554,13 @@ fn read_range(emu: &Emu, from: u64, len: u64) -> Vec<u8> {
         if take == 0 {
             break;
         }
-        let chunk = mem.read_bytes(at, take);
-        bytes.extend_from_slice(&chunk);
-        if chunk.len() < take {
+        let Some(chunk) = usize::try_from(at.saturating_sub(mem.get_base()))
+            .ok()
+            .and_then(|offset| mem.get_bytes_range(offset, take))
+        else {
             break;
-        }
+        };
+        bytes.extend_from_slice(&chunk);
         at = at.saturating_add(in_map);
         left = left.saturating_sub(in_map);
     }

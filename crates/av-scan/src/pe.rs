@@ -100,7 +100,7 @@ const SUBSYSTEM_NATIVE: u16 = 1;
 const MAX_SECTIONS: usize = 96;
 /// Executable sections smaller than this are not judged by entropy.
 const MIN_ENTROPY_LEN: usize = 512;
-const CODE_ENTROPY_THRESHOLD: Entropy = Entropy::threshold(7.2);
+pub(crate) const CODE_ENTROPY_THRESHOLD: Entropy = Entropy::threshold(7.2);
 const OVERLAY_ENTROPY_THRESHOLD: Entropy = Entropy::threshold(7.6);
 const OVERLAY_ENTROPY_MIN_LEN: usize = 64 * 1024;
 const FEW_IMPORTS_BELOW: usize = 3;

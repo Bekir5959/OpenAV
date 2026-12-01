@@ -401,7 +401,8 @@ pub enum Event {
     Unsupported {
         /// What it is.
         what: Unsupported,
-        /// Where it was met (0 when there is no address, e.g. a missing file).
+        /// Where it was met (0 when there is no address, e.g. a missing file). For an API
+        /// that stopped the emulation: the instruction that transferred to it.
         address: u64,
         /// Its name (mnemonic, API or file name; at most [`MAX_NAME`] bytes, may be empty).
         name: String,

@@ -7,10 +7,12 @@
 //! `log` facade (and then stops or raises #UD). The worker installs a small logger that keeps
 //! the warnings and errors of the `libmwemu` target which match those messages (at most
 //! [`MAX_CAPTURED`] per emulation, nothing else is formatted or kept) and maps them to
-//! [`Event::Unsupported`]. The message formats are those of the pinned version (`=1.0.2`); they
-//! are re-checked on every version bump (D-105, D-107). If a format ever changes, a fact is lost
-//! but the final status stays honest: the worker reports [`av_emu_proto::Status::Exited`] only on
-//! positive evidence that the sample ended by itself.
+//! [`Event::Unsupported`]; the unimplemented API that stops an emulation is reported at the
+//! address of the instruction that transferred to it, not at the return address libmwemu
+//! prints ([`executing`], D-254). The message formats are those of the pinned version
+//! (`=1.0.2`); they are re-checked on every version bump (D-105, D-107). If a format ever
+//! changes, a fact is lost but the final status stays honest: the worker reports
+//! [`av_emu_proto::Status::Exited`] only on positive evidence that the sample ended by itself.
 //!
 //! The facts are kept **per thread**: libmwemu runs an emulation synchronously on the calling
 //! thread and logs from it, so each emulation sees only its own diagnostics, also when several
@@ -18,7 +20,7 @@
 //! process-wide buffer handing one test's load-time notes to another). The worker program runs
 //! one emulation per process (D-107) either way.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
 
 use av_emu_proto::{Event, MAX_NAME, Unsupported, clip};
@@ -38,6 +40,40 @@ pub enum Captured {
 
 thread_local! {
     static CAPTURED: RefCell<Vec<Captured>> = const { RefCell::new(Vec::new()) };
+    /// Address of the instruction this thread's emulation is executing (0: none yet).
+    static EXECUTING: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Start of libmwemu's diagnostic for the unimplemented API that stops an emulation.
+const API_STOP: &str = "stopping at unimplemented API ";
+
+/// Tells the capture which instruction this thread's emulation is about to execute (the
+/// worker's pre-instruction hook calls it for every instruction).
+pub fn executing(pc: u64) {
+    EXECUTING.set(pc);
+}
+
+/// The fact for the diagnostic `text`, with the address the worker reports for it.
+///
+/// For the unimplemented API that stops the emulation, libmwemu prints the return address it
+/// popped from the emulated stack. The sample chooses that value (`push <address>` followed
+/// by `jmp [API]`), so it says nothing about who made the call. The diagnostic is written
+/// while the transferring instruction (`call`, `jmp` or `ret`) executes: the address reported
+/// is that instruction's ([`executing`]), which the sample cannot forge (D-254). It is 0 when
+/// no instruction has executed yet.
+fn fact(text: &str) -> Option<Captured> {
+    match parse(text)? {
+        Captured::Fact(Event::Unsupported {
+            what: Unsupported::Api,
+            name,
+            ..
+        }) if text.starts_with(API_STOP) => Some(Captured::Fact(Event::Unsupported {
+            what: Unsupported::Api,
+            address: EXECUTING.get(),
+            name,
+        })),
+        other => Some(other),
+    }
 }
 static INSTALLED: OnceLock<bool> = OnceLock::new();
 
@@ -53,7 +89,7 @@ impl log::Log for Capture {
             return;
         }
         let text = record.args().to_string();
-        if let Some(captured) = parse(&text) {
+        if let Some(captured) = fact(&text) {
             CAPTURED.with_borrow_mut(|list| {
                 if list.len() < MAX_CAPTURED && !list.contains(&captured) {
                     list.push(captured);
@@ -80,9 +116,10 @@ pub fn install() -> bool {
     })
 }
 
-/// Clears this thread's facts before an emulation.
+/// Clears this thread's facts and its executing address before an emulation.
 pub fn reset() {
     CAPTURED.with_borrow_mut(Vec::clear);
+    EXECUTING.set(0);
 }
 
 /// Takes the facts this thread captured since [`reset`].
@@ -124,11 +161,14 @@ fn unsupported(what: Unsupported, address: u64, text: &str) -> Captured {
     })
 }
 
-/// Parses one libmwemu 1.0.2 diagnostic (see the module documentation for the formats).
+/// Parses one libmwemu 1.0.2 diagnostic (see the module documentation for the formats). The
+/// addresses are the ones the text carries; the capture replaces the one of the API stop
+/// ([`executing`]).
 #[must_use]
 pub fn parse(text: &str) -> Option<Captured> {
     // common/fallback.rs: "stopping at unimplemented API 0x{addr} {api} at 0x{rip}: {reason}"
-    if let Some(rest) = text.strip_prefix("stopping at unimplemented API ") {
+    // (`rip` is the return address popped from the emulated stack).
+    if let Some(rest) = text.strip_prefix(API_STOP) {
         let mut parts = rest.split(' ');
         let _api_addr = parts.next()?;
         let api = parts.next()?;
