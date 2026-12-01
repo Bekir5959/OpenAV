@@ -66,6 +66,34 @@ fn ipc_status_ping_and_alarms() {
         "progress",
         || matches!(call(&inst.endpoint, &Request::Ping), Response::Pong { progress, .. } if progress > first),
     );
+    // The watchdog resends an alarm whose answer timed out: recorded once (D-259).
+    let resent = Request::ReportAlarm {
+        kind: "service.restarted".into(),
+        detail: "the service (pid 1) did not answer; restarted".into(),
+    };
+    let watchdog = av_ipc::policy::ClientIdentity {
+        peer: av_ipc::PeerInfo {
+            pid: std::process::id(),
+            image: std::env::current_exe().unwrap(),
+            user: String::new(),
+            admin: true,
+            session: None,
+        },
+        role: av_ipc::policy::ClientRole::Watchdog,
+    };
+    for _ in 0..2 {
+        assert!(matches!(
+            core.handle(resent.clone(), &watchdog),
+            Response::Done { .. }
+        ));
+    }
+    assert_eq!(
+        records(&core)
+            .iter()
+            .filter(|r| r.kind == "service.restarted" && r.source == "watchdog")
+            .count(),
+        1
+    );
     core.alarm("test.alarm", "an alarm for the alarms verb");
     match call(&inst.endpoint, &Request::Alarms { since: 0, max: 256 }) {
         Response::Alarms { records, head } => {
@@ -175,4 +203,24 @@ fn a_worker_that_failed_to_start_is_started_again_when_needed() {
     assert_eq!(report.verdict, av_core::Verdict::Malicious);
     assert_ne!(core.fingerprint(), [0; 32]);
     assert!(records(&core).iter().any(|r| r.kind == "worker.restarted"));
+}
+
+/// The judge path (Phase 9.5 WP 0): a scan of bytes in memory gives the worker's verdict and
+/// leaves no trace: no record, no alarm, no file, no quarantine.
+#[test]
+fn scan_bytes_judges_without_side_effects() {
+    let inst = Install::new();
+    let core = inst.start();
+    let before = core.status();
+    let report = core.scan_bytes("eicar.com", &av_testkit::eicar()).unwrap();
+    assert_eq!(report.verdict, av_core::Verdict::Malicious);
+    let clean = core.scan_bytes("plain.txt", b"just some text").unwrap();
+    assert_eq!(clean.verdict, av_core::Verdict::Clean);
+    let after = core.status();
+    assert_eq!(after.log.head_seq, before.log.head_seq);
+    assert_eq!(after.alarms, before.alarms);
+    let entries = std::fs::read_dir(core.layout().quarantine_dir())
+        .map(|d| d.count())
+        .unwrap_or(0);
+    assert_eq!(entries, 0, "nothing was quarantined");
 }

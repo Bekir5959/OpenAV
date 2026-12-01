@@ -31,7 +31,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use av_scan::engine::{Engine, Origin};
 
 use crate::proto::{MAX_BODY, Request, Response};
-use crate::report::WorkerReport;
+use crate::report::{MatchReport, WorkerReport};
 
 /// Program name of the worker (`av-worker[.exe]`).
 pub const WORKER_NAME: &str = "av-worker";
@@ -74,6 +74,29 @@ pub fn serve(engine: &Engine, input: &mut dyn Read, output: &mut dyn Write) -> R
                     Err(_) => Response::Failed {
                         id,
                         message: "the engine panicked".into(),
+                    },
+                };
+                send(output, &response)?;
+            }
+            Ok(Request::Match {
+                id,
+                label: _,
+                timeout_ms,
+                data,
+            }) => {
+                // The rules get three quarters of the deadline, so a slow scan is answered as
+                // incomplete before the service kills the worker at the deadline itself.
+                let budget =
+                    std::time::Duration::from_millis(u64::from(timeout_ms).saturating_mul(3) / 4);
+                let matched = catch_unwind(AssertUnwindSafe(|| {
+                    let (signals, status) = engine.rules().scanner().scan(&data, budget);
+                    MatchReport::from_scan(&signals, &status)
+                }));
+                let response = match matched {
+                    Ok(report) => Response::Matched { id, report },
+                    Err(_) => Response::Failed {
+                        id,
+                        message: "the rules panicked".into(),
                     },
                 };
                 send(output, &response)?;
@@ -133,6 +156,43 @@ mod tests {
         }
         match next() {
             Response::Result { id: 2, report } => assert_eq!(report.verdict, Verdict::Clean),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn match_runs_the_rules_alone() {
+        let engine = engine::build_engine(None).unwrap();
+        let mut input = Vec::new();
+        for (id, data) in [(1u64, av_testkit::eicar()), (2, b"hello".to_vec())] {
+            let body = proto::encode_match(id, "pid 1 region 0x1000", 2000, &data).unwrap();
+            proto::write_frame(&mut input, &body).unwrap();
+        }
+        let mut output = Vec::new();
+        serve(&engine, &mut &input[..], &mut output).unwrap();
+        let mut r = &output[..];
+        let mut next = || {
+            proto::decode_response(&proto::read_frame(&mut r, MAX_BODY).unwrap().unwrap()).unwrap()
+        };
+        let _ready = next();
+        match next() {
+            Response::Matched { id: 1, report } => {
+                assert!(report.complete);
+                let (signals, _) = report.to_signals();
+                assert!(
+                    signals
+                        .iter()
+                        .any(|s| s.direction == av_core::Direction::Malicious),
+                    "{signals:?}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        match next() {
+            Response::Matched { id: 2, report } => {
+                assert!(report.complete);
+                assert!(report.signals.is_empty());
+            }
             other => panic!("{other:?}"),
         }
     }

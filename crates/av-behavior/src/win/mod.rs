@@ -335,6 +335,21 @@ pub fn run_etw_sensor(
     sink: &mut dyn FnMut(Event) -> bool,
     stop: &AtomicBool,
 ) -> Result<EtwStats, EtwError> {
+    run_etw_sensor_ticking(cfg, sink, &mut || {}, stop)
+}
+
+/// [`run_etw_sensor`] that also calls `tick` about once a second from the pump loop, whether
+/// or not events arrive (Phase 9.5 WP 0: time-driven work such as deferred rollbacks and
+/// progress counters must not wait for the next event).
+///
+/// # Errors
+/// As [`run_etw_sensor`].
+pub fn run_etw_sensor_ticking(
+    cfg: &EtwConfig,
+    sink: &mut dyn FnMut(Event) -> bool,
+    tick: &mut dyn FnMut(),
+    stop: &AtomicBool,
+) -> Result<EtwStats, EtwError> {
     if cfg.channel_capacity == 0 {
         return Err(EtwError::InvalidConfig(
             "channel_capacity must be > 0".to_owned(),
@@ -423,6 +438,7 @@ pub fn run_etw_sensor(
                     stats.session_stopped_externally = true;
                 }
                 c.norm.report_losses(now_filetime(), &mut c.out);
+                tick();
             }
             if ended.load(Ordering::SeqCst) > 0 {
                 stats.session_stopped_externally = true;

@@ -97,3 +97,25 @@ both the service host and the UI).
   with the service, Driver Verifier, one-hour run) remain; the MINOR lists of both audit reports
   await the maintainer.
 - **Last audited commit:** 183b58f (Phases 6.5 and 7); 41eaaae (Phases 8–11).
+
+### Progress (WP M)
+
+- WP M done on Linux (D-258; commits b1e9f3c, b7cb7fd, 60221d2 and the fuzz lock); full
+  `ci.yml` run 70 on OpenAV `golden/driver-load` is the Windows check. Deferred items of D-258
+  are assigned to WP 1 (M-06, M-42), WP A (M-15), WP C (M-26) and WP D (alarms across rotation).
+
+### Progress (WP 0)
+
+- (a) `run_etw_sensor_ticking` calls a tick at least once a second; `guard run` on Windows
+  ticks the guard (312ee4f). The session name was already configurable
+  (`EtwConfig::session_name`); the service sets its own in WP A.
+- (d) `ServiceCore::scan_bytes`, the judge path without side effects (10a6b66).
+- (c) worker `Match` request: YARA alone over a chunk, own deadline, `MatchReport`,
+  `WorkerPool::match_bytes`, fuzz target extended (b76c5e0).
+- CI run 70 (WP M tree): Linux failed `killed_and_frozen_services_are_restarted_with_an_alarm`;
+  fixed by recording a resent watchdog alarm once (D-259, 963f83c).
+- (b) the guard for the service: thread confinement check, retention caps and running journal
+  compaction, persisted canaries, behaviour-only mode, `Guard::external`, injected quarantine
+  store, judge deadline and cache (D-260, T-308, T-309).
+- Next: a full `ci.yml` run of the WP 0 tree; then WP 1 (component registry; also M-06, M-42).
+

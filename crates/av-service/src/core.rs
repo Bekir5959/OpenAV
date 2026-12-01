@@ -167,6 +167,9 @@ pub(crate) struct RtStats {
     pub(crate) lost: AtomicU64,
 }
 
+/// Watchdog alarms remembered for de-duplication (each names its own episode and pid).
+const WATCHDOG_SEEN: usize = 64;
+
 pub(crate) struct Inner {
     pub(crate) opts: CoreOptions,
     pub(crate) layout: Layout,
@@ -190,6 +193,9 @@ pub(crate) struct Inner {
     limiter: Mutex<Limiter>,
     /// Automatic quarantines in the current minute (window start, count), D-258.
     quarantines: Mutex<(Instant, u32)>,
+    /// The newest watchdog alarms recorded (kind, detail): the watchdog delivers at least once
+    /// and resends an alarm whose answer timed out, so the same alarm is recorded once (D-259).
+    watchdog_seen: Mutex<std::collections::VecDeque<(String, String)>>,
     quarantine: Mutex<Option<av_quarantine::Store>>,
     pub(crate) rt: RtStats,
     integrity_ok: AtomicBool,
@@ -284,6 +290,7 @@ impl ServiceCore {
                 wake: (Mutex::new(false), Condvar::new()),
                 limiter: Mutex::new(Limiter::default()),
                 quarantines: Mutex::new((Instant::now(), 0)),
+                watchdog_seen: Mutex::new(std::collections::VecDeque::new()),
                 quarantine: Mutex::new(None),
                 rt: RtStats::default(),
                 integrity_ok: AtomicBool::new(true),
@@ -1088,9 +1095,29 @@ impl ServiceCore {
                 },
             },
             Request::ReportAlarm { kind, detail } => {
-                self.record(Entry::new(Severity::Alarm, &kind, "watchdog", &detail));
+                let fresh = {
+                    let mut seen = lock(&self.inner.watchdog_seen);
+                    let key = (kind.clone(), detail.clone());
+                    if seen.contains(&key) {
+                        false
+                    } else {
+                        if seen.len() >= WATCHDOG_SEEN {
+                            seen.pop_front();
+                        }
+                        seen.push_back(key);
+                        true
+                    }
+                };
+                if fresh {
+                    self.record(Entry::new(Severity::Alarm, &kind, "watchdog", &detail));
+                }
                 Response::Done {
-                    message: "recorded".into(),
+                    message: if fresh {
+                        "recorded"
+                    } else {
+                        "already recorded"
+                    }
+                    .into(),
                 }
             }
         }
@@ -1253,12 +1280,11 @@ impl ServiceCore {
             av_update::hex(&h.finalize())
         };
         data.truncate(limit);
-        let pool = self.pool_or_restart()?;
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let mut report = pool.scan(&name, &data).map_err(|e| e.to_string())?;
+        let mut report = self.scan_bytes(&name, &data)?;
         report.sha256 = full_sha256;
         if truncated {
             report.complete = false;
@@ -1272,6 +1298,18 @@ impl ServiceCore {
             self.respond(path, &report);
         }
         Ok(report)
+    }
+
+    /// Scans `data` (named `name`) through the sandboxed worker pool and returns the report,
+    /// with no side effect: no response, no record, no real-time counter (Phase 9.5 WP 0; the
+    /// judge of the guard and the driver dispatcher use it). At most the worker limit is sent.
+    ///
+    /// # Errors
+    /// No worker could be started or the scan failed.
+    pub fn scan_bytes(&self, name: &str, data: &[u8]) -> Result<WorkerReport, String> {
+        let data = data.get(..av_worker::proto::MAX_DATA).unwrap_or(data);
+        let pool = self.pool_or_restart()?;
+        pool.scan(name, data).map_err(|e| e.to_string())
     }
 
     fn quarantine_store(&self) -> Result<MutexGuard<'_, Option<av_quarantine::Store>>, String> {
