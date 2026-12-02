@@ -55,7 +55,11 @@ function Initialize-CapeVmRun([string]$Script, [switch]$Json) {
     }
 }
 
-function Add-CapeVmRunWarning([string]$Text) { if ($script:Run) { $script:Run.warnings.Add($Text) } }
+function Add-CapeVmRunWarning([string]$Text) {
+    if ($null -ne $script:Run) {
+        [void]$script:Run['warnings'].Add($Text)
+    }
+}
 
 function Write-CapeVmLog([string]$Text) {
     if ($script:Run -and $script:Run.json) {
@@ -67,8 +71,10 @@ function Write-CapeVmLog([string]$Text) {
 
 function Set-CapeVmRunSizing($Sizing) {
     if ($script:Run) {
-        $script:Run.sizing = $Sizing
-        foreach ($w in $Sizing.warnings) { $script:Run.warnings.Add($w) }
+        $script:Run['sizing'] = $Sizing
+        foreach ($w in @($Sizing.warnings)) {
+            [void]$script:Run['warnings'].Add([string]$w)
+        }
     }
 }
 function Set-CapeVmRunChecks($Checks) { if ($script:Run) { $script:Run.checks = $Checks } }
@@ -77,16 +83,17 @@ function Set-CapeVmRunChecks($Checks) { if ($script:Run) { $script:Run.checks = 
 function Complete-CapeVmRun([string]$State, [string]$Message = '') {
     $r = $script:Run
     if ($r -and $r.json) {
-        $obj = [ordered]@{
-            v       = 1
-            script  = $r.script
-            state   = $State
-            message = $Message
-            steps   = @($r.steps)
-            warnings = @($r.warnings)
-            sizing  = $r.sizing
-            checks  = $r.checks
-        }
+        # Built key by key: the ordered-hashtable literal with list values failed to bind in
+        # PowerShell 7 ("Argument types do not match").
+        $obj = New-Object System.Collections.Specialized.OrderedDictionary
+        $obj['v'] = 1
+        $obj['script'] = [string]$r['script']
+        $obj['state'] = $State
+        $obj['message'] = $Message
+        $obj['warnings'] = [object[]]$r['warnings'].ToArray()
+        $obj['steps'] = [object[]]$r['steps'].ToArray()
+        $obj['sizing'] = $r['sizing']
+        if ($null -eq $r['checks']) { $obj['checks'] = $null } else { $obj['checks'] = [object[]]@($r['checks']) }
         Write-Output ($obj | ConvertTo-Json -Depth 6 -Compress)
     } elseif ($Message) {
         Write-Output $Message
@@ -131,7 +138,7 @@ function Get-CapeVmSizing {
     if ($ram -lt $s.MinVmRamGB) {
         $problem = "this PC has $hostGB GB of memory; the CAPE VM needs at least $($s.MinVmRamGB) GB while Windows keeps $($s.HostKeepRamGB) GB"
     } elseif ($ram -lt $s.ComfortVmRamGB) {
-        $warnings.Add("the VM gets only $ram GB of memory: analysis will be slower; prefer a Windows 10 analysis guest (Windows 11 alone needs 4 GB); the guest gets $([math]::Max(2, $ram - 2)) GB")
+        [void]$warnings.Add("the VM gets only $ram GB of memory: analysis will be slower; prefer a Windows 10 analysis guest (Windows 11 alone needs 4 GB); the guest gets $([math]::Max(2, $ram - 2)) GB")
     }
 
     $maxCpu = $HostCpus - 1
@@ -145,7 +152,7 @@ function Get-CapeVmSizing {
     if ($cpu -lt 1 -and -not $problem) {
         $problem = "this PC has $HostCpus logical CPU(s); the CAPE VM needs at least one while Windows keeps one"
     } elseif ($cpu -lt 2) {
-        $warnings.Add("the VM gets only $cpu vCPU: analysis will be slow")
+        [void]$warnings.Add("the VM gets only $cpu vCPU: analysis will be slow")
     }
 
     if (-not $problem -and $DriveTotalGB -gt 0 -and $DriveFreeGB -ge 0) {
@@ -156,7 +163,7 @@ function Get-CapeVmSizing {
             if ($fits -lt $s.MinDiskGB) {
                 $problem = "the drive has $([math]::Floor($DriveFreeGB)) GB free of $([math]::Floor($DriveTotalGB)) GB; keeping 20 % ($keep GB) free leaves room for $fits GB, less than the $($s.MinDiskGB) GB the VM needs"
             } else {
-                $warnings.Add("the drive is too small for a $disk GB disk with 20 % kept free: the VM disk is $fits GB instead")
+                [void]$warnings.Add("the drive is too small for a $disk GB disk with 20 % kept free: the VM disk is $fits GB instead")
                 $disk = $fits
             }
         }
@@ -235,7 +242,12 @@ function Invoke-CapeVmStep {
         [switch]$DryRun,
         [switch]$Force
     )
-    $record = { param($st) if ($script:Run) { $script:Run.steps.Add([ordered]@{ step = $Step; state = $st }) } }
+    $record = {
+        param($st)
+        if ($null -ne $script:Run) {
+            [void]$script:Run['steps'].Add([ordered]@{ step = $Step; state = $st })
+        }
+    }
     if ((Test-CapeVmStepDone $Step) -and -not $Force) {
         Write-CapeVmLog "[skip] $Step - already done ($Description)"
         & $record 'skipped'

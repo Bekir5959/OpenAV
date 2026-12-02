@@ -7,6 +7,13 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot '..\CapeVm.psm1') -Force
+# An unexpected error names the failing line and the call stack instead of a bare message.
+trap {
+    Write-Output "ERROR: $($_.Exception.GetType().FullName): $($_.Exception.Message)"
+    Write-Output $_.InvocationInfo.PositionMessage
+    Write-Output $_.ScriptStackTrace
+    exit 1
+}
 
 $failures = 0
 function Expect([string]$Name, $Actual, $Expected) {
@@ -83,6 +90,17 @@ Expect 'json blocked code' @(Complete-CapeVmRun 'blocked' 'x')[-1] 2
 Initialize-CapeVmRun -Script 'test' -Json
 $o = @(Complete-CapeVmRun 'failed' 'x')[0] | ConvertFrom-Json
 Expect 'json empty warnings' @($o.warnings).Count 0
+
+# Step records and check rows in the JSON, as 00-preflight and Invoke-CapeVmStep build them. The
+# dry run records the step and does nothing else; its state file lives in a throw-away folder.
+$env:LOCALAPPDATA = Join-Path ([System.IO.Path]::GetTempPath()) "openav-sizing-test-$PID"
+Initialize-CapeVmRun -Script 'test' -Json
+Invoke-CapeVmStep -Step 'probe' -Description 'test step' -Action { } -DryRun 2>$null
+Set-CapeVmRunChecks @([pscustomobject][ordered]@{ id = 'edition'; state = 'ok'; detail = 'Pro' })
+$o = @(Complete-CapeVmRun 'dry-run' 'x')[0] | ConvertFrom-Json
+Expect 'json step' "$(@($o.steps)[0].step)/$(@($o.steps)[0].state)" 'probe/dry-run'
+Expect 'json check' "$(@($o.checks)[0].id)/$(@($o.checks)[0].state)" 'edition/ok'
+Remove-Item -Recurse -Force -LiteralPath $env:LOCALAPPDATA -ErrorAction SilentlyContinue
 
 if ($failures -gt 0) {
     Write-Output "$failures test(s) failed"
