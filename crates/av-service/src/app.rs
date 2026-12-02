@@ -133,9 +133,9 @@ impl ServiceCore {
             }
             Request::ScanStart { kind, path } => self.scan_start(*kind, path.as_deref(), client),
             Request::ScanStatus => Response::Scan {
-                state: self.inner.scans.state().map(Box::new),
+                state: self.inner.scans.state_for(client).map(Box::new),
             },
-            Request::ScanControl { action } => self.scan_control(*action),
+            Request::ScanControl { action } => self.scan_control(*action, client),
             Request::Settings => Response::Settings(self.switches()),
             Request::SetSwitch { switch, on } => self.set_switch(*switch, *on, client),
             other => error(

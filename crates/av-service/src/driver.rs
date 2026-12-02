@@ -4,8 +4,9 @@
 //!
 //! The supervised component `driver` connects to the driver's port (`\OpenAvPort`), starts an
 //! `av_driver_client::Dispatcher` with [`DriverScan`] as its scan service, registers the
-//! processes the driver protects (the service and its watchdog) after every connection, and
-//! reconnects with back-off when the port goes away. Every request is answered below the
+//! processes the driver protects (the service and its watchdog) after every connection and
+//! again whenever that set changes while connected (a watchdog started or restarted later,
+//! audit A-6, D-290), and reconnects with back-off when the port goes away. Every request is answered below the
 //! driver's timeout:
 //!
 //! * the service itself and its own worker processes are answered `Allow` at once;
@@ -24,7 +25,7 @@
 //!
 //! Enforce mode and blocking suspicious images are off by default (`[driver]`).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -71,6 +72,22 @@ pub fn platform_port() -> Result<Arc<dyn Port>, String> {
     #[cfg(not(windows))]
     {
         Err("the minifilter driver exists only on Windows".to_owned())
+    }
+}
+
+/// Lists the processes the driver is to protect.
+pub type ListPids = dyn Fn() -> Vec<u64> + Send + Sync;
+
+/// Replaces the platform's list of protected processes (`CoreOptions::protected_pids`).
+///
+/// A test-only seam: off Windows the platform's list is the service's own process alone, so a
+/// test could not otherwise change the set while the port stays connected (audit A-6).
+#[derive(Clone)]
+pub struct PidSource(pub Arc<ListPids>);
+
+impl std::fmt::Debug for PidSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PidSource")
     }
 }
 
@@ -498,6 +515,9 @@ fn deep_loop(core: &ServiceCore, rx: &Receiver<Deep>) {
 /// The processes the driver protects: the service and its watchdog (the driver table is
 /// small; agents run per session and are not protected).
 fn protected_pids(core: &ServiceCore) -> Vec<u64> {
+    if let Some(source) = core.options().protected_pids.as_ref() {
+        return (source.0)();
+    }
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut pids = vec![u64::from(std::process::id())];
     #[cfg(windows)]
@@ -509,6 +529,56 @@ fn protected_pids(core: &ServiceCore) -> Vec<u64> {
     #[cfg(not(windows))]
     let _ = core;
     pids
+}
+
+/// The processes the driver protects in the current connection.
+#[derive(Default)]
+struct Registered {
+    /// Registered with the driver and still wanted.
+    pids: HashSet<u64>,
+    /// Refused by the driver and already recorded (retried, recorded once).
+    refused: HashSet<u64>,
+}
+
+impl Registered {
+    /// Brings the driver's table in line with `want` and returns the processes registered by
+    /// this call.
+    ///
+    /// The driver forgets a process when it exits, so a process that left `want` is forgotten
+    /// here too: a watchdog that comes back, even under a reused process id, is registered
+    /// again. A refusal is recorded once per process and retried on the next call.
+    fn sync(&mut self, core: &ServiceCore, dispatcher: &Dispatcher, want: &[u64]) -> Vec<u64> {
+        self.pids.retain(|p| want.contains(p));
+        self.refused.retain(|p| want.contains(p));
+        let mut added = Vec::new();
+        let mut failed = Vec::new();
+        for &pid in want {
+            if self.pids.contains(&pid) {
+                continue;
+            }
+            match dispatcher.protect_pid(pid) {
+                Ok(()) => {
+                    self.pids.insert(pid);
+                    self.refused.remove(&pid);
+                    added.push(pid);
+                }
+                Err(e) => {
+                    if self.refused.insert(pid) {
+                        failed.push(format!("{pid}: {e:?}"));
+                    }
+                }
+            }
+        }
+        if !failed.is_empty() {
+            core.record(Entry::new(
+                Severity::Warning,
+                "driver.protect_failed",
+                "driver",
+                &format!("the driver did not protect: {}", failed.join(", ")),
+            ));
+        }
+        added
+    }
 }
 
 /// One run of the `driver` component: connect, dispatch, reconnect, until shutdown.
@@ -609,20 +679,9 @@ pub fn run_driver(core: &ServiceCore, component: &Component) -> Result<(), Strin
                 continue;
             }
         };
-        let mut failed = Vec::new();
-        for pid in protected_pids(core) {
-            if let Err(e) = dispatcher.protect_pid(pid) {
-                failed.push(format!("{pid}: {e:?}"));
-            }
-        }
-        if !failed.is_empty() {
-            core.record(Entry::new(
-                Severity::Warning,
-                "driver.protect_failed",
-                "driver",
-                &format!("the driver did not protect: {}", failed.join(", ")),
-            ));
-        }
+        // Per connection: a new connection starts with an empty driver table.
+        let mut registered = Registered::default();
+        registered.sync(core, &dispatcher, &protected_pids(core));
         rt.connected.store(true, Ordering::Relaxed);
         rt.connects.fetch_add(1, Ordering::Relaxed);
         reported = false;
@@ -636,9 +695,26 @@ pub fn run_driver(core: &ServiceCore, component: &Component) -> Result<(), Strin
                 "driver connected",
             )
             .field("mode", if cfg.enforce { "enforce" } else { "audit" })
-            .field("protected", protected_pids(core).len()),
+            // The processes the driver accepted, not the ones asked for.
+            .field("protected", registered.pids.len()),
         );
         while !core.must_stop(epoch) && dispatcher.is_receiving() {
+            // The set changes while the port stays connected: the watchdog is started after
+            // the service, and restarted under a new process id (audit A-6, D-290).
+            let added = registered.sync(core, &dispatcher, &protected_pids(core));
+            if !added.is_empty() {
+                let pids: Vec<String> = added.iter().map(u64::to_string).collect();
+                core.record(
+                    Entry::new(
+                        Severity::Info,
+                        "driver.protected",
+                        "driver",
+                        "the driver protects further processes",
+                    )
+                    .field("pids", pids.join(","))
+                    .field("protected", registered.pids.len()),
+                );
+            }
             if let Ok(mut m) = rt.metrics.lock() {
                 *m = dispatcher.metrics();
             }

@@ -222,6 +222,10 @@ impl Verifier {
     }
 }
 
+/// The table decides by role and administrator alone. What depends on the service's state is
+/// decided there: `scan_control` only by the job's owner or an administrator, and
+/// `scan_status` without paths for anyone else (audit A-3, D-291).
+///
 /// The authorization table: read verbs for every verified client; administrative verbs only
 /// for an administrator using the CLI (or the watchdog); alarm reports only from the watchdog.
 ///

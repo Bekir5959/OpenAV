@@ -4,8 +4,9 @@
 //! answered `Block` (enforce: the driver denies it; audit: the driver only records), with a
 //! record either way; a file that is not the one the driver named is allowed with a warning;
 //! the service's own worker is allowed at once; 100 requests against a fresh pool are all
-//! answered in time; a reconnect registers the protected pids again; a decided file is
-//! answered from the shared verdict cache.
+//! answered in time; a reconnect registers the protected pids again; a process that joins the
+//! protected set while the port stays connected is registered too (audit A-6); a decided file
+//! is answered from the shared verdict cache.
 
 #![allow(
     clippy::unwrap_used,
@@ -237,6 +238,81 @@ fn a_reconnect_registers_the_protected_pids_again() {
         records(&core)
             .iter()
             .any(|r| r.kind == "driver.disconnected")
+    );
+    running.stop();
+}
+
+/// Audit A-6 (D-290): the watchdog is started after the service and restarted under a new
+/// process id while the port stays connected; each new process is registered without a
+/// reconnect, and the records count the processes the driver accepted.
+#[test]
+fn a_process_that_joins_the_protected_set_while_connected_is_registered() {
+    let me = u64::from(std::process::id());
+    let (first_watchdog, second_watchdog) = (4_000_001_u64, 4_000_002_u64);
+    let port = Arc::new(MockPort::new());
+    let mut inst = install(true, 1, vec![Arc::clone(&port)]);
+    let set = Arc::new(Mutex::new(vec![me]));
+    inst.protected_pids = Some({
+        let set = Arc::clone(&set);
+        av_service::driver::PidSource(Arc::new(move || set.lock().unwrap().clone()))
+    });
+    let core = inst.start();
+    let running = connected(&core, &port);
+    wait_until(Duration::from_secs(30), "the connected record", || {
+        records(&core).iter().any(|r| r.kind == "driver.connected")
+    });
+    let rec = records(&core)
+        .into_iter()
+        .find(|r| r.kind == "driver.connected")
+        .unwrap();
+    assert_eq!(rec.fields["protected"], "1", "{rec:?}");
+    let count = |pid: u64| {
+        port.controls()
+            .iter()
+            .filter(|c| **c == Control::ProtectPid(pid))
+            .count()
+    };
+    assert_eq!(count(first_watchdog), 0);
+
+    // The watchdog starts after the connection.
+    set.lock().unwrap().push(first_watchdog);
+    wait_until(Duration::from_secs(30), "the watchdog's ProtectPid", || {
+        count(first_watchdog) == 1
+    });
+    // It is restarted under another process id.
+    *set.lock().unwrap() = vec![me, second_watchdog];
+    wait_until(
+        Duration::from_secs(30),
+        "the new watchdog's ProtectPid",
+        || count(second_watchdog) == 1,
+    );
+    wait_until(Duration::from_secs(30), "two protected records", || {
+        records(&core)
+            .iter()
+            .filter(|r| r.kind == "driver.protected")
+            .count()
+            == 2
+    });
+    let added: Vec<_> = records(&core)
+        .into_iter()
+        .filter(|r| r.kind == "driver.protected")
+        .collect();
+    assert_eq!(added[0].fields["pids"], first_watchdog.to_string());
+    assert_eq!(added[0].fields["protected"], "2");
+    assert_eq!(added[1].fields["pids"], second_watchdog.to_string());
+    assert_eq!(added[1].fields["protected"], "2");
+    // All of it on the one connection, and nothing is sent twice.
+    let status = core.status().driver.unwrap();
+    assert!(status.connected);
+    assert_eq!(status.connects, 1);
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(count(me), 1, "an unchanged process is registered once");
+    assert_eq!(count(first_watchdog), 1);
+    assert_eq!(count(second_watchdog), 1);
+    assert!(
+        !records(&core)
+            .iter()
+            .any(|r| r.kind == "driver.protect_failed")
     );
     running.stop();
 }

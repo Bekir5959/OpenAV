@@ -187,8 +187,14 @@ vault, on-demand scans, settings) is **done** (full CI run 46780726648).
 The network sub-phase (`docs/NETWORK_PLAN.md`, D-400..D-408) is **done** (full CI run
 46780978257): `av-net`, `av-cli net`, opt-in WFP containment, passive exposure checks.
 The three lanes are integrated on the branch `integration` (D-278).
-Next: the final audit over Phases 9.5, 10, 12 and the network sub-phase (D-95, base 41eaaae), its
-fixes, a green full CI of the integrated tree, then the merge to `main`. Maintainer protection goals are in
+The final audit over Phases 9.5, 10, 12 and the network sub-phase is done (report
+`docs/audits/2026-12-02-phase9_5-10-12-net.md`): its IMPORTANT findings A-1, A-2, A-4 and A-5 are
+fixed (D-285..D-288), MINOR findings fixed or deferred (D-279), full CI of the integrated tree
+46798703202. The two IMPORTANT findings left by the first fix call, A-3 (scan jobs belong to
+their user) and A-6 (protected PIDs follow the set while connected), are fixed in a second,
+maintainer-approved call (D-290, D-291). Build, install and end-user test guides for a real PC:
+`docs/INSTALL.md`, `docs/END_USER_TESTS.md`, `tools/windows/*.ps1` (D-292).
+Next: CLI parity in the desktop app (Phase 12 WP F), CI, the merge of `integration` into `main`. Maintainer protection goals are in
 `docs/PLAN_ADDENDUM_PROTECTION.md` (D-100, D-101).
 
 ## 2. Language map
@@ -428,7 +434,9 @@ Phase 9).
   or skipped to save time. Last audit: Phases 8–11 and the implemented parts of Phase 10 on the
   integrated tree (`docs/audits/2026-11-30-phase8-11.md`, diff 585f9aa..b6415e3, last audited
   commit 41eaaae), and Phases 6.5 and 7 (`docs/audits/2026-12-01-phase6_5-7.md`, diff
-  301cee4..585f9aa, last audited commit 183b58f). Phases since then: none.
+  301cee4..585f9aa, last audited commit 183b58f), and the final audit of Phases 9.5, 10, 12 and the
+  network sub-phase (`docs/audits/2026-12-02-phase9_5-10-12-net.md`, diff 41eaaae..7f38e3c, last
+  audited commit 7f38e3c; A-3 and A-6 fixed afterwards, D-290, D-291). Phases since then: none.
 - **Agents and escalation:** see "KESİN KURALLAR" at the top of this file. The scheduled review uses the
   `fable-auditor` agent (`.claude/agents/`, see the `audit` skill); the project's agent
   definitions and `.claude/settings.json` (model, agent limits) are versioned.

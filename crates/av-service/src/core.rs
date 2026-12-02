@@ -105,6 +105,14 @@ pub struct CoreOptions {
     /// The driver's port; `None`: the minifilter's communication port (Windows). Tests pass a
     /// `MockPort`.
     pub driver_port: Option<crate::driver::PortFactory>,
+    /// The processes the driver protects; `None`: the service and its watchdog. A test-only
+    /// hook (the service program never sets it): tests change the set while the port stays
+    /// connected (audit A-6, D-290).
+    pub protected_pids: Option<crate::driver::PidSource>,
+    /// How long an on-demand scan may stay paused; `None`: `scan::PAUSE_LIMIT`. A test-only
+    /// hook (the service program never sets it): tests cannot wait half an hour (audit A-3,
+    /// D-291).
+    pub scan_pause_limit: Option<Duration>,
 }
 
 impl CoreOptions {
@@ -125,6 +133,8 @@ impl CoreOptions {
             scm_names: None,
             guard_sensor: None,
             driver_port: None,
+            protected_pids: None,
+            scan_pause_limit: None,
         })
     }
 }
@@ -2080,6 +2090,8 @@ mod tests {
             scm_names: None,
             guard_sensor: None,
             driver_port: None,
+            protected_pids: None,
+            scan_pause_limit: None,
         })
         .unwrap();
         let n = RATE_LIMIT_PER_MINUTE as usize + 5;
@@ -2125,6 +2137,8 @@ mod tests {
             scm_names: None,
             guard_sensor: None,
             driver_port: None,
+            protected_pids: None,
+            scan_pause_limit: None,
         })
         .unwrap();
         let p0 = core.progress();

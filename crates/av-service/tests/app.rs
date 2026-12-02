@@ -433,6 +433,201 @@ fn scans_pause_stop_and_run_one_at_a_time() {
     assert!(authorize(&start(), &client(ClientRole::Watchdog, true)).is_err());
 }
 
+/// A client of the given user (audit A-3 tests).
+fn user(name: &str, admin: bool) -> ClientIdentity {
+    let mut c = client(
+        if admin {
+            ClientRole::Cli
+        } else {
+            ClientRole::Agent
+        },
+        admin,
+    );
+    c.peer.user = name.into();
+    c
+}
+
+fn control(core: &ServiceCore, who: &ClientIdentity, action: ScanAction) -> Response {
+    ask(core, who, Request::ScanControl { action })
+}
+
+fn status_for(core: &ServiceCore, who: &ClientIdentity) -> av_ipc::app::ScanState {
+    match ask(core, who, Request::ScanStatus) {
+        Response::Scan { state: Some(s) } => *s,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A folder with `n` text files and one EICAR file.
+fn scan_folder(n: usize) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..n {
+        std::fs::write(dir.path().join(format!("f{i}.txt")), format!("text {i}")).unwrap();
+    }
+    std::fs::write(dir.path().join("eicar.com"), av_testkit::eicar()).unwrap();
+    dir
+}
+
+/// Audit A-3 (D-291): a scan belongs to the user who started it. Another user can neither
+/// pause, resume nor stop it and sees its counts without its paths; the owner and an
+/// administrator control it and see everything.
+#[test]
+fn a_scan_is_controlled_and_read_in_full_only_by_its_owner_or_an_administrator() {
+    let inst = Install::new();
+    let core = passive(&inst);
+    let dir = scan_folder(300);
+    let (alice, bob, admin) = (user("alice", false), user("bob", false), user("root", true));
+    let start = || Request::ScanStart {
+        kind: ScanKind::Folder,
+        path: Some(dir.path().display().to_string()),
+    };
+    assert!(matches!(ask(&core, &alice, start()), Response::Scan { .. }));
+    // Another user's pause is refused: the job is not paused.
+    assert!(matches!(
+        control(&core, &bob, ScanAction::Pause),
+        Response::Error { code, .. } if code == "denied"
+    ));
+    assert_ne!(status_for(&core, &alice).phase, ScanPhase::Paused);
+    // The owner's pause works.
+    assert!(matches!(
+        control(&core, &alice, ScanAction::Pause),
+        Response::Scan { .. }
+    ));
+    wait_until(Duration::from_secs(60), "the pause", || {
+        let s = status_for(&core, &alice);
+        s.phase == ScanPhase::Paused && s.total == Some(301)
+    });
+    // Another user can neither resume nor stop it.
+    for action in [ScanAction::Resume, ScanAction::Stop] {
+        assert!(matches!(
+            control(&core, &bob, action),
+            Response::Error { code, .. } if code == "denied"
+        ));
+    }
+    // The file that was being scanned when the pause arrived is finished first.
+    let mut at = u64::MAX;
+    wait_until(Duration::from_secs(30), "the job to rest", || {
+        let before = status_for(&core, &alice).done;
+        std::thread::sleep(Duration::from_millis(300));
+        at = status_for(&core, &alice).done;
+        at == before
+    });
+    for action in [ScanAction::Resume, ScanAction::Stop] {
+        assert!(matches!(
+            control(&core, &bob, action),
+            Response::Error { code, .. } if code == "denied"
+        ));
+    }
+    std::thread::sleep(Duration::from_millis(600));
+    let paused = status_for(&core, &alice);
+    assert_eq!(
+        (paused.phase, paused.done),
+        (ScanPhase::Paused, at),
+        "the refused resume and stop changed nothing"
+    );
+    assert_eq!(
+        records(&core)
+            .iter()
+            .filter(|r| r.kind == "scan.control_refused" && r.fields["user"] == "bob")
+            .count(),
+        5
+    );
+    // An administrator resumes it.
+    assert!(matches!(
+        control(&core, &admin, ScanAction::Resume),
+        Response::Scan { .. }
+    ));
+    wait_until(Duration::from_secs(120), "the scan", || {
+        status_for(&core, &alice).phase == ScanPhase::Done
+    });
+    // The owner and the administrator see the attention list; another user sees the same
+    // counts and no path.
+    let (own, adm, other) = (
+        status_for(&core, &alice),
+        status_for(&core, &admin),
+        status_for(&core, &bob),
+    );
+    assert_eq!(own, adm);
+    assert_eq!(own.attention.len(), 1, "{own:?}");
+    assert!(own.attention[0].path.ends_with("eicar.com"));
+    assert!(other.attention.is_empty() && other.current.is_empty());
+    assert_eq!(other.attention_more, 1, "the hidden item is counted");
+    assert_eq!(
+        (other.id, other.phase, other.total, other.done),
+        (own.id, own.phase, own.total, own.done)
+    );
+    assert_eq!(
+        (
+            other.clean,
+            other.malicious,
+            other.suspicious,
+            other.not_scanned
+        ),
+        (own.clean, own.malicious, own.suspicious, own.not_scanned)
+    );
+    assert_eq!((other.done, other.malicious), (301, 1));
+
+    // An administrator stops another user's scan.
+    assert!(matches!(ask(&core, &bob, start()), Response::Scan { .. }));
+    assert!(matches!(
+        control(&core, &bob, ScanAction::Pause),
+        Response::Scan { .. }
+    ));
+    assert!(matches!(
+        control(&core, &admin, ScanAction::Stop),
+        Response::Scan { .. }
+    ));
+    wait_until(Duration::from_secs(60), "the stop", || {
+        status_for(&core, &bob).phase == ScanPhase::Stopped
+    });
+}
+
+/// Audit A-3 (D-291): a paused job does not hold the single slot for good. After the pause
+/// limit it is stopped with a record and another user can scan.
+#[test]
+fn a_scan_paused_past_the_limit_is_stopped_and_frees_the_slot() {
+    let mut inst = Install::new();
+    inst.scan_pause_limit = Some(Duration::from_secs(2));
+    let core = passive(&inst);
+    let dir = scan_folder(300);
+    let (alice, bob) = (user("alice", false), user("bob", false));
+    let start = || Request::ScanStart {
+        kind: ScanKind::Folder,
+        path: Some(dir.path().display().to_string()),
+    };
+    assert!(matches!(ask(&core, &alice, start()), Response::Scan { .. }));
+    control(&core, &alice, ScanAction::Pause);
+    wait_until(Duration::from_secs(60), "the pause", || {
+        status_for(&core, &alice).phase == ScanPhase::Paused
+    });
+    // While it is paused within the limit the slot is taken.
+    assert!(matches!(
+        ask(&core, &bob, start()),
+        Response::Error { code, .. } if code == "busy"
+    ));
+    wait_until(Duration::from_secs(30), "the pause limit", || {
+        status_for(&core, &alice).phase == ScanPhase::Stopped
+    });
+    let s = status_for(&core, &alice);
+    assert!(s.done < 301, "the job was stopped, not finished: {s:?}");
+    assert!(s.error.as_deref().is_some_and(|e| e.contains("paused")));
+    let rec = records(&core)
+        .into_iter()
+        .find(|r| r.kind == "scan.pause_expired")
+        .expect("the record of the expired pause");
+    assert_eq!(rec.fields["user"], "alice");
+    assert_eq!(rec.fields["scan"], s.id.to_string());
+    // The slot is free: another user's scan starts.
+    assert!(matches!(ask(&core, &bob, start()), Response::Scan { .. }));
+    control(&core, &bob, ScanAction::Stop);
+    wait_until(Duration::from_secs(60), "the second scan to end", || {
+        matches!(
+            status_for(&core, &bob).phase,
+            ScanPhase::Stopped | ScanPhase::Done
+        )
+    });
+}
+
 /// Phase 12 WP E (D-309): the app reads the switches and changes one through the administrator
 /// path; the change goes through `set_config` (no tamper alarm, `config.changed` recorded).
 #[test]

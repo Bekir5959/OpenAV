@@ -6,9 +6,17 @@
 //! scans them with the service's engine and response policy; every non-clean result becomes a
 //! finding. **Directories are listed and files are read while impersonating the user who asked
 //! for the scan** (Windows: an impersonation token duplicated from the verified client
-//! process), so a scan never reveals what that user could not read; the worker, the response
+//! process), so a scan never reads what that user could not read; the worker, the response
 //! and the records run as the service. Links and junctions are never followed, and the
 //! service's own data directory is skipped.
+//!
+//! A job belongs to the user who started it (audit A-3, D-291): only that user or an
+//! administrator may pause, resume or stop it; any other client's `scan_status` shows the
+//! phase and the counts but neither the current path nor the attention list; and a job paused
+//! for longer than [`PAUSE_LIMIT`] is stopped with a record, so that a paused job never holds
+//! the single slot for good. What a scan *finds* is not per user: a non-clean file becomes a
+//! finding, and every verified client sees every finding and the scan history with its scope
+//! (accepted for a shared computer, T-412).
 //!
 //! Outside Windows (the development and test harness, D-269) there is no impersonation: the
 //! development service runs as the developer.
@@ -16,7 +24,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use av_core::Verdict;
 use av_ipc::app::{
@@ -32,9 +40,13 @@ use crate::core::{ServiceCore, lock, now_unix, read_for_scan};
 pub const MAX_DEPTH: usize = 128;
 /// How often a paused job looks at its controls.
 const PAUSE_POLL: Duration = Duration::from_millis(200);
+/// Longest time a job stays paused before it is stopped and the slot is free again.
+pub const PAUSE_LIMIT: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Debug)]
 struct Job {
+    /// The user who started the job (`PeerInfo::user`: a SID string on Windows).
+    owner: String,
     state: Mutex<ScanState>,
     pause: AtomicBool,
     stop: AtomicBool,
@@ -53,6 +65,18 @@ impl Jobs {
         lock(&self.current).as_ref().map(|j| lock(&j.state).clone())
     }
 
+    /// The current or last job's state as `client` may see it: all of it for the job's owner
+    /// and for an administrator, without the paths for anyone else.
+    pub(crate) fn state_for(&self, client: &ClientIdentity) -> Option<ScanState> {
+        let job = lock(&self.current).clone()?;
+        let state = lock(&job.state).clone();
+        Some(if job.allows(client) {
+            state
+        } else {
+            redacted(state)
+        })
+    }
+
     fn running(&self) -> Option<Arc<Job>> {
         lock(&self.current)
             .as_ref()
@@ -64,6 +88,24 @@ impl Jobs {
             })
             .cloned()
     }
+}
+
+impl Job {
+    /// Whether `client` owns the job or is an administrator.
+    fn allows(&self, client: &ClientIdentity) -> bool {
+        client.peer.admin || (!self.owner.is_empty() && client.peer.user == self.owner)
+    }
+}
+
+/// A job's state for a client that neither owns it nor is an administrator: the phase and the
+/// counts stay; the current path and the attention list (paths and reasons) are removed, the
+/// removed items counted in `attention_more`.
+fn redacted(mut state: ScanState) -> ScanState {
+    state.current.clear();
+    let hidden = u64::try_from(state.attention.len()).unwrap_or(u64::MAX);
+    state.attention_more = state.attention_more.saturating_add(hidden);
+    state.attention.clear();
+    state
 }
 
 /// The identity a scan reads files as.
@@ -418,6 +460,7 @@ impl ServiceCore {
             error: None,
         };
         let job = Arc::new(Job {
+            owner: client.peer.user.clone(),
             state: Mutex::new(state.clone()),
             pause: AtomicBool::new(false),
             stop: AtomicBool::new(false),
@@ -433,7 +476,14 @@ impl ServiceCore {
             .field("scan", state.id)
             .field("scope", &state.scope)
             .field("pid", client.peer.pid)
-            .field("user", &client.peer.user),
+            .field("user", &client.peer.user)
+            .field(
+                "session",
+                client
+                    .peer
+                    .session
+                    .map_or_else(|| "none".to_owned(), |s| s.to_string()),
+            ),
         );
         let core = self.clone();
         let spawned = std::thread::Builder::new()
@@ -453,14 +503,33 @@ impl ServiceCore {
         }
     }
 
-    /// Pauses, resumes or stops the running scan.
-    pub(crate) fn scan_control(&self, action: ScanAction) -> Response {
+    /// Pauses, resumes or stops the running scan for its owner or an administrator.
+    pub(crate) fn scan_control(&self, action: ScanAction, client: &ClientIdentity) -> Response {
         let Some(job) = self.inner.scans.running() else {
             return Response::Error {
                 code: "invalid".into(),
                 message: "no scan is running".into(),
             };
         };
+        if !job.allows(client) {
+            let scan = lock(&job.state).id;
+            self.record(
+                Entry::new(
+                    Severity::Warning,
+                    "scan.control_refused",
+                    "app",
+                    "a client tried to control another user's scan",
+                )
+                .field("scan", scan)
+                .field("action", format!("{action:?}").to_lowercase())
+                .field("pid", client.peer.pid)
+                .field("user", &client.peer.user),
+            );
+            return Response::Error {
+                code: "denied".into(),
+                message: "the scan was started by another user".into(),
+            };
+        }
         match action {
             ScanAction::Pause => job.pause.store(true, Ordering::SeqCst),
             ScanAction::Resume => job.pause.store(false, Ordering::SeqCst),
@@ -480,9 +549,37 @@ impl ServiceCore {
     }
 
     /// Waits while paused; `false` when the job must stop (stopped or the service shuts down).
+    ///
+    /// A pause longer than the limit stops the job: there is one slot, and a job nobody
+    /// resumes must not hold it for good (audit A-3).
     fn proceed(&self, job: &Job) -> bool {
+        let limit = self.options().scan_pause_limit.unwrap_or(PAUSE_LIMIT);
+        let paused = Instant::now();
         while job.pause.load(Ordering::SeqCst) && !job.stop.load(Ordering::SeqCst) {
             if self.sleep(PAUSE_POLL) {
+                return false;
+            }
+            if paused.elapsed() >= limit {
+                job.stop.store(true, Ordering::SeqCst);
+                let scan = {
+                    let mut s = lock(&job.state);
+                    s.error = Some(format!(
+                        "paused for more than {} s; stopped so that another scan can start",
+                        limit.as_secs()
+                    ));
+                    s.id
+                };
+                self.record(
+                    Entry::new(
+                        Severity::Warning,
+                        "scan.pause_expired",
+                        "app",
+                        "a paused on-demand scan was stopped after the pause limit",
+                    )
+                    .field("scan", scan)
+                    .field("user", &job.owner)
+                    .field("limit_s", limit.as_secs()),
+                );
                 return false;
             }
         }
@@ -660,6 +757,48 @@ impl ServiceCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit A-3: another user's view of a job keeps the counts and loses every path.
+    #[test]
+    fn a_redacted_state_keeps_the_counts_and_loses_the_paths() {
+        let item = |path: &str| ScanItem {
+            status: "malicious".into(),
+            path: path.into(),
+            reason: "EICAR".into(),
+            finding: Some(7),
+        };
+        let full = ScanState {
+            id: 3,
+            kind: ScanKind::Folder,
+            scope: "/home/a".into(),
+            phase: ScanPhase::Running,
+            started: 10,
+            total: Some(9),
+            done: 5,
+            clean: 3,
+            suspicious: 0,
+            malicious: 2,
+            not_scanned: 0,
+            current: "/home/a/secret/plan.docx".into(),
+            attention: vec![item("/home/a/x"), item("/home/a/y")],
+            attention_more: 4,
+            error: None,
+        };
+        let seen = redacted(full.clone());
+        assert!(seen.current.is_empty());
+        assert!(seen.attention.is_empty());
+        assert_eq!(seen.attention_more, 6, "the hidden items are still counted");
+        assert_eq!(
+            ScanState {
+                current: full.current.clone(),
+                attention: full.attention.clone(),
+                attention_more: 4,
+                ..seen
+            },
+            full,
+            "nothing else changes"
+        );
+    }
 
     /// Audit B-3: the data directory is skipped when a root names it by another spelling.
     #[test]

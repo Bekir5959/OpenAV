@@ -23,3 +23,6 @@
 # Local agent working files (escalation briefs, scratch plans); never committed.
 /.claude/escalations/
 /.claude/plan.md
+
+# Release build output of tools/windows/build-release.ps1
+/dist/
