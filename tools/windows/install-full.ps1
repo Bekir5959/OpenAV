@@ -78,6 +78,18 @@ if (-not (Test-Path (Join-Path $dist 'av-service.exe'))) {
     & (Join-Path $PSScriptRoot 'build-release.ps1') -WithSimulators
     if (-not (Test-Path (Join-Path $dist 'av-service.exe'))) { throw 'The build did not produce dist\OpenAV\av-service.exe.' }
 }
+# A dist\OpenAV built before build-release.ps1 included the AMSI provider: build just that DLL.
+if (-not (Test-Path (Join-Path $dist 'av_amsi.dll'))) {
+    Write-Output 'Building the AMSI provider (cargo build -p av-amsi --release).'
+    Push-Location $repo
+    try {
+        & cargo build --release --locked -p av-amsi
+        if ($LASTEXITCODE -ne 0) { throw "AMSI provider build failed ($LASTEXITCODE)." }
+    } finally {
+        Pop-Location
+    }
+    Copy-Item (Join-Path $repo 'target\release\av_amsi.dll') (Join-Path $dist 'av_amsi.dll') -Force
+}
 
 # 3. The driver package.
 function Find-KitTool([string]$root, [string]$name, [string]$arch) {
