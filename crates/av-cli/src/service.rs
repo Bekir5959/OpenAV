@@ -61,6 +61,37 @@ pub enum Action {
         /// The update directory.
         dir: PathBuf,
     },
+    /// `service set-config FILE`: replace the service configuration (Phase 9.5 WP D).
+    SetConfig {
+        /// The new configuration file (TOML).
+        file: PathBuf,
+    },
+    /// `service vault-restore ID`: restore a vault entry (Phase 12 WP E; the desktop app runs
+    /// it elevated).
+    VaultRestore {
+        /// Entry identifier.
+        id: String,
+    },
+    /// `service vault-delete ID`: delete a vault entry for good.
+    VaultDelete {
+        /// Entry identifier.
+        id: String,
+    },
+    /// `service trust FINDING`: trust a finding's SHA-256.
+    Trust {
+        /// Finding identifier.
+        id: u64,
+    },
+    /// `service set-switch NAME on|off`: change one configuration switch.
+    SetSwitch {
+        /// Which.
+        switch: av_ipc::app::Switch,
+        /// On or off.
+        on: bool,
+    },
+    /// `service boot-baseline`: the service takes a new baseline of the system disk's boot
+    /// records (Phase 12 WP F, D-315; the desktop app runs it elevated).
+    BootBaseline,
 }
 
 impl Action {
@@ -73,6 +104,12 @@ impl Action {
             Self::Check => "check",
             Self::AuthoriseStop { .. } => "authorise_stop",
             Self::UpdateApply { .. } => "update_apply",
+            Self::SetConfig { .. } => "set_config",
+            Self::VaultRestore { .. } => "vault_restore",
+            Self::VaultDelete { .. } => "vault_delete",
+            Self::Trust { .. } => "trust",
+            Self::SetSwitch { .. } => "set_switch",
+            Self::BootBaseline => "boot_baseline",
         }
     }
 
@@ -105,6 +142,17 @@ impl Action {
                     dir: strip_verbatim(text).to_string(),
                 }
             }
+            Self::SetConfig { file } => Request::SetConfig {
+                text: config_text(file, &mut std::io::stdin().lock())?,
+            },
+            Self::VaultRestore { id } => Request::VaultRestore { id: id.clone() },
+            Self::VaultDelete { id } => Request::VaultDelete { id: id.clone() },
+            Self::Trust { id } => Request::TrustFinding { id: *id },
+            Self::SetSwitch { switch, on } => Request::SetSwitch {
+                switch: *switch,
+                on: *on,
+            },
+            Self::BootBaseline => Request::BootBaseline,
         };
         r.validate()?;
         Ok(r)
@@ -170,6 +218,31 @@ impl ServiceTarget {
     pub fn call(&self, request: &Request) -> Result<Response, String> {
         av_ipc::call(&self.endpoint, Some(&self.server), request).map_err(|e| e.to_string())
     }
+}
+
+/// Whether a service status shows the ransomware guard running (any state but disabled).
+#[must_use]
+pub fn guard_running_in(status: &ServiceStatus) -> bool {
+    status
+        .components
+        .iter()
+        .any(|c| c.name == "guard" && c.state != "disabled")
+}
+
+/// Whether the service at `target` runs the ransomware guard (Phase 9.5 WP A): `guard run`
+/// refuses then, so that two guards never answer the same processes. A service that does not
+/// answer within two seconds (or is not there) counts as not running it.
+#[must_use]
+pub fn service_runs_guard(target: &ServiceTarget) -> bool {
+    matches!(
+        av_ipc::call_with_timeout(
+            &target.endpoint,
+            Some(&target.server),
+            &Request::Status,
+            std::time::Duration::from_secs(2),
+        ),
+        Ok(Response::Status(s)) if guard_running_in(&s)
+    )
 }
 
 /// Output of a command: lines for stdout, lines for stderr, the exit code.
@@ -253,6 +326,39 @@ pub fn status_lines(s: &ServiceStatus) -> Vec<String> {
             r.lost
         ),
     });
+    if let Some(d) = &s.driver {
+        lines.push(format!(
+            "driver: {}, {}, received {}, blocks {}, fallbacks {}, cache hits {}, connects {}, \
+             latency p50/p95/p99 {}/{}/{} ms",
+            if d.connected {
+                "connected"
+            } else {
+                "not connected"
+            },
+            display_safe(&d.mode),
+            d.received,
+            d.blocks,
+            d.fallbacks,
+            d.cache_hits,
+            d.connects,
+            d.p50_ms,
+            d.p95_ms,
+            d.p99_ms
+        ));
+    }
+    for c in &s.components {
+        lines.push(format!(
+            "component {}: {}{}, progress {}, restarts {}",
+            display_safe(&c.name),
+            display_safe(&c.state),
+            c.reason
+                .as_ref()
+                .map(|r| format!(" ({})", display_safe(r)))
+                .unwrap_or_default(),
+            c.progress,
+            c.restarts
+        ));
+    }
     lines
 }
 
@@ -301,8 +407,18 @@ pub fn render(action: &Action, response: &Response, json: bool) -> Rendered {
                 r.out = status_lines(s);
             }
         }
-        (Action::Alarms { since, .. }, Response::Alarms { records, head }) => {
+        (Action::Alarms { since, .. }, Response::Alarms { records, head, gap }) => {
             let next = records.iter().map(|x| x.seq).max().unwrap_or(*since);
+            if *gap {
+                r.out.push(if json {
+                    json!({"type": "service_alarms_gap", "since": since}).to_string()
+                } else {
+                    format!(
+                        "records after {since} were in a sealed (rotated) log segment and are not \
+                         listed; check it with `av-cli tlog verify`"
+                    )
+                });
+            }
             for rec in records {
                 r.out.push(if json {
                     json!({"type": "service_alarm", "record": rec}).to_string()
@@ -338,12 +454,58 @@ pub fn render(action: &Action, response: &Response, json: bool) -> Rendered {
                     .extend(findings.iter().map(|f| format!("  {}", display_safe(f))));
             }
         }
-        (Action::AuthoriseStop { .. } | Action::UpdateApply { .. }, Response::Done { message }) => {
+        (
+            Action::AuthoriseStop { .. }
+            | Action::UpdateApply { .. }
+            | Action::SetConfig { .. }
+            | Action::VaultRestore { .. }
+            | Action::VaultDelete { .. }
+            | Action::Trust { .. },
+            Response::Done { message },
+        ) => {
             r.out.push(if json {
                 json!({"type": "service_done", "action": name, "message": message}).to_string()
             } else {
                 display_safe(message)
             });
+        }
+        (Action::SetSwitch { .. }, Response::Settings(sw)) => {
+            r.out.push(if json {
+                json!({"type": "service_settings", "switches": sw}).to_string()
+            } else {
+                format!(
+                    "respond={} realtime={} devices={} guard={} terminate={} block_network={} memory_scan={} driver={} driver_enforce={}",
+                    sw.respond,
+                    sw.realtime,
+                    sw.devices,
+                    sw.guard,
+                    sw.terminate,
+                    sw.block_network,
+                    sw.memory_scan,
+                    sw.driver,
+                    sw.driver_enforce
+                )
+            });
+        }
+        (Action::BootBaseline, Response::Boot(b)) => {
+            r.out.push(if json {
+                json!({"type": "service_boot", "boot": b}).to_string()
+            } else {
+                format!(
+                    "boot records of disk {}: baseline taken, state {:?}, {} finding(s)",
+                    b.disk,
+                    b.state,
+                    b.findings.len()
+                )
+            });
+            for f in &b.findings {
+                if !json {
+                    r.out.push(display_safe(&format!(
+                        "  {} {}: {}",
+                        f.severity, f.code, f.message
+                    )));
+                }
+            }
         }
         (_, other) => {
             let got = match other {
@@ -353,6 +515,16 @@ pub fn render(action: &Action, response: &Response, json: bool) -> Rendered {
                 Response::Integrity { .. } => "integrity",
                 Response::Done { .. } => "done",
                 Response::Error { .. } => "error",
+                Response::Findings { .. } => "findings",
+                Response::Finding(_) => "finding",
+                Response::Vault { .. } => "vault",
+                Response::Activity { .. } => "activity",
+                Response::Scan { .. } => "scan",
+                Response::Settings(_) => "settings",
+                Response::Posture { .. } => "posture",
+                Response::LogCheck(_) => "log_check",
+                Response::Boot(_) => "boot",
+                Response::ShadowCopies { .. } => "shadow_copies",
             };
             return Rendered::error(
                 json,
@@ -542,6 +714,28 @@ pub fn render_verification(segments: &[SegmentReport], json: bool) -> Rendered {
     r
 }
 
+/// The configuration text of `set-config FILE`; `-` reads standard input (the tray's settings
+/// window passes the text this way, so no file a user could swap sits between it and the CLI,
+/// Phase 12 D-303). At most [`av_ipc::message::MAX_CONFIG_TEXT`] bytes of UTF-8.
+fn config_text(file: &Path, stdin: &mut dyn std::io::Read) -> Result<String, String> {
+    use std::io::Read;
+    let max = av_ipc::message::MAX_CONFIG_TEXT;
+    let bytes = if file == Path::new("-") {
+        let mut bytes = Vec::new();
+        stdin
+            .take(u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("standard input: {e}"))?;
+        if bytes.len() > max {
+            return Err(format!("standard input is larger than {max} bytes"));
+        }
+        bytes
+    } else {
+        crate::ransom::read_bounded(file, max)?
+    };
+    String::from_utf8(bytes).map_err(|_| format!("{} is not UTF-8", file.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -559,6 +753,78 @@ mod tests {
         for l in lines {
             assert!(!l.chars().any(char::is_control), "{l:?}");
         }
+    }
+
+    /// Phase 9.5 WP A: `guard run` refuses while the service's guard is not disabled.
+    #[test]
+    fn a_running_service_guard_is_recognised() {
+        let mut s = ServiceStatus::default();
+        assert!(!guard_running_in(&s));
+        s.components.push(av_ipc::message::ComponentStatus {
+            name: "guard".into(),
+            state: "disabled".into(),
+            ..Default::default()
+        });
+        assert!(!guard_running_in(&s));
+        for state in ["starting", "running", "degraded"] {
+            s.components[0].state = state.into();
+            assert!(guard_running_in(&s), "{state}");
+        }
+    }
+
+    /// Phase 9.5 WP 1: the components are listed, their texts escaped.
+    #[test]
+    fn status_lists_the_components() {
+        let s = ServiceStatus {
+            integrity_ok: true,
+            components: vec![
+                av_ipc::message::ComponentStatus {
+                    name: "monitor".into(),
+                    state: "running".into(),
+                    reason: None,
+                    progress: 7,
+                    restarts: 0,
+                },
+                av_ipc::message::ComponentStatus {
+                    name: "realtime".into(),
+                    state: "degraded".into(),
+                    reason: Some("1 of 2 sensors armed\u{1b}[2J".into()),
+                    progress: 0,
+                    restarts: 1,
+                },
+            ],
+            ..ServiceStatus::default()
+        };
+        let mut s = s;
+        s.driver = Some(Box::new(av_ipc::message::DriverStatus {
+            connected: true,
+            mode: "enforce".into(),
+            received: 5,
+            blocks: 1,
+            p95_ms: 12,
+            ..Default::default()
+        }));
+        let r = render(&Action::Status, &Response::Status(s), false);
+        no_control(&r.out);
+        assert!(
+            r.out.iter().any(
+                |l| l.starts_with("driver: connected, enforce, received 5, blocks 1")
+                    && l.contains("p50/p95/p99 0/12/0 ms")
+            ),
+            "{:?}",
+            r.out
+        );
+        assert!(
+            r.out
+                .iter()
+                .any(|l| l == "component monitor: running, progress 7, restarts 0"),
+            "{:?}",
+            r.out
+        );
+        assert!(r.out.iter().any(|l| {
+            l.starts_with("component realtime: degraded (1 of 2 sensors armed")
+                && l.ends_with(", progress 0, restarts 1")
+        }));
     }
 
     #[test]
@@ -596,6 +862,7 @@ mod tests {
                 record(9, "alarm", "line\nbreak"),
             ],
             head: 12,
+            gap: false,
         };
         let r = render(&action, &resp, false);
         assert_eq!(r.exit, EXIT_OK);
@@ -612,6 +879,7 @@ mod tests {
         let empty = Response::Alarms {
             records: Vec::new(),
             head: 12,
+            gap: false,
         };
         let r = render(&action, &empty, true);
         let last: serde_json::Value = serde_json::from_str(&r.out[0]).unwrap();
@@ -675,6 +943,30 @@ mod tests {
             false,
         );
         assert_eq!(r.exit, EXIT_ERROR);
+    }
+
+    #[test]
+    fn set_config_reads_a_file_or_standard_input() {
+        let max = av_ipc::message::MAX_CONFIG_TEXT;
+        let mut input = std::io::Cursor::new(b"response = \"passive\"\n".to_vec());
+        assert_eq!(
+            config_text(Path::new("-"), &mut input).unwrap(),
+            "response = \"passive\"\n"
+        );
+        let mut big = std::io::Cursor::new(vec![b'#'; max + 1]);
+        assert!(config_text(Path::new("-"), &mut big).is_err());
+        let mut exact = std::io::Cursor::new(vec![b'#'; max]);
+        assert_eq!(config_text(Path::new("-"), &mut exact).unwrap().len(), max);
+        let mut bad = std::io::Cursor::new(vec![0xFF, 0xFE]);
+        assert!(config_text(Path::new("-"), &mut bad).is_err());
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("service.toml");
+        std::fs::write(&f, b"channel = \"stable\"\n").unwrap();
+        let mut unused = std::io::Cursor::new(b"ignored".to_vec());
+        assert_eq!(
+            config_text(&f, &mut unused).unwrap(),
+            "channel = \"stable\"\n"
+        );
     }
 
     #[test]

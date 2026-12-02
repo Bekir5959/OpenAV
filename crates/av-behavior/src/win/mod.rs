@@ -50,10 +50,24 @@ use self::session::{Session, SessionLoss};
 use crate::etw::{EtwConfig, EtwError, EtwStats, Normalizer, RawEvent, RawKind};
 use crate::event::{Event, EventSource};
 
-/// Control GUID of the manifest-provider session (product-specific constant).
-const USER_SESSION_GUID: GUID = GUID::from_u128(0x5d1c_7a3e_9b42_4f0e_a6d1_3c8e_2b7f_0a91);
-/// Control GUID of the private system-logger session (product-specific constant).
-const KERNEL_SESSION_GUID: GUID = GUID::from_u128(0x5d1c_7a3e_9b42_4f0e_a6d1_3c8e_2b7f_0a92);
+/// Base of the control GUID of the manifest-provider session (product-specific constant).
+const USER_SESSION_GUID: u128 = 0x5d1c_7a3e_9b42_4f0e_a6d1_3c8e_2b7f_0a91;
+/// Base of the control GUID of the private system-logger session (product-specific constant).
+const KERNEL_SESSION_GUID: u128 = 0x5d1c_7a3e_9b42_4f0e_a6d1_3c8e_2b7f_0a92;
+
+/// The control GUID of a session: the base mixed with an FNV-1a hash of the session name, so
+/// that sensors with different names (the service's guard, the CLI, tests) can run at the same
+/// time — a running session's GUID cannot be reused (`StartTraceW` fails with
+/// `ERROR_ALREADY_EXISTS`) — while one name always gets the same GUID (D-264).
+fn session_guid(base: u128, name: &str) -> GUID {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in name.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    // The low byte keeps the user/kernel distinction of the bases.
+    GUID::from_u128(base ^ (u128::from(h) << 8))
+}
 
 const LEVEL_VERBOSE: u8 = 5;
 const LEVEL_INFORMATION: u8 = 4;
@@ -335,6 +349,21 @@ pub fn run_etw_sensor(
     sink: &mut dyn FnMut(Event) -> bool,
     stop: &AtomicBool,
 ) -> Result<EtwStats, EtwError> {
+    run_etw_sensor_ticking(cfg, sink, &mut || {}, stop)
+}
+
+/// [`run_etw_sensor`] that also calls `tick` about once a second from the pump loop, whether
+/// or not events arrive (Phase 9.5 WP 0: time-driven work such as deferred rollbacks and
+/// progress counters must not wait for the next event).
+///
+/// # Errors
+/// As [`run_etw_sensor`].
+pub fn run_etw_sensor_ticking(
+    cfg: &EtwConfig,
+    sink: &mut dyn FnMut(Event) -> bool,
+    tick: &mut dyn FnMut(),
+    stop: &AtomicBool,
+) -> Result<EtwStats, EtwError> {
     if cfg.channel_capacity == 0 {
         return Err(EtwError::InvalidConfig(
             "channel_capacity must be > 0".to_owned(),
@@ -342,13 +371,21 @@ pub fn run_etw_sensor(
     }
     let kernel_name = format!("{}-kernel", cfg.session_name);
     session::wide_name(&kernel_name)?;
-    let mut user = Session::start(&cfg.session_name, USER_SESSION_GUID, false)?;
+    let mut user = Session::start(
+        &cfg.session_name,
+        session_guid(USER_SESSION_GUID, &cfg.session_name),
+        false,
+    )?;
     user.enable(&KERNEL_PROCESS, LEVEL_VERBOSE, KW_PROCESS)?;
     user.enable(&KERNEL_FILE, LEVEL_VERBOSE, KW_FILE)?;
     user.enable(&KERNEL_REGISTRY, LEVEL_VERBOSE, KW_REGISTRY)?;
     user.enable(&KERNEL_NETWORK, LEVEL_VERBOSE, KW_NETWORK)?;
     user.enable(&DNS_CLIENT, LEVEL_INFORMATION, KW_DNS)?;
-    let mut kernel = Session::start(&kernel_name, KERNEL_SESSION_GUID, true)?;
+    let mut kernel = Session::start(
+        &kernel_name,
+        session_guid(KERNEL_SESSION_GUID, &cfg.session_name),
+        true,
+    )?;
 
     let (tx, rx) = sync_channel(cfg.channel_capacity);
     let ctx = CallbackCtx::new(tx);
@@ -423,6 +460,7 @@ pub fn run_etw_sensor(
                     stats.session_stopped_externally = true;
                 }
                 c.norm.report_losses(now_filetime(), &mut c.out);
+                tick();
             }
             if ended.load(Ordering::SeqCst) > 0 {
                 stats.session_stopped_externally = true;
@@ -486,4 +524,25 @@ pub fn run_etw_sensor(
         .sum();
     stats.normalizer = c.norm.stats();
     Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// D-264: different session names get different control GUIDs (they can run at the same
+    /// time); one name always gets the same one; the user and kernel sessions differ.
+    #[test]
+    fn session_guids_follow_the_name() {
+        let id = |g: GUID| (g.data1, g.data2, g.data3, g.data4);
+        let a = session_guid(USER_SESSION_GUID, "OpenAV-Service-Guard");
+        let b = session_guid(USER_SESSION_GUID, "av-behavior-etw");
+        assert_ne!(id(a), id(b));
+        assert_eq!(
+            id(a),
+            id(session_guid(USER_SESSION_GUID, "OpenAV-Service-Guard"))
+        );
+        let k = session_guid(KERNEL_SESSION_GUID, "OpenAV-Service-Guard");
+        assert_ne!(id(a), id(k));
+    }
 }

@@ -4,9 +4,14 @@
 //! and the analysis log.
 //!
 //! ```text
-//! av-cli consent --config CFG grant <cape-lookup|cape-upload|llm> [--accept] | revoke <SCOPE> | status
-//! av-cli detonate --config CFG <FILE> [--lookup-only] [--consent-once] [--format human|jsonl]
-//! av-cli analyze --config CFG <FILE> [--detonate] [--lookup-only] [--consent-once] [--dry-run]
+//! av-cli consent --config CFG grant <cape-lookup|cape-upload|llm|local-sandbox> [--networking]
+//!                 [--accept] | revoke <SCOPE> [--networking] | status
+//! av-cli detonate --config CFG <FILE> [--lookup-only] [--consent-once] [--consent-once-upload]
+//!                  [--format human|jsonl]
+//! av-cli detonate --sandbox windows --config CFG <FILE> [--consent-once] [--run-secs N]
+//!                  [--networking] [--format human|jsonl]       (local Windows Sandbox, crate::wsb)
+//! av-cli analyze --config CFG <FILE> [--detonate] [--lookup-only] [--consent-once]
+//!                 [--consent-once-upload] [--consent-once-llm] [--dry-run]
 //!                [--rules DIR]... [--no-builtin-rules] [--hashdb FILE] [--format human|jsonl]
 //! av-cli analysis-log verify (--config CFG | --log FILE) [--format human|jsonl]
 //! ```
@@ -47,6 +52,16 @@ pub const DEFAULT_MAX_UPLOAD_MB: u64 = 128;
 /// Longest configuration file accepted.
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 
+/// Which sandbox `detonate` uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum SandboxKind {
+    /// A CAPE server over its REST API (`[cape]`, Phase 11).
+    #[default]
+    Cape,
+    /// A local Windows Sandbox on this PC (`[wsb]`, `docs/WSB_PLAN.md`).
+    Windows,
+}
+
 /// Output format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum OutFormat {
@@ -68,19 +83,33 @@ pub enum RemoteCommand {
         #[command(subcommand)]
         command: ConsentCommand,
     },
-    /// Detonate a file in the configured CAPE sandbox (hash lookup first; opt-in, consent needed).
+    /// Detonate a file in the configured CAPE sandbox (hash lookup first) or, with
+    /// `--sandbox windows`, in a local Windows Sandbox (opt-in, consent needed).
     Detonate {
         /// Phase 11 configuration file (TOML).
         #[arg(long)]
         config: PathBuf,
         /// The file.
         file: PathBuf,
+        /// Which sandbox: a CAPE server or a local Windows Sandbox.
+        #[arg(long, value_enum, default_value_t = SandboxKind::Cape)]
+        sandbox: SandboxKind,
+        /// Windows Sandbox: recording time in seconds (10..=600; default `[wsb] run_secs` or 60).
+        #[arg(long)]
+        run_secs: Option<u32>,
+        /// Windows Sandbox: give the sandbox a network adapter (needs its own consent).
+        #[arg(long)]
+        networking: bool,
         /// Only look up the hash; never upload the file.
         #[arg(long)]
         lookup_only: bool,
-        /// Record a consent for this run only (instead of a persistent `consent grant`).
+        /// Record a consent for this run only (instead of a persistent `consent grant`) for the
+        /// hash lookup.
         #[arg(long)]
         consent_once: bool,
+        /// Record a consent for this run only for uploading the file (separate from the lookup).
+        #[arg(long)]
+        consent_once_upload: bool,
         /// Output format.
         #[arg(long, value_enum, default_value_t = OutFormat::Human)]
         format: OutFormat,
@@ -98,9 +127,15 @@ pub enum RemoteCommand {
         /// With --detonate: only look up the hash; never upload the file.
         #[arg(long)]
         lookup_only: bool,
-        /// Record a consent for this run only.
+        /// Record a consent for this run only for the hash lookup.
         #[arg(long)]
         consent_once: bool,
+        /// Record a consent for this run only for uploading the file (with --detonate).
+        #[arg(long)]
+        consent_once_upload: bool,
+        /// Record a consent for this run only for sending the evidence summary to the LLM.
+        #[arg(long)]
+        consent_once_llm: bool,
         /// Show the evidence that would be sent to the LLM, send nothing.
         #[arg(long)]
         dry_run: bool,
@@ -130,16 +165,22 @@ pub enum RemoteCommand {
 pub enum ConsentCommand {
     /// Show the notice for a scope and, with --accept, record the consent.
     Grant {
-        /// `cape-lookup`, `cape-upload` or `llm`.
+        /// `cape-lookup`, `cape-upload`, `llm` or `local-sandbox`.
         scope: String,
+        /// `local-sandbox` only: the consent for runs with networking.
+        #[arg(long)]
+        networking: bool,
         /// Accept the notice shown (without it nothing is recorded).
         #[arg(long)]
         accept: bool,
     },
     /// Withdraw a consent.
     Revoke {
-        /// `cape-lookup`, `cape-upload` or `llm`.
+        /// `cape-lookup`, `cape-upload`, `llm` or `local-sandbox`.
         scope: String,
+        /// `local-sandbox` only: the consent for runs with networking.
+        #[arg(long)]
+        networking: bool,
     },
     /// Show the consent state of every scope for the configured endpoints.
     Status,
@@ -177,6 +218,9 @@ pub struct RemoteConfig {
     /// The LLM analyst (optional).
     #[serde(default)]
     pub llm: Option<LlmSection>,
+    /// Local detonation in Windows Sandbox (optional; defaults apply without it).
+    #[serde(default)]
+    pub wsb: Option<crate::wsb::WsbSection>,
 }
 
 /// `[log]`.
@@ -341,8 +385,12 @@ fn cape_config(section: &CapeSection) -> Result<CapeConfig, String> {
     Ok(c)
 }
 
-fn endpoint_for(config: &RemoteConfig, scope: Scope) -> Result<String, String> {
+fn endpoint_for(config: &RemoteConfig, scope: Scope, networking: bool) -> Result<String, String> {
+    if networking && scope != Scope::LocalSandbox {
+        return Err("--networking applies only to the local-sandbox scope".to_string());
+    }
     match scope {
+        Scope::LocalSandbox => Ok(av_detonate::wsb::runner::endpoint(networking).to_string()),
         Scope::CapeLookup | Scope::CapeUpload => {
             let s = config
                 .cape
@@ -447,25 +495,69 @@ pub fn run(out: &mut dyn Write, command: RemoteCommand) -> ExitCode {
         RemoteCommand::Detonate {
             config,
             file,
+            sandbox: SandboxKind::Windows,
+            run_secs,
+            networking,
             lookup_only,
             consent_once,
+            consent_once_upload,
             format,
-        } => run_detonate(
-            out,
-            &config,
-            &file,
-            ConsentMode {
-                once: consent_once,
-                allow_upload: !lookup_only,
-            },
+        } => {
+            if lookup_only || consent_once_upload {
+                return err(
+                    out,
+                    "--lookup-only and --consent-once-upload apply only to --sandbox cape",
+                );
+            }
+            crate::wsb::run_detonate(
+                out,
+                &config,
+                &file,
+                crate::wsb::WsbCli {
+                    run_secs,
+                    networking,
+                    consent_once,
+                },
+                format,
+            )
+        }
+        RemoteCommand::Detonate {
+            config,
+            file,
+            sandbox: SandboxKind::Cape,
+            run_secs,
+            networking,
+            lookup_only,
+            consent_once,
+            consent_once_upload,
             format,
-        ),
+        } => {
+            if run_secs.is_some() || networking {
+                return err(
+                    out,
+                    "--run-secs and --networking apply only to --sandbox windows",
+                );
+            }
+            run_detonate(
+                out,
+                &config,
+                &file,
+                ConsentMode {
+                    once: consent_once,
+                    once_upload: consent_once_upload,
+                    allow_upload: !lookup_only,
+                },
+                format,
+            )
+        }
         RemoteCommand::Analyze {
             config,
             file,
             detonate,
             lookup_only,
             consent_once,
+            consent_once_upload,
+            consent_once_llm,
             dry_run,
             rule_dirs,
             no_builtin_rules,
@@ -482,8 +574,10 @@ pub fn run(out: &mut dyn Write, command: RemoteCommand) -> ExitCode {
                 detonate,
                 mode: ConsentMode {
                     once: consent_once,
+                    once_upload: consent_once_upload,
                     allow_upload: !lookup_only,
                 },
+                once_llm: consent_once_llm,
                 dry_run,
                 format,
             };
@@ -510,16 +604,21 @@ fn run_consent(out: &mut dyn Write, config_path: &Path, command: ConsentCommand)
         Err(e) => return err(out, &e.to_string()),
     };
     let parse = |s: &str| {
-        Scope::parse(s)
-            .ok_or_else(|| format!("unknown scope {s:?} (cape-lookup, cape-upload, llm)"))
+        Scope::parse(s).ok_or_else(|| {
+            format!("unknown scope {s:?} (cape-lookup, cape-upload, llm, local-sandbox)")
+        })
     };
     match command {
-        ConsentCommand::Grant { scope, accept } => {
+        ConsentCommand::Grant {
+            scope,
+            networking,
+            accept,
+        } => {
             let scope = match parse(&scope) {
                 Ok(s) => s,
                 Err(e) => return err(out, &e),
             };
-            let endpoint = match endpoint_for(&config, scope) {
+            let endpoint = match endpoint_for(&config, scope, networking) {
                 Ok(e) => e,
                 Err(e) => return err(out, &e),
             };
@@ -544,12 +643,12 @@ fn run_consent(out: &mut dyn Write, config_path: &Path, command: ConsentCommand)
                 Err(e) => err(out, &e.to_string()),
             }
         }
-        ConsentCommand::Revoke { scope } => {
+        ConsentCommand::Revoke { scope, networking } => {
             let scope = match parse(&scope) {
                 Ok(s) => s,
                 Err(e) => return err(out, &e),
             };
-            let endpoint = match endpoint_for(&config, scope) {
+            let endpoint = match endpoint_for(&config, scope, networking) {
                 Ok(e) => e,
                 Err(e) => return err(out, &e),
             };
@@ -563,18 +662,27 @@ fn run_consent(out: &mut dyn Write, config_path: &Path, command: ConsentCommand)
         }
         ConsentCommand::Status => {
             for scope in Scope::ALL {
-                let line = match endpoint_for(&config, scope) {
-                    Ok(endpoint) => {
-                        let state = match consent::state(log.records(), scope, &endpoint) {
-                            ConsentState::Granted => "granted",
-                            ConsentState::Revoked => "revoked",
-                            ConsentState::NotGranted => "not granted",
-                        };
-                        format!("{:<12} {state:<12} {endpoint}", scope.as_str())
-                    }
-                    Err(_) => format!("{:<12} {:<12} (not configured)", scope.as_str(), "-"),
+                let modes: &[bool] = if scope == Scope::LocalSandbox {
+                    &[false, true]
+                } else {
+                    &[false]
                 };
-                let _ = writeln!(out, "{line}");
+                for networking in modes {
+                    let line = match endpoint_for(&config, scope, *networking) {
+                        Ok(endpoint) => {
+                            let state = match consent::state(log.records(), scope, &endpoint) {
+                                ConsentState::Granted => "granted",
+                                ConsentState::Revoked => "revoked",
+                                ConsentState::NotGranted => "not granted",
+                            };
+                            format!("{:<13} {state:<12} {endpoint}", scope.as_str())
+                        }
+                        Err(_) => {
+                            format!("{:<13} {:<12} (not configured)", scope.as_str(), "-")
+                        }
+                    };
+                    let _ = writeln!(out, "{line}");
+                }
             }
             ExitCode::SUCCESS
         }
@@ -786,6 +894,8 @@ pub struct AnalyzeOptions {
     pub detonate: bool,
     /// Consent mode and upload permission.
     pub mode: ConsentMode,
+    /// One-run consent for sending the evidence summary to the LLM (separate scope, D-258).
+    pub once_llm: bool,
     /// Show the evidence, send nothing.
     pub dry_run: bool,
     /// Output format.
@@ -947,20 +1057,21 @@ fn run_analyze(
                 llm_error = Some(e);
                 failed = true;
             }
-            Ok(provider) => match analyst::analyze(&mut log, &*provider, &evidence, opts.mode.once)
-            {
-                Ok(Analysis { vote, signal }) => {
-                    llm = Some(LlmOut {
-                        model: provider.model().to_string(),
-                        vote,
-                        signal,
-                    })
+            Ok(provider) => {
+                match analyst::analyze(&mut log, &*provider, &evidence, opts.once_llm) {
+                    Ok(Analysis { vote, signal }) => {
+                        llm = Some(LlmOut {
+                            model: provider.model().to_string(),
+                            vote,
+                            signal,
+                        })
+                    }
+                    Err(e) => {
+                        llm_error = Some(e.to_string());
+                        failed = true;
+                    }
                 }
-                Err(e) => {
-                    llm_error = Some(e.to_string());
-                    failed = true;
-                }
-            },
+            }
         }
     }
 

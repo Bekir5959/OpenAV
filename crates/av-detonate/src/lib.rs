@@ -12,9 +12,11 @@
 //! - [`report`]: the bounded subset of the JSON report kept as [`report::DetonationFacts`].
 //! - [`signals`]: facts → signals of source `Detonation` (cap 60, never decisive, never benign).
 //! - [`bounded`]: capped, lenient deserialization helpers.
+//! - [`wsb`]: local detonation in Windows Sandbox (`docs/WSB_PLAN.md`): `.wsb` generation, the
+//!   recorder's job and result formats, the strict result parser and its signals.
 //!
-//! Every answer from the sandbox is untrusted input (fuzz targets `cape_report_parse` and
-//! `cape_api_parse`). Platform-independent.
+//! Every answer from the sandbox is untrusted input (fuzz targets `cape_report_parse`,
+//! `cape_api_parse` and `wsb_result_parse`). Platform-independent.
 #![deny(clippy::indexing_slicing)]
 
 pub mod api;
@@ -22,3 +24,4 @@ pub mod bounded;
 pub mod client;
 pub mod report;
 pub mod signals;
+pub mod wsb;

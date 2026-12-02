@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 av-core.workspace = true
+# Owner-only key file on Windows (private DACL through a no-follow handle, D-258).
+av-fs = { path = "../av-fs" }
 serde.workspace = true
 serde_json.workspace = true
 # All already in the tree: CRC-32 for GPT (via flate2), SHA-256 and HMAC-SHA256 for the baseline

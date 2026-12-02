@@ -51,7 +51,10 @@ mod response;
 mod signal;
 mod status;
 
-pub use decision::{Decision, Policy, PolicyError, Verdict, decide};
+pub use decision::{
+    Breakdown, Contribution, Decision, Explanation, Policy, PolicyError, SignalNote, SourceTotal,
+    Verdict, decide, explain,
+};
 pub use entropy::{Entropy, EntropyOutOfRange};
 pub use event::{ChangeEvent, ChangeReason, FileRef, Sensor, VolumeKind};
 pub use limits::{

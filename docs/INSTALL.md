@@ -1,0 +1,120 @@
+# Installing OpenAV on a Windows PC
+
+OpenAV is a test build for Windows 10/11 x64 machines, built from source: no installer is published
+and there is no release. **Install it on a test computer, not on a machine you depend on.** It
+runs next to Microsoft Defender and does not replace it (passive first, `docs/PROJECT_BRIEF.md`).
+
+## 1. Prerequisites (once)
+
+| What | Where | Why |
+|---|---|---|
+| Windows 10 22H2 or Windows 11, x64, an administrator account | — | The service, the watchdog and the ETW sensors need administrator rights at install time |
+| Visual Studio 2022 Build Tools, workload "Desktop development with C++" (MSVC v143 + a Windows 11 SDK) | <https://visualstudio.microsoft.com/visual-cpp-build-tools/> | Linker and C compiler for the Rust MSVC target (UnRAR in `av-rar-worker`, `ring` in `av-emu-worker`). You accept Microsoft's licence terms yourself (D-15). |
+| Rust (rustup) | <https://rustup.rs> | `rustup` installs the pinned toolchain 1.97.0 from `rust-toolchain.toml` automatically on the first build |
+| Git | <https://git-scm.com> | To clone the repository |
+| Microsoft Edge WebView2 Runtime | Preinstalled on Windows 11 and current Windows 10 | The desktop app (Tauri 2) renders in WebView2 |
+| *Optional:* WDK + LLVM, test-signing mode | `docs/VM_SETUP.md` | Only for the kernel minifilter (section 5); everything else works without it |
+
+## 2. Build
+
+In a normal (non-elevated) PowerShell:
+
+```powershell
+git clone <repository URL> OpenAV
+cd OpenAV
+powershell -ExecutionPolicy Bypass -File tools\windows\build-release.ps1 -WithSimulators
+```
+
+- The first build takes 20–40 minutes; later builds are incremental.
+- The result goes to `dist\OpenAV\`: the service (`av-service.exe`), the scan worker
+  (`av-worker.exe`), the RAR and emulator workers, the command line (`av-cli.exe`), the desktop app
+  (`av-desktop.exe`), the tray (`av-tray.exe`), the alarm relay (`av-agent.exe`), the licence and
+  this guide.
+- `-WithSimulators` also builds the harmless test simulators into `dist\test-tools\` for
+  `docs/END_USER_TESTS.md`. They never go into the installation folder.
+
+Everything the engine needs is compiled into the programs: the YARA rules (`rules/yara`), the
+behaviour rules (`rules/behavior`), the AMSI script rules, the capability rules (`rules/capa`),
+the signer lists, the TLSH families, the icon references and both static ML models (`models/`).
+No download, no account and no cloud are involved.
+
+## 3. Install
+
+In an **elevated** PowerShell (Run as administrator), in the repository folder:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\windows\install.ps1
+```
+
+**Defaults:**
+- **Real-time protection:** every user profile (`C:\Users`).
+- **Ransomware guard and behaviour engine:** protects the current user's Documents, Pictures and Desktop.
+- **Response policy:** on (P-VK-1). A *Malicious* file is moved into the encrypted vault; a ransomware process tree is suspended and its changes are rolled back. Use `-Passive` to only detect and report.
+
+**Options:**
+- `-Watch C:\Users,D:\Data` and `-Protect <dir>,<dir>` replace the defaults.
+- `-Passive` turns the response policy off (detect and report only).
+- `-Driver <package> [-Enforce]` installs the minifilter (section 5).
+
+**What the installer does:**
+- Copies the programs into `C:\Program Files\OpenAV`; the service refuses any folder that
+  non-administrators can change (D-231).
+- Creates the service **OpenAV** and its watchdog **OpenAVWatchdog**, with the data folder
+  `C:\ProgramData\OpenAV`.
+- Registers the desktop app to start in every user session.
+
+After the script prints `OK`, sign out and in again (or start
+`C:\Program Files\OpenAV\av-desktop.exe`). The tray icon and the main window appear, and
+Overview shows today's numbers and the protection state.
+
+**Check from a terminal:**
+
+```powershell
+& "C:\Program Files\OpenAV\av-cli.exe" service status
+& "C:\Program Files\OpenAV\av-cli.exe" service alarms
+```
+
+## 4. Settings, logs, files
+
+| Item | Location |
+|---|---|
+| Configuration | `C:\ProgramData\OpenAV\config\service.toml`. Change it with the app's Settings (UAC prompt) or `av-cli service set-config <file>`; a manual edit is reported as tampering. |
+| Event log | `C:\ProgramData\OpenAV\log\` (hash-chained). Check it with `av-cli tlog verify`. Windows Event Viewer → Application → source OpenAV gets the alarms too. |
+| Vault (quarantine) | `C:\ProgramData\OpenAV\quarantine\`, encrypted. Restore or delete from the app (Vault) or with `av-cli quarantine`. |
+| Guard backups and incidents | `C:\ProgramData\OpenAV\guard\` |
+
+## 5. Optional: the kernel minifilter (test-signing only)
+
+The minifilter (pre-execution blocking, handle protection) is test-signed with a throw-away
+certificate, so Windows loads it only in **test-signing mode**. This lowers the machine's
+security: use a test computer only.
+
+1. Turn on test-signing mode (`bcdedit /set testsigning on`, then reboot) and build the driver
+   package (`docs/VM_SETUP.md` §5: WDK + LLVM, `cd driver && cargo build --release`, then the
+   packaging and signing of the CI `driver` job). Alternatively, download the `openav-driver`
+   artifact of a green CI run.
+2. Install with `install.ps1 -Driver <package folder>`, adding `-Enforce` to block, not only audit.
+3. Driver Verifier (`verifier /standard /driver openav.sys`, then a reboot) is the one Phase 10
+   check that is still open (D-268).
+
+## 6. Uninstall
+
+Elevated PowerShell:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\windows\uninstall.ps1            # keeps C:\ProgramData\OpenAV
+powershell -ExecutionPolicy Bypass -File tools\windows\uninstall.ps1 -RemoveData
+```
+
+The service refuses to be stopped without authorisation (self-protection), so the script runs
+`av-cli service authorise-stop` first. If you installed the driver, add `-Driver <package>`.
+
+## 7. Troubleshooting
+
+| Symptom | Cause / fix |
+|---|---|
+| `install failed: ... location` | The programs are not in an administrator-only folder; use `install.ps1`, which copies them to Program Files. |
+| The app says "Can't reach the service" | Run `sc query OpenAV`. If it is stopped, check the Event Viewer source OpenAV and `C:\ProgramData\OpenAV\log`. The watchdog restarts a killed service within seconds. |
+| The build fails at the link step | The Visual Studio C++ workload or the Windows SDK is missing (section 1). |
+| `av-desktop.exe` shows a blank window | Install the WebView2 Runtime. |
+| Very slow first full scan | Every file passes every layer (YARA, PE analysis, ML, emulation, Authenticode); later scans use the verdict cache. |

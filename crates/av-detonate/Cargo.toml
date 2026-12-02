@@ -9,10 +9,24 @@ publish.workspace = true
 
 [dependencies]
 av-core.workspace = true
+# Event and alert types of the in-sandbox recorder (D-420).
+av-behavior = { path = "../av-behavior" }
 av-remote = { path = "../av-remote" }
+# Reads the sandbox result without following reparse points (D-424).
+av-fs = { path = "../av-fs" }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
+
+[target.'cfg(windows)'.dependencies]
+# Windows Sandbox host (D-426): edition, system directory, virtualization, sandbox processes.
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 av-testkit = { path = "../av-testkit" }
