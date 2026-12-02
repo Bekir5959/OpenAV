@@ -63,7 +63,7 @@ pub fn run(core: &ServiceCore) -> Running {
     // waits as `disabled`, and a configuration change (set_config) restarts each with the new
     // values (Phase 9.5 WP A–D).
     type Body = fn(&ServiceCore, &crate::components::Component) -> Result<(), String>;
-    let components: [(&'static str, Option<Duration>, Body); 4] = [
+    let components: [(&'static str, Option<Duration>, Body); 5] = [
         ("realtime", None, crate::realtime::run_realtime),
         (
             "guard",
@@ -80,6 +80,7 @@ pub fn run(core: &ServiceCore) -> Running {
             Some(crate::driver::DRIVER_STALL),
             crate::driver::run_driver,
         ),
+        ("network", None, crate::netmon::run_netmon),
     ];
     for (name, stall, body) in components {
         match core.supervise(name, stall, body) {

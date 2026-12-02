@@ -341,6 +341,7 @@ impl ServiceCore {
             memory_scan: c.guard.memory_scan,
             driver: c.driver.enabled,
             driver_enforce: c.driver.enforce,
+            network: c.network.enabled,
         }
     }
 
@@ -370,6 +371,7 @@ impl ServiceCore {
             Switch::Terminate => c.guard.terminate = on,
             Switch::Rollback => c.guard.enabled = on,
             Switch::BlockNetwork => c.guard.block_network = on,
+            Switch::NetworkMonitor => c.network.enabled = on,
         }
         let text = match c.render() {
             Ok(t) => t,

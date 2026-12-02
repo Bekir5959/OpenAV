@@ -481,6 +481,8 @@ enum SwitchArg {
     Rollback,
     /// Cut a suspicious process's network access.
     BlockNetwork,
+    /// Watch network connections (the service's network monitor).
+    Network,
 }
 
 /// `on` / `off`.
@@ -765,6 +767,7 @@ fn main() -> ExitCode {
                         SwitchArg::Terminate => av_ipc::app::Switch::Terminate,
                         SwitchArg::Rollback => av_ipc::app::Switch::Rollback,
                         SwitchArg::BlockNetwork => av_ipc::app::Switch::BlockNetwork,
+                        SwitchArg::Network => av_ipc::app::Switch::NetworkMonitor,
                     },
                     on: matches!(state, OnOff::On),
                 },

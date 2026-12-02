@@ -49,12 +49,14 @@ powershell -ExecutionPolicy Bypass -File tools\windows\install.ps1
 **Defaults:**
 - **Real-time protection:** every user profile (`C:\Users`).
 - **Ransomware guard and behaviour engine:** protects the current user's Documents, Pictures and Desktop.
+- **Network monitor:** on (passive: connections and DNS per process). Indicator lists go into `C:\ProgramData\OpenAV\net-lists\` (service) and `C:\Program Files\OpenAV\net-lists\` (the app's capture analysis); none are shipped (format: `rules/net/README.md`).
 - **Response policy:** on (P-VK-1). A *Malicious* file is moved into the encrypted vault; a ransomware process tree is suspended and its changes are rolled back. Use `-Passive` to only detect and report.
 
 **Options:**
 - `-Watch C:\Users,D:\Data` and `-Protect <dir>,<dir>` replace the defaults.
 - `-Passive` turns the response policy off (detect and report only).
 - `-Driver <package> [-Enforce]` installs the minifilter (section 5).
+- `-NoNetworkMonitor` leaves the network monitor off (Settings can turn it on later).
 
 **What the installer does:**
 - Copies the programs into `C:\Program Files\OpenAV`; the service refuses any folder that

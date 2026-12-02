@@ -276,6 +276,9 @@ pub struct Switches {
     pub driver: bool,
     /// The driver denies what the service blocks.
     pub driver_enforce: bool,
+    /// The network monitor runs (D-321).
+    #[serde(default)]
+    pub network: bool,
 }
 
 /// A switch the app may change (administrator CLI, through a UAC prompt).
@@ -290,6 +293,8 @@ pub enum Switch {
     Rollback,
     /// Cut a suspicious process's network access (`guard.block_network`).
     BlockNetwork,
+    /// Watch network connections (`network.enabled`, D-321).
+    NetworkMonitor,
 }
 
 /// Bounds a received value (the receiving side never trusts the sender's sizes).

@@ -92,6 +92,7 @@ impl ServiceCore {
                     Err(e) => failed(e),
                 }
             }
+            Request::ScanMemory { pid } => self.scan_memory(*pid, client),
             Request::ShadowCopies => match av_ransom::recovery::vss::list() {
                 Ok(list) => Response::ShadowCopies {
                     items: shadow_copies(list),
@@ -102,6 +103,35 @@ impl ServiceCore {
                 code: "bad_request".into(),
                 message: "not a machine check".into(),
             },
+        }
+    }
+
+    /// Queues a memory scan of `pid` for the memory scanner (D-319): the same scan, budget
+    /// and records as a scan the guard asks for (`memscan.finding`, `memscan.clean`,
+    /// `memscan.skipped`, `memscan.incomplete`).
+    fn scan_memory(&self, pid: u32, client: &ClientIdentity) -> Response {
+        let key = match av_ransom::process::key_of(pid) {
+            Ok(k) => k,
+            Err(e) => return failed(format!("process {pid}: {e}")),
+        };
+        if !self.request_memscan(key) {
+            return failed("memory scanning is off, or its queue is full; try again later");
+        }
+        self.record(
+            Entry::new(
+                LogSeverity::Info,
+                "memscan.requested",
+                "service",
+                &format!("a memory scan of process {pid} was requested"),
+            )
+            .field("subject", pid)
+            .field("pid", client.peer.pid)
+            .field("user", &client.peer.user),
+        );
+        Response::Done {
+            message: format!(
+                "the memory of process {pid} is queued for a scan; the result appears in the event log"
+            ),
         }
     }
 
@@ -373,6 +403,12 @@ pub fn shadow_copies(list: Vec<av_ransom::recovery::vss::ShadowCopy>) -> Vec<Sha
             id: av_ipc::app::cut(&s.id, av_ipc::app::MAX_SHORT),
             volume: av_ipc::app::cut(&s.volume_name, av_ipc::app::MAX_SHORT),
             client_accessible: s.client_accessible,
+            // Only a device name the shadow-copy layer validated is handed on.
+            device: if av_ransom::recovery::vss::valid_device_object(&s.device_object) {
+                s.device_object
+            } else {
+                String::new()
+            },
         })
         .collect();
     items.sort_by_key(|s| std::cmp::Reverse(s.created));
@@ -582,7 +618,11 @@ mod tests {
     fn shadow_copies_sorted_newest_first() {
         let sc = |id: &str, t: &str| av_ransom::recovery::vss::ShadowCopy {
             id: id.into(),
-            device_object: String::new(),
+            device_object: if id == "{c}" {
+                "\\\\.\\C:".into()
+            } else {
+                format!("{}7", av_ransom::recovery::vss::DEVICE_PREFIX)
+            },
             volume_name: "\\\\?\\Volume{1}\\".into(),
             install_date: t.into(),
             client_accessible: true,
@@ -595,5 +635,10 @@ mod tests {
         let ids: Vec<&str> = items.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, ["{b}", "{a}", "{c}"]);
         assert_eq!(items.last().unwrap().created, None);
+        assert!(items[0].device.ends_with("HarddiskVolumeShadowCopy7"));
+        assert_eq!(
+            items[2].device, "",
+            "an invalid device name is not handed on"
+        );
     }
 }

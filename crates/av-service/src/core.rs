@@ -1351,7 +1351,8 @@ impl ServiceCore {
             | Request::VerifyLog
             | Request::BootStatus
             | Request::BootBaseline
-            | Request::ShadowCopies) => self.handle_machine(&machine, client),
+            | Request::ShadowCopies
+            | Request::ScanMemory { .. }) => self.handle_machine(&machine, client),
             Request::Status => Response::Status(self.status()),
             Request::Ping => Response::Pong {
                 progress: self.progress(),

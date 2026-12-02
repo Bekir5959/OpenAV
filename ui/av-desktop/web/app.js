@@ -337,6 +337,22 @@ async function renderFinding(id) {
     el("section", {}, el("div", { cls: "head" }, el("h2", { text: "Details" })), details));
   nodes.push(el("div", { cls: "columns" }, reasons, side));
   show(nodes);
+  // Remote analysis only with a recorded consent; the command line checks it again (D-322).
+  invoke("remote_settings").then((r) => {
+    const granted = (scope) => r.consent.some((c) => c.scope === scope && c.granted);
+    const out = el("div", { cls: "stack" });
+    const ask = (label, kind) => {
+      const [b, err] = actionButton(label, "", "Asking…", "Done", "Couldn't ask. Try again.", async () => {
+        const v = await invoke("ask_remote", { id: p.id, kind });
+        out.replaceChildren(...v.lines.map((l) => el("div", { cls: "row dense" }, el("span", { cls: "mono", text: l }))));
+      });
+      return [err, b];
+    };
+    const row = el("div", { cls: "row" }, el("span", { cls: "hint grow", text: "Sent only with the consent you gave in Settings" }));
+    if (granted("cape-lookup") || granted("cape-upload")) row.append(...ask("Submit to sandbox", "sandbox"));
+    if (granted("llm")) row.append(...ask("Ask AI analyst", "analyst"));
+    if (row.childNodes.length > 1) canvas.append(block("Remote analysis", null, row, out));
+  }).catch(() => {});
 }
 
 const SCOPES = {
@@ -468,6 +484,19 @@ async function renderVault() {
   show(nodes);
 }
 
+// A record as a title and its sentence; the technical fields behind "Details".
+function logBody(r) {
+  const body = el("div", { cls: "stack grow" }, el("span", { text: r.title, style: "font-weight: 500" }), el("span", { cls: "hint", text: r.detail }));
+  if (r.fields.length > 0) {
+    const d = el("details", { cls: "fields" }, el("summary", { cls: "meta", text: `Details · ${r.kind}` }));
+    for (const f of r.fields) d.append(el("div", { cls: "mono faint", text: `${f.key}: ${f.value}` }));
+    body.append(d);
+  } else {
+    body.append(el("span", { cls: "meta", text: r.kind }));
+  }
+  return body;
+}
+
 // "Verify log": the service checks its tamper-evident log now (D-314).
 function verifyLogRow() {
   const result = el("span", { cls: "hint grow", text: "Checks that no record was changed, removed or added behind OpenAV's back" });
@@ -491,7 +520,7 @@ async function renderLog() {
   show([integrity, block("Warnings and alarms", `${v.rows.length} shown`, ...v.rows.map((r) =>
     el("div", { cls: "row two" }, el("span", { cls: "hint", text: r.when, style: "width: 120px; flex-shrink: 0" }),
       el("span", { style: "width: 72px; flex-shrink: 0" }, word(r.word)),
-      el("div", { cls: "stack grow" }, el("span", { text: r.detail }), el("span", { cls: "mono", text: [r.kind].concat(r.fields).join(" · ") })))))]);
+      logBody(r))))]);
 }
 
 // ---- Protection (Phase 12 WP F, D-313..D-317) ----------------------------------------------
@@ -527,13 +556,113 @@ function recoveryBlock(v) {
     rows.push(el("div", { cls: "row" }, el("span", { cls: "hint", text: "No shadow copies on this computer. Without one, Windows can't bring back an earlier version of a file." })));
   } else {
     for (const r of v.rows) {
-      rows.push(el("div", { cls: "row dense" }, el("span", { cls: "hint", text: r.when, style: "width: 140px" }),
-        el("span", { cls: "mono ellipsis grow", text: r.volume }), el("span", { cls: "meta", text: r.kind })));
+      const row = el("div", { cls: "row dense" }, el("span", { cls: "hint", text: r.when, style: "width: 140px" }),
+        el("span", { cls: "mono ellipsis grow", text: r.volume }), el("span", { cls: "meta", text: r.kind }));
+      if (r.device) row.append(el("button", { cls: "btn ghost", text: "Restore a file", attrs: { type: "button" }, on: { click: () => row.after(restoreForm(r)) } }));
+      rows.push(row);
     }
   }
   const sec = block("Recovery", v.rows.length > 0 ? `${v.rows.length} shadow copies` : null, ...rows);
-  sec.append(el("p", { cls: "hint", text: "To get a file back from a shadow copy, right-click it in File Explorer and choose Properties, then Previous Versions. Undeleting files and identifying ransomware stay on the command line (av-cli recover).", style: "margin: 12px 0 0" }));
+  sec.append(el("p", { cls: "hint", text: "To get a file back from a shadow copy, right-click it in File Explorer and choose Properties, then Previous Versions.", style: "margin: 12px 0 0" }));
   return sec;
+}
+
+// Copies one file out of a shadow copy into a new file you choose (UAC; D-320).
+function restoreForm(shadow) {
+  const path = el("input", { cls: "field grow", attrs: { type: "text", placeholder: "C:\\Users\\you\\Documents\\report.docx", "aria-label": "File to restore", spellcheck: "false" } });
+  const [b, err] = actionButton("Restore", "", "Restoring…", "Restored", "Couldn't restore it. Check the path and try again.", async () => {
+    const p = path.value.trim();
+    if (!p) return;
+    const to = await invoke("choose_save", { name: p.split("\\").pop() });
+    if (!to) return;
+    await invoke("restore_from_shadow", { device: shadow.device, path: p, to });
+  });
+  return el("div", { cls: "row" }, el("span", { cls: "hint", text: `From ${shadow.when}`, style: "width: 140px" }), path, err, b);
+}
+
+// Deleted files of a drive, read raw by the elevated command line (UAC; D-320).
+function undeleteBlock() {
+  const drive = el("select", { cls: "field", attrs: { "aria-label": "Drive" } });
+  for (const d of "CDEFGHIJ") drive.append(el("option", { text: `${d}:`, attrs: { value: `${d}:` } }));
+  const name = el("input", { cls: "field grow", attrs: { type: "text", placeholder: "Part of the name (optional)", "aria-label": "Name filter", spellcheck: "false" } });
+  const out = el("div", { cls: "stack" });
+  const [b, err] = actionButton("Find deleted files", "", "Reading the drive…", "Done", "Couldn't read the drive. Try again.", async () => {
+    const d = drive.value;
+    const v = await invoke("undelete_list", { drive: d, name: name.value.trim() || null });
+    const rows = [el("div", { cls: "row" }, el("span", { cls: "hint", text: v.summary }))];
+    for (const r of v.rows) {
+      const row = el("div", { cls: "row two" }, el("span", { style: "width: 152px; flex-shrink: 0" }, word(r.word)),
+        el("div", { cls: "stack grow" }, el("span", { text: r.name, style: "font-weight: 500" }), el("span", { cls: "mono ellipsis", text: r.path }), el("span", { cls: "hint", text: r.detail })),
+        el("span", { cls: "meta", text: r.size }));
+      if (r.recoverable) {
+        const [rb, rerr] = actionButton("Recover", "ghost", "Recovering…", "Recovered", "Couldn't recover it.", async () => {
+          const to = await invoke("choose_save", { name: r.name });
+          if (!to) return;
+          await invoke("undelete_extract", { drive: d, record: r.record, sequence: r.sequence, to });
+        });
+        row.append(rerr, rb);
+      }
+      rows.push(row);
+    }
+    rows.push(el("div", { cls: "row" }, el("span", { cls: "hint", text: v.limits })));
+    out.replaceChildren(...rows);
+  });
+  return block("Deleted files", "Save recovered files on another drive",
+    el("div", { cls: "row" }, drive, name, err, b), out);
+}
+
+// Which ransomware encrypted these files: offline, from names and markers (D-318).
+function identifyBlock() {
+  const out = el("div", { cls: "stack" });
+  const [b, err] = actionButton("Choose folder", "", "Examining…", "Done", "Couldn't examine it. Try again.", async () => {
+    const path = await invoke("choose_folder");
+    if (!path) return;
+    const v = await invoke("identify_ransomware", { path });
+    const rows = [el("div", { cls: "row" }, el("span", { cls: "hint", text: v.summary }))];
+    if (v.families.length === 0) rows.push(el("div", { cls: "row" }, el("span", { text: "No known ransomware family matched these files." })));
+    for (const f of v.families) {
+      const info = el("div", { cls: "stack grow" }, el("span", { text: f.name, style: "font-weight: 500" }));
+      for (const e of f.evidence) info.append(el("span", { cls: "hint", text: e }));
+      if (f.decryptors.length === 0) info.append(el("span", { cls: "hint", text: "No public decryptor is known for it." }));
+      for (const d of f.decryptors) info.append(el("span", { cls: "mono", text: `${d.title}: ${d.url} (${d.note})` }));
+      rows.push(el("div", { cls: "row two" }, el("span", { style: "width: 128px; flex-shrink: 0" }, word(f.word)), info));
+    }
+    for (const n of v.notes) rows.push(el("div", { cls: "row dense" }, el("span", { cls: "hint", text: "Ransom note", style: "width: 128px" }), el("span", { cls: "mono ellipsis grow", text: n })));
+    rows.push(el("div", { cls: "row" }, el("span", { cls: "hint", text: v.disclaimer })));
+    out.replaceChildren(...rows);
+  });
+  return block("Identify ransomware", "Offline: file names, note names and markers",
+    el("div", { cls: "row" }, el("span", { cls: "grow", text: "Choose a folder with encrypted files and the ransom note" }), err, b), out);
+}
+
+// One process's memory scanned by the service's memory scanner (D-319).
+function memoryBlock() {
+  const pick = el("select", { cls: "field grow", attrs: { "aria-label": "Process" } });
+  const note = el("span", { cls: "hint grow", text: "The result appears in the Event log" });
+  const [b, err] = actionButton("Scan memory", "", "Asking…", "Queued", "Couldn't ask for it. Try again.", async () => {
+    if (!pick.value) return;
+    note.textContent = await invoke("scan_memory", { pid: Number(pick.value) });
+  });
+  invoke("processes").then((list) => {
+    for (const p of list) pick.append(el("option", { text: `${p.name} (${p.pid})`, attrs: { value: String(p.pid) } }));
+  }).catch(() => { note.textContent = "Couldn't list the processes"; });
+  return block("Scan a process's memory", "Finds code that only exists in memory, such as a decrypted payload",
+    el("div", { cls: "row" }, pick, err, b), el("div", { cls: "row" }, note, el("button", { cls: "btn ghost", text: "Event log", attrs: { type: "button" }, on: { click: () => go("log") } })));
+}
+
+// A capture file analysed by the command-line tool as you (D-318).
+function captureBlock() {
+  const out = el("div", { cls: "stack" });
+  const [b, err] = actionButton("Choose file", "", "Analysing…", "Done", "Couldn't analyse it. Try again.", async () => {
+    const path = await invoke("choose_file");
+    if (!path) return;
+    const v = await invoke("analyze_capture", { path });
+    const rows = [el("div", { cls: "row" }, word(v.word), el("span", { cls: "hint grow", text: v.more > 0 ? `The first ${v.more} lines are not shown` : "" }))];
+    for (const l of v.lines) rows.push(el("div", { cls: "row dense" }, el("span", { cls: "mono", text: l })));
+    out.replaceChildren(...rows);
+  });
+  return block("Analyse a capture", "pcap or pcapng: TLS fingerprints, DNS and findings",
+    el("div", { cls: "row" }, el("span", { cls: "grow", text: "Choose a capture file (for example from Wireshark)" }), err, b), out);
 }
 
 async function renderProtection() {
@@ -543,7 +672,7 @@ async function renderProtection() {
   const pending = (label) => block(label, null, el("div", { cls: "row" }, el("span", { cls: "hint", text: "Checking…" })));
   const boot = pending("Boot records");
   const recovery = pending("Recovery");
-  show([...v.sections.map((s) => block(s.title, s.info || null, ...s.rows.map(checkRow))), boot, recovery]);
+  show([...v.sections.map((s) => block(s.title, s.info || null, ...s.rows.map(checkRow))), boot, recovery, undeleteBlock(), identifyBlock(), memoryBlock(), captureBlock()]);
   // The disk and WMI reads take a moment: each block fills in when its answer arrives.
   invoke("boot_records", { offset }).then((b) => boot.replaceWith(bootBlock(b)))
     .catch(() => boot.replaceWith(block("Boot records", null, el("div", { cls: "row" }, el("span", { cls: "hint tone-warn", text: "Couldn't check the boot records" })))));
@@ -571,11 +700,7 @@ async function renderSettings(anchor) {
     });
     return el("div", { cls: "row setting" }, el("div", { cls: "stack grow" }, el("span", { text: s.title }), el("span", { cls: "hint", text: s.hint })), err, sw);
   });
-  const remote = [
-    ["Sandbox detonation (CAPE)", "Your own CAPE server; the file is sent there"],
-    ["AI analyst", "Only an evidence summary is sent, never the file or its path. It can never declare a file clean"],
-  ].map(([t, h]) => el("div", { cls: "row setting" }, el("div", { cls: "stack grow" }, el("span", { text: t }), el("span", { cls: "hint", text: h })),
-    el("span", { cls: "meta", text: "Command line only" })));
+  const remote = await remoteRows();
   const about = v.about.map((d) => {
     const value = d.label === "Source code"
       ? el("button", { cls: "link", text: d.value, attrs: { type: "button" }, on: { click: () => invoke("open_source") } })
@@ -590,6 +715,98 @@ async function renderSettings(anchor) {
     aboutBlock,
   ]);
   if (anchor === "about") aboutBlock.scrollIntoView();
+}
+
+// Remote analysis set-up (D-322): your own endpoints and keys, then a consent per scope after
+// its notice. Keys are written to files in your own profile and never shown again.
+async function remoteRows() {
+  let r;
+  try {
+    r = await invoke("remote_settings");
+  } catch {
+    return [el("div", { cls: "row" }, el("span", { cls: "hint tone-warn", text: "Couldn't read the remote analysis set-up" }))];
+  }
+  const input = (value, placeholder, label, secret) => el("input", { cls: "field grow", attrs: { type: secret ? "password" : "text", value, placeholder, "aria-label": label, spellcheck: "false", autocomplete: "off" } });
+  const sandbox = el("select", { cls: "field", attrs: { "aria-label": "Sandbox" } });
+  for (const [v, t] of [["", "No sandbox"], ["cape", "CAPE (your server)"]]) {
+    const o = el("option", { text: t, attrs: { value: v } });
+    if (v === r.form.sandbox) o.setAttribute("selected", "");
+    sandbox.append(o);
+  }
+  const cape = input(r.form.cape_endpoint, "Your CAPE server's apiv2 address", "Sandbox address", false);
+  const token = input("", r.has_cape_token ? "Token saved (leave empty to keep it)" : "API token", "Sandbox token", true);
+  const http = el("input", { attrs: { type: "checkbox", "aria-label": "Allow unencrypted HTTP on my local network" } });
+  http.checked = !!r.form.cape_allow_http;
+  const testOut = el("div", { cls: "stack" });
+  const [test, testErr] = actionButton("Test connection", "ghost", "Testing…", "Done", "Couldn't test it. Save first.", async () => {
+    const v = await invoke("test_sandbox");
+    testOut.replaceChildren(...v.lines.map((l) => el("div", { cls: "row dense" }, el("span", { cls: v.ok ? "mono" : "mono tone-warn", text: l }))));
+  });
+  const provider = el("select", { cls: "field", attrs: { "aria-label": "Analyst provider" } });
+  for (const [v, t] of [["", "No AI analyst"], ["anthropic", "Anthropic (Claude)"], ["openai-compatible", "OpenAI-compatible server"]]) {
+    const o = el("option", { text: t, attrs: { value: v } });
+    if (v === r.form.llm_provider) o.setAttribute("selected", "");
+    provider.append(o);
+  }
+  const llm = input(r.form.llm_endpoint, "The API address", "Analyst address", false);
+  const model = input(r.form.llm_model, "Model (optional for Anthropic)", "Model", false);
+  const key = input("", r.has_llm_key ? "Key saved (leave empty to keep it)" : "API key", "Analyst key", true);
+  const note = el("span", { cls: "err" });
+  const [save, saveErr] = actionButton("Save", "", "Saving…", "Saved", "Couldn't save it.", async () => {
+    note.textContent = "";
+    try {
+      await invoke("save_remote", {
+        form: { sandbox: sandbox.value, cape_endpoint: cape.value.trim(), cape_allow_http: http.checked, llm_provider: provider.value, llm_endpoint: llm.value.trim(), llm_model: model.value.trim() },
+        capeToken: token.value || null,
+        llmKey: key.value || null,
+      });
+      setTimeout(() => renderSettings().catch(fail(renderSettings)), 1600);
+    } catch (e) {
+      if (e && e.message) note.textContent = e.message;
+      throw e;
+    }
+  });
+  const rows = [
+    el("div", { cls: "row setting" }, el("span", { text: "Sandbox", style: "width: 160px" }), sandbox, cape, token),
+    el("div", { cls: "row setting" }, el("span", { style: "width: 160px" }), el("label", { cls: "hint grow" }, http, el("span", { text: " Allow unencrypted HTTP to a CAPE server on my local or internal network (private addresses only)" })), testErr, test),
+    testOut,
+    el("div", { cls: "row setting" }, el("span", { text: "AI analyst", style: "width: 160px" }), provider, llm, model, key),
+    el("div", { cls: "row" }, el("span", { cls: "hint grow", text: "Your own servers. Nothing is sent until you grant a consent below" }), note, saveErr, save),
+  ];
+  if (r.problem) rows.push(el("div", { cls: "row" }, el("span", { cls: "hint tone-warn", text: r.problem })));
+  for (const c of r.consent) {
+    const row = el("div", { cls: "row two" }, el("span", { style: "width: 128px; flex-shrink: 0" }, word(c.word)),
+      el("div", { cls: "stack grow" }, el("span", { text: c.title }), el("span", { cls: "mono ellipsis", text: c.endpoint })));
+    if (c.configured && c.granted) {
+      const [rv, rvErr] = actionButton("Revoke", "ghost", "Revoking…", "Revoked", "Couldn't revoke it.", async () => {
+        await invoke("consent_set", { scope: c.scope, grant: false });
+        setTimeout(() => renderSettings().catch(fail(renderSettings)), 1600);
+      });
+      row.append(rvErr, rv);
+    } else if (c.configured) {
+      const grant = el("button", { cls: "btn", text: "Grant…", attrs: { type: "button" } });
+      grant.addEventListener("click", async () => {
+        grant.disabled = true;
+        try {
+          const notice = await invoke("consent_notice", { scope: c.scope });
+          const [ok, okErr] = actionButton("I agree", "primary", "Recording…", "Granted", "Couldn't record it.", async () => {
+            await invoke("consent_set", { scope: c.scope, grant: true });
+            setTimeout(() => renderSettings().catch(fail(renderSettings)), 1600);
+          });
+          const cancel = el("button", { cls: "btn ghost", text: "Cancel", attrs: { type: "button" } });
+          const panel = el("div", { cls: "stack" }, ...notice.split("\n").map((l) => el("span", { cls: "hint", text: l })),
+            el("div", { cls: "actions" }, okErr, cancel, ok));
+          cancel.addEventListener("click", () => { panel.remove(); grant.disabled = false; });
+          row.after(el("div", { cls: "row" }, panel));
+        } catch {
+          grant.disabled = false;
+        }
+      });
+      row.append(grant);
+    }
+    rows.push(row);
+  }
+  return rows;
 }
 
 function fail(retry) {

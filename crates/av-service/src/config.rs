@@ -160,6 +160,15 @@ impl Default for DriverConfig {
     }
 }
 
+/// The network monitor (Phase 12 WP F2, D-321): connections and DNS per process from ETW,
+/// matched against the indicator lists in `<data>/net-lists/`. Passive; off by default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct NetworkConfig {
+    /// Run the monitor.
+    pub enabled: bool,
+}
+
 /// What the installer writes into the first configuration (`av-service install`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InstallChoices {
@@ -211,6 +220,8 @@ pub struct Config {
     pub guard: GuardConfig,
     /// Minifilter driver dispatcher.
     pub driver: DriverConfig,
+    /// Network monitor (D-321).
+    pub network: NetworkConfig,
 }
 
 impl Default for Config {
@@ -222,6 +233,7 @@ impl Default for Config {
             realtime: RealtimeConfig::default(),
             guard: GuardConfig::default(),
             driver: DriverConfig::default(),
+            network: NetworkConfig::default(),
         }
     }
 }
@@ -357,6 +369,12 @@ impl Layout {
     #[must_use]
     pub fn worker_dir(&self) -> PathBuf {
         self.data.join("worker")
+    }
+
+    /// `net-lists/` (indicator lists of the network monitor, `*.txt`; D-321).
+    #[must_use]
+    pub fn net_lists_dir(&self) -> PathBuf {
+        self.data.join("net-lists")
     }
 
     /// `run/` (pid file, Unix socket).

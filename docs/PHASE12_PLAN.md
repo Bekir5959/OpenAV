@@ -55,9 +55,18 @@ brought in through new service verbs (the service runs as SYSTEM and reads what 
 | F4 | `shadow_copies` (D-316); Recovery block (read-only; restore through Previous Versions or `av-cli recover`). | CIM time conversion and ordering unit tests; `tests/machine.rs` (list or the reason); model `shadows`. | done |
 | F5 | Screenshot step `19-app-protection` in `ui-screens.yml`; docs. | Screenshot run (public repository). | waiting for the run |
 
-Left on the command line with the reason (D-317): recovery writes (restore, undelete, family
-identification), live network watch / pcap / containment, remote analysis consent and
-submission, a one-process memory scan.
+### WP F2 — the rest of the command line in the app (D-318…D-322, T-419…T-426)
+
+| Sub-WP | Content | Acceptance (how it is tested) | State |
+|---|---|---|---|
+| F2a | Identify ransomware (folder) and analyse a capture (file) through `av-cli` run as the user (D-318). | Model tests (`tools::identify`, `tools::capture`); `picked_paths_never_read_as_options`. | done |
+| F2b | Memory scan of one process: verb `scan_memory` into the service's memscan feed; process picker (D-319). | Linux end-to-end `an_app_request_scans_one_process_memory`; refusal test; authorization rows. | done |
+| F2c | Restore from a shadow copy, deleted files list and extract through the elevated `av-cli` with typed, checked arguments; `recover undelete list --out` (D-320). | `every_argument_kind_is_checked`; `tests/recover.rs` (`--out`); `tools::deleted`; service unit test for the shadow device. | done |
+| F2d | The service hosts the network monitor (component `network`, switch "Watch network connections", lists in `<data>/net-lists/`, `net.finding` records) (D-321). | `netmon` unit test; `the_network_monitor_is_a_switch_and_a_component`; model protection test. | done |
+| F2e | Remote analysis: the user's endpoints and keys, consent with its notice, "Submit to sandbox" / "Ask AI analyst" on a finding (D-322). | `remote::config_text` and `consent_rows` tests; `keys_and_scopes_are_checked`. | done |
+
+Still on the command line (D-321, D-322): TLS fingerprints from the packet capture (`net watch
+--tls`) and containment of one process by hand (`net contain`).
 
 ## 2. Phase acceptance
 

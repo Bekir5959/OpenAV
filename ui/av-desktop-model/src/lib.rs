@@ -8,4 +8,6 @@
 pub mod format;
 pub mod machine;
 pub mod mark;
+pub mod remote;
+pub mod tools;
 pub mod view;

@@ -4,6 +4,11 @@ Branch: `phase12` (from `dev`). Plan: `docs/PHASE12_PLAN.md`. Decisions D-300…
 
 ## WP F (2026-12-02, after HAZIR; branch `phase12` = `integration` + WP F)
 
+- WP F2 (D-318..D-322, T-419..T-426): identify ransomware and analyse a capture (av-cli as
+  the user); `scan_memory`; shadow-copy restore and undelete (elevated av-cli, typed
+  arguments, `recover undelete list --out`); the service-hosted network monitor (component
+  `network`, switch, `<data>/net-lists/`); remote analysis set-up, consent and submission.
+
 - F1–F4 implemented (D-313..D-317, T-414..T-418): service verbs `posture`, `verify_log`,
   `boot_status`, `boot_baseline`, `shadow_copies`; `av-cli service boot-baseline`; the app's
   Protection page, "Verify log", Overview rows; screenshot step `19-app-protection`.
