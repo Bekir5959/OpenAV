@@ -259,6 +259,13 @@ pub struct Journal {
     file: Option<av_fs::SafeFile>,
     unsynced: u32,
     max_bytes: u64,
+    /// A compaction failed after its commit point: the commit file, not the journal, holds the
+    /// complete content, and a record appended now would be replaced by it at the next read.
+    /// Appends are refused until [`Journal::read`] has recovered (D-258).
+    recovery_pending: std::cell::Cell<bool>,
+    /// Bytes appended through this handle since the size was last looked at
+    /// ([`Journal::compact_if_large`]).
+    appended: u64,
 }
 
 /// Replaces the content of `journal` (open for writing, locked by the caller) by the content
@@ -315,6 +322,8 @@ impl Journal {
             file: None,
             unsynced: 0,
             max_bytes: MAX_JOURNAL_BYTES,
+            recovery_pending: std::cell::Cell::new(false),
+            appended: 0,
         }
     }
 
@@ -339,6 +348,11 @@ impl Journal {
     /// # Errors
     /// I/O errors, or a record that would exceed [`MAX_LINE`].
     pub fn append(&mut self, r: &Record) -> io::Result<()> {
+        if self.recovery_pending.get() {
+            return Err(io::Error::other(
+                "the journal awaits recovery from an interrupted compaction; nothing is appended",
+            ));
+        }
         let mut line = serde_json::to_vec(r).map_err(io::Error::other)?;
         if line.len() > MAX_LINE {
             return Err(io::Error::new(
@@ -362,6 +376,9 @@ impl Journal {
             let mut file = f.file();
             file.write_all(&line)?;
         }
+        self.appended = self
+            .appended
+            .saturating_add(u64::try_from(line.len()).unwrap_or(u64::MAX));
         self.unsynced = self.unsynced.saturating_add(1);
         if !matches!(r, Record::Activity { .. }) || self.unsynced >= SYNC_EVERY {
             self.flush()?;
@@ -381,6 +398,28 @@ impl Journal {
         Ok(())
     }
 
+    /// Compacts the journal while it is in use (a guard running for weeks, Phase 9.5 WP 0) once
+    /// it has grown beyond its limit, as [`Journal::compact`] does at start. The file size is
+    /// looked at only after a sixteenth of the limit was appended through this handle since the
+    /// last look. Returns whether the journal was rewritten.
+    ///
+    /// # Errors
+    /// As [`Journal::read`] and [`Journal::compact`].
+    pub fn compact_if_large(&mut self) -> io::Result<bool> {
+        if self.appended < self.max_bytes / 16 {
+            return Ok(false);
+        }
+        self.appended = 0;
+        let Some(f) = &self.file else {
+            return Ok(false);
+        };
+        if f.file().metadata()?.len() <= self.max_bytes {
+            return Ok(false);
+        }
+        let mut parsed = self.read()?;
+        self.compact(&mut parsed)
+    }
+
     /// Appended records that are not flushed to stable storage yet.
     #[must_use]
     pub fn unsynced(&self) -> u32 {
@@ -395,6 +434,8 @@ impl Journal {
     /// I/O errors.
     pub fn read(&self) -> io::Result<Parsed> {
         self.recover()?;
+        // The commit file (if any) has been applied: appends are safe again.
+        self.recovery_pending.set(false);
         let f = match self.dir.open_child(&OsString::from(JOURNAL_FILE), false) {
             Ok(f) => f,
             Err(e) if not_found(&e) => return Ok(Parsed::default()),
@@ -586,7 +627,12 @@ impl Journal {
         // The commit point.
         tmp.rename_no_replace(&self.dir, &OsString::from(COMMIT_FILE))?;
         self.dir.sync()?;
-        replace_content(&journal, &tmp)?;
+        if let Err(e) = replace_content(&journal, &tmp) {
+            // The journal may be half rewritten; the commit file is the complete copy and the
+            // next read applies it. Until then nothing may be appended, or it would be lost.
+            self.recovery_pending.set(true);
+            return Err(e);
+        }
         parsed.bytes = journal.file().metadata()?.len();
         // Still under the lock: nobody has appended to the compacted journal yet.
         let retired = retire_commit(tmp);
@@ -705,6 +751,41 @@ mod tests {
             state: None,
             late: false,
         }
+    }
+
+    /// Phase 9.5 WP 0: a journal in use is compacted once it outgrows its limit, and appending
+    /// goes on in the same file.
+    #[test]
+    fn a_journal_in_use_is_compacted_when_it_outgrows_its_limit() {
+        let t = tempfile::tempdir().unwrap();
+        let mut j =
+            Journal::new(av_fs::open_dir_no_follow(t.path()).unwrap()).with_limit(16 * 1024);
+        let keep = backup(&"ab".repeat(16));
+        j.append(&keep).unwrap();
+        let mut compactions = 0;
+        for n in 0..4000u32 {
+            j.append(&activity_at(100 + u64::from(n), n)).unwrap();
+            if j.compact_if_large().unwrap() {
+                compactions += 1;
+            }
+            let size = std::fs::metadata(t.path().join(JOURNAL_FILE))
+                .unwrap()
+                .len();
+            // Never more than the limit plus what is appended between two looks.
+            assert!(size <= 16 * 1024 + 16 * 1024 / 16 + 512, "{size} after {n}");
+        }
+        assert!(compactions > 0);
+        let parsed = j.read().unwrap();
+        assert_eq!(
+            parsed.records.first(),
+            Some(&keep),
+            "backup records are kept"
+        );
+        assert_eq!(
+            parsed.records.last(),
+            Some(&activity_at(100 + 3999, 3999)),
+            "the newest activity is kept"
+        );
     }
 
     /// D-228: a journal far above its limit (an attacker touching very many files) is still

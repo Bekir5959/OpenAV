@@ -54,6 +54,21 @@ error: exit code 3 unless something else was found), never as clean.
 Exit codes: `0` clean, `1` suspicious found, `2` malicious found, `3` errors only. Symlinks and
 junctions are never followed; on Windows every NTFS alternate data stream is scanned too.
 
+**Desktop app (Windows).** `av-desktop` (built in its own workspace: `cd ui && cargo build -p
+av-desktop --release`) shows the service's findings with the engine's reasons and score, scans
+on demand, the vault, the event log and the settings, a tray popup and an alert for every
+Malicious file. When `av-desktop.exe` sits next to `av-service.exe`, `av-service install` starts
+it in every user session (`--background`); it holds no privilege, and anything that weakens
+protection asks for an administrator (UAC).
+
+**Tray (Windows).** Without the desktop app, when `av-tray.exe` sits next to `av-service.exe`,
+`av-service install` registers it to start in every user session instead: a notification-area icon shows the service's health
+(shield, warning, error), warnings and alarms appear as notifications (at most three a minute,
+the rest summarised), and its menu offers recent alerts, pausing notifications for an hour, the
+settings window (on/off switches, applied through `av-cli service set-config -` after a UAC
+prompt) and the licence and source link. `av-agent` relays the same alarms as text lines.
+
+
 ## Documents
 
 | Document | Content |
@@ -70,6 +85,7 @@ junctions are never followed; on Windows every NTFS alternate data stream is sca
 | [fuzz/README.md](fuzz/README.md) | Fuzz targets |
 | [docs/audits/](docs/audits/) | Audit reports |
 | [docs/VM_SETUP.md](docs/VM_SETUP.md) | Test VM setup |
+| [docs/INSTALL.md](docs/INSTALL.md) · [docs/END_USER_TESTS.md](docs/END_USER_TESTS.md) | Build, install and uninstall on a Windows PC (`tools/windows/*.ps1`); end-user test checklist |
 
 ## Build
 
@@ -108,7 +124,7 @@ in [LICENSES/](LICENSES/).
 
 ## Lisans
 
-[![AGPL v3](https://www.gnu.org/graphics/agplv3-with-text-162x68.png)](https://www.gnu.org/licenses/agpl-3.0.html)
+[![GNU AGPL v3](docs/assets/agplv3-with-text-tr.png)](https://www.gnu.org/licenses/agpl-3.0.html)
 
 Bu proje [GNU AGPL-3.0-or-later](LICENSE) lisansı ile sunulmaktadır; ek izinler için [LICENSE-EXCEPTION](LICENSE-EXCEPTION) dosyasına bakın.
 `License: relicense to AGPL-3.0-or-later` commit'inden önceki sürümler MIT OR Apache-2.0 lisanslıdır.

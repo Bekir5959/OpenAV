@@ -249,14 +249,16 @@ pub fn win32_path_for(path: &str) -> String {
 
 /// Maps the requested path to a path this process can open.
 #[cfg(windows)]
-fn local_path(path: &str) -> PathBuf {
+#[must_use]
+pub fn local_path(path: &str) -> PathBuf {
     PathBuf::from(win32_path_for(path))
 }
 
 /// Maps the requested path to a path this process can open (outside Windows the mock driver
 /// sends ordinary paths).
 #[cfg(not(windows))]
-fn local_path(path: &str) -> PathBuf {
+#[must_use]
+pub fn local_path(path: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
