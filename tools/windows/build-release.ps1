@@ -37,7 +37,7 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
 
 # 1. The engine, service, workers and command line (main workspace). The YARA, behaviour, AMSI,
 #    capability and signer rules and both static ML models are compiled into the programs.
-$main = @('av-service', 'av-worker', 'av-cli', 'av-agent', 'av-rar-worker', 'av-emu-worker')
+$main = @('av-service', 'av-worker', 'av-cli', 'av-agent', 'av-rar-worker', 'av-emu-worker', 'av-amsi')
 $pkgs = @()
 foreach ($p in $main) { $pkgs += @('-p', $p) }
 if ($WithSimulators) { $pkgs += @('-p', 'av-sim') }
@@ -54,6 +54,8 @@ foreach ($name in $programs) {
     Copy-Item (Join-Path $repo "target\release\$name.exe") (Join-Path $Out "$name.exe") -Force
 }
 Copy-Item (Join-Path $repo 'ui\target\release\av-desktop.exe') (Join-Path $Out 'av-desktop.exe') -Force
+# The AMSI provider (script scanning); registered with `av-cli amsi register` (install-full.ps1 does it).
+Copy-Item (Join-Path $repo 'target\release\av_amsi.dll') (Join-Path $Out 'av_amsi.dll') -Force
 if ($WithSimulators) {
     $tools = Join-Path (Split-Path $Out -Parent) 'test-tools'
     New-Item -ItemType Directory -Force $tools | Out-Null

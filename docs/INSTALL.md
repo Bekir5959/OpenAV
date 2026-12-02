@@ -152,3 +152,49 @@ Manager, the switch (`Remove-VMSwitch OpenAV-CAPE-Internal`) and
 | The build fails at the link step | The Visual Studio C++ workload or the Windows SDK is missing (section 1). |
 | `av-desktop.exe` shows a blank window | Install the WebView2 Runtime. |
 | Very slow first full scan | Every file passes every layer (YARA, PE analysis, ML, emulation, Authenticode); later scans use the verdict cache. |
+
+## 8. Full test installation in one step (`install-full.ps1`)
+
+For a dedicated **test computer** only. One script installs everything:
+- the service and the watchdog;
+- real-time protection, the ransomware guard and the network monitor;
+- the desktop app;
+- the **test-signed kernel minifilter** in enforce mode;
+- the AMSI provider (script scanning);
+- the simulators for `docs/END_USER_TESTS.md`.
+
+**Before you start (once):**
+
+| What | How |
+|---|---|
+| Everything from section 1 | Visual Studio Build Tools (C++), Rust, Git |
+| Secure Boot **off** | In the computer's firmware setup (UEFI/BIOS, usually Del/F2 at power-on): Security or Boot → Secure Boot → Disabled. Windows loads a test-signed driver only with Secure Boot off. If BitLocker is on, keep the recovery key at hand. |
+| Windows Driver Kit (WDK) | <https://learn.microsoft.com/windows-hardware/drivers/download-the-wdk>: the WDK that matches the installed Windows SDK (Windows 11, 26100). Not needed if you pass `-DriverPackage` with the `openav-driver` artifact of a green CI run. |
+| LLVM (`libclang`) | `winget install LLVM.LLVM`, or the installer from <https://github.com/llvm/llvm-project/releases> into `C:\Program Files\LLVM`. The driver build needs it for its bindings. Not needed with `-DriverPackage`. |
+
+**Run (elevated PowerShell, in the repository folder):**
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\windows\install-full.ps1
+```
+
+1. The first run turns test-signing mode on (`bcdedit /set testsigning on`; BitLocker is suspended
+   for one restart) and asks you to restart. Restart, then run the same command again.
+2. The second run:
+   - builds the programs (20–40 minutes the first time) and the driver;
+   - signs the driver with a fresh throw-away test certificate, whose private key is deleted
+     after signing;
+   - installs everything and registers script scanning;
+   - prints the service and driver status.
+   Afterwards, a "Test Mode" watermark shows on the desktop.
+
+**Options:**
+- `-AuditOnly`: the driver only records, it does not block.
+- `-Passive`: no automatic response.
+- `-DriverPackage <folder>`: use a ready driver package instead of building one.
+
+**Uninstall:**
+1. `tools\windows\uninstall.ps1 -Driver dist\openav-driver`.
+2. `& "C:\Program Files\OpenAV\av-cli.exe" amsi unregister`. Run this before the uninstall, or use
+   the program from `dist\OpenAV`.
+3. When you are done testing, `bcdedit /set testsigning off` and Secure Boot on again.
