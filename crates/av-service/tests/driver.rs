@@ -4,8 +4,9 @@
 //! answered `Block` (enforce: the driver denies it; audit: the driver only records), with a
 //! record either way; a file that is not the one the driver named is allowed with a warning;
 //! the service's own worker is allowed at once; 100 requests against a fresh pool are all
-//! answered in time; a reconnect registers the protected pids again; a decided file is
-//! answered from the shared verdict cache.
+//! answered in time; a reconnect registers the protected pids again; a process that joins the
+//! protected set while the port stays connected is registered too (audit A-6); a decided file
+//! is answered from the shared verdict cache.
 
 #![allow(
     clippy::unwrap_used,
@@ -241,6 +242,81 @@ fn a_reconnect_registers_the_protected_pids_again() {
     running.stop();
 }
 
+/// Audit A-6 (D-290): the watchdog is started after the service and restarted under a new
+/// process id while the port stays connected; each new process is registered without a
+/// reconnect, and the records count the processes the driver accepted.
+#[test]
+fn a_process_that_joins_the_protected_set_while_connected_is_registered() {
+    let me = u64::from(std::process::id());
+    let (first_watchdog, second_watchdog) = (4_000_001_u64, 4_000_002_u64);
+    let port = Arc::new(MockPort::new());
+    let mut inst = install(true, 1, vec![Arc::clone(&port)]);
+    let set = Arc::new(Mutex::new(vec![me]));
+    inst.protected_pids = Some({
+        let set = Arc::clone(&set);
+        av_service::driver::PidSource(Arc::new(move || set.lock().unwrap().clone()))
+    });
+    let core = inst.start();
+    let running = connected(&core, &port);
+    wait_until(Duration::from_secs(30), "the connected record", || {
+        records(&core).iter().any(|r| r.kind == "driver.connected")
+    });
+    let rec = records(&core)
+        .into_iter()
+        .find(|r| r.kind == "driver.connected")
+        .unwrap();
+    assert_eq!(rec.fields["protected"], "1", "{rec:?}");
+    let count = |pid: u64| {
+        port.controls()
+            .iter()
+            .filter(|c| **c == Control::ProtectPid(pid))
+            .count()
+    };
+    assert_eq!(count(first_watchdog), 0);
+
+    // The watchdog starts after the connection.
+    set.lock().unwrap().push(first_watchdog);
+    wait_until(Duration::from_secs(30), "the watchdog's ProtectPid", || {
+        count(first_watchdog) == 1
+    });
+    // It is restarted under another process id.
+    *set.lock().unwrap() = vec![me, second_watchdog];
+    wait_until(
+        Duration::from_secs(30),
+        "the new watchdog's ProtectPid",
+        || count(second_watchdog) == 1,
+    );
+    wait_until(Duration::from_secs(30), "two protected records", || {
+        records(&core)
+            .iter()
+            .filter(|r| r.kind == "driver.protected")
+            .count()
+            == 2
+    });
+    let added: Vec<_> = records(&core)
+        .into_iter()
+        .filter(|r| r.kind == "driver.protected")
+        .collect();
+    assert_eq!(added[0].fields["pids"], first_watchdog.to_string());
+    assert_eq!(added[0].fields["protected"], "2");
+    assert_eq!(added[1].fields["pids"], second_watchdog.to_string());
+    assert_eq!(added[1].fields["protected"], "2");
+    // All of it on the one connection, and nothing is sent twice.
+    let status = core.status().driver.unwrap();
+    assert!(status.connected);
+    assert_eq!(status.connects, 1);
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(count(me), 1, "an unchanged process is registered once");
+    assert_eq!(count(first_watchdog), 1);
+    assert_eq!(count(second_watchdog), 1);
+    assert!(
+        !records(&core)
+            .iter()
+            .any(|r| r.kind == "driver.protect_failed")
+    );
+    running.stop();
+}
+
 #[test]
 fn a_decided_file_is_answered_from_the_shared_cache() {
     let port = Arc::new(MockPort::new());
@@ -257,5 +333,97 @@ fn a_decided_file_is_answered_from_the_shared_cache() {
     });
     assert_eq!(verdict_of(&port, 11), Some((Wire::Allow, true)));
     assert_eq!(core.status().driver.unwrap().cache_hits, 1);
+    running.stop();
+}
+
+/// Audit A-1 (D-285): size, write time and file id are in the owner's hands, so a verdict must
+/// not be served for other content behind the same values.
+#[test]
+fn changed_content_with_the_same_size_and_write_time_is_not_answered_from_the_cache() {
+    let port = Arc::new(MockPort::new());
+    let inst = install(true, 1, vec![Arc::clone(&port)]);
+    let core = inst.start();
+    let running = connected(&core, &port);
+    let eicar = av_testkit::eicar();
+    let f = inst.tmp.path().join("tool.com");
+    std::fs::write(&f, vec![b'a'; eicar.len()]).unwrap();
+    let id = identity_of(&f);
+    let written = std::fs::metadata(&f).unwrap().modified().unwrap();
+    // Real-time protection decided the harmless content.
+    assert_eq!(core.scan_file(&f).unwrap().verdict, av_core::Verdict::Clean);
+    // Overwritten in place (same file id) with the same size, write time put back.
+    {
+        use std::io::Write;
+        let mut h = std::fs::OpenOptions::new().write(true).open(&f).unwrap();
+        h.write_all(&eicar).unwrap();
+        h.set_modified(written).unwrap();
+    }
+    let meta = std::fs::metadata(&f).unwrap();
+    assert_eq!(identity_of(&f), id);
+    assert_eq!(meta.modified().unwrap(), written);
+    assert_eq!(meta.len(), u64::try_from(eicar.len()).unwrap());
+    request(&port, 21, 4321, &f, id);
+    wait_until(Duration::from_secs(30), "the verdict", || {
+        verdict_of(&port, 21).is_some()
+    });
+    assert_eq!(verdict_of(&port, 21), Some((Wire::Block, true)));
+    assert_eq!(core.status().driver.unwrap().cache_hits, 0);
+    running.stop();
+}
+
+/// Audit A-2 (D-286): content an administrator trusted is not blocked by the driver.
+#[test]
+fn trusted_content_is_allowed_on_the_execution_path() {
+    use av_ipc::policy::{ClientIdentity, ClientRole};
+    use av_ipc::{PeerInfo, Request, Response};
+    let port = Arc::new(MockPort::new());
+    let inst = install(true, 1, vec![Arc::clone(&port)]);
+    let core = inst.start();
+    let running = connected(&core, &port);
+    let f = inst.tmp.path().join("tool.com");
+    std::fs::write(&f, av_testkit::eicar()).unwrap();
+    request(&port, 31, 4321, &f, identity_of(&f));
+    wait_until(Duration::from_secs(30), "the first verdict", || {
+        verdict_of(&port, 31).is_some()
+    });
+    assert_eq!(verdict_of(&port, 31), Some((Wire::Block, true)));
+    // The same content becomes a finding and an administrator trusts it.
+    core.scan_file(&f).unwrap();
+    let admin = ClientIdentity {
+        peer: PeerInfo {
+            pid: std::process::id(),
+            image: std::env::current_exe().unwrap(),
+            user: "test".into(),
+            admin: true,
+            session: None,
+        },
+        role: ClientRole::Cli,
+    };
+    let id = match core.handle(
+        Request::Findings {
+            before: None,
+            max: 50,
+        },
+        &admin,
+    ) {
+        Response::Findings { items, .. } => items[0].id,
+        other => panic!("{other:?}"),
+    };
+    assert!(matches!(
+        core.handle(Request::TrustFinding { id }, &admin),
+        Response::Done { .. }
+    ));
+    let g = inst.tmp.path().join("again.com");
+    std::fs::write(&g, av_testkit::eicar()).unwrap();
+    request(&port, 32, 4321, &g, identity_of(&g));
+    wait_until(Duration::from_secs(30), "the second verdict", || {
+        verdict_of(&port, 32).is_some()
+    });
+    assert_eq!(verdict_of(&port, 32), Some((Wire::Allow, true)));
+    let rec = records(&core)
+        .into_iter()
+        .find(|r| r.kind == "driver.trusted")
+        .expect("a driver.trusted record");
+    assert_eq!(rec.fields["verdict"], "malicious");
     running.stop();
 }

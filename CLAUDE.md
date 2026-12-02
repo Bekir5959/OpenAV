@@ -172,12 +172,29 @@ Phase 10 (`docs/PHASE10_PLAN.md`, D-200..D-214): the user-mode parts (`av-driver
 the minifilter driver (`driver/`, CI job `driver`) are implemented. The CI job `driver-load`
 (D-223) loads the test-signed driver on a disposable runner (test altitude 324570.7, D-232) and
 passes §6 steps 1–4 and 7 (audit, enforce denial, fail-open, unload with a connected client,
-clean uninstall; run 64). Phase 10 is **not done**: handle protection with the service, Driver
-Verifier and the one-hour run (§6 steps 5–6) remain (maintainer's VM, or CI once Phase 9.5 WP C
-connects the service).
-Next: Phase 9.5 (service integration, `docs/PHASE9_5_PLAN.md`; the service does not yet host the
-guard, behaviour engine, memory feed or driver dispatcher, D-233), then Phase 12 (UI) and the
-network sub-phase; the next audit follows three completed phases. Maintainer protection goals are in
+clean uninstall; run 64). Phase 10 is **done except Driver Verifier** (a maintainer item in the
+test-signing VM, D-268): §6 step 5 (handle protection with the installed service) and step 6 (one
+hour with the installed service in enforce mode, CI job `driver-soak`) pass in full CI run
+46780383452; the filter's service is `OpenAVFilter` (D-272).
+Phase 9.5 (service integration, `docs/PHASE9_5_PLAN.md`, D-259..D-277) is **done**: the service
+hosts the ransomware guard with the behaviour engine, the memory-scan feed and the driver
+dispatcher, supervises its components and takes configuration changes over IPC (full CI run
+46780383452, public repository; CI runs only there, D-271).
+Phase 12 (UI, `docs/PHASE12_PLAN.md`, D-300..D-312): the native tray `av-tray` with
+notifications and the elevated settings window, and the desktop app (`ui/`: Tauri 2 shell
+`av-desktop` and `av-desktop-model`, one dark ink theme) over new service verbs (findings,
+vault, on-demand scans, settings) is **done** (full CI run 46780726648).
+The network sub-phase (`docs/NETWORK_PLAN.md`, D-400..D-408) is **done** (full CI run
+46780978257): `av-net`, `av-cli net`, opt-in WFP containment, passive exposure checks.
+The three lanes are integrated on the branch `integration` (D-278).
+The final audit over Phases 9.5, 10, 12 and the network sub-phase is done (report
+`docs/audits/2026-12-02-phase9_5-10-12-net.md`): its IMPORTANT findings A-1, A-2, A-4 and A-5 are
+fixed (D-285..D-288), MINOR findings fixed or deferred (D-279), full CI of the integrated tree
+46798703202. The two IMPORTANT findings left by the first fix call, A-3 (scan jobs belong to
+their user) and A-6 (protected PIDs follow the set while connected), are fixed in a second,
+maintainer-approved call (D-290, D-291). Build, install and end-user test guides for a real PC:
+`docs/INSTALL.md`, `docs/END_USER_TESTS.md`, `tools/windows/*.ps1` (D-292).
+Next: CLI parity in the desktop app (Phase 12 WP F), CI, the merge of `integration` into `main`. Maintainer protection goals are in
 `docs/PLAN_ADDENDUM_PROTECTION.md` (D-100, D-101).
 
 ## 2. Language map
@@ -225,6 +242,7 @@ paths, never re-resolved paths.
 | `av-amsi` | cdylib + rlib | AMSI provider (COM) |
 | `av-ransom` | lib | Ransomware protection (Phase 8): `detect` (`RANSOM-*` indicators), content samples and note patterns, opt-in canaries, backup cache, remediation journal, process response, WFP network block, rollback by process tree, persistence baseline, the `guard` pipeline (D-137..D-149); `recovery`: shadow copies, bounded NTFS undelete, family identification (D-150..D-153) |
 | `av-boot` | lib | Boot-record protection (Phase 8 WP F): MBR/GPT/VBR parsers, read-only disk layer, bounded FAT reader for the ESP, HMAC-SHA256 baseline, check/diff, image-only restore, Secure Boot report (D-154..D-159) |
+| `av-net` | lib | Network telemetry (network sub-phase, `docs/NETWORK_PLAN.md`, D-400..D-408): bounded TLS ClientHello parser with JA3/JA4 client fingerprints, DNS, link/IP/TCP/UDP decoding, streaming pcap/pcapng, flow reassembly, indicator lists (CIDR, domains, fingerprints), the network monitor (ETW), NDIS capture, passive exposure checks; signal source `Network` (cap 60, never decisive); opt-in containment through the WFP block of `av-ransom::netblock` |
 | `av-quarantine` | lib | Encrypted, handle-based, junction-safe quarantine |
 | `av-device` | lib | Windows sensors: USN journal, `ReadDirectoryChangesW`, device arrival, MotW parser, USB tricks |
 | `av-rt` | lib | Real-time pipeline: debounce, bounded priority queue, verdict cache, rate limit, never-silent drops; inotify dev sensor |
@@ -237,9 +255,9 @@ paths, never re-resolved paths.
 | `av-rar-worker` | bin + lib (MIT OR Apache-2.0) | Separate RAR program: UnRAR (`unrar_sys`) + D-19/D-35 wrapper, own budget; no AGPL dependency (licence-boundary test); own fuzz workspace `crates/av-rar-worker/fuzz` |
 | `av-fs` | lib | Safe file primitives (`OBJ_DONT_REPARSE`, file IDs, POSIX delete) |
 | `av-ipc` | lib | ACL'd named-pipe IPC with client verification: bounded JSON frames, closed verb list, authorization table; Unix-socket development transport (D-168) |
-| `av-service` / `av-agent` | bin + lib | Windows service (`ServiceCore`, SCM host, watchdog, integrity monitor, default response, real-time protection; D-171..D-177; IPC admission D-230, install-location check and program digest records D-231; it does **not** host the guard, behaviour engine, memory scanner or driver dispatcher yet, D-233) / per-session alarm relay (D-179); `av-tray` (Phase 12): native Win32 tray, notifications and the elevated settings window over `set_config` (D-301..D-303) |
+| `av-service` / `av-agent` | bin + lib | Windows service (`ServiceCore`, SCM host, watchdog, integrity monitor, default response, real-time protection; D-171..D-177; IPC admission D-230, install-location check and program digest records D-231; since Phase 9.5 it hosts the ransomware guard with the behaviour engine, the memory-scan feed and the minifilter dispatcher under a component registry, and takes `set_config`, D-259..D-276) / per-session alarm relay (D-179); `av-tray` (Phase 12): native Win32 tray, notifications and the elevated settings window over `set_config` (D-301..D-303) |
 | `av-desktop` / `av-desktop-model` | bin / lib (own workspace `ui/`) | The desktop app (Phase 12 WP E, D-305..D-310): Tauri 2 shell with the main window, tray popup and detection alert, an unprivileged agent-role IPC client; the elevated `av-cli` for administrator actions / platform-independent view models, formats, the decision line and the AV mark with the icons drawn from it |
-| `av-cli` | bin + lib | Command-line scanner (`scan`, `watch`, `quarantine`, `behave`, `amsi`, `memscan`, `rules check`, `hashdb`, `icon-hash`, `guard`, `recover`, `boot`, `service`, `tlog verify`, `consent`, `detonate`, `analyze`, `analysis-log`, `driver`, `version`), JSON Lines report |
+| `av-cli` | bin + lib | Command-line scanner (`scan`, `watch`, `quarantine`, `behave`, `amsi`, `memscan`, `rules check`, `hashdb`, `icon-hash`, `guard`, `recover`, `boot`, `service`, `tlog verify`, `consent`, `detonate`, `analyze`, `analysis-log`, `driver`, `net`, `version`), JSON Lines report |
 | `av-remote` | lib | Remote-analysis plumbing (Phase 11 WP A): endpoint validation, bounded HTTP transports (first-party HTTP/1.1, WinHTTP on Windows), secrets, consent scopes, hash-chained analysis log (D-180..D-183) |
 | `av-detonate` | lib | CAPE REST client (Phase 11 WP B): hash lookup first, upload with consent, bounded report subset, `Detonation` signals; CAPE itself stays a separate service (D-184, D-185) |
 | `av-llm` | lib | Optional LLM analyst (Phase 11 WP C): minimised evidence, nonce-fenced prompt, strict vote parser — a single `Llm` vote that can only raise suspicion (D-186..D-188) |
@@ -416,7 +434,9 @@ Phase 9).
   or skipped to save time. Last audit: Phases 8–11 and the implemented parts of Phase 10 on the
   integrated tree (`docs/audits/2026-11-30-phase8-11.md`, diff 585f9aa..b6415e3, last audited
   commit 41eaaae), and Phases 6.5 and 7 (`docs/audits/2026-12-01-phase6_5-7.md`, diff
-  301cee4..585f9aa, last audited commit 183b58f). Phases since then: none.
+  301cee4..585f9aa, last audited commit 183b58f), and the final audit of Phases 9.5, 10, 12 and the
+  network sub-phase (`docs/audits/2026-12-02-phase9_5-10-12-net.md`, diff 41eaaae..7f38e3c, last
+  audited commit 7f38e3c; A-3 and A-6 fixed afterwards, D-290, D-291). Phases since then: none.
 - **Agents and escalation:** see "KESİN KURALLAR" at the top of this file. The scheduled review uses the
   `fable-auditor` agent (`.claude/agents/`, see the `audit` skill); the project's agent
   definitions and `.claude/settings.json` (model, agent limits) are versioned.

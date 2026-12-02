@@ -908,6 +908,8 @@ the `windows-2022` runner image (`infverif`, `inf2cat`, `signtool`) and LLVM's `
 | **No More Ransom** (nomoreransom.org) | Links only in `rules/ransom/families.toml` (Crypto Sheriff, decryption-tools page; per-family notes of what the portal listed on 2026-11-30); nothing downloaded, bundled or uploaded (D-152) | Website disclaimer read 2026-11-30: linking is not restricted, tools are supplied and supported by their owners, use is at the user's own risk, decryption is not guaranteed; the participants' names and logos are not used |
 | Publicly documented ransomware indicators (encrypted-file name patterns, note file names, fixed file markers) | Our own summary in `rules/ransom/families.toml`; no note text | Facts, written in our own words |
 | NTFS on-disk format (Linux-NTFS project documentation, Microsoft `FILE_RECORD_SEGMENT_HEADER` / attribute documentation) | Layouts implemented by `av-ransom::recovery::ntfs` (D-150); no code taken | Specifications only |
+| JA3 TLS client fingerprint (salesforce/ja3 README, BSD-3-Clause) and JA4 client fingerprint (FoxIO-LLC/ja4 `technical_details/JA4.md`, BSD-3-Clause) | Fingerprint definitions implemented by `av-net::fingerprint` (D-402); test vectors from the specifications' own examples; the JA4+ family (FoxIO licence) is not used | Specifications only; no code taken |
+| TLS 1.3 / 1.2 ClientHello (RFC 8446, RFC 5246), GREASE (RFC 8701), DNS (RFC 1035, RFC 3596), pcap / pcapng file formats (IETF drafts), `Microsoft-Windows-NDIS-PacketCapture` event layout | Formats implemented by `av-net::{tls, dns, pcap, packet, capture}` (D-402, D-404, D-405) | Specifications only; no code taken |
 
 <!-- REUSE-IgnoreEnd -->
 

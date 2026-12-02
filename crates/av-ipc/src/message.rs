@@ -122,6 +122,18 @@ pub enum Request {
         /// On or off.
         on: bool,
     },
+    /// Network exposure, the script scanning provider and Secure Boot (any verified client;
+    /// Phase 12 WP F, D-313).
+    Posture,
+    /// Verifies the event log now (agent or CLI; D-314).
+    VerifyLog,
+    /// Checks the system disk's boot records against the service's baseline (agent or CLI;
+    /// D-315).
+    BootStatus,
+    /// Takes a new boot-record baseline of the system disk (administrator CLI; D-315).
+    BootBaseline,
+    /// The shadow copies of this machine (any verified client; D-316).
+    ShadowCopies,
     /// An alarm observed by the watchdog while the service was unreachable (watchdog image
     /// only).
     ReportAlarm {
@@ -313,6 +325,20 @@ pub enum Response {
     },
     /// [`Request::Settings`].
     Settings(crate::app::Switches),
+    /// [`Request::Posture`].
+    Posture {
+        /// The checks.
+        checks: Vec<crate::checks::Check>,
+    },
+    /// [`Request::VerifyLog`].
+    LogCheck(crate::checks::LogCheck),
+    /// [`Request::BootStatus`] (and the answer to [`Request::BootBaseline`]).
+    Boot(Box<crate::checks::BootReport>),
+    /// [`Request::ShadowCopies`].
+    ShadowCopies {
+        /// Newest first.
+        items: Vec<crate::checks::ShadowCopy>,
+    },
     /// Success with a message.
     Done {
         /// Text.
@@ -360,7 +386,12 @@ impl Request {
             | Self::ScanStatus
             | Self::ScanControl { .. }
             | Self::Settings
-            | Self::SetSwitch { .. } => Ok(()),
+            | Self::SetSwitch { .. }
+            | Self::Posture
+            | Self::VerifyLog
+            | Self::BootStatus
+            | Self::BootBaseline
+            | Self::ShadowCopies => Ok(()),
             Self::VaultRestore { id } | Self::VaultDelete { id } => {
                 if id.is_empty()
                     || id.len() > 64
@@ -417,6 +448,11 @@ impl Request {
             Self::ScanControl { .. } => "scan_control",
             Self::Settings => "settings",
             Self::SetSwitch { .. } => "set_switch",
+            Self::Posture => "posture",
+            Self::VerifyLog => "verify_log",
+            Self::BootStatus => "boot_status",
+            Self::BootBaseline => "boot_baseline",
+            Self::ShadowCopies => "shadow_copies",
         }
     }
 }
@@ -519,6 +555,20 @@ impl Response {
                 scans.iter().try_for_each(Bounded::check)
             }
             Self::Scan { state } => state.as_ref().map_or(Ok(()), |s| s.check()),
+            Self::Posture { checks } => {
+                if checks.len() > crate::checks::MAX_CHECKS {
+                    return Err("too many posture checks".into());
+                }
+                checks.iter().try_for_each(Bounded::check)
+            }
+            Self::LogCheck(l) => l.check(),
+            Self::Boot(b) => b.check(),
+            Self::ShadowCopies { items } => {
+                if items.len() > crate::checks::MAX_SHADOW_COPIES {
+                    return Err("too many shadow copies".into());
+                }
+                items.iter().try_for_each(Bounded::check)
+            }
             Self::Settings(_)
             | Self::Status(_)
             | Self::Pong { .. }
@@ -584,6 +634,11 @@ mod tests {
                 switch: crate::app::Switch::Rollback,
                 on: true,
             },
+            Request::Posture,
+            Request::VerifyLog,
+            Request::BootStatus,
+            Request::BootBaseline,
+            Request::ShadowCopies,
         ] {
             let b = encode_request(&r).unwrap();
             assert_eq!(decode_request(&b).unwrap(), r, "{}", r.verb());
@@ -703,6 +758,40 @@ mod tests {
             },
             Response::Scan { state: None },
             Response::Settings(crate::app::Switches::default()),
+            Response::Posture {
+                checks: vec![crate::checks::Check {
+                    id: "smb1_server".into(),
+                    group: crate::checks::CheckGroup::Network,
+                    title: "SMBv1 server".into(),
+                    state: crate::checks::CheckState::Attention,
+                    warning: true,
+                    detail: "SMB1 = 1".into(),
+                }],
+            },
+            Response::LogCheck(crate::checks::LogCheck {
+                intact: true,
+                last_record: 42,
+                problem: None,
+            }),
+            Response::Boot(Box::new(crate::checks::BootReport {
+                disk: 0,
+                state: crate::checks::BootState::Warning,
+                baseline_taken: Some(1_700_000_000),
+                findings: vec![crate::checks::BootFinding {
+                    severity: "warning".into(),
+                    code: "GPT-ENTRY-CHANGED".into(),
+                    message: "partition 3 changed".into(),
+                }],
+                detail: None,
+            })),
+            Response::ShadowCopies {
+                items: vec![crate::checks::ShadowCopy {
+                    id: "{1}".into(),
+                    volume: "\\\\?\\Volume{2}\\".into(),
+                    created: Some(1_700_000_000),
+                    client_accessible: true,
+                }],
+            },
         ] {
             assert_eq!(decode_response(&encode_response(&r)).unwrap(), r);
         }

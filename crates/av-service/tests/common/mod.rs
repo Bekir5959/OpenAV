@@ -58,6 +58,10 @@ pub struct Install {
     pub guard_sensor: Option<av_service::guard::SensorFactory>,
     /// The driver's port (Phase 9.5 WP C tests); `None`: the platform port.
     pub driver_port: Option<av_service::driver::PortFactory>,
+    /// The processes the driver protects (audit A-6 test); `None`: the platform's list.
+    pub protected_pids: Option<av_service::driver::PidSource>,
+    /// The pause limit of on-demand scans (audit A-3 test); `None`: the service's own.
+    pub scan_pause_limit: Option<std::time::Duration>,
 }
 
 impl Install {
@@ -81,6 +85,8 @@ impl Install {
             keyset,
             guard_sensor: None,
             driver_port: None,
+            protected_pids: None,
+            scan_pause_limit: None,
         }
     }
 
@@ -106,6 +112,8 @@ impl Install {
             scm_names: None,
             guard_sensor: self.guard_sensor.clone(),
             driver_port: self.driver_port.clone(),
+            protected_pids: self.protected_pids.clone(),
+            scan_pause_limit: self.scan_pause_limit,
         }
     }
 

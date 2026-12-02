@@ -1,6 +1,6 @@
 # Phase 12 — User interface plan
 
-Status: **WP A–E implemented, waiting for the full CI run** (run by the coordinator in the public repository, D-271) (refreshed against the code on 2026-12-01, immediately before the phase
+Status: **done** — WP A–E implemented; acceptance run 46780726648 (full `ci.yml`, public repository, D-271) green on 2ffd469 (refreshed against the code on 2026-12-01, immediately before the phase
 started). Decisions: D-300 onwards (this phase numbers its decisions from D-300 because it runs
 in parallel with Phase 9.5, whose decisions continue from D-266; see D-300).
 
@@ -41,6 +41,24 @@ the service cannot report yet is added to the service first (real data only, nev
 | E5 | **Screens and states.** All drawn screens plus the derived ones (Findings list, Event log, first run, service unreachable); the alert opens for each new Malicious finding; the tray popup; settings apply through the elevated CLI (D-303 path); About shows the licence and the source link. | Screenshot steps in `ui-screens.yml` for every screen (public repository only); Windows tests for the alert trigger and the settings path. |
 | E6 | **Close.** Threat model rows, COVERAGE (no change), ARCHITECTURE, README, CLAUDE.md, handoff, "CI requested". | Full CI green (run by the coordinator). |
 
+### WP F — command-line features in the desktop app (added after the phase closed; D-313…, T-414…)
+
+Gap analysis of `av-cli` against the app (D-317): the protection rows already showed real-time,
+guard and behaviour, memory scanning and pre-execution checks. Missing for a home user and
+brought in through new service verbs (the service runs as SYSTEM and reads what the app cannot):
+
+| Sub-WP | Content | Acceptance (how it is tested) | State |
+|---|---|---|---|
+| F1 | `posture` (D-313): network exposure, the script scanning provider, Secure Boot; Overview rows (script scanning running / not registered, exposed network services); Protection page sections. | av-ipc round trip and authorization; av-service `machine` unit tests (exposure mapping, script and Secure Boot states) and `tests/machine.rs` (every group answered, nothing unknown reads as fine); model tests (`machine::sections`, `view::protection` with posture). | done |
+| F2 | `verify_log` (D-314) and "Verify log" in the Event log. | `tests/machine.rs`: intact log verifies; a removed record is found, sealed and alarmed; watchdog refused; model `log_verdict`. | done |
+| F3 | `boot_status` / `boot_baseline` (D-315), `av-cli service boot-baseline`; Boot records block with "Take baseline" (UAC). | `machine` unit test on a GPT image: no baseline, baseline round trip, changed boot code is critical, replaced baseline, tampered baseline critical; unreadable disk; authorization (administrator CLI only); model `boot`. | done |
+| F4 | `shadow_copies` (D-316); Recovery block (read-only; restore through Previous Versions or `av-cli recover`). | CIM time conversion and ordering unit tests; `tests/machine.rs` (list or the reason); model `shadows`. | done |
+| F5 | Screenshot step `19-app-protection` in `ui-screens.yml`; docs. | Screenshot run (public repository). | waiting for the run |
+
+Left on the command line with the reason (D-317): recovery writes (restore, undelete, family
+identification), live network watch / pcap / containment, remote analysis consent and
+submission, a one-process memory scan.
+
 ## 2. Phase acceptance
 
 1. An alarm written to the service's log appears as a notification in the user's session within
@@ -56,6 +74,34 @@ the service cannot report yet is added to the service first (real data only, nev
 Answered in `docs/THREAT_MODEL.md` (T-400…; this phase numbers its threats from T-400, D-300) when WP B lands.
 
 ## Handoff
+
+**2026-12-02, phase closed.**
+
+- Done: WP A–E; full `ci.yml` run 46780726648 on 2ffd469 green (every job; soak skipped by
+  design); screenshot run 46751698385 captured every screen. `docs/sessions/B-status.md` says
+  HAZIR.
+- Next: integration into `dev`/`main` and the final audit (D-95) by the coordinator, from tree
+  2ffd469 (this commit changes only documentation).
+- Open problems: the click-opened tray popup's dismissal on focus loss (D-312 (1)) needs one
+  manual check on a Windows desktop; the WebView screens are checked by the screenshot workflow,
+  not by automated tests.
+- Last audited commit: unchanged (Phase 12 not audited).
+
+**2026-12-01, after the screenshot fixes (D-311, D-312).**
+
+- Done: after the first screenshot run, one dark theme regardless of the system colour scheme,
+  DOS-form paths in every view model (`view::display_path`; actions keep ids), complete captures
+  in `ui-screens.yml` (windows found by width among the app's visible windows, a missing screen
+  fails the step), `av-desktop --popup` (D-311); the tray popup no longer closes on the focus
+  change of its own start (D-312; the cause was traced in the tauri-runtime-wry/wry sources by
+  the escalation `.claude/escalations/2026-12-01-tray-popup-capture.md`). Screenshot run
+  46751698385 on b252fd4 captured every screen. Full CI 46741769381 on 7ae08b1 was green; the
+  run on b252fd4 failed only in a service watchdog test fixed on `dev` (D-274), now merged.
+- Next: merge `dev` once more when the coordinator says (service guard fix), then the single
+  full CI run on that tip; on green, HAZIR in `docs/sessions/B-status.md`.
+- Open problems: the click-opened popup's dismissal on focus loss (D-312 (1)) is checked only by
+  reading the dependency sources; it needs one manual check on a Windows desktop.
+- Last audited commit: unchanged (Phase 12 not audited).
 
 **2026-12-01, after WP E (E1–E5; E6 documentation done).**
 

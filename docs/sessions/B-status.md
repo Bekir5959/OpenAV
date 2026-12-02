@@ -2,6 +2,24 @@
 
 Branch: `phase12` (from `dev`). Plan: `docs/PHASE12_PLAN.md`. Decisions D-300…, threats T-400….
 
+## WP F (2026-12-02, after HAZIR; branch `phase12` = `integration` + WP F)
+
+- F1–F4 implemented (D-313..D-317, T-414..T-418): service verbs `posture`, `verify_log`,
+  `boot_status`, `boot_baseline`, `shadow_copies`; `av-cli service boot-baseline`; the app's
+  Protection page, "Verify log", Overview rows; screenshot step `19-app-protection`.
+- Shared files touched: `crates/av-ipc/src/policy.rs` (the new verbs in the table and its
+  test), `crates/av-service/src/core.rs` (dispatch, `check_log`), `crates/av-service/Cargo.toml`
+  (av-boot, av-net, av-amsi), `crates/av-cli/src/{main,service}.rs`.
+- CI requested: see the tip sent to the coordinator.
+
+## Acceptance
+
+- Full `ci.yml` run 46780726648 (public repository) on `phase12` tip 2ffd469: every job green
+  (desktop app, Linux, Windows with all acceptance steps, driver, driver-load, MSRV, deny, audit,
+  SBOM, fuzz; soak skipped by design). Screenshots: run 46751698385 (every screen captured).
+
+HAZIR
+
 ## Done
 
 - WP A: plan, D-300/D-301 (native Win32 tray, no Tauri/WebView, no new dependency),
@@ -65,6 +83,19 @@ Branch: `phase12` (from `dev`). Plan: `docs/PHASE12_PLAN.md`. Decisions D-300…
 
 ## CI requested
 
+- Newest tip of `phase12`: dev 11155c7 (D-276, rollback re-run after a late emptying open)
+  merged into 48d827b (whose run 46765437338 failed only at the service guard acceptance, fixed
+  by D-276); this status commit is the tip. Full `ci.yml` requested on it as the Phase 12
+  acceptance run.
+
+- Newest tip of `phase12`: dev 9768b4e (D-275, held-file rollback) merged into 4884e43 (the
+  DECISIONS.md conflict resolved by keeping both sections); this status commit is the tip. Full
+  `ci.yml` requested on it as the Phase 12 acceptance run.
+
+- Newest tip of `phase12`: dev 5cb77c3 (D-274, watchdog alarm dedup) merged into b252fd4
+  (ui-screens run 46751698385 on b252fd4 captured every screen); this status commit is the tip.
+  Full `ci.yml` requested on it.
+
 - Newest tip of `phase12`: D-312 (the tray popup no longer closes on the focus change of its own
   start; `--popup` keeps it open) after ui-screens run 46741774993 on 7ae08b1 missed
   `18-app-tray`; this commit is the tip. Full `ci.yml` and `ui-screens.yml` requested on it.
@@ -88,6 +119,8 @@ Branch: `phase12` (from `dev`). Plan: `docs/PHASE12_PLAN.md`. Decisions D-300…
   since 46f21ee.
 
 ## Screenshots
+
+- 46751698385 on b252fd4: every screen captured (1–5, 10–18), dark theme, DOS paths.
 
 - Run 46699398240 (ba3d556, artifact `ui-screens`, 5 PNGs): protected tray, after the EICAR
   alarm, tray menu ("OpenAV: 1 new alarm"), recent-alerts box (the escaped detection record),

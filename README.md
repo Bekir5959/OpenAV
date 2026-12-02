@@ -85,6 +85,7 @@ prompt) and the licence and source link. `av-agent` relays the same alarms as te
 | [fuzz/README.md](fuzz/README.md) | Fuzz targets |
 | [docs/audits/](docs/audits/) | Audit reports |
 | [docs/VM_SETUP.md](docs/VM_SETUP.md) | Test VM setup |
+| [docs/INSTALL.md](docs/INSTALL.md) · [docs/END_USER_TESTS.md](docs/END_USER_TESTS.md) | Build, install and uninstall on a Windows PC (`tools/windows/*.ps1`); end-user test checklist |
 
 ## Build
 

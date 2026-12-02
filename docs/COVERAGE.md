@@ -21,7 +21,7 @@
 | TA0007 Discovery | 0 | 0 | 1 | 0 |
 | TA0008 Lateral Movement | 0 | 0 | 2 | 0 |
 | TA0009 Collection | 0 | 0 | 4 | 0 |
-| TA0011 Command and Control | 0 | 1 | 3 | 0 |
+| TA0011 Command and Control | 0 | 5 | 1 | 0 |
 | TA0010 Exfiltration | 0 | 0 | 2 | 0 |
 | TA0040 Impact | 0 | 2 | 3 | 0 |
 
@@ -137,7 +137,7 @@
 |---|---|---|---|---|---|---|---|
 | T1021.002 | SMB / Windows admin shares | 🟡 | behavior | B-0011, B-0012 | `rule_pack.rs` (synthetic positive/negative streams); `pack2_acceptance` (Windows CI) | P8 | remote service/task creation; executables written to `C$`/`ADMIN$`/hidden shares; T-31 |
 | T1021 | Remote services (sweep) | 🟡 | behavior | B-0010 | `rule_pack.rs` (synthetic positive/negative streams); `pack2_acceptance` (Windows CI) | P8 | ≥ 10 distinct hosts on 135/139/445/3389/5985/5986 within 60 s (`distinct`, D-134); established connections only |
-| T1210 | Exploitation of remote services (worm sweep) | 🟡 | behavior | B-0010 | `rule_pack.rs` (synthetic positive/negative streams); `pack2_acceptance` (Windows CI) | P8 | the sweep, not the exploit |
+| T1210 | Exploitation of remote services (worm sweep) | 🟡 | behavior, net | B-0010; exposure `EXPOSURE-SMB1-SERVER`, `EXPOSURE-SMB1-CLIENT`, `EXPOSURE-RDP-NO-NLA` | `rule_pack.rs` (synthetic positive/negative streams); `pack2_acceptance` (Windows CI); `exposure.rs`, `net_windows` (Windows CI) | P8, NET | the sweep, not the exploit; `av-cli net exposure` reports wormable settings passively (D-407) · T-457 |
 | T1570 | Lateral tool transfer | 🟡 | behavior | B-0012 | `rule_pack.rs` (synthetic positive/negative streams); `pack2_acceptance` (Windows CI) | P8 | to administrative or hidden shares only |
 | T1219 | Remote access software (RMM) | ❌ | behavior | — | — | P4 | T-23 |
 
@@ -154,8 +154,10 @@
 
 | Technique | Name | Status | Module | Rule | Test | Plan | Note / T-xx |
 |---|---|---|---|---|---|---|---|
-| T1071.001 | Web protocols | ❌ | behavior | — | — | P4 | including LLM APIs |
-| T1071.004 | DNS (tunneling) | ❌ | behavior | — | — | P4 | |
+| T1071 | Application layer protocol (known C2 addresses) | 🟡 | net | `cidr` list entries (operator-supplied, D-401) | `crates/av-cli/tests/net.rs`; `net_windows` (Windows CI) | NET | connections per process from ETW and captured flows; `Network` cap 60, never decisive; `av-cli net watch` only (not yet in the service) · T-450, T-451, T-456 |
+| T1071.001 | Web protocols | 🟡 | net | `domain` / `domain-suffix` entries matched against the TLS SNI | `crates/av-cli/tests/net.rs`; `net_windows` (Windows CI) | NET | SNI only; domain fronting and LLM APIs not covered · T-450 |
+| T1071.004 | DNS | 🟡 | net | `domain` / `domain-suffix` entries matched against DNS queries (per process, DNS-Client ETW) and answers (capture) | `crates/av-cli/tests/net.rs`; `net_windows` (Windows CI) | NET | list matching, not tunneling detection; DoH/DoT not seen · T-456 |
+| T1573 | Encrypted channel (known C2 TLS clients) | 🟡 | net | `ja3` / `ja4` entries | `fingerprint.rs` (specification vectors); `net_windows` (Windows CI) | NET | TLS over TCP only, no QUIC; fingerprints collide across programs sharing a TLS library · T-450, T-456 |
 | T1102 | Web service (Telegram/Discord) | ❌ | behavior | — | — | P4 | |
 | T1105 | Ingress tool transfer | 🟡 | behavior | B-0006 | `rule_pack.rs` (synthetic positive/negative streams) | P4 | engine + synthetic tests; Windows sensor + simulator test (`av-sim`, CI acceptance step); certutil/bitsadmin only |
 

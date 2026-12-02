@@ -1716,10 +1716,15 @@ impl Guard {
                     self.summary.rollback_failed = self.summary.rollback_failed.saturating_add(1);
                 }
             }
+            let retry = unfinished_retry(&p, &results, &self.ancestors, &self.opts);
             out.push(GuardRecord::Rollback {
                 subject: p.subject,
                 steps: results,
             });
+            if let Some((again, message)) = retry {
+                out.push(GuardRecord::Warning { message });
+                self.pending.push(again);
+            }
         }
     }
 
@@ -1935,6 +1940,62 @@ fn read_prefix(path: &Path) -> Option<Vec<u8>> {
         .read_to_end(&mut buf)
         .ok()?;
     Some(buf)
+}
+
+/// D-275, D-276: a rollback that ran while members of its tree still exist (stopped by
+/// suspension only) is queued again. A suspended member keeps its handles, so a file it holds
+/// open cannot be moved away (an undone step), and an operation it was inside when it was
+/// suspended (an emptying open, a write) completes after the stop and reaches the journal after
+/// the first run planned. The live members are its blockers, so the usual deferral applies: the
+/// rollback is planned and run again once every one of them has exited, and files handled by
+/// the first run are not planned again. `None` when no member is left (nothing more can change:
+/// the result stands). The second element is the warning to record.
+fn unfinished_retry(
+    p: &Pending,
+    results: &[StepResult],
+    ancestors: &[u32],
+    opts: &GuardOptions,
+) -> Option<(Pending, String)> {
+    let undone = results.iter().filter(|r| !r.ok).count();
+    // Only members whose exit can be observed: a deferral must be able to end.
+    let holders: Vec<ProcessKey> = p
+        .members
+        .iter()
+        .copied()
+        .filter(|k| process::inspect(*k, ancestors).is_ok_and(|facts| facts.observable))
+        .collect();
+    if holders.is_empty() {
+        return None;
+    }
+    let state = if undone == 0 {
+        "every step completed".to_owned()
+    } else {
+        format!("{undone} step(s) not completed")
+    };
+    let message = format!(
+        "rollback of {}:{}: {state} while process(es) {} of the stopped tree still exist (a \
+         suspended process keeps its files open and may finish an operation it was inside); the \
+         rollback is run again once they have exited, or run `{}` then",
+        p.subject.pid,
+        p.subject.start_time,
+        keys_text(&holders),
+        rollback_command(&opts.state_dir, p.subject, &p.members)
+    );
+    let now = Instant::now();
+    let again = Pending {
+        subject: p.subject,
+        members: p.members.clone(),
+        due: now,
+        stopped_at: p.stopped_at,
+        deadline: now
+            .checked_add(opts.drain.max(opts.max_drain))
+            .unwrap_or(now),
+        blockers: holders,
+        checked: now,
+        long_warned: false,
+        stop: p.stop,
+    };
+    Some((again, message))
 }
 
 /// Processes the tree of a pending rollback started that it does not know yet (descendants and
@@ -2310,7 +2371,7 @@ mod tests {
         assert!(rollback(&out) && g.pending() == 0, "{out:?}");
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn start_event(key: ProcessKey, parent: ProcessKey) -> Event {
         Event {
             time: key.start_time,
@@ -2330,7 +2391,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn malicious(g: &Guard) -> Decision {
         decide(
             &[
@@ -2349,6 +2410,196 @@ mod tests {
                 _ => None,
             })
             .unwrap()
+    }
+
+    /// D-275: a rollback with an undone step is queued again while a member of its tree still
+    /// exists (suspended, not terminated), waits for that member's exit and then runs again; a
+    /// rollback whose steps all completed, or whose tree is gone, is final.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unfinished_rollback_is_run_again_once_the_suspended_tree_has_exited() {
+        let t = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(t.path()).unwrap();
+        let mut g = test_guard(&base, ResponseMode::default());
+        let mut holder = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let h = process::key_of(holder.id()).unwrap();
+        let subject = ProcessKey {
+            pid: 4244,
+            start_time: 1,
+        };
+        let past = Instant::now() - Duration::from_secs(2);
+        let done = Pending {
+            subject,
+            members: vec![subject, h],
+            due: past,
+            stopped_at: 0,
+            deadline: past,
+            blockers: Vec::new(),
+            checked: past,
+            long_warned: false,
+            stop: StopAction::Suspend,
+        };
+        let step = |ok: bool| StepResult {
+            step: rollback::Step::RemoveCreated {
+                file: FileIdentity::Id {
+                    volume: 1,
+                    index: 1,
+                },
+                path: "/docs/held.txt".to_owned(),
+                expected: rollback::Expected {
+                    changed: 0,
+                    state: None,
+                },
+            },
+            ok,
+            outcome: if ok { "created-gone" } else { "failed" }.to_owned(),
+            detail: String::new(),
+        };
+        // D-276: even a complete first run is run again while a member lives, because an
+        // operation the suspended member was inside completes after the plan.
+        let (complete, complete_message) =
+            unfinished_retry(&done, &[step(true)], &g.ancestors, &g.opts)
+                .expect("a live member: one more run after its exit");
+        assert!(
+            complete_message.contains("every step completed"),
+            "{complete_message}"
+        );
+        assert_eq!(complete.blockers, vec![h], "only the live member blocks");
+        let gone = Pending {
+            members: vec![subject],
+            ..done.clone()
+        };
+        assert!(
+            unfinished_retry(&gone, &[step(false)], &g.ancestors, &g.opts).is_none(),
+            "no member is left: a retry would change nothing"
+        );
+        assert!(
+            unfinished_retry(&gone, &[step(true)], &g.ancestors, &g.opts).is_none(),
+            "a complete rollback without a live member is final"
+        );
+        let (again, message) =
+            unfinished_retry(&done, &[step(true), step(false)], &g.ancestors, &g.opts).unwrap();
+        assert_eq!(again.blockers, vec![h], "only the live member blocks");
+        assert_eq!(again.members, done.members);
+        assert!(
+            message.contains("1 step(s) not completed") && message.contains("guard rollback"),
+            "{message}"
+        );
+        g.pending.push(again);
+        let rollback =
+            |r: &[GuardRecord]| r.iter().any(|x| matches!(x, GuardRecord::Rollback { .. }));
+        g.advance(filetime_now() + 2 * WATERMARK_MARGIN);
+        g.pending[0].checked = past;
+        assert!(
+            !rollback(&g.tick()) && g.pending() == 1,
+            "the retry waits while the suspended member exists"
+        );
+        holder.kill().unwrap();
+        holder.wait().unwrap();
+        g.pending[0].checked = past;
+        let mut out = g.tick();
+        g.advance(filetime_now() + 2 * WATERMARK_MARGIN);
+        out.extend(g.tick());
+        assert!(rollback(&out) && g.pending() == 0, "{out:?}");
+    }
+
+    /// D-275 on the real thing (Windows CI run 46740683194): the tree is stopped by suspension
+    /// only and a file is still open for writing, so the attacker's version cannot be moved
+    /// away (sharing violation; `av-fs` never opens a file that others may write). The first
+    /// rollback puts the original next to it and reports the step as undone; once the
+    /// suspended process has exited the rollback runs again and the original is back at its
+    /// own path, byte-identical.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_held_by_the_suspended_tree_is_rolled_back_after_its_exit() {
+        let t = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(t.path()).unwrap();
+        let docs = base.join("docs");
+        std::fs::create_dir(&docs).unwrap();
+        let doc = docs.join("avsim-doc-000.txt");
+        let original = "original text of the document\n".repeat(40).into_bytes();
+        std::fs::write(&doc, &original).unwrap();
+        let mode = ResponseMode {
+            allow_suspend: true,
+            allow_rollback: true,
+            ..ResponseMode::default()
+        };
+        let mut g = test_guard(&base, mode);
+        // Events must be younger than the baseline copies (plus the capture margin).
+        std::thread::sleep(Duration::from_millis(400));
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "120", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let k = process::key_of(child.id()).unwrap();
+        g.on_event(&start_event(k, ProcessKey::NONE));
+        std::fs::write(&doc, vec![0xA5u8; 4096]).unwrap();
+        g.on_event(&Event {
+            time: filetime_now(),
+            process: k,
+            thread_id: None,
+            kind: EventKind::FileWrite {
+                path: av_fs::display_path(&doc),
+            },
+            source: av_behavior::EventSource::Synthetic,
+        });
+        // The handle the suspended process would keep: open for writing.
+        let held = std::fs::OpenOptions::new().write(true).open(&doc).unwrap();
+        let steps = |out: &[GuardRecord]| -> Vec<Vec<StepResult>> {
+            out.iter()
+                .filter_map(|r| match r {
+                    GuardRecord::Rollback { steps, .. } => Some(steps.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let past = Instant::now() - Duration::from_secs(2);
+        let far = |g: &mut Guard| g.advance(filetime_now() + 100 * WATERMARK_MARGIN);
+
+        let mut out = Vec::new();
+        g.convict(k, malicious(&g), &mut out);
+        far(&mut g);
+        out.extend(g.tick());
+        let first = steps(&out);
+        assert_eq!(first.len(), 1, "{out:#?}");
+        assert_eq!(first[0].len(), 1, "{out:#?}");
+        assert!(
+            !first[0][0].ok && first[0][0].outcome == "restored-incomplete",
+            "{first:#?}"
+        );
+        assert_eq!(
+            std::fs::read(rollback::beside(&doc.to_string_lossy())).unwrap(),
+            original,
+            "the original is next to the held file meanwhile"
+        );
+        assert_eq!(g.pending(), 1, "the rollback is queued again: {out:#?}");
+        assert_eq!(g.pending[0].blockers, vec![k]);
+
+        // The suspended process still exists: nothing runs, however long it takes.
+        drop(held);
+        g.pending[0].checked = past;
+        far(&mut g);
+        let out = g.tick();
+        assert!(steps(&out).is_empty() && g.pending() == 1, "{out:#?}");
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        g.pending[0].checked = past;
+        let mut out = g.tick();
+        far(&mut g);
+        out.extend(g.tick());
+        let second = steps(&out);
+        assert_eq!(second.len(), 1, "{out:#?}");
+        assert!(
+            second[0].iter().all(|s| s.ok) && second[0].iter().any(|s| s.outcome == "restored"),
+            "{second:#?}"
+        );
+        assert_eq!(std::fs::read(&doc).unwrap(), original);
+        assert_eq!(g.pending(), 0);
     }
 
     /// Through `respond`: a running tree that may not be stopped (rollback allowed, stopping

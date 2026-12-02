@@ -125,6 +125,7 @@ const ICONS = {
   findings: "M5 21V4 M5 4h12l-2.5 4l2.5 4H5",
   vault: "M6 11h12v9H6z M8.5 11V8a3.5 3.5 0 0 1 7 0v3",
   log: "M8 6h12 M8 12h12 M8 18h12 M4 6h.01 M4 12h.01 M4 18h.01",
+  protection: "M3 12h4l3-7l4 14l3-7h4",
   settings: "M4 7h9 M17 7h3 M4 17h3 M11 17h9 M15 5v4 M9 15v4",
   about: "M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18z M12 11v5 M12 7.5h.01",
 };
@@ -133,6 +134,7 @@ const PAGES = [
   ["scan", "Scan"],
   ["findings", "Findings"],
   ["vault", "Vault"],
+  ["protection", "Protection"],
   ["log", "Event log"],
   ["settings", "Settings"],
 ];
@@ -466,18 +468,87 @@ async function renderVault() {
   show(nodes);
 }
 
+// "Verify log": the service checks its tamper-evident log now (D-314).
+function verifyLogRow() {
+  const result = el("span", { cls: "hint grow", text: "Checks that no record was changed, removed or added behind OpenAV's back" });
+  const [b, err] = actionButton("Verify log", "", "Verifying…", "Verified", "Couldn't verify. Try again.", async () => {
+    const v = await invoke("verify_log");
+    result.textContent = v.text;
+    result.className = `grow tone-${v.tone}`;
+  });
+  return el("div", { cls: "row" }, result, err, b);
+}
+
 async function renderLog() {
   setTitle("Event log");
   setNav("log", false);
   const v = await invoke("event_log", { offset });
+  const integrity = block("Integrity", null, verifyLogRow());
   if (v.rows.length === 0) {
-    show([el("p", { cls: "empty", text: "No warnings or alarms" })]);
+    show([integrity, el("p", { cls: "empty", text: "No warnings or alarms" })]);
     return;
   }
-  show([block("Warnings and alarms", `${v.rows.length} shown`, ...v.rows.map((r) =>
+  show([integrity, block("Warnings and alarms", `${v.rows.length} shown`, ...v.rows.map((r) =>
     el("div", { cls: "row two" }, el("span", { cls: "hint", text: r.when, style: "width: 120px; flex-shrink: 0" }),
       el("span", { style: "width: 72px; flex-shrink: 0" }, word(r.word)),
       el("div", { cls: "stack grow" }, el("span", { text: r.detail }), el("span", { cls: "mono", text: [r.kind].concat(r.fields).join(" · ") })))))]);
+}
+
+// ---- Protection (Phase 12 WP F, D-313..D-317) ----------------------------------------------
+
+function checkRow(r) {
+  return el("div", { cls: "row two" }, el("span", { style: "width: 128px; flex-shrink: 0" }, word(r.word)),
+    el("div", { cls: "stack grow" }, el("span", { text: r.title }), el("span", { cls: "hint", text: r.detail })));
+}
+
+function bootBlock(v) {
+  const head = el("div", { cls: "row" }, el("span", { style: "width: 128px; flex-shrink: 0" }, word(v.word)), el("span", { cls: "grow", text: v.line }));
+  const [take, takeErr] = actionButton(v.baseline_label, "", "Taking…", "Taken", "Couldn't take it. Try again.", async () => {
+    const fresh = await invoke("take_baseline", { offset });
+    sec.replaceWith(bootBlock(fresh));
+  });
+  head.append(takeErr, take);
+  const rows = [head];
+  if (v.detail) rows.push(el("div", { cls: "row" }, el("span", { cls: "hint", text: v.detail })));
+  for (const f of v.rows) {
+    rows.push(el("div", { cls: "row two" }, el("span", { style: "width: 128px; flex-shrink: 0" }, word(f.word)),
+      el("div", { cls: "stack grow" }, el("span", { text: f.message }), el("span", { cls: "mono", text: f.code }))));
+  }
+  const sec = block("Boot records", "Compared with a baseline taken while the computer was clean", ...rows);
+  sec.append(el("p", { cls: "hint", text: "Take a baseline only when you know the computer is clean. Taking one needs an administrator.", style: "margin: 12px 0 0" }));
+  return sec;
+}
+
+function recoveryBlock(v) {
+  const rows = [];
+  if (v.problem) {
+    rows.push(el("div", { cls: "row" }, el("span", { cls: "hint tone-warn", text: v.problem })));
+  } else if (v.rows.length === 0) {
+    rows.push(el("div", { cls: "row" }, el("span", { cls: "hint", text: "No shadow copies on this computer. Without one, Windows can't bring back an earlier version of a file." })));
+  } else {
+    for (const r of v.rows) {
+      rows.push(el("div", { cls: "row dense" }, el("span", { cls: "hint", text: r.when, style: "width: 140px" }),
+        el("span", { cls: "mono ellipsis grow", text: r.volume }), el("span", { cls: "meta", text: r.kind })));
+    }
+  }
+  const sec = block("Recovery", v.rows.length > 0 ? `${v.rows.length} shadow copies` : null, ...rows);
+  sec.append(el("p", { cls: "hint", text: "To get a file back from a shadow copy, right-click it in File Explorer and choose Properties, then Previous Versions. Undeleting files and identifying ransomware stay on the command line (av-cli recover).", style: "margin: 12px 0 0" }));
+  return sec;
+}
+
+async function renderProtection() {
+  setTitle("Protection");
+  setNav("protection", false);
+  const v = await invoke("protection");
+  const pending = (label) => block(label, null, el("div", { cls: "row" }, el("span", { cls: "hint", text: "Checking…" })));
+  const boot = pending("Boot records");
+  const recovery = pending("Recovery");
+  show([...v.sections.map((s) => block(s.title, s.info || null, ...s.rows.map(checkRow))), boot, recovery]);
+  // The disk and WMI reads take a moment: each block fills in when its answer arrives.
+  invoke("boot_records", { offset }).then((b) => boot.replaceWith(bootBlock(b)))
+    .catch(() => boot.replaceWith(block("Boot records", null, el("div", { cls: "row" }, el("span", { cls: "hint tone-warn", text: "Couldn't check the boot records" })))));
+  invoke("shadow_copies", { offset }).then((r) => recovery.replaceWith(recoveryBlock(r)))
+    .catch(() => recovery.replaceWith(block("Recovery", null, el("div", { cls: "row" }, el("span", { cls: "hint tone-warn", text: "Couldn't list the shadow copies" })))));
 }
 
 async function renderSettings(anchor) {
@@ -543,6 +614,7 @@ async function route() {
     scan: () => renderScan(parts[1] === "choose"),
     vault: () => renderVault(),
     log: () => renderLog(),
+    protection: () => renderProtection(),
     settings: () => renderSettings(parts[1]),
   }[page] || (() => renderOverview());
   try {

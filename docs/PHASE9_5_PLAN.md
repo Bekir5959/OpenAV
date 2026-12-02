@@ -161,3 +161,28 @@ both the service host and the UI).
 - Next: WP E (phase acceptance: one green full CI of the WP A–D tree), then the rest of
   Phase 10 (§6 steps 5–6).
 
+
+### Progress (WP E) — phase acceptance
+
+- Windows CI found, and the phase fixed, four service-level issues before acceptance:
+  - the service guard acceptance's workload was shorter than the sensor's delivery delay
+    (D-273);
+  - a watchdog alarm resent after a restart was recorded twice (D-274);
+  - a file held open by a suspended convicted process was never rolled back (D-275);
+  - an operation a suspended process completed after the stop was missed (D-276).
+- **Accepted:** full `ci.yml` run 46780383452 (public repository, tree of `dev` 11155c7, with
+  the one-hour soak) is green in every job.
+
+## Handoff (2026-12-02, Phase 9.5 done)
+
+- **Done:** WP M, 0, 1, A, B, C, D, E. The service hosts the ransomware guard with the
+  behaviour engine, the memory-scan feed and the minifilter dispatcher. Components are
+  supervised and restart with back-off. The configuration changes over IPC (`set_config`). The
+  driver's acceptance with the installed service runs in CI (D-259..D-276, T-308..T-315).
+- **Next:** integration of `dev` with the Phase 12 branch and the network sub-phase, then one
+  independent final audit over Phases 9.5, 10, 12 and the network sub-phase (D-95), then the
+  merge to `main`.
+- **Open problems:**
+  - M-26 stays deferred (kernel change, D-268).
+  - The `fable-solver` limit of this phase (two calls) was used for D-273 and D-275.
+- **Last audited commit:** unchanged; Phase 9.5 is not audited yet (see CLAUDE.md §5).

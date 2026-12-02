@@ -191,3 +191,21 @@ output over `fltKernel.h` (`driver/av-flt-sys`, generated into `OUT_DIR`, never 
 the "Planned: kernel driver …" sentence with that. CLAUDE.md §4: add the driver checks (§7 above).
 `docs/ARCHITECTURE.md`: replace "Planned, not yet in the tree: a Rust kernel driver …" with the
 same description and add `av-driver-proto` to the crate table (10b).
+
+## Handoff (2026-12-02, Phase 10 done except Driver Verifier)
+
+- **Done:**
+  - §6 steps 1–4 and 7 (run 64).
+  - §6 step 5: handle protection with the installed service. `service-acceptance.ps1`: enforce
+    denial, `taskkill /f` refused, audit and fail-open after the authorised stop, with no PID
+    left protected.
+  - §6 step 6: one hour of ordinary use with the installed service in enforce mode. `soak.ps1`,
+    CI job `driver-soak`.
+  - All of it is green in full `ci.yml` run 46780383452 (public repository, tree of `dev`
+    11155c7). The minifilter's service is named `OpenAVFilter` (D-272).
+- **Remaining:** Driver Verifier (`verifier /standard /driver openav.sys`, §6). It needs a
+  reboot of a VM that CI does not provide (D-268), so it stays a maintainer item in the
+  test-signing VM.
+- **Next:** the integration and the final audit (see `docs/PHASE9_5_PLAN.md`, Handoff).
+- **Open problems:** M-26 deferred (kernel change).
+- **Last audited commit:** unchanged; the Phase 10 work after the 8–11 audit is not audited yet.

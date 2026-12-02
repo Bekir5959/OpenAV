@@ -65,6 +65,8 @@ av-remote = { path = "../crates/av-remote" }
 # Phase 11 CAPE client (D-184) and LLM analyst (D-187, D-188).
 av-detonate = { path = "../crates/av-detonate" }
 av-llm = { path = "../crates/av-llm" }
+# Network telemetry sub-phase (docs/NETWORK_PLAN.md): TLS/DNS/pcap parsers, indicator lists.
+av-net = { path = "../crates/av-net" }
 
 # Standalone workspace so the root workspace does not try to include this crate.
 [workspace]
@@ -433,6 +435,48 @@ bench = false
 [[bin]]
 name = "remote_endpoint_parse"
 path = "fuzz_targets/remote_endpoint_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "net_tls_client_hello"
+path = "fuzz_targets/net_tls_client_hello.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "net_dns_message"
+path = "fuzz_targets/net_dns_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "net_lists_parse"
+path = "fuzz_targets/net_lists_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "net_pcap_read"
+path = "fuzz_targets/net_pcap_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "net_packet_decode"
+path = "fuzz_targets/net_packet_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "net_ndis_fragments"
+path = "fuzz_targets/net_ndis_fragments.rs"
 test = false
 doc = false
 bench = false

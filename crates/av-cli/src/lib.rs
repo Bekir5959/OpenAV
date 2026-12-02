@@ -29,6 +29,7 @@ pub mod driver;
 pub mod fuzzy;
 pub mod hashdb;
 pub mod memscan;
+pub mod net;
 pub mod quarantine;
 pub mod ransom;
 pub mod recover;

@@ -94,6 +94,26 @@ fn ipc_status_ping_and_alarms() {
             .count(),
         1
     );
+    // The resend can also reach the next service instance, which knows the alarm from the log
+    // (D-274): still recorded once.
+    running.stop();
+    drop(core);
+    let core = inst.start();
+    let running = host::run(&core);
+    common::wait_until(Duration::from_secs(10), "the endpoint", || {
+        av_ipc::call(&inst.endpoint, None, &Request::Ping).is_ok()
+    });
+    assert!(matches!(
+        core.handle(resent.clone(), &watchdog),
+        Response::Done { .. }
+    ));
+    assert_eq!(
+        records(&core)
+            .iter()
+            .filter(|r| r.kind == "service.restarted" && r.source == "watchdog")
+            .count(),
+        1
+    );
     core.alarm("test.alarm", "an alarm for the alarms verb");
     match call(&inst.endpoint, &Request::Alarms { since: 0, max: 256 }) {
         Response::Alarms { records, head, gap } => {

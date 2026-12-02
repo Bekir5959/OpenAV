@@ -73,6 +73,19 @@ The commands `av-cli detonate` and `av-cli analyze` can send data to servers **y
 - **Effect:** a sandbox report or an LLM vote can only add capped suspicion; neither can clear a
   finding of another layer or convict a file on its own.
 
+## Network telemetry (`av-cli net`)
+
+- `net watch` reads connection and DNS-query events of local processes from Windows (ETW). With
+  `--tls` it also turns on the packet capture that Windows itself provides (the NDIS capture
+  provider) for the duration of the run: every packet is parsed in memory and dropped at once.
+  Only derived facts are reported — endpoints, the TLS server name, ALPN, JA3/JA4 client
+  fingerprints, DNS names and addresses, and list matches. **No packet content is stored, logged
+  or sent anywhere**; no capture file is written.
+- `net pcap` reads a capture file you name, with the same rule: facts out, no content kept.
+- Indicator lists are local files; nothing is looked up online.
+- `net exposure` only reads registry settings. `net contain` changes the firewall state only
+  while it runs and only when you ask for it.
+
 ## If this ever changes
 
 Any future feature that sends data off the device (cloud reputation, sample submission,

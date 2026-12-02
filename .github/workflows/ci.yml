@@ -180,6 +180,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "ransomware guard acceptance failed" }
           cargo test -p av-ransom --locked --lib netblock -- --ignored --nocapture
           if ($LASTEXITCODE -ne 0) { throw "WFP dynamic-session test failed" }
+      # Network sub-phase acceptance (docs/NETWORK_PLAN.md, D-405..D-407): `net watch`
+      # attributes a live connection, a DNS query and the JA4 of a hand-built ClientHello
+      # (captured through the in-box NDIS capture ETW provider) to the test process; `net
+      # contain` blocks and releases a running copy of the test binary through a WFP dynamic
+      # session and refuses a shared service host; `net exposure` determines every check and
+      # agrees with Get-SmbServerConfiguration. One test at a time. Blocking.
+      - name: Network telemetry acceptance (ETW, NDIS capture, WFP containment, exposure)
+        run: cargo test -p av-cli --locked --test net_windows -- --ignored --nocapture --test-threads=1
       # Phase 5 acceptance (D-49): an obfuscated PowerShell script is scanned in its deobfuscated
       # form by the registered av_amsi.dll (passive; the test unregisters it again). Blocking.
       - name: Build AMSI provider DLL

@@ -348,6 +348,7 @@ dependencies = [
  "av-ipc",
  "av-llm",
  "av-memscan",
+ "av-net",
  "av-quarantine",
  "av-ransom",
  "av-remote",
@@ -447,6 +448,7 @@ dependencies = [
  "av-llm",
  "av-memscan",
  "av-ml",
+ "av-net",
  "av-quarantine",
  "av-ransom",
  "av-rar-proto",
@@ -511,6 +513,17 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+]
+
+[[package]]
+name = "av-net"
+version = "0.0.1"
+dependencies = [
+ "av-core",
+ "md-5",
+ "serde",
+ "sha2 0.11.3",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

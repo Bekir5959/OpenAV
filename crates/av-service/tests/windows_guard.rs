@@ -225,22 +225,6 @@ fn windows_service_guard_acceptance() {
         }),
         "no successful suspend of the simulator: {response:?}\n{actions:#?}"
     );
-    // Rollbacks of late changes of the stopped tree may follow; the verifier decides.
-    let mut verdict = sim(&test, &["--verify"]);
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !verdict.status.success() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_secs(2));
-        verdict = sim(&test, &["--verify"]);
-    }
-    assert!(
-        verdict.status.success(),
-        "{}\n{:#?}",
-        text(&verdict),
-        inst.records()
-            .iter()
-            .filter(|r| r.kind.starts_with("guard."))
-            .collect::<Vec<_>>()
-    );
     // The memory feed scanned the simulator (suspicious, then convicted) and found the payload.
     wait_until(Duration::from_secs(180), "memscan.finding", || {
         inst.of("memscan.finding")
@@ -264,6 +248,29 @@ fn windows_service_guard_acceptance() {
     });
     let _ = child.kill();
     let _ = child.wait();
+    // D-275: a file the suspended simulator still holds open cannot be moved away, so its
+    // step stays undone (the original is next to it) until the simulator has exited; the
+    // guard then runs the rollback again. Rollbacks of late changes of the stopped tree may
+    // follow as well; the verifier decides: every file byte-identical at its own path. The
+    // retried rollback is due at the latest `max_drain` (120 s) after the exit.
+    let mut verdict = sim(&test, &["--verify"]);
+    let deadline = Instant::now() + Duration::from_secs(180);
+    while !verdict.status.success() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_secs(2));
+        verdict = sim(&test, &["--verify"]);
+    }
+    assert!(
+        verdict.status.success(),
+        "{}\n{:#?}",
+        text(&verdict),
+        inst.records()
+            .iter()
+            .filter(|r| r.kind.starts_with("guard."))
+            .collect::<Vec<_>>()
+    );
+    // The last rollback left no step undone.
+    let last = inst.of("guard.rollback").into_iter().next_back().unwrap();
+    assert_eq!(last.fields["failed"], "0", "{last:?}");
 
     // The guard's ETW session stopped from outside: `tamper.etw`, and the sensor runs again.
     let stopped = Command::new("logman")

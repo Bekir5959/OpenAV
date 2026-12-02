@@ -32,6 +32,9 @@
 //! av-cli version
 //! av-cli recover shadows | shadow-copy | undelete list|extract | identify   (see recover.rs)
 //! av-cli boot baseline | check | restore | secureboot                          (see boot.rs)
+//! av-cli net pcap <FILE> [--lists DIR] [--format human|jsonl] | lists check <DIR>  (see net.rs)
+//! av-cli net watch [--lists DIR] [--tls] [--events] [--contain] [--for-secs N]   (Windows, admin)
+//! av-cli net contain --pid N [--for-secs N] | exposure [--format human|jsonl]
 //! av-cli consent --config CFG grant <cape-lookup|cape-upload|llm> [--accept] | revoke <SCOPE> | status
 //! av-cli detonate --config CFG <FILE> [--lookup-only] [--consent-once] [--format human|jsonl]
 //! av-cli analyze --config CFG <FILE> [--detonate] [--lookup-only] [--consent-once] [--dry-run] …
@@ -290,6 +293,12 @@ enum Command {
         #[command(subcommand)]
         command: av_cli::boot::BootCommand,
     },
+    /// Network telemetry: capture analysis and live watch (JA3/JA4, DNS, indicator lists),
+    /// opt-in WFP containment, passive exposure checks (docs/NETWORK_PLAN.md).
+    Net {
+        #[command(subcommand)]
+        command: av_cli::net::NetCommand,
+    },
 }
 
 #[derive(Subcommand)]
@@ -457,6 +466,8 @@ enum ServiceCommand {
         #[arg(value_enum)]
         state: OnOff,
     },
+    /// Take a new baseline of the system disk's boot records in the service (administrator).
+    BootBaseline,
 }
 
 /// `service set-switch` names.
@@ -724,6 +735,7 @@ fn main() -> ExitCode {
         },
         Command::Recover { command } => ExitCode::from(av_cli::recover::run(&mut out, command)),
         Command::Boot { command } => ExitCode::from(av_cli::boot::run(&mut out, command)),
+        Command::Net { command } => ExitCode::from(av_cli::net::run(&mut out, command)),
         Command::Remote(command) => av_cli::remote::run(&mut out, command),
         Command::Quarantine { store, command } => {
             run_quarantine(&mut out, store.as_deref(), command)
@@ -756,6 +768,7 @@ fn main() -> ExitCode {
                     },
                     on: matches!(state, OnOff::On),
                 },
+                ServiceCommand::BootBaseline => service::Action::BootBaseline,
             };
             let target = match service::ServiceTarget::resolve(
                 data_dir.as_deref(),

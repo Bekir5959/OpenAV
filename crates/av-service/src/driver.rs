@@ -4,15 +4,20 @@
 //!
 //! The supervised component `driver` connects to the driver's port (`\OpenAvPort`), starts an
 //! `av_driver_client::Dispatcher` with [`DriverScan`] as its scan service, registers the
-//! processes the driver protects (the service and its watchdog) after every connection, and
-//! reconnects with back-off when the port goes away. Every request is answered below the
+//! processes the driver protects (the service and its watchdog) after every connection and
+//! again whenever that set changes while connected (a watchdog started or restarted later,
+//! audit A-6, D-290), and reconnects with back-off when the port goes away. Every request is answered below the
 //! driver's timeout:
 //!
 //! * the service itself and its own worker processes are answered `Allow` at once;
 //! * the file is opened without following links and must be the file the driver named
 //!   (`FileIdInformation`); otherwise `Allow` and a `driver.identity_mismatch` warning (T-263);
-//! * a shared verdict cache (volume serial, file id, size, change time, definitions
-//!   fingerprint) answers files the real-time scans or earlier requests already decided;
+//! * the file is read once and a shared verdict cache keyed on the SHA-256 of exactly those
+//!   bytes and the definitions fingerprint answers content the real-time scans or earlier
+//!   requests already decided. Nothing the file's owner can set (size, times, file id) is
+//!   part of the key (audit A-1, D-285); a file larger than the worker limit is never cached;
+//! * content an administrator trusted (`trust_finding`) is answered `Allow` with a
+//!   `driver.trusted` record, from the cache and after a scan alike (audit A-2, D-286);
 //! * otherwise a pre-warmed pool of exec-profile workers decides (hashes, signers, YARA, ML),
 //!   never starting a worker on a dispatcher thread (no idle worker → fallback `Allow`); the
 //!   full scan of the file follows on the deep-scan thread and goes into `respond` and, for a
@@ -20,7 +25,7 @@
 //!
 //! Enforce mode and blocking suspicious images are off by default (`[driver]`).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -67,6 +72,22 @@ pub fn platform_port() -> Result<Arc<dyn Port>, String> {
     #[cfg(not(windows))]
     {
         Err("the minifilter driver exists only on Windows".to_owned())
+    }
+}
+
+/// Lists the processes the driver is to protect.
+pub type ListPids = dyn Fn() -> Vec<u64> + Send + Sync;
+
+/// Replaces the platform's list of protected processes (`CoreOptions::protected_pids`).
+///
+/// A test-only seam: off Windows the platform's list is the service's own process alone, so a
+/// test could not otherwise change the set while the port stays connected (audit A-6).
+#[derive(Clone)]
+pub struct PidSource(pub Arc<ListPids>);
+
+impl std::fmt::Debug for PidSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PidSource")
     }
 }
 
@@ -117,33 +138,22 @@ fn self_watch(core: &ServiceCore, epoch: u64) {
     }
 }
 
-/// The identity and state of a file for the verdict cache.
+/// The content of a file for the verdict cache: the SHA-256 of all of its bytes and the
+/// definitions that judged them. Size, times and the file id are deliberately not part of it:
+/// the file's owner sets them (audit A-1, D-285).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct CacheKey {
-    id: av_fs::FileId,
-    size: u64,
-    changed: u128,
+    sha256: String,
     fingerprint: [u8; 32],
 }
 
 impl CacheKey {
-    /// The key of an open file under the definitions `fingerprint` (`None` when the file's id
-    /// or times cannot be read).
-    pub(crate) fn of(file: &std::fs::File, fingerprint: [u8; 32]) -> Option<Self> {
-        let id = av_fs::file_id(file).ok()?;
-        let meta = file.metadata().ok()?;
-        let changed = meta
-            .modified()
-            .ok()?
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_nanos();
-        Some(Self {
-            id,
-            size: meta.len(),
-            changed,
+    /// The key of content with the lower-case hex `sha256` under the definitions `fingerprint`.
+    pub(crate) fn new(sha256: &str, fingerprint: [u8; 32]) -> Self {
+        Self {
+            sha256: sha256.to_owned(),
             fingerprint,
-        })
+        }
     }
 }
 
@@ -335,44 +345,73 @@ impl DriverScan {
             );
             return ScanOutcome::Failed;
         }
-        let key = CacheKey::of(file.file(), self.core.fingerprint());
-        if let Some(v) = key.as_ref().and_then(|k| self.core.inner.verdicts.get(k)) {
+        // Read once: exactly these bytes are hashed, looked up and scanned (audit A-1).
+        let limit = av_worker::proto::MAX_DATA;
+        let mut data = Vec::new();
+        {
+            use std::io::Read;
+            let cap = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
+            if file.file().take(cap).read_to_end(&mut data).is_err() {
+                return ScanOutcome::Failed;
+            }
+        }
+        // A longer file is scanned as a prefix: its hash is not the file's, so it is neither
+        // cached nor matched against the trust list.
+        let whole = data.len() <= limit;
+        data.truncate(limit);
+        let sha256 = {
+            use sha2::{Digest, Sha256};
+            av_update::hex(&Sha256::digest(&data))
+        };
+        let key = whole.then(|| CacheKey::new(&sha256, self.core.fingerprint()));
+        let cached = key.as_ref().and_then(|k| self.core.inner.verdicts.get(k));
+        let outcome = if let Some(v) = cached {
             self.core
                 .inner
                 .driver
                 .cache_hits
                 .fetch_add(1, Ordering::Relaxed);
-            return outcome_of_verdict(v);
-        }
-        let data = {
-            use std::io::Read;
-            let mut data = Vec::new();
-            let limit = u64::try_from(av_worker::proto::MAX_DATA).unwrap_or(u64::MAX);
-            if file.file().take(limit).read_to_end(&mut data).is_err() {
-                return ScanOutcome::Failed;
-            }
-            data
-        };
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let outcome = match self
-            .core
-            .driver_pool()
-            .and_then(|p| p.scan_idle(&name, &data).map_err(|e| e.to_string()))
-        {
-            Ok(r) => {
-                if r.complete
-                    && let Some(k) = key
-                {
-                    self.core.inner.verdicts.put(k, r.verdict);
+            outcome_of_verdict(v)
+        } else {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            match self
+                .core
+                .driver_pool()
+                .and_then(|p| p.scan_idle(&name, &data).map_err(|e| e.to_string()))
+            {
+                Ok(r) => {
+                    if r.complete
+                        && let Some(k) = key
+                    {
+                        self.core.inner.verdicts.put(k, r.verdict);
+                    }
+                    outcome_of(&r)
                 }
-                outcome_of(&r)
+                Err(_) => ScanOutcome::Failed,
             }
-            Err(_) => ScanOutcome::Failed,
         };
-        if outcome != ScanOutcome::Malicious {
+        let harmful = matches!(outcome, ScanOutcome::Malicious | ScanOutcome::Suspicious);
+        // The trust list is the administrator's answer to a false positive; the execution
+        // path follows it like the file response does (audit A-2, D-286).
+        if harmful && whole && self.core.inner.app.is_trusted(&sha256) {
+            self.core.record(
+                Entry::new(
+                    Severity::Info,
+                    "driver.trusted",
+                    "driver",
+                    &format!("{nt_path}: content trusted by an administrator, allowed"),
+                )
+                .field("pid", request.pid)
+                .field("sha256", &sha256)
+                .field("verdict", outcome_text(outcome)),
+            );
+            return ScanOutcome::Clean;
+        }
+        // A cached verdict is one of a complete scan already.
+        if cached.is_none() && outcome != ScanOutcome::Malicious {
             let deep = Deep {
                 path,
                 process: ProcessKey {
@@ -384,7 +423,7 @@ impl DriverScan {
                 self.deep_dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
-        if matches!(outcome, ScanOutcome::Malicious | ScanOutcome::Suspicious) {
+        if harmful {
             let blocked = self.core.inner.driver.enforce.load(Ordering::Relaxed)
                 && (outcome == ScanOutcome::Malicious
                     || self.core.config().driver.block_suspicious);
@@ -462,13 +501,12 @@ fn deep_loop(core: &ServiceCore, rx: &Receiver<Deep>) {
         let Ok(report) = core.scan_file_as(&job.path, av_ipc::app::FoundBy::Execution) else {
             continue;
         };
-        if report.complete
-            && let Ok(f) = av_fs::open_file_no_follow(&job.path, false)
-            && let Some(k) = CacheKey::of(f.file(), core.fingerprint())
+        // `judge_finding` cached the verdict under the hash of the bytes it scanned. Trusted
+        // content gets no response against the process either (audit A-2).
+        if report.verdict != Verdict::Clean
+            && job.process.start_time != 0
+            && !core.inner.app.is_trusted(&report.sha256)
         {
-            core.inner.verdicts.put(k, report.verdict);
-        }
-        if report.verdict != Verdict::Clean && job.process.start_time != 0 {
             core.guard_external(job.process, signals_of(&report), false);
         }
     }
@@ -477,6 +515,9 @@ fn deep_loop(core: &ServiceCore, rx: &Receiver<Deep>) {
 /// The processes the driver protects: the service and its watchdog (the driver table is
 /// small; agents run per session and are not protected).
 fn protected_pids(core: &ServiceCore) -> Vec<u64> {
+    if let Some(source) = core.options().protected_pids.as_ref() {
+        return (source.0)();
+    }
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut pids = vec![u64::from(std::process::id())];
     #[cfg(windows)]
@@ -488,6 +529,56 @@ fn protected_pids(core: &ServiceCore) -> Vec<u64> {
     #[cfg(not(windows))]
     let _ = core;
     pids
+}
+
+/// The processes the driver protects in the current connection.
+#[derive(Default)]
+struct Registered {
+    /// Registered with the driver and still wanted.
+    pids: HashSet<u64>,
+    /// Refused by the driver and already recorded (retried, recorded once).
+    refused: HashSet<u64>,
+}
+
+impl Registered {
+    /// Brings the driver's table in line with `want` and returns the processes registered by
+    /// this call.
+    ///
+    /// The driver forgets a process when it exits, so a process that left `want` is forgotten
+    /// here too: a watchdog that comes back, even under a reused process id, is registered
+    /// again. A refusal is recorded once per process and retried on the next call.
+    fn sync(&mut self, core: &ServiceCore, dispatcher: &Dispatcher, want: &[u64]) -> Vec<u64> {
+        self.pids.retain(|p| want.contains(p));
+        self.refused.retain(|p| want.contains(p));
+        let mut added = Vec::new();
+        let mut failed = Vec::new();
+        for &pid in want {
+            if self.pids.contains(&pid) {
+                continue;
+            }
+            match dispatcher.protect_pid(pid) {
+                Ok(()) => {
+                    self.pids.insert(pid);
+                    self.refused.remove(&pid);
+                    added.push(pid);
+                }
+                Err(e) => {
+                    if self.refused.insert(pid) {
+                        failed.push(format!("{pid}: {e:?}"));
+                    }
+                }
+            }
+        }
+        if !failed.is_empty() {
+            core.record(Entry::new(
+                Severity::Warning,
+                "driver.protect_failed",
+                "driver",
+                &format!("the driver did not protect: {}", failed.join(", ")),
+            ));
+        }
+        added
+    }
 }
 
 /// One run of the `driver` component: connect, dispatch, reconnect, until shutdown.
@@ -503,8 +594,6 @@ pub fn run_driver(core: &ServiceCore, component: &Component) -> Result<(), Strin
     }
     let cfg = core.config().driver.clone();
     let rt = &core.inner.driver;
-    rt.active.store(true, Ordering::Relaxed);
-    rt.enforce.store(cfg.enforce, Ordering::Relaxed);
     let (deep_tx, deep_rx) = mpsc::sync_channel::<Deep>(DEEP_QUEUE);
     let deep = {
         let core = core.clone();
@@ -520,6 +609,10 @@ pub fn run_driver(core: &ServiceCore, component: &Component) -> Result<(), Strin
             .spawn(move || self_watch(&core, epoch))
             .map_err(|e| format!("self-watch thread: {e}"))?
     };
+    // Active only once both helper threads run: a failed spawn above returns with the runtime
+    // still inactive, and the deep thread ends when its channel's sender is dropped (audit B-12).
+    rt.active.store(true, Ordering::Relaxed);
+    rt.enforce.store(cfg.enforce, Ordering::Relaxed);
     let service = Arc::new(DriverScan {
         core: core.clone(),
         deep: deep_tx,
@@ -586,20 +679,9 @@ pub fn run_driver(core: &ServiceCore, component: &Component) -> Result<(), Strin
                 continue;
             }
         };
-        let mut failed = Vec::new();
-        for pid in protected_pids(core) {
-            if let Err(e) = dispatcher.protect_pid(pid) {
-                failed.push(format!("{pid}: {e:?}"));
-            }
-        }
-        if !failed.is_empty() {
-            core.record(Entry::new(
-                Severity::Warning,
-                "driver.protect_failed",
-                "driver",
-                &format!("the driver did not protect: {}", failed.join(", ")),
-            ));
-        }
+        // Per connection: a new connection starts with an empty driver table.
+        let mut registered = Registered::default();
+        registered.sync(core, &dispatcher, &protected_pids(core));
         rt.connected.store(true, Ordering::Relaxed);
         rt.connects.fetch_add(1, Ordering::Relaxed);
         reported = false;
@@ -613,9 +695,26 @@ pub fn run_driver(core: &ServiceCore, component: &Component) -> Result<(), Strin
                 "driver connected",
             )
             .field("mode", if cfg.enforce { "enforce" } else { "audit" })
-            .field("protected", protected_pids(core).len()),
+            // The processes the driver accepted, not the ones asked for.
+            .field("protected", registered.pids.len()),
         );
         while !core.must_stop(epoch) && dispatcher.is_receiving() {
+            // The set changes while the port stays connected: the watchdog is started after
+            // the service, and restarted under a new process id (audit A-6, D-290).
+            let added = registered.sync(core, &dispatcher, &protected_pids(core));
+            if !added.is_empty() {
+                let pids: Vec<String> = added.iter().map(u64::to_string).collect();
+                core.record(
+                    Entry::new(
+                        Severity::Info,
+                        "driver.protected",
+                        "driver",
+                        "the driver protects further processes",
+                    )
+                    .field("pids", pids.join(","))
+                    .field("protected", registered.pids.len()),
+                );
+            }
             if let Ok(mut m) = rt.metrics.lock() {
                 *m = dispatcher.metrics();
             }

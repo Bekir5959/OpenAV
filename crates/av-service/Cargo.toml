@@ -25,6 +25,11 @@ av-fs = { path = "../av-fs" }
 # Mark-of-the-Web of found files (Phase 12 WP E2).
 av-device = { path = "../av-device" }
 av-ipc = { path = "../av-ipc" }
+# Machine checks for the desktop app (Phase 12 WP F, D-313..D-316): boot records, network
+# exposure, the script scanning provider; all first-party and already in the tree through av-cli.
+av-boot = { path = "../av-boot" }
+av-net = { path = "../av-net" }
+av-amsi = { path = "../av-amsi" }
 av-tlog = { path = "../av-tlog" }
 av-update = { path = "../av-update" }
 av-worker = { path = "../av-worker" }

@@ -11,6 +11,7 @@ use av_ipc::app::{
     FindingRecord, FindingSummary, FoundBy, HourCounts, MovedBy, ScanItem, ScanKind, ScanPhase,
     ScanState, ScanSummary, Switches, VaultItem,
 };
+use av_ipc::checks::{CheckGroup, CheckState};
 use serde::Serialize;
 
 use crate::format;
@@ -160,6 +161,7 @@ pub fn source_label(s: SignalSource) -> &'static str {
         SignalSource::Ransom => "Ransomware",
         SignalSource::Detonation => "Sandbox",
         SignalSource::Llm => "AI analyst",
+        SignalSource::Network => "Network",
     }
 }
 
@@ -753,9 +755,14 @@ fn sentence(items: &[&str]) -> String {
     }
 }
 
-/// The Protection block from the status and the switches.
+/// The Protection block from the status, the switches and the machine posture (`None`: the
+/// service did not answer it).
 #[must_use]
-pub fn protection(s: &ServiceStatus, sw: &Switches) -> Protection {
+pub fn protection(
+    s: &ServiceStatus,
+    sw: &Switches,
+    posture: Option<&[av_ipc::checks::Check]>,
+) -> Protection {
     let mut rows = Vec::new();
     let mut running: Vec<&str> = Vec::new();
     let mut layer = |name: &'static str,
@@ -824,17 +831,46 @@ pub fn protection(s: &ServiceStatus, sw: &Switches) -> Protection {
         "Pre-execution checks",
         &mut running,
     );
-    rows.push(ProtectionRow {
-        name: "Script scanning",
-        state: "Command line only".into(),
-        tone: "muted",
-        action: None,
-    });
+    // Script scanning is the AMSI provider registered with Windows (D-313).
+    let script = posture.and_then(|p| p.iter().find(|c| c.id == "script_scanning"));
+    match script.map(|c| c.state) {
+        Some(CheckState::Ok) => running.push("Script scanning"),
+        Some(CheckState::Attention) => rows.push(ProtectionRow {
+            name: "Script scanning",
+            state: "Not registered".into(),
+            tone: "muted",
+            action: Some(("Details", "protection")),
+        }),
+        Some(CheckState::Unknown) => rows.push(ProtectionRow {
+            name: "Script scanning",
+            state: "Unknown".into(),
+            tone: "muted",
+            action: Some(("Details", "protection")),
+        }),
+        None => rows.push(ProtectionRow {
+            name: "Script scanning",
+            state: "Not reported by the service".into(),
+            tone: "muted",
+            action: None,
+        }),
+    }
+    // Network services that worms and intruders use (D-313).
+    for c in posture.unwrap_or_default() {
+        if c.group == CheckGroup::Network && c.state == CheckState::Attention && c.warning {
+            rows.push(ProtectionRow {
+                name: "Network exposure",
+                state: c.title.clone(),
+                tone: "warn",
+                action: Some(("Details", "protection")),
+            });
+        }
+    }
+    // Reading the disk is not free: the Protection page checks the boot records (D-315).
     rows.push(ProtectionRow {
         name: "Boot records",
-        state: "Command line only".into(),
+        state: "Checked on the Protection page".into(),
         tone: "muted",
-        action: None,
+        action: Some(("Open", "protection")),
     });
     if s.definitions.stale {
         rows.insert(
@@ -1636,7 +1672,7 @@ mod tests {
             devices: true,
             ..Default::default()
         };
-        let p = protection(&s, &sw);
+        let p = protection(&s, &sw, None);
         assert_eq!(p.healthy, "File scanning and USB scanning are running");
         let names: Vec<&str> = p.rows.iter().map(|r| r.name).collect();
         assert_eq!(
@@ -1650,13 +1686,74 @@ mod tests {
             ]
         );
         assert_eq!(p.rows[0].action, Some(("Settings", "settings")));
-        assert_eq!(p.rows[3].state, "Command line only");
+        assert_eq!(p.rows[3].state, "Not reported by the service");
+        assert_eq!(p.rows[4].action, Some(("Open", "protection")));
+
+        // With the posture: a registered provider runs; an exposed service is a warning.
+        let check = |id: &str, group, state, warning| av_ipc::checks::Check {
+            id: id.into(),
+            group,
+            title: format!("{id} title"),
+            state,
+            warning,
+            detail: String::new(),
+        };
+        let posture = [
+            check(
+                "script_scanning",
+                CheckGroup::Scripts,
+                CheckState::Ok,
+                false,
+            ),
+            check(
+                "EXPOSURE-SMB1-SERVER",
+                CheckGroup::Network,
+                CheckState::Attention,
+                true,
+            ),
+            check(
+                "EXPOSURE-SMB-SIGNING-NOT-REQUIRED",
+                CheckGroup::Network,
+                CheckState::Attention,
+                false,
+            ),
+            check(
+                "EXPOSURE-RDP-NO-NLA",
+                CheckGroup::Network,
+                CheckState::Ok,
+                true,
+            ),
+        ];
+        let p = protection(&s, &sw, Some(&posture));
+        assert_eq!(
+            p.healthy,
+            "File scanning, USB scanning and script scanning are running"
+        );
+        let exposed: Vec<&str> = p
+            .rows
+            .iter()
+            .filter(|r| r.name == "Network exposure")
+            .map(|r| r.state.as_str())
+            .collect();
+        assert_eq!(exposed, ["EXPOSURE-SMB1-SERVER title"]);
+        let unregistered = [check(
+            "script_scanning",
+            CheckGroup::Scripts,
+            CheckState::Attention,
+            false,
+        )];
+        let p = protection(&s, &sw, Some(&unregistered));
+        assert!(
+            p.rows
+                .iter()
+                .any(|r| r.name == "Script scanning" && r.state == "Not registered")
+        );
         s.components[0] = av_ipc::message::ComponentStatus {
             reason: Some("worker pool down".into()),
             ..comp("realtime", "degraded")
         };
         s.definitions.stale = true;
-        let p = protection(&s, &sw);
+        let p = protection(&s, &sw, None);
         assert_eq!(p.rows[0].name, "Definitions");
         assert!(p.rows.iter().any(|r| r.name == "File scanning"
             && r.tone == "warn"

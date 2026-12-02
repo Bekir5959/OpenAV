@@ -97,6 +97,10 @@ impl Default for Policy {
                 // LLM analyst (D-188): one vote of at most 25 points, below `Suspicious` on its
                 // own; never decisive and never benign, so it can only raise a score.
                 (SignalSource::Llm, 25),
+                // Network telemetry (D-403): list hits for addresses, names and TLS fingerprints
+                // are `Suspicious` at most (60 < 100) and never decisive; shared hosting and
+                // fingerprint collisions make them corroborating evidence only.
+                (SignalSource::Network, 60),
             ],
         }
     }
@@ -994,6 +998,36 @@ mod tests {
                 sig_src(SignalSource::Detonation, 60, "DETONATE-FAMILY"),
                 sig_src(SignalSource::Pe, 35, "PE-X"),
                 sig_src(SignalSource::Name, 35, "NAME-X"),
+            ],
+            &p,
+        );
+        assert_eq!(corroborated.verdict, Verdict::Malicious);
+    }
+
+    /// D-403: network evidence alone is `Suspicious` at most and never decisive.
+    #[test]
+    fn network_is_capped_below_malicious_and_never_decisive() {
+        let p = Policy::default();
+        assert!(!p.decisive_sources.contains(&SignalSource::Network));
+        let flood = decide(
+            &[
+                sig_src(SignalSource::Network, 50, "NET-C2-ADDR"),
+                sig_src(SignalSource::Network, 40, "NET-C2-JA4"),
+                sig_full(
+                    SignalSource::Network,
+                    Direction::Malicious,
+                    100,
+                    100,
+                    "NET-X",
+                ),
+            ],
+            &p,
+        );
+        assert_eq!((flood.verdict, flood.score), (Verdict::Suspicious, 60));
+        let corroborated = decide(
+            &[
+                sig_src(SignalSource::Network, 60, "NET-C2-ADDR"),
+                sig_src(SignalSource::Behavior, 40, "B-0010"),
             ],
             &p,
         );

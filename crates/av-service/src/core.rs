@@ -105,6 +105,14 @@ pub struct CoreOptions {
     /// The driver's port; `None`: the minifilter's communication port (Windows). Tests pass a
     /// `MockPort`.
     pub driver_port: Option<crate::driver::PortFactory>,
+    /// The processes the driver protects; `None`: the service and its watchdog. A test-only
+    /// hook (the service program never sets it): tests change the set while the port stays
+    /// connected (audit A-6, D-290).
+    pub protected_pids: Option<crate::driver::PidSource>,
+    /// How long an on-demand scan may stay paused; `None`: `scan::PAUSE_LIMIT`. A test-only
+    /// hook (the service program never sets it): tests cannot wait half an hour (audit A-3,
+    /// D-291).
+    pub scan_pause_limit: Option<Duration>,
 }
 
 impl CoreOptions {
@@ -125,6 +133,8 @@ impl CoreOptions {
             scm_names: None,
             guard_sensor: None,
             driver_port: None,
+            protected_pids: None,
+            scan_pause_limit: None,
         })
     }
 }
@@ -240,6 +250,7 @@ pub(crate) struct Inner {
     driver_retry: Mutex<Option<Instant>>,
     /// The newest watchdog alarms recorded (kind, detail): the watchdog delivers at least once
     /// and resends an alarm whose answer timed out, so the same alarm is recorded once (D-259).
+    /// Seeded from the log at start: the resend may reach the next service instance (D-274).
     watchdog_seen: Mutex<std::collections::VecDeque<(String, String)>>,
     quarantine: Mutex<Option<av_quarantine::Store>>,
     pub(crate) rt: RtStats,
@@ -251,6 +262,26 @@ pub(crate) struct Inner {
     log_intact: AtomicBool,
     admission: crate::admission::Admission,
     integrity: IntegrityMonitor,
+}
+
+/// The newest watchdog alarms (kind, detail) of the current log segment, oldest first, at
+/// most [`WATCHDOG_SEEN`]: a resend of an alarm an earlier service instance recorded but whose
+/// answer the watchdog never got is recognised after a restart (D-274). An unreadable segment
+/// seeds nothing (the log's own check reports it).
+fn watchdog_alarms_in(log: &Log) -> std::collections::VecDeque<(String, String)> {
+    let mut seen = std::collections::VecDeque::new();
+    if let Ok(records) = log.read_current() {
+        for r in records
+            .into_iter()
+            .filter(|r| r.source == "watchdog" && r.severity == Severity::Alarm)
+        {
+            if seen.len() >= WATCHDOG_SEEN {
+                seen.pop_front();
+            }
+            seen.push_back((r.kind, r.detail));
+        }
+    }
+    seen
 }
 
 impl std::fmt::Debug for Inner {
@@ -322,6 +353,7 @@ impl ServiceCore {
         let components = Arc::new(Registry::default());
         // Its stall is judged by `monitor_stalled` (a check running too long; idle is fine).
         let monitor = components.register("monitor", None);
+        let watchdog_seen = watchdog_alarms_in(&log);
         let core = Self {
             inner: Arc::new(Inner {
                 opts,
@@ -345,7 +377,7 @@ impl ServiceCore {
                 wake: (Mutex::new(false), Condvar::new()),
                 limiter: Mutex::new(Limiter::default()),
                 quarantines: Mutex::new((Instant::now(), 0)),
-                watchdog_seen: Mutex::new(std::collections::VecDeque::new()),
+                watchdog_seen: Mutex::new(watchdog_seen),
                 components,
                 monitor,
                 guard_inbox: crate::guard::Inbox::default(),
@@ -825,6 +857,13 @@ impl ServiceCore {
             components: self.inner.components.snapshot(),
             driver: self.inner.driver.status(),
         }
+    }
+
+    /// Re-reads the current log segment and compares it with the writer (no side effect):
+    /// the result and the sequence number of the newest record (Phase 12 WP F, D-314).
+    pub(crate) fn check_log(&self) -> (Result<(), av_tlog::Tamper>, u64) {
+        let log = lock(&self.inner.log);
+        (log.check(), log.head().0)
     }
 
     /// Runs every integrity check now; findings that are new since the last check are recorded
@@ -1308,6 +1347,11 @@ impl ServiceCore {
             | Request::ScanControl { .. }
             | Request::Settings
             | Request::SetSwitch { .. }) => self.handle_app(&app, client),
+            machine @ (Request::Posture
+            | Request::VerifyLog
+            | Request::BootStatus
+            | Request::BootBaseline
+            | Request::ShadowCopies) => self.handle_machine(&machine, client),
             Request::Status => Response::Status(self.status()),
             Request::Ping => Response::Pong {
                 progress: self.progress(),
@@ -1572,7 +1616,6 @@ impl ServiceCore {
         found_by: av_ipc::app::FoundBy,
     ) -> Result<(WorkerReport, Option<u64>), String> {
         let ReadForScan {
-            file,
             data,
             full_sha256,
             truncated,
@@ -1593,12 +1636,12 @@ impl ServiceCore {
         };
         report.sha256 = full_sha256;
         // Real-time results answer later execute requests for the same file (Phase 9.5 WP C).
-        if report.complete
-            && !truncated
-            && let Some(file) = &file
-            && let Some(key) = crate::driver::CacheKey::of(file.file(), self.fingerprint())
-        {
-            self.inner.verdicts.put(key, report.verdict);
+        // The key is the hash of exactly the scanned bytes (audit A-1, D-285).
+        if report.complete && !truncated {
+            self.inner.verdicts.put(
+                crate::driver::CacheKey::new(&report.sha256, self.fingerprint()),
+                report.verdict,
+            );
         }
         if truncated {
             report.complete = false;
@@ -1887,8 +1930,6 @@ impl ServiceCore {
 /// and the handle it was read through.
 #[derive(Debug)]
 pub(crate) struct ReadForScan {
-    /// The handle (identity for the driver's verdict cache).
-    pub(crate) file: Option<av_fs::SafeFile>,
     /// The bytes sent to the worker.
     pub(crate) data: Vec<u8>,
     /// SHA-256 of the whole file (hex), over the bytes read through the same handle — never
@@ -1928,7 +1969,6 @@ pub(crate) fn read_for_scan(path: &Path) -> Result<ReadForScan, String> {
     };
     data.truncate(limit);
     Ok(ReadForScan {
-        file: Some(file),
         data,
         full_sha256,
         truncated,
@@ -2062,6 +2102,8 @@ mod tests {
             scm_names: None,
             guard_sensor: None,
             driver_port: None,
+            protected_pids: None,
+            scan_pause_limit: None,
         })
         .unwrap();
         let n = RATE_LIMIT_PER_MINUTE as usize + 5;
@@ -2107,6 +2149,8 @@ mod tests {
             scm_names: None,
             guard_sensor: None,
             driver_port: None,
+            protected_pids: None,
+            scan_pause_limit: None,
         })
         .unwrap();
         let p0 = core.progress();
