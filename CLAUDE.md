@@ -193,8 +193,14 @@ fixed (D-285..D-288), MINOR findings fixed or deferred (D-279), full CI of the i
 46798703202. The two IMPORTANT findings left by the first fix call, A-3 (scan jobs belong to
 their user) and A-6 (protected PIDs follow the set while connected), are fixed in a second,
 maintainer-approved call (D-290, D-291). Build, install and end-user test guides for a real PC:
-`docs/INSTALL.md`, `docs/END_USER_TESTS.md`, `tools/windows/*.ps1` (D-292).
-Next: CLI parity in the desktop app (Phase 12 WP F), CI, the merge of `integration` into `main`. Maintainer protection goals are in
+`docs/INSTALL.md`, `docs/END_USER_TESTS.md`, `tools/windows/*.ps1` (D-292). The private `main`
+follows `integration` after green full CI runs (D-293). Since then on `integration`:
+- CLI parity in the desktop app, Phase 12 WP F/F2 (D-313..D-324);
+- the app's local CAPE VM row, WP F3 (D-325, D-326);
+- the WSB sub-phase (`docs/WSB_PLAN.md`, D-420..D-432): Windows Sandbox detonation backend and the local CAPE VM scripts `tools/windows/cape-vm/` with automatic sizing;
+- the deferred final-audit MINORs B-8..B-10, B-13..B-17 and B-19 (D-280, D-294..D-299, D-327).
+The end-of-work audit over these (`docs/audits/2026-12-02-end-of-work.md`, D-282, D-283, D-328) has its IMPORTANT finding S-1 fixed (CAPE VM guest → host/internet blocked) and MINORs fixed except M-6 (deferred).
+Next: the maintainer's end-user test on a real PC (`docs/END_USER_TESTS.md`), the manual Windows Sandbox test (`docs/WSB_PLAN.md` §6), the first real run of the CAPE VM scripts, and Driver Verifier (D-268). Maintainer protection goals are in
 `docs/PLAN_ADDENDUM_PROTECTION.md` (D-100, D-101).
 
 ## 2. Language map
@@ -436,7 +442,10 @@ Phase 9).
   commit 41eaaae), and Phases 6.5 and 7 (`docs/audits/2026-12-01-phase6_5-7.md`, diff
   301cee4..585f9aa, last audited commit 183b58f), and the final audit of Phases 9.5, 10, 12 and the
   network sub-phase (`docs/audits/2026-12-02-phase9_5-10-12-net.md`, diff 41eaaae..7f38e3c, last
-  audited commit 7f38e3c; A-3 and A-6 fixed afterwards, D-290, D-291). Phases since then: none.
+  audited commit 7f38e3c; A-3 and A-6 fixed afterwards, D-290, D-291), and the end-of-work audit
+  of the release preparation, Phase 12 WP F–F3, the WSB sub-phase and the deferred MINORs
+  (`docs/audits/2026-12-02-end-of-work.md`, diff 7f38e3c..3f46e4f, last audited commit 3f46e4f;
+  fixes D-282, D-283, D-328). Phases since then: none.
 - **Agents and escalation:** see "KESİN KURALLAR" at the top of this file. The scheduled review uses the
   `fable-auditor` agent (`.claude/agents/`, see the `audit` skill); the project's agent
   definitions and `.claude/settings.json` (model, agent limits) are versioned.

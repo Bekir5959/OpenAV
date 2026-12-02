@@ -92,12 +92,32 @@ pub fn offending(security: &Security, role: Role) -> Option<String> {
 pub const NOT_INSTALLED: &str = "Administrator actions are available only for an installed \
 OpenAV (C:\\Program Files\\OpenAV)";
 
-/// Checks `program` and every directory above it (D-327).
+/// The path is absolute and has no `.` or `..` component, so its lexical parents are the
+/// folders the system walks (audit M-1, D-328).
+#[must_use]
+pub fn plain_absolute(path: &std::path::Path) -> bool {
+    use std::path::Component;
+    path.is_absolute()
+        && path
+            .components()
+            .all(|c| !matches!(c, Component::CurDir | Component::ParentDir))
+}
+
+/// Checks `program` and every directory above it (D-327): none may be a reparse point
+/// (junction, symbolic link: the ACL read would follow it, D-328), and each must be owned and
+/// changeable by administrators alone. Once that holds, no user can replace a component
+/// between the check and the start.
 ///
 /// # Errors
 /// [`NOT_INSTALLED`] with the reason, or why the security could not be read.
 #[cfg(windows)]
 pub fn check_elevation_target(program: &std::path::Path) -> Result<(), String> {
+    if !plain_absolute(program) {
+        return Err(format!(
+            "{NOT_INSTALLED}: {} is not a plain absolute path",
+            program.display()
+        ));
+    }
     let dir = program
         .parent()
         .ok_or_else(|| format!("{NOT_INSTALLED}: {} has no folder", program.display()))?;
@@ -112,6 +132,17 @@ pub fn check_elevation_target(program: &std::path::Path) -> Result<(), String> {
             .map(|a| (a.to_path_buf(), Role::Ancestor)),
     );
     for (path, role) in objects {
+        use std::os::windows::fs::MetadataExt;
+        /// `FILE_ATTRIBUTE_REPARSE_POINT`.
+        const REPARSE_POINT: u32 = 0x400;
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|e| format!("{NOT_INSTALLED}: {}: {e}", path.display()))?;
+        if meta.file_attributes() & REPARSE_POINT != 0 {
+            return Err(format!(
+                "{NOT_INSTALLED}: {} is a junction or link",
+                path.display()
+            ));
+        }
         let security = imp::security_of(&path)?;
         if let Some(why) = offending(&security, role) {
             return Err(format!("{NOT_INSTALLED}: {}: {why}", path.display()));
@@ -313,8 +344,25 @@ mod tests {
         assert_eq!(offending(&inherit, Role::ProgramDir), None);
     }
 
+    #[test]
+    fn only_plain_absolute_paths_are_walked() {
+        let p = std::path::Path::new;
+        if cfg!(windows) {
+            assert!(plain_absolute(p("C:\\Program Files\\OpenAV\\av-cli.exe")));
+            assert!(!plain_absolute(p(
+                "C:\\x\\..\\Program Files\\OpenAV\\av-cli.exe"
+            )));
+            assert!(!plain_absolute(p("av-cli.exe")));
+        } else {
+            assert!(plain_absolute(p("/opt/openav/av-cli")));
+            assert!(!plain_absolute(p("/tmp/../opt/openav/av-cli")));
+            assert!(!plain_absolute(p("av-cli")));
+        }
+    }
+
     /// On real objects (Windows CI): a Windows program is a valid elevation target, a copy in
-    /// the user's temporary folder is not.
+    /// the user's temporary folder is not, and neither is the program reached through a
+    /// junction (audit M-1).
     #[cfg(windows)]
     #[test]
     fn real_acls_decide_the_elevation_target() {
@@ -326,6 +374,16 @@ mod tests {
         let copy = tmp.path().join("av-cli.exe");
         std::fs::write(&copy, b"not a program").unwrap();
         let e = check_elevation_target(&copy).unwrap_err();
+        assert!(e.starts_with(NOT_INSTALLED), "{e}");
+        let link = tmp.path().join("system");
+        let out = std::process::Command::new("cmd.exe")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(windows.join("System32"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let e = check_elevation_target(&link.join("cmd.exe")).unwrap_err();
         assert!(e.starts_with(NOT_INSTALLED), "{e}");
     }
 }

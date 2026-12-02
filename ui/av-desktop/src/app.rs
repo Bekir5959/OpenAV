@@ -822,10 +822,15 @@ fn remote_files(dir: &Path) -> remote::RemoteFiles {
 /// --preflight`, `[detonation] backend`, Windows Sandbox); asked once (D-324).
 fn wsb_supported(s: &Service) -> bool {
     static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SUPPORTED.get_or_init(|| {
-        run_tool(s, &["detonate".as_ref(), "--help".as_ref()])
-            .is_ok_and(|(_, text)| text.contains("--preflight"))
-    })
+    if let Some(known) = SUPPORTED.get() {
+        return *known;
+    }
+    // Only an answer is kept; a command line that could not be started is asked again next
+    // time (audit M-7, D-328).
+    match run_tool(s, &["detonate".as_ref(), "--help".as_ref()]) {
+        Ok((_, text)) => *SUPPORTED.get_or_init(|| text.contains("--preflight")),
+        Err(_) => false,
+    }
 }
 
 /// The local CAPE VM's configuration written by its set-up (`%LOCALAPPDATA%\OpenAV\
@@ -1189,19 +1194,76 @@ fn ps_path_ok(p: &str) -> bool {
     !p.is_empty() && p.len() <= 4096 && !p.contains(['\'', '"', '\0', '\n', '\r', '`'])
 }
 
-/// The PowerShell program that runs one set-up script with `-Json`, its standard output to
-/// `result` and its progress (standard error) to `progress`, and exits with its exit code.
-/// Every value is a checked path or a word from the closed script list (D-326).
-fn cape_vm_command(
-    script: &Path,
-    args: &[String],
-    result: &Path,
-    progress: &Path,
-) -> Option<String> {
-    let paths = [script, result, progress];
-    if !paths.iter().all(|p| ps_path_ok(&p.to_string_lossy())) {
+/// An ISO path for a CAPE VM script: a picked path that fits a double-quoted argument, not
+/// ending in `\\` (which would escape the closing quote and shift the arguments; audit M-2,
+/// D-328).
+fn cape_vm_file_ok(f: &str) -> bool {
+    picked_path(f) && ps_path_ok(f) && !f.ends_with('\\')
+}
+
+/// Where a set-up script's result and progress go.
+#[derive(Debug, Clone, Copy)]
+enum CapeOut<'a> {
+    /// A read-only script running as the user: files in the user's own folder.
+    User {
+        result: &'a Path,
+        progress: &'a Path,
+    },
+    /// An elevated script: a fresh run folder `id` that the elevated side creates below
+    /// `base` after making `base` administrators-only (users may read), so that no process of
+    /// the user can redirect the elevated writes (audit M-3, D-328).
+    Admin { base: &'a Path, id: &'a str },
+}
+
+/// Exit codes of the elevated prologue: the output folder is a link, or not owned by
+/// administrators or SYSTEM.
+const OUT_UNSAFE: [i32; 2] = [90, 91];
+
+/// The PowerShell program that runs one set-up script with `-Json`, its standard output and
+/// progress (standard error) into the files of `out`, and exits with the script's code. Every
+/// value is a checked path or a word from the closed script list (D-326, D-328).
+fn cape_vm_command(script: &Path, args: &[String], out: CapeOut<'_>) -> Option<String> {
+    if !ps_path_ok(&script.to_string_lossy()) {
         return None;
     }
+    let files = match out {
+        CapeOut::User { result, progress } => {
+            let (r, p) = (result.to_string_lossy(), progress.to_string_lossy());
+            if !ps_path_ok(&r) || !ps_path_ok(&p) {
+                return None;
+            }
+            format!("$result = '{r}'; $progress = '{p}'; ")
+        }
+        CapeOut::Admin { base, id } => {
+            let b = base.to_string_lossy();
+            if !ps_path_ok(&b)
+                || id.len() < 8
+                || id.len() > 64
+                || !id.bytes().all(|c| c.is_ascii_hexdigit())
+            {
+                return None;
+            }
+            format!(
+                "$ErrorActionPreference = 'Stop'; $base = '{b}'; \
+                 $admins = 'S-1-5-32-544'; $system = 'S-1-5-18'; \
+                 if (Test-Path -LiteralPath $base) {{ \
+                   $i = Get-Item -LiteralPath $base -Force; \
+                   if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) {{ exit 90 }}; \
+                   $o = (Get-Acl -LiteralPath $base).GetOwner([Security.Principal.SecurityIdentifier]).Value; \
+                   if ($o -ne $admins -and $o -ne $system) {{ exit 91 }} \
+                 }} else {{ New-Item -ItemType Directory -Path $base | Out-Null }}; \
+                 $acl = New-Object Security.AccessControl.DirectorySecurity; \
+                 $acl.SetAccessRuleProtection($true, $false); \
+                 $acl.SetOwner([Security.Principal.SecurityIdentifier]$admins); \
+                 foreach ($sid in @($system, $admins)) {{ $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.SecurityIdentifier]$sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))) }}; \
+                 $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.SecurityIdentifier]'S-1-5-32-545', 'ReadAndExecute', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))); \
+                 Set-Acl -LiteralPath $base -AclObject $acl; \
+                 Get-ChildItem -LiteralPath $base -Directory | Where-Object {{ $_.LastWriteTime -lt (Get-Date).AddDays(-1) }} | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue; \
+                 $dir = Join-Path $base '{id}'; New-Item -ItemType Directory -Path $dir | Out-Null; \
+                 $result = Join-Path $dir 'result.json'; $progress = Join-Path $dir 'progress.log'; "
+            )
+        }
+    };
     let mut arg_line = format!(
         "-NoProfile -ExecutionPolicy Bypass -File \"{}\"",
         script.to_string_lossy()
@@ -1212,13 +1274,14 @@ fn cape_vm_command(
     }
     arg_line.push_str(" -Json");
     Some(format!(
-        "$p = Start-Process -FilePath 'powershell.exe' -ArgumentList '{arg_line}' \
-         -RedirectStandardOutput '{}' -RedirectStandardError '{}' -WindowStyle Hidden -Wait \
-         -PassThru; exit $p.ExitCode",
-        result.to_string_lossy(),
-        progress.to_string_lossy()
+        "{files}$p = Start-Process -FilePath 'powershell.exe' -ArgumentList '{arg_line}' \
+         -RedirectStandardOutput $result -RedirectStandardError $progress -WindowStyle Hidden \
+         -Wait -PassThru; exit $p.ExitCode"
     ))
 }
+
+/// The progress file of the running script, for [`cape_vm_progress`].
+static CAPE_PROGRESS: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 #[derive(Debug, Serialize)]
 struct CapeVm {
@@ -1291,9 +1354,7 @@ fn cape_vm_run(
         args.retain(|a| !a.starts_with("-Profile"));
         args.push("-Final".to_owned());
     }
-    if files.len() != usize::from(sc.files)
-        || !files.iter().all(|f| picked_path(f) && ps_path_ok(f))
-    {
+    if files.len() != usize::from(sc.files) || !files.iter().all(|f| cape_vm_file_ok(f)) {
         return Err(failure("failed", "choose the files this step needs"));
     }
     match (sc.id, files.as_slice()) {
@@ -1305,22 +1366,43 @@ fn cape_vm_run(
     }
     let work = cape_vm_work()?;
     std::fs::create_dir_all(&work).map_err(|e| failure("failed", e.to_string()))?;
-    let result = work.join(format!("{}.run.json", sc.id));
-    let progress = work.join("progress.log");
-    for f in [&result, &progress] {
-        match std::fs::remove_file(f) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(failure("failed", e.to_string())),
-        }
-    }
     let script_path = dir.join(format!("{}.ps1", sc.id));
     // The script runs elevated: the same rule as for the program (D-327).
     if sc.elevated {
         av_ipc::trust::check_elevation_target(&script_path)
             .map_err(|e| failure("not_installed", e))?;
     }
-    let command = cape_vm_command(&script_path, &args, &result, &progress)
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let id = format!("{nanos:x}{:08x}", std::process::id());
+    let admin_base = std::env::var_os("ProgramData")
+        .map(|d| PathBuf::from(d).join("OpenAV-cape-vm"))
+        .ok_or_else(|| failure("failed", "no ProgramData folder"))?;
+    let run = admin_base.join(&id);
+    let (result, progress) = if sc.elevated {
+        (run.join("result.json"), run.join("progress.log"))
+    } else {
+        (
+            work.join(format!("{}.{id}.run.json", sc.id)),
+            work.join(format!("progress.{id}.log")),
+        )
+    };
+    let out = if sc.elevated {
+        CapeOut::Admin {
+            base: &admin_base,
+            id: &id,
+        }
+    } else {
+        CapeOut::User {
+            result: &result,
+            progress: &progress,
+        }
+    };
+    if let Ok(mut current) = CAPE_PROGRESS.lock() {
+        *current = Some(progress.clone());
+    }
+    let command = cape_vm_command(&script_path, &args, out)
         .ok_or_else(|| failure("failed", "a path cannot be passed to PowerShell"))?;
     let encoded: Vec<u8> = command.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let params = format!(
@@ -1342,10 +1424,23 @@ fn cape_vm_run(
             .map_err(|e| failure("failed", e.to_string()))
     };
     // A script that ended with 1 (failed) or 2 (blocked) still wrote its result.
-    if let Err(f) = &ran
-        && f.kind == "cancelled"
-    {
-        return Err(failure("cancelled", f.message.clone()));
+    if let Err(f) = &ran {
+        if f.kind == "cancelled" || f.kind == "not_installed" {
+            return Err(failure(f.kind, f.message.clone()));
+        }
+        if OUT_UNSAFE
+            .iter()
+            .any(|c| f.message.ends_with(&format!("ended with {c}")))
+        {
+            return Err(failure(
+                "failed",
+                format!(
+                    "{} is not safe for administrator output (a link, or not owned by \
+                     administrators); remove it as an administrator",
+                    admin_base.display()
+                ),
+            ));
+        }
     }
     let mut text = String::new();
     std::fs::File::open(&result)
@@ -1359,8 +1454,12 @@ fn cape_vm_run(
         })
         .map_err(|e| failure("failed", format!("the script gave no result: {e}")))?;
     let r = capevm::parse(sc.id, &text).map_err(|e| failure("failed", e))?;
-    // Kept as the step's last result for the next start of the page.
-    let _ = std::fs::rename(&result, work.join(format!("{}.json", sc.id)));
+    // Kept, as the user, as the step's last result for the next start of the page.
+    let _ = std::fs::write(work.join(format!("{}.json", sc.id)), &text);
+    if !sc.elevated {
+        let _ = std::fs::remove_file(&result);
+        let _ = std::fs::remove_file(&progress);
+    }
     Ok(r)
 }
 
@@ -1368,7 +1467,9 @@ fn cape_vm_run(
 #[tauri::command(async)]
 fn cape_vm_progress() -> Answer<Vec<String>> {
     use std::io::{Read, Seek, SeekFrom};
-    let path = cape_vm_work()?.join("progress.log");
+    let Some(path) = CAPE_PROGRESS.lock().ok().and_then(|p| p.clone()) else {
+        return Ok(Vec::new());
+    };
     let Ok(mut f) = std::fs::File::open(&path) else {
         return Ok(Vec::new());
     };
@@ -2101,22 +2202,73 @@ mod tests {
     #[test]
     fn cape_vm_commands_take_only_checked_paths() {
         let p = |s: &str| PathBuf::from(s);
+        let script = p("C:\\Program Files\\OpenAV\\cape-vm\\02-create-vm.ps1");
+        let base = p("C:\\ProgramData\\OpenAV-cape-vm");
         let c = cape_vm_command(
-            &p("C:\\Program Files\\OpenAV\\cape-vm\\02-create-vm.ps1"),
+            &script,
             &["-Profile Balanced".to_owned()],
-            &p("C:\\Users\\u\\AppData\\Local\\OpenAV\\cape-vm-app\\02-create-vm.run.json"),
-            &p("C:\\Users\\u\\AppData\\Local\\OpenAV\\cape-vm-app\\progress.log"),
+            CapeOut::Admin {
+                base: &base,
+                id: "18f3a2b4c5d6e7f800001234",
+            },
         )
         .unwrap();
         assert!(c.contains("-File \"C:\\Program Files\\OpenAV\\cape-vm\\02-create-vm.ps1\" -Profile Balanced -Json'"), "{c}");
+        // The elevated side refuses a linked or foreign-owned output folder, secures it and
+        // creates a fresh run folder (audit M-3).
+        assert!(c.contains("ReparsePoint) { exit 90 }"));
+        assert!(c.contains("exit 91"));
+        assert!(c.contains("SetAccessRuleProtection($true, $false)"));
+        assert!(c.contains("$dir = Join-Path $base '18f3a2b4c5d6e7f800001234'; New-Item"));
         assert!(c.ends_with("exit $p.ExitCode"));
+        for bad_id in ["", "short", "zz3a2b4c5d6e7f80", "18f3a2b4'; calc; '"] {
+            assert!(
+                cape_vm_command(
+                    &script,
+                    &[],
+                    CapeOut::Admin {
+                        base: &base,
+                        id: bad_id
+                    }
+                )
+                .is_none(),
+                "{bad_id}"
+            );
+        }
+        let user = cape_vm_command(
+            &p("C:\\Program Files\\OpenAV\\cape-vm\\07-guest-check.ps1"),
+            &[],
+            CapeOut::User {
+                result: &p("C:\\Users\\u\\r.json"),
+                progress: &p("C:\\Users\\u\\p.log"),
+            },
+        )
+        .unwrap();
+        assert!(
+            user.starts_with(
+                "$result = 'C:\\Users\\u\\r.json'; $progress = 'C:\\Users\\u\\p.log'; "
+            )
+        );
         for bad in ["C:\\it's\\x.ps1", "C:\\a\"b.ps1", "C:\\a`b.ps1", ""] {
             assert!(
-                cape_vm_command(&p(bad), &[], &p("C:\\r"), &p("C:\\g")).is_none(),
+                cape_vm_command(
+                    &p(bad),
+                    &[],
+                    CapeOut::User {
+                        result: &p("C:\\r"),
+                        progress: &p("C:\\g")
+                    }
+                )
+                .is_none(),
                 "{bad}"
             );
         }
         assert!(!ps_path_ok("C:\\a\nb"));
+        // A trailing backslash would escape the closing quote (audit M-2).
+        assert!(cape_vm_file_ok("C:\\iso\\ubuntu.iso"));
+        assert!(!cape_vm_file_ok("C:\\iso\\"));
+        assert!(!cape_vm_file_ok("C:\\it's.iso"));
+        assert!(!cape_vm_file_ok("relative.iso"));
     }
 
     #[test]

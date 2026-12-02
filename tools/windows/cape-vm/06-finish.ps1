@@ -10,8 +10,11 @@
 #
 # Removes the temporary setup adapter (Default Switch), so the VM keeps only the internal,
 # host-only adapter, then runs the checks of 00-preflight.ps1 -Final: internal switch, no other
-# adapter, no NAT for the internal network, CAPE answering on the internal address. Samples
-# analysed afterwards have no internet access.
+# adapter, no NAT for the internal network, CAPE answering on the internal address, no
+# forwarding from the analysis guest's network, the host's firewall block. Samples analysed
+# afterwards have no internet access and no path to the Windows host. The two isolation steps
+# of 02 and 04 (host firewall rule, guest guard, D-282) are repeated here under the same step
+# names, so a setup made before they existed gets them by running this script again.
 param(
     [switch]$DryRun,
     [switch]$Json
@@ -32,13 +35,19 @@ try {
             Remove-VMNetworkAdapter -VMNetworkAdapter $a
         }
     }
+    Invoke-CapeVmStep -Step 'host-firewall' -Description "Windows Firewall rule '$($s.HostFirewall)': block all inbound on the internal switch" -DryRun:$DryRun -Action {
+        Set-CapeVmHostFirewall
+    }
+    Invoke-CapeVmStep -Step 'guest-guard' -Description "drop forwarding from the analysis guest network $($s.GuestNet) (no path to the Windows host or the internet)" -DryRun:$DryRun -Action {
+        Install-CapeVmGuestGuard
+    }
     if ($DryRun) { exit (Complete-CapeVmRun 'dry-run' 'Nothing was changed; then the isolation checks run.') }
 
     # The isolation checks, taken over as this run's checks.
     $text = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot '00-preflight.ps1') -Final -Json 2>$null
     $result = ($text | Select-Object -Last 1) | ConvertFrom-Json
     Set-CapeVmRunChecks @($result.checks)
-    foreach ($c in $result.checks) { Write-CapeVmLog ("{0,-10} {1,-9} {2}" -f $c.id, $c.state, $c.detail) }
+    foreach ($c in $result.checks) { Write-CapeVmLog ("{0,-13} {1,-9} {2}" -f $c.id, $c.state, $c.detail) }
     if ($result.state -eq 'ok') {
         exit (Complete-CapeVmRun 'ok' 'The CAPE VM is isolated and ready. Check it from OpenAV: av-cli detonate --config <cape-local.toml> --preflight')
     }

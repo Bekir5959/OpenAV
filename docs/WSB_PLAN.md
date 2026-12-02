@@ -166,14 +166,14 @@ User guide: `tools/windows/cape-vm/README.md`.
 | Script | Does |
 |---|---|
 | `CapeVm.psm1` | settings, state, dry run, SSH/SCP to the VM (key from the host, no password), reboot-and-wait, the sizing rule (D-430), swap, the `-Json` result |
-| `00-preflight.ps1 [-Profile]` | edition, nested support (AMD needs Windows 11), firmware virtualization/SLAT, AVX, the profile's VM size (memory, vCPUs, disk), SSH client; `-Final`: internal switch, no other adapter, no NAT, API answers |
+| `00-preflight.ps1 [-Profile]` | edition, nested support (AMD needs Windows 11), firmware virtualization/SLAT, AVX, the profile's VM size (memory, vCPUs, disk), SSH client; `-Final`: internal switch, no other adapter, no NAT, API answers, `guest-forward` (the VM's forwarding block, read over SSH), `host-firewall` (the host's inbound block and the firewall profile; D-282) |
 | `01-enable-hyperv.ps1` | enables Hyper-V (restart by the user) |
-| `02-create-vm.ps1 [-Profile]` | internal switch `OpenAV-CAPE-Internal` (host 192.168.250.1/24), Gen2 VM (sized from the host, D-430/D-432: static memory, nested vCPUs, 120/200 GB, Secure Boot for Ubuntu, file-copy service off, no checkpoints), fixed MACs, a temporary setup adapter on the Default Switch |
+| `02-create-vm.ps1 [-Profile]` | internal switch `OpenAV-CAPE-Internal` (host 192.168.250.1/24), the Windows Firewall rule `OpenAV-CAPE block inbound from the VM` (every inbound connection on the switch's host interface, D-282), Gen2 VM (sized from the host, D-430/D-432: static memory, nested vCPUs, 120/200 GB, Secure Boot for Ubuntu, file-copy service off, no checkpoints), fixed MACs, a temporary setup adapter on the Default Switch |
 | `03-ubuntu-autoinstall.ps1` | checks the user's Ubuntu 24.04 ISO against the official `SHA256SUMS`, SSH key, cloud-init NoCloud seed disk (CIDATA, static internal address, DHCP on the setup adapter, user `openav`, key only), installs, pins the installed system's host key, ejects the media |
-| `04-install-cape.ps1` | `apt full-upgrade`, swap file (max(4 GB, half the VM memory), ≤ 16 GB, swappiness 10, D-432), CAPE installers from upstream (commit recorded), `kvm-qemu.sh all` with the `<WOOT>` tag replaced, `/dev/kvm` check, `cape2.sh base cape`, service check, `openav-api-guard` (API port and SSH only from the host) |
+| `04-install-cape.ps1` | `apt full-upgrade`, swap file (max(4 GB, half the VM memory), ≤ 16 GB, swappiness 10, D-432), CAPE installers from upstream (commit recorded), `kvm-qemu.sh all` with the `<WOOT>` tag replaced, `/dev/kvm` check, `cape2.sh base cape`, service check, `openav-api-guard` (API port and SSH only from the host), `openav-guest-guard` (no forwarding from the analysis guest network 192.168.122.0/24: neither to the internal network nor to anything else, D-282) |
 | `05-api-token.ps1` | token-only CAPE user `openav`, `drf_create_token`, token file readable only by the user, OpenAV configuration `cape-local.toml` (`[detonation] backend = 'cape'`, internal endpoint, `allow_insecure_http`) — an existing file is never overwritten |
 | `07-guest-check.ps1` | read-only check of the Windows guest: libvirt domain, exactly one snapshot, `kvm.conf` entry, agent answering |
-| `06-finish.ps1` | removes the setup adapter, runs the checks of `00-preflight.ps1 -Final` |
+| `06-finish.ps1` | removes the setup adapter, adds the host firewall rule and the guest guard when their steps are not recorded yet (set-ups older than D-282), runs the checks of `00-preflight.ps1 -Final` |
 | `08-resize.ps1 -Profile` | clean shutdown, new static memory and vCPUs, start, verify, swap resized (D-430) |
 | `09-guest-install.ps1` | WP5: unattended Windows guest from the user's ISO (D-431) |
 | `tests/sizing.tests.ps1` | the sizing rule and the JSON shape (CI, Windows) |
@@ -307,4 +307,10 @@ otherwise. Every test file below is harmless; no real malware is used.
   `WDAGUtilityAccount` (the ETW kernel session needs it); the sandbox process names used for the
   "one instance" check and for closing (step 10); that terminating those processes closes the
   sandbox on Windows 11 24H2 and later (the recorder normally shuts it down itself).
-- **Last audited commit:** none for this work (the next scheduled audit covers it, D-95).
+- **Update (integration):**
+  - WP3 automatic sizing, swap, `-Json`, `08-resize.ps1` and `09-guest-install.ps1` (D-429..D-432).
+  - The `-Json` result is built without ordered-hashtable literals; the sizing test covers step records and check rows.
+  - The end-of-work audit's S-1 is fixed: the guest has no route to the host, the internal switch or the internet, and the host firewall blocks the internal switch (D-282).
+  - M-4 is fixed: the sandbox output folder keeps only the result (D-283).
+  - The desktop app runs the scripts from `<install>\cape-vm\` (D-326, D-328).
+- **Last audited commit:** 3f46e4f (`docs/audits/2026-12-02-end-of-work.md`).

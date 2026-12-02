@@ -18,6 +18,9 @@ $script:Settings = [ordered]@{
     HostIp         = '192.168.250.1'
     VmIp           = '192.168.250.2'
     PrefixLength   = 24
+    # libvirt's default NAT network inside the VM: the analysis guest lives here (D-282).
+    GuestNet       = '192.168.122.0/24'
+    HostFirewall   = 'OpenAV-CAPE block inbound from the VM'
     InternalMac    = '00155DCA0E01'
     SetupMac       = '00155DCA0E02'
     # Sizing comes from the host (Get-CapeVmSizing, D-432); these are its limits.
@@ -405,6 +408,147 @@ echo "swap ${gb}G, swappiness $(cat /proc/sys/vm/swappiness)"
     Invoke-CapeVmBash -Script $bash -Log 'swap.log'
 }
 
+# ---------------------------------------------------------------------------------------------
+# Guest isolation (D-282, audit S-1). The analysis guest sits on libvirt's NAT network inside
+# the Ubuntu VM, which would forward and masquerade its connections to the Windows host's
+# internal address. Two blocks close that path: forwarding from the guest network is dropped
+# inside the VM, and the Windows host refuses every inbound connection on the internal switch.
+
+# The internal network in CIDR form, e.g. 192.168.250.0/24.
+function Get-CapeVmInternalNet {
+    $s = Get-CapeVmSettings
+    "$($s.HostIp.Substring(0, $s.HostIp.LastIndexOf('.'))).0/$($s.PrefixLength)"
+}
+
+# The rule specifications of the guest guard, written the way `iptables -S` prints them: no
+# forwarding from the guest network to the internal network, and none to anything else. The
+# second contains the first; the first stays as its own line so that the host path is named in
+# the rule set and in the check. CAPE's result server and agent traffic is guest <-> VM on the
+# bridge (INPUT/OUTPUT), which these do not touch. Pure.
+function Get-CapeVmGuestGuardRules {
+    $g = (Get-CapeVmSettings).GuestNet
+    @("-s $g -d $(Get-CapeVmInternalNet) -j DROP", "-s $g -j DROP")
+}
+
+# The systemd unit that holds those rules. They go into the FORWARD chain of the *mangle*
+# table, not of the filter table: libvirt inserts the jumps to its own LIBVIRT_FWO/LIBVIRT_FWI
+# chains (which accept the guest network's outbound traffic) at the top of filter FORWARD
+# whenever it starts or reloads, so a rule placed there could end up behind them, depending on
+# the start order. The mangle FORWARD hook runs before the filter one and libvirt puts nothing
+# there, and a drop at either hook is final, so the order of the two services does not matter
+# (the same holds when libvirt uses its nftables backend). Pure.
+function Get-CapeVmGuestGuardUnit {
+    $lines = New-Object System.Collections.Generic.List[string]
+    [void]$lines.Add('[Unit]')
+    [void]$lines.Add('Description=OpenAV: no forwarding from the analysis guest network (Windows host, internet)')
+    [void]$lines.Add('After=network-online.target')
+    [void]$lines.Add('Wants=network-online.target')
+    [void]$lines.Add('')
+    [void]$lines.Add('[Service]')
+    [void]$lines.Add('Type=oneshot')
+    [void]$lines.Add('RemainAfterExit=yes')
+    foreach ($r in @(Get-CapeVmGuestGuardRules)) { [void]$lines.Add("ExecStart=/usr/sbin/iptables -w 10 -t mangle -I FORWARD $r") }
+    foreach ($r in @(Get-CapeVmGuestGuardRules)) { [void]$lines.Add("ExecStop=/usr/sbin/iptables -w 10 -t mangle -D FORWARD $r") }
+    [void]$lines.Add('')
+    [void]$lines.Add('[Install]')
+    [void]$lines.Add('WantedBy=multi-user.target')
+    ($lines.ToArray() -join "`n") + "`n"
+}
+
+# Which guard rules are missing from the output lines of `iptables -t mangle -S FORWARD`. Pure.
+function Get-CapeVmGuestGuardMissing([string[]]$Lines) {
+    $have = @($Lines | Where-Object { $null -ne $_ } | ForEach-Object { "$_".Trim() })
+    @(Get-CapeVmGuestGuardRules | Where-Object { $have -notcontains "-A FORWARD $_" })
+}
+
+# Installs and starts the guard unit in the VM and reads the rules back. Idempotent: a restart
+# runs the unit's ExecStop lines first, so the rules are never doubled.
+function Install-CapeVmGuestGuard {
+    Invoke-CapeVmSsh -Log 'guard.log' -InputText (Get-CapeVmGuestGuardUnit) -Command "tr -d '\r' | sudo tee /etc/systemd/system/openav-guest-guard.service >/dev/null"
+    Invoke-CapeVmSsh -Log 'guard.log' -Command 'sudo systemctl daemon-reload && sudo systemctl enable openav-guest-guard.service && sudo systemctl restart openav-guest-guard.service' | Out-Null
+    $out = @(Invoke-CapeVmSsh -Log 'guard.log' -Command 'sudo iptables -w 10 -t mangle -S FORWARD')
+    $missing = @(Get-CapeVmGuestGuardMissing $out)
+    if ($missing.Count -gt 0) { throw "the guest guard rules are not in place after starting the unit: $($missing -join '; ')" }
+    $out
+}
+
+# The check row `guest-forward` of 00-preflight.ps1 -Final: state and detail.
+function Get-CapeVmGuestGuardState {
+    $state = 'unknown'
+    $detail = ''
+    try {
+        $out = @(Invoke-CapeVmSsh -Log 'guard.log' -Command 'sudo iptables -w 10 -t mangle -S FORWARD && { systemctl is-enabled openav-guest-guard.service || true; }')
+        $missing = @(Get-CapeVmGuestGuardMissing $out)
+        $enabled = @($out | Where-Object { "$_".Trim() -eq 'enabled' }).Count -gt 0
+        if ($missing.Count -gt 0) {
+            $state = 'blocking'
+            $detail = "the VM forwards the analysis guest's traffic (missing: $($missing -join '; ')); run 06-finish.ps1 again"
+        } elseif (-not $enabled) {
+            $state = 'blocking'
+            $detail = 'the rules are present but openav-guest-guard.service is not enabled, so they would be gone after a restart of the VM; run 06-finish.ps1 again'
+        } else {
+            $state = 'ok'
+            $detail = "the VM drops forwarding from the guest network $((Get-CapeVmSettings).GuestNet) (to the host's network and to everything else)"
+        }
+    } catch {
+        $detail = "the VM's forwarding rules could not be read over SSH: $($_.Exception.Message)"
+    }
+    [pscustomobject]@{ state = $state; detail = $detail }
+}
+
+# The Windows Firewall rule of the host: every inbound connection on the internal switch's
+# interface is blocked, whatever its source address or protocol (so also IPv6 link-local and an
+# address the VM gives itself). The host only ever opens connections to the VM (API, SSH); the
+# replies to those pass the stateful firewall. A block rule wins over any allow rule.
+# Idempotent: an existing rule of that name is replaced.
+function Set-CapeVmHostFirewall {
+    $s = Get-CapeVmSettings
+    $ifAlias = "vEthernet ($($s.SwitchName))"
+    Get-NetFirewallRule -DisplayName $s.HostFirewall -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+    New-NetFirewallRule -DisplayName $s.HostFirewall -Group 'OpenAV-CAPE' `
+        -Description 'OpenAV local CAPE VM: nothing on the internal switch may open a connection to this PC.' `
+        -Direction Inbound -Action Block -Profile Any -InterfaceAlias $ifAlias -Enabled True | Out-Null
+}
+
+# The check row `host-firewall` of 00-preflight.ps1 -Final: state and detail. Blocking when the
+# rule is missing, changed or disabled, or when Windows Firewall is off for the network profile
+# of the internal switch (the rule would then do nothing).
+function Get-CapeVmHostFirewallState {
+    $s = Get-CapeVmSettings
+    $ifAlias = "vEthernet ($($s.SwitchName))"
+    $state = 'unknown'
+    $detail = ''
+    try {
+        $good = $false
+        foreach ($r in @(Get-NetFirewallRule -DisplayName $s.HostFirewall -ErrorAction SilentlyContinue)) {
+            if ("$($r.Enabled)" -ne 'True' -or "$($r.Direction)" -ne 'Inbound' -or "$($r.Action)" -ne 'Block') { continue }
+            $nic = $r | Get-NetFirewallInterfaceFilter
+            $addr = $r | Get-NetFirewallAddressFilter
+            $port = $r | Get-NetFirewallPortFilter
+            if (@($nic.InterfaceAlias) -contains $ifAlias -and "$($addr.RemoteAddress)" -eq 'Any' -and "$($port.Protocol)" -eq 'Any') { $good = $true }
+        }
+        if (-not $good) {
+            $state = 'blocking'
+            $detail = "the Windows Firewall rule '$($s.HostFirewall)' (block all inbound on $ifAlias) is missing, disabled or changed; run 06-finish.ps1 again"
+        } else {
+            $category = "$((Get-NetConnectionProfile -InterfaceAlias $ifAlias -ErrorAction Stop | Select-Object -First 1).NetworkCategory)"
+            $name = $category
+            if ($category -eq 'DomainAuthenticated') { $name = 'Domain' }
+            $fw = Get-NetFirewallProfile -PolicyStore ActiveStore -Name $name -ErrorAction Stop
+            if ("$($fw.Enabled)" -ne 'True') {
+                $state = 'blocking'
+                $detail = "Windows Firewall is off for the $name profile, which $ifAlias uses, so the block rule has no effect; turn the firewall on"
+            } else {
+                $state = 'ok'
+                $detail = "inbound from the VM is blocked on $ifAlias ($name profile, firewall on)"
+            }
+        }
+    } catch {
+        $detail = "the host firewall could not be read: $($_.Exception.Message)"
+    }
+    [pscustomobject]@{ state = $state; detail = $detail }
+}
+
 # Whether a TCP port answers within the timeout.
 function Test-TcpPort([string]$HostName, [int]$Port, [int]$TimeoutMs = 3000) {
     $c = New-Object System.Net.Sockets.TcpClient
@@ -423,4 +567,7 @@ Export-ModuleMember -Function Get-CapeVmSettings, Get-CapeVmStateDir, Get-CapeVm
     Get-SshKeyPath, Get-SshExe, Invoke-CapeVmSsh, Invoke-CapeVmBash, Wait-CapeVmSsh,
     Restart-CapeVm, Test-TcpPort, Initialize-CapeVmRun, Write-CapeVmLog, Set-CapeVmRunSizing,
     Set-CapeVmRunChecks, Add-CapeVmRunWarning, Complete-CapeVmRun, Get-CapeVmSizing, Get-CapeVmHostSizing,
-    Format-CapeVmSizing, Set-CapeVmSwap, Copy-CapeVmFile
+    Format-CapeVmSizing, Set-CapeVmSwap, Copy-CapeVmFile, Get-CapeVmInternalNet,
+    Get-CapeVmGuestGuardRules, Get-CapeVmGuestGuardUnit, Get-CapeVmGuestGuardMissing,
+    Install-CapeVmGuestGuard, Get-CapeVmGuestGuardState, Set-CapeVmHostFirewall,
+    Get-CapeVmHostFirewallState

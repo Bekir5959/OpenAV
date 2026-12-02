@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 #
-# Tests of the local CAPE VM sizing rule (D-432, Get-CapeVmSizing) and of the -Json result
-# shape (Complete-CapeVmRun). Pure: touches no VM, no Hyper-V, no network. Run by CI after the
+# Tests of the local CAPE VM sizing rule (D-432, Get-CapeVmSizing), of the -Json result
+# shape (Complete-CapeVmRun) and of the guest guard's rule lines (D-282). Pure: touches no VM, no Hyper-V, no network. Run by CI after the
 # parse check:  pwsh -NoProfile -File tools\windows\cape-vm\tests\sizing.tests.ps1
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -101,6 +101,28 @@ $o = @(Complete-CapeVmRun 'dry-run' 'x')[0] | ConvertFrom-Json
 Expect 'json step' "$(@($o.steps)[0].step)/$(@($o.steps)[0].state)" 'probe/dry-run'
 Expect 'json check' "$(@($o.checks)[0].id)/$(@($o.checks)[0].state)" 'edition/ok'
 Remove-Item -Recurse -Force -LiteralPath $env:LOCALAPPDATA -ErrorAction SilentlyContinue
+
+# The guest guard (D-282): the rules as `iptables -S` prints them, the unit that holds them and
+# the comparison the final check uses.
+$rules = @(Get-CapeVmGuestGuardRules)
+Expect 'guard internal net' (Get-CapeVmInternalNet) '192.168.250.0/24'
+Expect 'guard rule count' $rules.Count 2
+Expect 'guard rule host' $rules[0] '-s 192.168.122.0/24 -d 192.168.250.0/24 -j DROP'
+Expect 'guard rule all' $rules[1] '-s 192.168.122.0/24 -j DROP'
+$unit = Get-CapeVmGuestGuardUnit
+$unitLines = @($unit -split "`n")
+Expect 'guard unit no CR' $unit.Contains("`r") $false
+Expect 'guard unit start lines' @($unitLines | Where-Object { $_ -like 'ExecStart=/usr/sbin/iptables -w 10 -t mangle -I FORWARD -s 192.168.122.0/24 *-j DROP' }).Count 2
+Expect 'guard unit stop lines' @($unitLines | Where-Object { $_ -like 'ExecStop=/usr/sbin/iptables -w 10 -t mangle -D FORWARD -s 192.168.122.0/24 *-j DROP' }).Count 2
+Expect 'guard unit stop host' ($unitLines -contains 'ExecStop=/usr/sbin/iptables -w 10 -t mangle -D FORWARD -s 192.168.122.0/24 -d 192.168.250.0/24 -j DROP') $true
+Expect 'guard unit install' ($unitLines -contains 'WantedBy=multi-user.target') $true
+Expect 'guard nothing present' @(Get-CapeVmGuestGuardMissing @('-P FORWARD ACCEPT')).Count 2
+Expect 'guard empty output' @(Get-CapeVmGuestGuardMissing @()).Count 2
+$only = @(Get-CapeVmGuestGuardMissing @('-P FORWARD ACCEPT', '-A FORWARD -s 192.168.122.0/24 -j DROP'))
+Expect 'guard host rule missing' "$($only.Count)/$($only[0])" '1/-s 192.168.122.0/24 -d 192.168.250.0/24 -j DROP'
+# A rule for another source, or an ACCEPT, does not count.
+Expect 'guard wrong rules' @(Get-CapeVmGuestGuardMissing @('-A FORWARD -s 192.168.123.0/24 -j DROP', '-A FORWARD -s 192.168.122.0/24 -j ACCEPT')).Count 2
+Expect 'guard complete' @(Get-CapeVmGuestGuardMissing @('-P FORWARD ACCEPT', '-A FORWARD -s 192.168.122.0/24 -j DROP ', '-A FORWARD -s 192.168.122.0/24 -d 192.168.250.0/24 -j DROP', 'enabled')).Count 0
 
 if ($failures -gt 0) {
     Write-Output "$failures test(s) failed"

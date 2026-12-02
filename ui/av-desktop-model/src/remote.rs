@@ -61,25 +61,56 @@ fn private_v4(host: &str) -> bool {
 }
 
 fn endpoint_ok(url: &str, lan_http: bool) -> bool {
-    let rest = if let Some(r) = url.strip_prefix("https://") {
-        r
+    let (https, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
     } else if let Some(r) = url.strip_prefix("http://") {
-        // Plain HTTP only to this computer (D-181), or with the explicit opt-in to a private
-        // address on the local or an internal network (D-322).
-        let host = r.split(['/', ':']).next().unwrap_or_default();
-        let local = matches!(host, "127.0.0.1" | "localhost") || r.starts_with("[::1]");
-        if !local && !(lan_http && private_v4(host)) {
-            return false;
-        }
-        r
+        (false, r)
     } else {
         return false;
     };
-    !rest.is_empty()
-        && url.len() <= 512
-        && url
+    if rest.is_empty()
+        || url.len() > 512
+        || !url
             .chars()
             .all(|c| c.is_ascii_graphic() && !matches!(c, '\'' | '"' | '\\' | '<' | '>'))
+    {
+        return false;
+    }
+    // The authority: no user information (`localhost@evil`), one host, an optional numeric
+    // port (audit M-5, D-328).
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.contains('@') || authority.is_empty() {
+        return false;
+    }
+    let (host, port) = if let Some(after) = authority.strip_prefix('[') {
+        let Some((inside, tail)) = after.split_once(']') else {
+            return false;
+        };
+        (
+            format!("[{inside}]"),
+            tail.strip_prefix(':')
+                .map(str::to_owned)
+                .or_else(|| (!tail.is_empty()).then(|| "x".to_owned())),
+        )
+    } else {
+        match authority.split_once(':') {
+            Some((h, p)) => (h.to_owned(), Some(p.to_owned())),
+            None => (authority.to_owned(), None),
+        }
+    };
+    if port.is_some_and(|p| p.is_empty() || p.len() > 5 || !p.bytes().all(|b| b.is_ascii_digit())) {
+        return false;
+    }
+    if host.is_empty() {
+        return false;
+    }
+    if https {
+        return true;
+    }
+    // Plain HTTP only to this computer (D-181), or with the explicit opt-in to a private
+    // address on the local or an internal network (D-322).
+    let local = matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]");
+    local || (lan_http && private_v4(&host))
 }
 
 fn path_ok(p: &str) -> bool {
@@ -426,6 +457,19 @@ mod tests {
         assert!(bad(cape("http://172.32.0.1/apiv2", true)));
         assert!(!bad(cape("http://127.0.0.1:8000/apiv2", false)));
         assert!(bad(cape("https://x/'\n[llm]", false)));
+        // User information and stray colons in the authority (audit M-5).
+        assert!(bad(cape("http://localhost:80@evil.example/apiv2", false)));
+        assert!(bad(cape("http://127.0.0.1@evil.example/apiv2", false)));
+        assert!(bad(cape("https://user@cape.example/apiv2", false)));
+        assert!(bad(cape("http://localhost:80:81/apiv2", false)));
+        assert!(bad(cape("http://localhost:x/apiv2", false)));
+        assert!(bad(cape("http://[::1]x/apiv2", false)));
+        assert!(!bad(cape("http://[::1]:8000/apiv2", false)));
+        assert!(!bad(cape("http://localhost/apiv2", false)));
+        assert!(
+            bad(cape("http://[fe80::1]:8000/apiv2", true)),
+            "only private IPv4 on the network"
+        );
         assert!(bad(RemoteForm {
             sandbox: "other".into(),
             ..Default::default()

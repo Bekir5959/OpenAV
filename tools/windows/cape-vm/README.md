@@ -15,8 +15,14 @@ Windows host ── internal switch "OpenAV-CAPE-Internal" (192.168.250.0/24, ho
 
 - **Isolation:** the VM's only adapter after setup is on an internal switch (host and VM only).
   Inside the VM, the CAPE API (port 8000) and SSH accept connections only from the host's
-  internal address. Analysed samples have no internet access. Nothing is shared between the host
-  and the VM (no shared folders, the file-copy integration service is off).
+  internal address. The analysis guest sits on libvirt's NAT network inside the VM
+  (`192.168.122.0/24`); the VM drops all forwarding from that network
+  (`openav-guest-guard.service`), so an analysed sample reaches neither the Windows host nor
+  the internet — only the VM's own CAPE services on the bridge. On the Windows host, the
+  firewall rule `OpenAV-CAPE block inbound from the VM` blocks every inbound connection on the
+  internal switch: the host opens connections to the VM (API, SSH), never the other way round.
+  Nothing is shared between the host and the VM (no shared folders, the file-copy integration
+  service is off).
 - **Nothing runs on the host:** the scripts never start a sample on Windows.
 - **Your images, your licence:** the scripts never download or bundle an operating-system
   image. You download Ubuntu yourself (checked against the official SHA256SUMS) and supply your
@@ -63,12 +69,12 @@ anything. Logs are in the same folder.
 |---|---|---|
 | 0 | `00-preflight.ps1 [-Profile Balanced\|Max]` | Checks edition, nested virtualization support, firmware virtualization/SLAT, AVX, the VM size for the profile, SSH client. Changes nothing. |
 | 1 | `01-enable-hyperv.ps1` | Enables Hyper-V. **Restart Windows afterwards.** |
-| 2 | `02-create-vm.ps1 [-Profile Balanced\|Max]` | Creates the internal switch (host address 192.168.250.1/24) and the VM (sized from the PC, static memory, nested virtualization, Secure Boot for Ubuntu) with a temporary setup adapter on the "Default Switch" for internet access during setup. |
+| 2 | `02-create-vm.ps1 [-Profile Balanced\|Max]` | Creates the internal switch (host address 192.168.250.1/24), the Windows Firewall rule that blocks inbound connections on it, and the VM (sized from the PC, static memory, nested virtualization, Secure Boot for Ubuntu) with a temporary setup adapter on the "Default Switch" for internet access during setup. |
 | 3 | `03-ubuntu-autoinstall.ps1 -IsoPath <iso> -Sha256SumsPath <SHA256SUMS>` | Checks the Ubuntu 24.04 live-server ISO, creates the setup SSH key, writes the autoinstall seed and installs Ubuntu. Type `yes` once in the VM console (`vmconnect localhost OpenAV-CAPE`) when asked "Continue with autoinstall?". |
-| 4 | `04-install-cape.ps1` | Updates Ubuntu, creates the swap file, runs CAPE's `kvm-qemu.sh all` and `cape2.sh base cape` (rebooting in between), checks the services, and limits the API port and SSH to the host. |
+| 4 | `04-install-cape.ps1` | Updates Ubuntu, creates the swap file, runs CAPE's `kvm-qemu.sh all` and `cape2.sh base cape` (rebooting in between), checks the services, limits the API port and SSH to the host, and drops forwarding from the analysis guest's network. |
 | 5 | `05-api-token.ps1` | Creates the CAPE web user `openav` and its REST token (stored in `%LOCALAPPDATA%\OpenAV\cape-vm\cape.token`, readable only by you) and writes `%LOCALAPPDATA%\OpenAV\cape-local.toml` for OpenAV. |
 | G | `09-guest-install.ps1 -WindowsIso <iso> [-ProductKey …] [-ImageIndex n]` | Installs and prepares the Windows analysis guest unattended from **your** ISO and takes its snapshot (best effort, below); check it with `07-guest-check.ps1`. Or prepare it by hand (below). |
-| 6 | `06-finish.ps1` | Removes the setup adapter and verifies the isolation (`00-preflight.ps1 -Final`). |
+| 6 | `06-finish.ps1` | Removes the setup adapter and verifies the isolation (`00-preflight.ps1 -Final`: switch, adapters, NAT, API, `guest-forward`, `host-firewall`). It also adds the firewall rule and the forwarding block if they are missing — run it again on a VM that was set up before these existed. |
 | — | `08-resize.ps1 -Profile Balanced\|Max` | Shuts the VM down cleanly, sets the new memory and vCPUs, starts it, verifies, resizes the swap. Any time after step 2. |
 
 Every script also takes `-Json`: it then prints one JSON object (`state` ok, dry-run, blocked,
@@ -139,4 +145,6 @@ following CAPE's guest documentation
   (`cape-commit`). If an installer step fails after an upstream change, check CAPE's
   documentation and issues for that date, fix it inside the VM, and re-run the script.
 - **Start over:** remove the VM and its disk in Hyper-V Manager, the switch
-  (`Remove-VMSwitch OpenAV-CAPE-Internal`) and `%LOCALAPPDATA%\OpenAV\cape-vm`.
+  (`Remove-VMSwitch OpenAV-CAPE-Internal`), the firewall rule
+  (`Remove-NetFirewallRule -DisplayName 'OpenAV-CAPE block inbound from the VM'`) and
+  `%LOCALAPPDATA%\OpenAV\cape-vm`.

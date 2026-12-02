@@ -243,6 +243,39 @@ fn folder_usage(dir: &Path, max_entries: usize) -> (u64, usize) {
     (bytes, entries)
 }
 
+/// Removes every entry of the output folder `dir` except the regular file `keep`, without
+/// following links: a link is removed itself, a real directory with its contents
+/// (`remove_dir_all` does not follow links). Returns how many top-level entries were removed;
+/// failures are added to `errors`.
+fn clear_output(dir: &Path, keep: &str, errors: &mut Vec<String>) -> usize {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for e in rd.flatten() {
+        let path = e.path();
+        let Ok(m) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if m.is_file() && e.file_name() == keep {
+            continue;
+        }
+        let gone = if m.file_type().is_symlink() {
+            // A link to a directory (or a junction) is removed with `remove_dir` on Windows.
+            std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir(&path))
+        } else if m.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        match gone {
+            Ok(()) => removed = removed.saturating_add(1),
+            Err(err) => errors.push(format!("{}: {err}", e.file_name().to_string_lossy())),
+        }
+    }
+    removed
+}
+
 fn read_result(path: &Path, max: usize) -> Result<Vec<u8>, WsbError> {
     let file = av_fs::open_file_no_follow(path, false)
         .map_err(|e| io("cannot open the result without following links", e))?;
@@ -465,13 +498,15 @@ pub fn run(
         Err(e) => return Err(failure(log, &sha256, ep, Outcome::Failed, e, None)),
     };
     let outcome = execute(host, clock, log, &prepared, &job, opts, ep);
-    // The copies of the sample and of the recorder are not kept.
+    // The copies of the sample and of the recorder are not kept, and nothing the sample wrote
+    // into the writable output folder stays on the host except the result (audit M-4).
     let mut cleanup = Vec::new();
     for name in [job.sample.as_str(), RECORDER_EXE] {
         if let Err(e) = std::fs::remove_file(prepared.input.join(name)) {
             cleanup.push(format!("{name}: {e}"));
         }
     }
+    let output_removed = clear_output(&prepared.output, RESULT_FILE, &mut cleanup);
     let run_dir = path_text(&prepared.run_dir).unwrap_or_default();
     match outcome {
         Ok((mut run, bytes)) => {
@@ -512,6 +547,7 @@ pub fn run(
                     "incomplete": r.incomplete(),
                     "sandbox_closed": run.sandbox_closed,
                     "cleanup_errors": cleanup,
+                    "output_removed": output_removed,
                     "signals": run.signals,
                 }));
             log.append(rec).map_err(WsbError::Log)?;
@@ -535,6 +571,7 @@ pub fn run(
                     "run_dir": run_dir,
                     "sandbox_closed": closed,
                     "cleanup_errors": cleanup,
+                    "output_removed": output_removed,
                 })),
             ))
         }
@@ -597,4 +634,45 @@ fn execute(
         },
         bytes.len(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Audit M-4: everything the sample wrote into the output folder is removed except the
+    /// result; links are removed themselves and never followed.
+    #[test]
+    fn the_output_folder_keeps_only_the_result() {
+        let t = tempfile::tempdir().unwrap();
+        let out = t.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join(RESULT_FILE), b"{}").unwrap();
+        std::fs::write(out.join("invoice.pdf.lnk"), b"x").unwrap();
+        std::fs::create_dir_all(out.join("drop").join("deeper")).unwrap();
+        std::fs::write(out.join("drop").join("deeper").join("copy.exe"), b"MZ").unwrap();
+        let outside = t.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("keep.txt"), b"host file").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, out.join("link")).unwrap();
+        let mut errors = Vec::new();
+        let removed = clear_output(&out, RESULT_FILE, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        let left: Vec<_> = std::fs::read_dir(&out)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, vec![std::ffi::OsString::from(RESULT_FILE)]);
+        assert_eq!(removed, if cfg!(unix) { 3 } else { 2 });
+        assert!(
+            outside.join("keep.txt").exists(),
+            "a link is never followed"
+        );
+        // A missing folder is not an error.
+        assert_eq!(
+            clear_output(&t.path().join("none"), RESULT_FILE, &mut errors),
+            0
+        );
+    }
 }
