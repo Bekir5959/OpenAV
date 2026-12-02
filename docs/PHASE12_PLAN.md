@@ -41,6 +41,24 @@ the service cannot report yet is added to the service first (real data only, nev
 | E5 | **Screens and states.** All drawn screens plus the derived ones (Findings list, Event log, first run, service unreachable); the alert opens for each new Malicious finding; the tray popup; settings apply through the elevated CLI (D-303 path); About shows the licence and the source link. | Screenshot steps in `ui-screens.yml` for every screen (public repository only); Windows tests for the alert trigger and the settings path. |
 | E6 | **Close.** Threat model rows, COVERAGE (no change), ARCHITECTURE, README, CLAUDE.md, handoff, "CI requested". | Full CI green (run by the coordinator). |
 
+### WP F — command-line features in the desktop app (added after the phase closed; D-313…, T-414…)
+
+Gap analysis of `av-cli` against the app (D-317): the protection rows already showed real-time,
+guard and behaviour, memory scanning and pre-execution checks. Missing for a home user and
+brought in through new service verbs (the service runs as SYSTEM and reads what the app cannot):
+
+| Sub-WP | Content | Acceptance (how it is tested) | State |
+|---|---|---|---|
+| F1 | `posture` (D-313): network exposure, the script scanning provider, Secure Boot; Overview rows (script scanning running / not registered, exposed network services); Protection page sections. | av-ipc round trip and authorization; av-service `machine` unit tests (exposure mapping, script and Secure Boot states) and `tests/machine.rs` (every group answered, nothing unknown reads as fine); model tests (`machine::sections`, `view::protection` with posture). | done |
+| F2 | `verify_log` (D-314) and "Verify log" in the Event log. | `tests/machine.rs`: intact log verifies; a removed record is found, sealed and alarmed; watchdog refused; model `log_verdict`. | done |
+| F3 | `boot_status` / `boot_baseline` (D-315), `av-cli service boot-baseline`; Boot records block with "Take baseline" (UAC). | `machine` unit test on a GPT image: no baseline, baseline round trip, changed boot code is critical, replaced baseline, tampered baseline critical; unreadable disk; authorization (administrator CLI only); model `boot`. | done |
+| F4 | `shadow_copies` (D-316); Recovery block (read-only; restore through Previous Versions or `av-cli recover`). | CIM time conversion and ordering unit tests; `tests/machine.rs` (list or the reason); model `shadows`. | done |
+| F5 | Screenshot step `19-app-protection` in `ui-screens.yml`; docs. | Screenshot run (public repository). | waiting for the run |
+
+Left on the command line with the reason (D-317): recovery writes (restore, undelete, family
+identification), live network watch / pcap / containment, remote analysis consent and
+submission, a one-process memory scan.
+
 ## 2. Phase acceptance
 
 1. An alarm written to the service's log appears as a notification in the user's session within

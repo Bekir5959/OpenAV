@@ -89,6 +89,9 @@ pub enum Action {
         /// On or off.
         on: bool,
     },
+    /// `service boot-baseline`: the service takes a new baseline of the system disk's boot
+    /// records (Phase 12 WP F, D-315; the desktop app runs it elevated).
+    BootBaseline,
 }
 
 impl Action {
@@ -106,6 +109,7 @@ impl Action {
             Self::VaultDelete { .. } => "vault_delete",
             Self::Trust { .. } => "trust",
             Self::SetSwitch { .. } => "set_switch",
+            Self::BootBaseline => "boot_baseline",
         }
     }
 
@@ -148,6 +152,7 @@ impl Action {
                 switch: *switch,
                 on: *on,
             },
+            Self::BootBaseline => Request::BootBaseline,
         };
         r.validate()?;
         Ok(r)
@@ -482,6 +487,26 @@ pub fn render(action: &Action, response: &Response, json: bool) -> Rendered {
                 )
             });
         }
+        (Action::BootBaseline, Response::Boot(b)) => {
+            r.out.push(if json {
+                json!({"type": "service_boot", "boot": b}).to_string()
+            } else {
+                format!(
+                    "boot records of disk {}: baseline taken, state {:?}, {} finding(s)",
+                    b.disk,
+                    b.state,
+                    b.findings.len()
+                )
+            });
+            for f in &b.findings {
+                if !json {
+                    r.out.push(display_safe(&format!(
+                        "  {} {}: {}",
+                        f.severity, f.code, f.message
+                    )));
+                }
+            }
+        }
         (_, other) => {
             let got = match other {
                 Response::Status(_) => "status",
@@ -496,6 +521,10 @@ pub fn render(action: &Action, response: &Response, json: bool) -> Rendered {
                 Response::Activity { .. } => "activity",
                 Response::Scan { .. } => "scan",
                 Response::Settings(_) => "settings",
+                Response::Posture { .. } => "posture",
+                Response::LogCheck(_) => "log_check",
+                Response::Boot(_) => "boot",
+                Response::ShadowCopies { .. } => "shadow_copies",
             };
             return Rendered::error(
                 json,

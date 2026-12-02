@@ -47,6 +47,7 @@ pub mod guard;
 pub mod host;
 pub mod install;
 pub mod integrity;
+pub mod machine;
 pub mod memscan;
 pub mod platform;
 pub mod realtime;

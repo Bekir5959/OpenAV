@@ -242,14 +242,20 @@ pub fn authorize(request: &Request, client: &ClientIdentity) -> Result<(), Denie
         | Request::Vault
         | Request::Activity
         | Request::ScanStatus
-        | Request::Settings => true,
+        | Request::Settings
+        | Request::Posture
+        | Request::ShadowCopies => true,
         // Interactive clients (the app, the CLI) for the user's own actions: looking at a
         // finding, moving a found file into the vault, scanning as themselves (Phase 12 WP E,
         // D-308).
         Request::ReviewFinding { .. }
         | Request::QuarantineFinding { .. }
         | Request::ScanStart { .. }
-        | Request::ScanControl { .. } => {
+        | Request::ScanControl { .. }
+        // Reading the whole event log or the system disk costs work: interactive clients only
+        // (Phase 12 WP F, D-314, D-315).
+        | Request::VerifyLog
+        | Request::BootStatus => {
             matches!(client.role, ClientRole::Cli | ClientRole::Agent)
         }
         // Restoring or deleting a vault entry and trusting a file weaken protection:
@@ -257,7 +263,8 @@ pub fn authorize(request: &Request, client: &ClientIdentity) -> Result<(), Denie
         Request::VaultRestore { .. }
         | Request::VaultDelete { .. }
         | Request::TrustFinding { .. }
-        | Request::SetSwitch { .. } => admin && matches!(client.role, ClientRole::Cli),
+        | Request::SetSwitch { .. }
+        | Request::BootBaseline => admin && matches!(client.role, ClientRole::Cli),
         Request::CheckIntegrity
         | Request::AuthoriseStop { .. }
         | Request::ApplyUpdate { .. }
@@ -370,6 +377,8 @@ mod tests {
             Request::Activity,
             Request::ScanStatus,
             Request::Settings,
+            Request::Posture,
+            Request::ShadowCopies,
         ];
         let interactive = [
             Request::ReviewFinding { id: 1 },
@@ -381,6 +390,8 @@ mod tests {
             Request::ScanControl {
                 action: crate::app::ScanAction::Stop,
             },
+            Request::VerifyLog,
+            Request::BootStatus,
         ];
         let weakening = [
             Request::VaultRestore { id: "a".into() },
@@ -391,6 +402,7 @@ mod tests {
                 switch: crate::app::Switch::Respond,
                 on: false,
             },
+            Request::BootBaseline,
         ];
         for role in [ClientRole::Cli, ClientRole::Agent, ClientRole::Watchdog] {
             for admin in [false, true] {

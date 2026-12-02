@@ -466,6 +466,8 @@ enum ServiceCommand {
         #[arg(value_enum)]
         state: OnOff,
     },
+    /// Take a new baseline of the system disk's boot records in the service (administrator).
+    BootBaseline,
 }
 
 /// `service set-switch` names.
@@ -766,6 +768,7 @@ fn main() -> ExitCode {
                     },
                     on: matches!(state, OnOff::On),
                 },
+                ServiceCommand::BootBaseline => service::Action::BootBaseline,
             };
             let target = match service::ServiceTarget::resolve(
                 data_dir.as_deref(),

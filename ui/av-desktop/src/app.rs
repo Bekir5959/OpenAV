@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use av_core::Verdict;
-use av_desktop_model::{mark, view};
+use av_desktop_model::{machine, mark, view};
 use av_ipc::app::{ScanAction, ScanKind};
 use av_ipc::{CallError, Endpoint, Request, Response};
 use serde::Serialize;
@@ -165,6 +165,14 @@ fn page(
     }
 }
 
+/// The machine posture (D-313); `Err` when the service does not answer it.
+fn posture(s: &Service) -> Answer<Vec<av_ipc::checks::Check>> {
+    match s.call(&Request::Posture)? {
+        Response::Posture { checks } => Ok(checks),
+        _ => Err(unexpected("posture")),
+    }
+}
+
 #[tauri::command(async)]
 fn overview(app: AppHandle, offset: i64) -> Answer<Overview> {
     let st = state(&app);
@@ -182,7 +190,7 @@ fn overview(app: AppHandle, offset: i64) -> Answer<Overview> {
             .take(10)
             .map(|f| view::finding_row(f, t, offset))
             .collect(),
-        protection: view::protection(&status, &sw),
+        protection: view::protection(&status, &sw, posture(s).ok().as_deref()),
         scans: scans
             .iter()
             .take(5)
@@ -531,6 +539,78 @@ fn set_switch(app: AppHandle, key: String, on: bool) -> Answer<Settings> {
     settings(app)
 }
 
+#[derive(Debug, Serialize)]
+struct ProtectionPage {
+    sections: Vec<machine::CheckSection>,
+}
+
+/// The Protection page's checks (D-313).
+#[tauri::command(async)]
+fn protection(app: AppHandle) -> Answer<ProtectionPage> {
+    Ok(ProtectionPage {
+        sections: machine::sections(&posture(&state(&app).service)?),
+    })
+}
+
+fn boot_view(s: &Service, offset: i64) -> Answer<machine::BootView> {
+    match s.call(&Request::BootStatus)? {
+        Response::Boot(b) => Ok(machine::boot(&b, now(), offset)),
+        _ => Err(unexpected("boot_status")),
+    }
+}
+
+/// The system disk's boot records against the service's baseline (D-315).
+#[tauri::command(async)]
+fn boot_records(app: AppHandle, offset: i64) -> Answer<machine::BootView> {
+    boot_view(&state(&app).service, offset)
+}
+
+/// Takes a new boot baseline through the elevated command line (a UAC prompt; D-315).
+#[tauri::command(async)]
+fn take_baseline(app: AppHandle, offset: i64) -> Answer<machine::BootView> {
+    let s = &state(&app).service;
+    elevated(s, &["service", "boot-baseline"])?;
+    boot_view(s, offset)
+}
+
+#[derive(Debug, Serialize)]
+struct Shadows {
+    rows: Vec<machine::ShadowRow>,
+    /// Why the list could not be read.
+    problem: Option<String>,
+}
+
+/// The shadow copies (D-316); a failure of the listing is shown, not hidden.
+#[tauri::command(async)]
+fn shadow_copies(app: AppHandle, offset: i64) -> Answer<Shadows> {
+    match state(&app).service.call(&Request::ShadowCopies) {
+        Ok(Response::ShadowCopies { items }) => Ok(Shadows {
+            rows: machine::shadows(&items, now(), offset),
+            problem: None,
+        }),
+        Ok(_) => Err(unexpected("shadow_copies")),
+        Err(f) if f.kind == "failed" => Ok(Shadows {
+            rows: Vec::new(),
+            problem: Some(
+                f.message
+                    .strip_prefix("failed: ")
+                    .unwrap_or(&f.message)
+                    .to_owned(),
+            ),
+        }),
+        Err(f) => Err(f),
+    }
+}
+
+/// Verifies the event log now (D-314).
+#[tauri::command(async)]
+fn verify_log(app: AppHandle) -> Answer<machine::LogVerdict> {
+    match state(&app).service.call(&Request::VerifyLog)? {
+        Response::LogCheck(c) => Ok(machine::log_verdict(&c)),
+        _ => Err(unexpected("verify_log")),
+    }
+}
+
 /// Opens the source link (a constant; the web view cannot name another address).
 #[tauri::command]
 fn open_source() -> Answer<()> {
@@ -570,7 +650,7 @@ fn tray_view(app: AppHandle, offset: i64) -> Answer<Tray> {
             .iter()
             .find(|f| !f.reviewed && !f.trusted)
             .map(|f| view::finding_row(f, t, offset)),
-        problem: view::protection(&st, &sw)
+        problem: view::protection(&st, &sw, posture(s).ok().as_deref())
             .rows
             .into_iter()
             .find(|r| r.tone == "warn"),
@@ -651,7 +731,14 @@ fn alert_ready(window: WebviewWindow, height: f64) -> Answer<()> {
 fn valid_route(r: &str) -> bool {
     matches!(
         r,
-        "overview" | "findings" | "scan" | "vault" | "log" | "settings" | "settings/about"
+        "overview"
+            | "findings"
+            | "scan"
+            | "vault"
+            | "log"
+            | "protection"
+            | "settings"
+            | "settings/about"
     ) || r
         .strip_prefix("finding/")
         .is_some_and(|n| !n.is_empty() && n.len() <= 20 && n.bytes().all(|b| b.is_ascii_digit()))
@@ -873,6 +960,11 @@ pub fn main() -> ExitCode {
             event_log,
             settings,
             set_switch,
+            protection,
+            boot_records,
+            take_baseline,
+            shadow_copies,
+            verify_log,
             open_source,
             tray_view,
             alert_view,
@@ -979,7 +1071,13 @@ mod tests {
 
     #[test]
     fn start_routes_are_a_closed_list() {
-        for ok in ["overview", "vault", "settings/about", "finding/42"] {
+        for ok in [
+            "overview",
+            "vault",
+            "protection",
+            "settings/about",
+            "finding/42",
+        ] {
             assert!(valid_route(ok), "{ok}");
         }
         for bad in [

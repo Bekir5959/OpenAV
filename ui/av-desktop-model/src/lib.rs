@@ -6,5 +6,6 @@
 //! Windows only) turns service answers into these view models; the front end only draws them.
 
 pub mod format;
+pub mod machine;
 pub mod mark;
 pub mod view;

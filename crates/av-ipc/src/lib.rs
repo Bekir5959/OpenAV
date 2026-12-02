@@ -24,6 +24,7 @@
 #![deny(clippy::indexing_slicing)]
 
 pub mod app;
+pub mod checks;
 pub mod frame;
 pub mod message;
 pub mod policy;

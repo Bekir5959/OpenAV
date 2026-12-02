@@ -819,6 +819,19 @@ it cannot show.
 | T-413 | **Alert spoofing and fatigue**: another program shows a look-alike "OpenAV" alert asking the user to call a number or install a "cleaner"; or a flood of malicious files opens many alerts. | B/W | Every alert carries the trust line "OpenAV will never ask you to call a number, make a payment or download a program"; the app never asks for either. One alert per new Malicious finding, at most one window per finding; Suspicious findings open none (the tray and the attention dot). A same-user process could draw a fake window anyway (as T-403); the service's records stay the source of truth. |
 | T-412 | **Information shown to other users**: on a shared computer, every verified client sees every user's findings and vault entries. | B | Accepted and documented (D-308), as for `alarms` (D-179); the app shows paths only, never content. Since D-291 the *running* scan's current path and attention list are shown only to its owner and to administrators; findings, vault entries and the scan history (scope and counts) stay visible to every verified client. |
 
+### 3.44 Phase 12 WP F: machine checks in the desktop app (2026-12-02)
+
+Verbs `posture`, `verify_log`, `boot_status`, `boot_baseline`, `shadow_copies` (D-313..D-317).
+Four questions: **E**vasion · **W**eaponization · **F**ailure · **B**lind spot.
+
+| ID | Threat | Kind | Mitigation |
+|---|---|---|---|
+| T-414 | **Accepting an infected boot record**: malware (or a user talked into it) takes a new boot baseline after a bootkit was installed, so later checks look clean. | W | `boot_baseline` is administrator CLI only (UAC prompt from the app), recorded as `boot.baseline` with pid and user; the structure checks run regardless of the baseline. An administrator-level attacker can always do this (outside the threat model of a user-mode product, as for `av-cli boot baseline`). |
+| T-415 | **Forged or swapped baseline**: a planted `baseline.bin` or key in the data directory. | E | The data directory is private to the service; the baseline is HMAC-protected with a DPAPI-wrapped key with a private DACL; a baseline that does not verify is a critical finding (`BASELINE-UNREADABLE`), never ignored (D-315). |
+| T-416 | **Cost abuse**: a client asks for log verification or boot reads in a loop. | F | Interactive clients only (agent, CLI); each answer is bounded (one log segment, the boot structures of one disk); the IPC server's per-connection limits apply. |
+| T-417 | **False reassurance**: a check that cannot be read shows as fine; disk 0 is not the boot disk; a hardened-looking registry (T-457). | B | Unreadable or unknown checks say "unknown"/"unreadable" with the reason, never "ok"; disk 0 is stated in the report (D-315); exposure semantics as T-457. |
+| T-418 | **Information to other users**: posture, boot findings and the shadow-copy list are visible to every verified client. | B | They describe the machine, not a user's files; accepted like `status` (D-179, D-308). |
+
 ### 3.43 Network telemetry sub-phase findings (2026-12-01)
 
 Modules: `av-net` (TLS ClientHello / JA3 / JA4, DNS, pcap/pcapng, packet and flow decoding,

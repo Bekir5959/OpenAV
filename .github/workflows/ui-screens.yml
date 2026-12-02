@@ -237,6 +237,7 @@ jobs:
           AppShot 'vault' '14-app-vault'
           AppShot 'log' '15-app-event-log'
           AppShot 'settings' '16-app-settings'
+          AppShot 'protection' '19-app-protection'
 
           # The alert: the app is running, then a new Malicious file appears.
           $app = Start-Process -PassThru -FilePath (Join-Path $bin 'av-desktop.exe') -ArgumentList @('--background')

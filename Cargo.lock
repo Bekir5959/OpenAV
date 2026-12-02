@@ -636,7 +636,9 @@ dependencies = [
 name = "av-service"
 version = "0.0.1"
 dependencies = [
+ "av-amsi",
  "av-behavior",
+ "av-boot",
  "av-cli",
  "av-core",
  "av-device",
@@ -645,6 +647,7 @@ dependencies = [
  "av-fs",
  "av-ipc",
  "av-memscan",
+ "av-net",
  "av-quarantine",
  "av-ransom",
  "av-rt",

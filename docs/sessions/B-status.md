@@ -2,6 +2,16 @@
 
 Branch: `phase12` (from `dev`). Plan: `docs/PHASE12_PLAN.md`. Decisions D-300…, threats T-400….
 
+## WP F (2026-12-02, after HAZIR; branch `phase12` = `integration` + WP F)
+
+- F1–F4 implemented (D-313..D-317, T-414..T-418): service verbs `posture`, `verify_log`,
+  `boot_status`, `boot_baseline`, `shadow_copies`; `av-cli service boot-baseline`; the app's
+  Protection page, "Verify log", Overview rows; screenshot step `19-app-protection`.
+- Shared files touched: `crates/av-ipc/src/policy.rs` (the new verbs in the table and its
+  test), `crates/av-service/src/core.rs` (dispatch, `check_log`), `crates/av-service/Cargo.toml`
+  (av-boot, av-net, av-amsi), `crates/av-cli/src/{main,service}.rs`.
+- CI requested: see the tip sent to the coordinator.
+
 ## Acceptance
 
 - Full `ci.yml` run 46780726648 (public repository) on `phase12` tip 2ffd469: every job green

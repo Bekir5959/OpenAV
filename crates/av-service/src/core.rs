@@ -859,6 +859,13 @@ impl ServiceCore {
         }
     }
 
+    /// Re-reads the current log segment and compares it with the writer (no side effect):
+    /// the result and the sequence number of the newest record (Phase 12 WP F, D-314).
+    pub(crate) fn check_log(&self) -> (Result<(), av_tlog::Tamper>, u64) {
+        let log = lock(&self.inner.log);
+        (log.check(), log.head().0)
+    }
+
     /// Runs every integrity check now; findings that are new since the last check are recorded
     /// as alarms. Returns all current findings (`kind: detail`).
     pub fn check_integrity(&self) -> Vec<String> {
@@ -1340,6 +1347,11 @@ impl ServiceCore {
             | Request::ScanControl { .. }
             | Request::Settings
             | Request::SetSwitch { .. }) => self.handle_app(&app, client),
+            machine @ (Request::Posture
+            | Request::VerifyLog
+            | Request::BootStatus
+            | Request::BootBaseline
+            | Request::ShadowCopies) => self.handle_machine(&machine, client),
             Request::Status => Response::Status(self.status()),
             Request::Ping => Response::Pong {
                 progress: self.progress(),
