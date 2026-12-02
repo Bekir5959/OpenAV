@@ -65,6 +65,11 @@ Branch: `phase12` (from `dev`). Plan: `docs/PHASE12_PLAN.md`. Decisions D-300…
 
 ## CI requested
 
+- Newest tip of `phase12`: dev 11155c7 (D-276, rollback re-run after a late emptying open)
+  merged into 48d827b (whose run 46765437338 failed only at the service guard acceptance, fixed
+  by D-276); this status commit is the tip. Full `ci.yml` requested on it as the Phase 12
+  acceptance run.
+
 - Newest tip of `phase12`: dev 9768b4e (D-275, held-file rollback) merged into 4884e43 (the
   DECISIONS.md conflict resolved by keeping both sections); this status commit is the tip. Full
   `ci.yml` requested on it as the Phase 12 acceptance run.

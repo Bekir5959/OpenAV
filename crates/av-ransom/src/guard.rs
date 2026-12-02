@@ -1942,12 +1942,14 @@ fn read_prefix(path: &Path) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-/// D-275: a rollback that left steps undone while members of its tree still exist (stopped by
-/// suspension only, so they keep their handles: a file one of them holds open cannot be moved
-/// away) is queued again. The live members are its blockers, so the usual deferral applies: the
+/// D-275, D-276: a rollback that ran while members of its tree still exist (stopped by
+/// suspension only) is queued again. A suspended member keeps its handles, so a file it holds
+/// open cannot be moved away (an undone step), and an operation it was inside when it was
+/// suspended (an emptying open, a write) completes after the stop and reaches the journal after
+/// the first run planned. The live members are its blockers, so the usual deferral applies: the
 /// rollback is planned and run again once every one of them has exited, and files handled by
-/// the first run are not planned again. `None` when every step completed or no member is left
-/// (nothing would change: the result stands). The second element is the warning to record.
+/// the first run are not planned again. `None` when no member is left (nothing more can change:
+/// the result stands). The second element is the warning to record.
 fn unfinished_retry(
     p: &Pending,
     results: &[StepResult],
@@ -1955,9 +1957,6 @@ fn unfinished_retry(
     opts: &GuardOptions,
 ) -> Option<(Pending, String)> {
     let undone = results.iter().filter(|r| !r.ok).count();
-    if undone == 0 {
-        return None;
-    }
     // Only members whose exit can be observed: a deferral must be able to end.
     let holders: Vec<ProcessKey> = p
         .members
@@ -1970,8 +1969,8 @@ fn unfinished_retry(
     }
     let message = format!(
         "rollback of {}:{}: {undone} step(s) not completed while process(es) {} of the stopped \
-         tree still exist (a suspended process keeps its files open); the rollback is run again \
-         once they have exited, or run `{}` then",
+         tree still exist (a suspended process keeps its files open and may finish an operation \
+         it was inside); the rollback is run again once they have exited, or run `{}` then",
         p.subject.pid,
         p.subject.start_time,
         keys_text(&holders),
@@ -2454,10 +2453,11 @@ mod tests {
             outcome: if ok { "created-gone" } else { "failed" }.to_owned(),
             detail: String::new(),
         };
-        assert!(
-            unfinished_retry(&done, &[step(true)], &g.ancestors, &g.opts).is_none(),
-            "a complete rollback is final"
-        );
+        // D-276: even a complete first run is run again while a member lives, because an
+        // operation the suspended member was inside completes after the plan.
+        let (complete, _) = unfinished_retry(&done, &[step(true)], &g.ancestors, &g.opts)
+            .expect("a live member: one more run after its exit");
+        assert_eq!(complete.blockers, vec![h], "only the live member blocks");
         let gone = Pending {
             members: vec![subject],
             ..done.clone()
@@ -2465,6 +2465,10 @@ mod tests {
         assert!(
             unfinished_retry(&gone, &[step(false)], &g.ancestors, &g.opts).is_none(),
             "no member is left: a retry would change nothing"
+        );
+        assert!(
+            unfinished_retry(&gone, &[step(true)], &g.ancestors, &g.opts).is_none(),
+            "a complete rollback without a live member is final"
         );
         let (again, message) =
             unfinished_retry(&done, &[step(true), step(false)], &g.ancestors, &g.opts).unwrap();
