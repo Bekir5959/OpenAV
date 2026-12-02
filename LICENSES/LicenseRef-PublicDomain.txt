@@ -1,0 +1,6 @@
+This work is in the public domain. No copyright is claimed and no licence terms apply.
+
+Used for: docs/assets/agplv3-with-text-tr.png, a Turkish adaptation of the GNU Project's AGPLv3
+logo. The GNU Project publishes its GPL, LGPL and AGPL logos in the public domain
+(https://www.gnu.org/graphics/license-logos.html); the adaptation is offered in the public domain
+as well.
