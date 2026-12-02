@@ -56,12 +56,15 @@ the numbering).
 - Public full CI 46732318778 on `07f8c44`: "Network telemetry acceptance" passed (containment
   fix D-408 confirmed on Windows); all other jobs green except the old service guard
   acceptance (coordinator's test, fixed by D-273).
-- Public full CI 46750797512 on `40acd6f`: running (result relayed by the coordinator).
+- Public full CI 46750797512 on `40acd6f`: "Network telemetry acceptance" passed again; every
+  finished job and step green (cancelled by the next dispatch).
+- Public full CI 46766026543 on `f8f8ae9`: running (result relayed by the coordinator).
 
 ## CI requested
 
-- The tip of `net` with the D-408 fix and the merge of `dev` 9768b4e (the commit that adds this
-  line; it supersedes the requests for `dd7503c`, `e12970d`, `07f8c44`/`2d6f3b8` and `40acd6f`) — full
+- The tip of `net` with the D-408 fix and the merge of `dev` 11155c7 (the commit that adds this
+  line; it supersedes the requests for `dd7503c`, `e12970d`, `07f8c44`/`2d6f3b8`, `40acd6f` and
+  `f8f8ae9`) — full
   `ci.yml`, to be run by the coordinator in the public repository (D-271). The new step
   "Network telemetry acceptance (ETW, NDIS capture, WFP containment, exposure)" in the Windows
   job is this sub-phase's acceptance. Local checks: fmt, clippy (Linux and the Windows target)
