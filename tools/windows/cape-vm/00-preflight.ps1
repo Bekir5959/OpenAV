@@ -11,7 +11,9 @@
 # needs Windows 11), virtualization in firmware and SLAT, AVX (MongoDB 8), the VM size the
 # profile gives on this PC (memory, vCPUs, disk) and the SSH client. With -Final (after
 # 06-finish.ps1) it checks the isolation instead: the switch is internal, the VM has no other
-# adapter, no NAT covers the internal network, and the CAPE API answers on the internal address.
+# adapter, no NAT covers the internal network, the CAPE API answers on the internal address,
+# the VM forwards nothing from the analysis guest's network (`guest-forward`, read over SSH) and
+# the host's firewall blocks inbound connections on the internal switch (`host-firewall`, D-282).
 # Exit code 0: nothing blocking; 2: something blocks; 1: the check itself failed. With -Json
 # one JSON object (state ok|blocked|failed, sizing, checks) is printed (contract: CapeVm.psm1).
 param(
@@ -106,7 +108,7 @@ try {
             Add-Check 'adapters' 'ok' 'only the internal adapter'
         }
 
-        $net = "$($s.HostIp.Substring(0, $s.HostIp.LastIndexOf('.'))).0/$($s.PrefixLength)"
+        $net = Get-CapeVmInternalNet
         $nat = @(Get-NetNat -ErrorAction SilentlyContinue | Where-Object { $_.InternalIPInterfaceAddressPrefix -eq $net })
         if ($nat.Count -gt 0) {
             Add-Check 'nat' 'blocking' "a NAT ($($nat[0].Name)) routes $net to the outside; remove it with Remove-NetNat"
@@ -119,6 +121,12 @@ try {
         } else {
             Add-Check 'api' 'blocking' "nothing answers on $($s.VmIp):$($s.ApiPort); is the VM running and CAPE's web service up?"
         }
+
+        # Guest -> host and guest -> internet (D-282): the VM's forwarding rules, the host's rule.
+        $guard = Get-CapeVmGuestGuardState
+        Add-Check 'guest-forward' $guard.state $guard.detail
+        $hostFw = Get-CapeVmHostFirewallState
+        Add-Check 'host-firewall' $hostFw.state $hostFw.detail
     }
 
     Set-CapeVmRunChecks @($results)

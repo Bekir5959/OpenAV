@@ -13,7 +13,9 @@
 #   fits with 20 % of the drive left free (at least 80 GB, with a warning). The numbers and
 #   warnings are printed first; -DryRun prints them and stops. Change them with 08-resize.ps1.
 # - Internal switch OpenAV-CAPE-Internal with the host address 192.168.250.1/24 (no NAT, no
-#   external adapter: host and VM only).
+#   external adapter: host and VM only) and a Windows Firewall rule that blocks every inbound
+#   connection on that switch's host interface: the host opens connections to the VM, never
+#   the other way round (D-282).
 # - Generation 2 VM OpenAV-CAPE: static memory, vCPUs with nested virtualization exposed, a
 #   dynamic VHDX, Secure Boot with the Microsoft UEFI CA template (Ubuntu), the guest file-copy
 #   integration service off, no automatic checkpoints.
@@ -41,6 +43,7 @@ try {
     if (-not $z.ok) { exit (Complete-CapeVmRun 'blocked' $z.problem) }
     if ($DryRun) {
         Invoke-CapeVmStep -Step 'switch' -Description "internal switch $($s.SwitchName)" -DryRun -Action {}
+        Invoke-CapeVmStep -Step 'host-firewall' -Description "Windows Firewall rule '$($s.HostFirewall)'" -DryRun -Action {}
         Invoke-CapeVmStep -Step 'vm' -Description "VM $($s.VmName) in $VmPath" -DryRun -Action {}
         exit (Complete-CapeVmRun 'dry-run' 'Nothing was changed.')
     }
@@ -58,6 +61,10 @@ try {
         if (-not $have) {
             New-NetIPAddress -InterfaceAlias $ifAlias -IPAddress $s.HostIp -PrefixLength $s.PrefixLength | Out-Null
         }
+    }
+
+    Invoke-CapeVmStep -Step 'host-firewall' -Description "Windows Firewall rule '$($s.HostFirewall)': block all inbound on the internal switch" -Action {
+        Set-CapeVmHostFirewall
     }
 
     Invoke-CapeVmStep -Step 'vm' -Description "VM $($s.VmName) ($($z.vm_ram_gb) GB static, $($z.vm_cpus) vCPU nested, $($z.disk_gb) GB disk) in $VmPath" -Action {

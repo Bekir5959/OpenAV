@@ -11,7 +11,8 @@
 # file. -HardwareTag replaces the <WOOT> placeholder of kvm-qemu.sh (a short vendor-like string
 # that QEMU reports instead of its own; default: four random capital letters).
 # At the end, a small systemd unit allows the CAPE API (port 8000) and SSH only from the Windows
-# host's internal address. Before the installers, a swap file of max(4 GB, half the VM's
+# host's internal address, and a second one drops all forwarding from the analysis guest's
+# network, so a sample reaches neither the Windows host nor the internet (D-282). Before the installers, a swap file of max(4 GB, half the VM's
 # memory), at most 16 GB, swappiness 10, is created (D-432).
 param(
     [string]$HardwareTag = '',
@@ -82,6 +83,10 @@ WantedBy=multi-user.target
 "@
         Invoke-CapeVmSsh -Log 'guard.log' -InputText $unit -Command "tr -d '\r' | sudo tee /etc/systemd/system/openav-api-guard.service >/dev/null"
         Invoke-CapeVmSsh -Log 'guard.log' -Command 'sudo systemctl daemon-reload && sudo systemctl enable --now openav-api-guard.service && sudo iptables -S INPUT | grep -c DROP'
+    }
+
+    Invoke-CapeVmStep -Step 'guest-guard' -Description "drop forwarding from the analysis guest network $($s.GuestNet) (no path to the Windows host or the internet)" -DryRun:$DryRun -Action {
+        Install-CapeVmGuestGuard
     }
 
     if (-not $DryRun) {
