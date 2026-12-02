@@ -196,6 +196,8 @@ pub struct ShadowRow {
     pub volume: String,
     /// `Previous Versions` or `Backup`.
     pub kind: &'static str,
+    /// The snapshot's device, for a restore (empty: not restorable from the app).
+    pub device: String,
 }
 
 /// The shadow copy rows.
@@ -214,6 +216,7 @@ pub fn shadows(items: &[ShadowCopy], now: i64, offset: i64) -> Vec<ShadowRow> {
             } else {
                 "Backup"
             },
+            device: s.device.clone(),
         })
         .collect()
 }
@@ -346,19 +349,24 @@ mod tests {
                     volume: "\\\\?\\Volume{abc}\\".into(),
                     created: Some(NOW - 60),
                     client_accessible: true,
+                    device: "dev".into(),
                 },
                 ShadowCopy {
                     id: "{2}".into(),
                     volume: "C:\\".into(),
                     created: None,
                     client_accessible: false,
+                    device: String::new(),
                 },
             ],
             NOW,
             0,
         );
         assert_eq!(rows[0].volume, "Volume{abc}\\");
-        assert_eq!(rows[0].kind, "Previous Versions");
+        assert_eq!(
+            (rows[0].kind, rows[0].device.as_str()),
+            ("Previous Versions", "dev")
+        );
         assert!(rows[0].when.starts_with("Today"), "{}", rows[0].when);
         assert_eq!(
             (rows[1].when.as_str(), rows[1].kind),

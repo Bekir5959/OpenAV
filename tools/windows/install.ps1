@@ -6,6 +6,7 @@
 #
 #   powershell -ExecutionPolicy Bypass -File tools\windows\install.ps1 [-From dist\OpenAV]
 #       [-Watch C:\Users] [-Protect <dir>,...] [-Passive] [-Driver <package dir> [-Enforce]]
+#       [-NoNetworkMonitor]
 #
 # What it does:
 #   1. copies the programs into %ProgramFiles%\OpenAV (only administrators can change that
@@ -21,7 +22,8 @@ param(
     [string[]]$Protect = @(),
     [switch]$Passive,
     [string]$Driver = '',
-    [switch]$Enforce
+    [switch]$Enforce,
+    [switch]$NoNetworkMonitor
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -57,6 +59,12 @@ New-Item -ItemType Directory -Force $install | Out-Null
 foreach ($f in Get-ChildItem $From -File) {
     Copy-Item $f.FullName (Join-Path $install $f.Name) -Force
 }
+# Network indicator lists for the app's "Analyse a capture" and `av-cli net` (D-318): one folder
+# next to the programs, readable by users, changeable by administrators only. No third-party list
+# is shipped (D-401); put your own `*.txt` lists here (format: rules\net\README.md).
+$lists = Join-Path $install 'net-lists'
+New-Item -ItemType Directory -Force $lists | Out-Null
+Copy-Item (Join-Path $repo 'rules\net\README.md') (Join-Path $lists 'README.md') -Force
 Write-Output "Programs copied to $install"
 
 # 2. Optional: the test-signed minifilter (test-signing mode only; docs/INSTALL.md section 5).
@@ -87,6 +95,16 @@ do {
 } while ($LASTEXITCODE -ne 0 -and (Get-Date) -lt $deadline)
 Write-Output $status
 if ($LASTEXITCODE -ne 0) { throw 'The service did not answer within two minutes (see the event log).' }
+# 4. The network monitor (passive: connections and DNS per process, D-321). Indicator lists live in
+#    the service's private data folder; put your own `*.txt` lists there (rules\net\README.md).
+$svcLists = Join-Path $data 'net-lists'
+New-Item -ItemType Directory -Force $svcLists | Out-Null
+Copy-Item (Join-Path $repo 'rules\net\README.md') (Join-Path $svcLists 'README.md') -Force
+if (-not $NoNetworkMonitor) {
+    & $cli service set-switch network on | Out-Null
+    if ($LASTEXITCODE -ne 0) { Write-Warning 'Could not turn the network monitor on; use Settings in the app.' }
+}
 Write-Output 'OK: OpenAV is installed. Sign out and in again (or start av-desktop.exe) to see the app.'
 Write-Output "Real-time protection: $($Watch -join ', ')"
 Write-Output "Ransomware guard: $($Protect -join ', ')"
+Write-Output "Network indicator lists: $svcLists (service) and $lists (capture analysis)"

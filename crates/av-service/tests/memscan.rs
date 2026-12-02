@@ -265,3 +265,48 @@ fn a_wrong_creation_time_is_skipped() {
     child.kill().unwrap();
     child.wait().unwrap();
 }
+
+/// Phase 12 WP F2 (D-319): the app asks for a memory scan of one process; the same feed scans
+/// it and records the finding, and the request itself is recorded with the client.
+#[test]
+fn an_app_request_scans_one_process_memory() {
+    use av_ipc::policy::{ClientIdentity, ClientRole, authorize};
+    use av_ipc::{PeerInfo, Request, Response};
+    let inst = install(6);
+    let core = inst.start();
+    let loops = running(&core);
+    let mut child = payload_child();
+    let key = av_ransom::process::key_of(child.id()).unwrap();
+    let agent = ClientIdentity {
+        peer: PeerInfo {
+            pid: std::process::id(),
+            image: std::env::current_exe().unwrap(),
+            user: "test".into(),
+            admin: false,
+            session: None,
+        },
+        role: ClientRole::Agent,
+    };
+    let r = Request::ScanMemory { pid: child.id() };
+    authorize(&r, &agent).unwrap();
+    match core.handle(r, &agent) {
+        Response::Done { message } => assert!(message.contains("queued"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    wait_until(Duration::from_secs(120), "memscan.finding", || {
+        of(&core, "memscan.finding")
+            .iter()
+            .any(|r| r.fields["subject"] == subject_text(key))
+    });
+    let asked = of(&core, "memscan.requested").pop().unwrap();
+    assert_eq!(asked.fields["subject"], child.id().to_string());
+    assert_eq!(asked.fields["user"], "test");
+    // A process that does not exist is refused with the reason.
+    match core.handle(Request::ScanMemory { pid: u32::MAX - 1 }, &agent) {
+        Response::Error { code, .. } => assert_eq!(code, "failed"),
+        other => panic!("{other:?}"),
+    }
+    loops.stop();
+    child.kill().unwrap();
+    child.wait().unwrap();
+}

@@ -527,13 +527,113 @@ function recoveryBlock(v) {
     rows.push(el("div", { cls: "row" }, el("span", { cls: "hint", text: "No shadow copies on this computer. Without one, Windows can't bring back an earlier version of a file." })));
   } else {
     for (const r of v.rows) {
-      rows.push(el("div", { cls: "row dense" }, el("span", { cls: "hint", text: r.when, style: "width: 140px" }),
-        el("span", { cls: "mono ellipsis grow", text: r.volume }), el("span", { cls: "meta", text: r.kind })));
+      const row = el("div", { cls: "row dense" }, el("span", { cls: "hint", text: r.when, style: "width: 140px" }),
+        el("span", { cls: "mono ellipsis grow", text: r.volume }), el("span", { cls: "meta", text: r.kind }));
+      if (r.device) row.append(el("button", { cls: "btn ghost", text: "Restore a file", attrs: { type: "button" }, on: { click: () => row.after(restoreForm(r)) } }));
+      rows.push(row);
     }
   }
   const sec = block("Recovery", v.rows.length > 0 ? `${v.rows.length} shadow copies` : null, ...rows);
-  sec.append(el("p", { cls: "hint", text: "To get a file back from a shadow copy, right-click it in File Explorer and choose Properties, then Previous Versions. Undeleting files and identifying ransomware stay on the command line (av-cli recover).", style: "margin: 12px 0 0" }));
+  sec.append(el("p", { cls: "hint", text: "To get a file back from a shadow copy, right-click it in File Explorer and choose Properties, then Previous Versions.", style: "margin: 12px 0 0" }));
   return sec;
+}
+
+// Copies one file out of a shadow copy into a new file you choose (UAC; D-320).
+function restoreForm(shadow) {
+  const path = el("input", { cls: "field grow", attrs: { type: "text", placeholder: "C:\\Users\\you\\Documents\\report.docx", "aria-label": "File to restore", spellcheck: "false" } });
+  const [b, err] = actionButton("Restore", "", "Restoring…", "Restored", "Couldn't restore it. Check the path and try again.", async () => {
+    const p = path.value.trim();
+    if (!p) return;
+    const to = await invoke("choose_save", { name: p.split("\\").pop() });
+    if (!to) return;
+    await invoke("restore_from_shadow", { device: shadow.device, path: p, to });
+  });
+  return el("div", { cls: "row" }, el("span", { cls: "hint", text: `From ${shadow.when}`, style: "width: 140px" }), path, err, b);
+}
+
+// Deleted files of a drive, read raw by the elevated command line (UAC; D-320).
+function undeleteBlock() {
+  const drive = el("select", { cls: "field", attrs: { "aria-label": "Drive" } });
+  for (const d of "CDEFGHIJ") drive.append(el("option", { text: `${d}:`, attrs: { value: `${d}:` } }));
+  const name = el("input", { cls: "field grow", attrs: { type: "text", placeholder: "Part of the name (optional)", "aria-label": "Name filter", spellcheck: "false" } });
+  const out = el("div", { cls: "stack" });
+  const [b, err] = actionButton("Find deleted files", "", "Reading the drive…", "Done", "Couldn't read the drive. Try again.", async () => {
+    const d = drive.value;
+    const v = await invoke("undelete_list", { drive: d, name: name.value.trim() || null });
+    const rows = [el("div", { cls: "row" }, el("span", { cls: "hint", text: v.summary }))];
+    for (const r of v.rows) {
+      const row = el("div", { cls: "row two" }, el("span", { style: "width: 152px; flex-shrink: 0" }, word(r.word)),
+        el("div", { cls: "stack grow" }, el("span", { text: r.name, style: "font-weight: 500" }), el("span", { cls: "mono ellipsis", text: r.path }), el("span", { cls: "hint", text: r.detail })),
+        el("span", { cls: "meta", text: r.size }));
+      if (r.recoverable) {
+        const [rb, rerr] = actionButton("Recover", "ghost", "Recovering…", "Recovered", "Couldn't recover it.", async () => {
+          const to = await invoke("choose_save", { name: r.name });
+          if (!to) return;
+          await invoke("undelete_extract", { drive: d, record: r.record, sequence: r.sequence, to });
+        });
+        row.append(rerr, rb);
+      }
+      rows.push(row);
+    }
+    rows.push(el("div", { cls: "row" }, el("span", { cls: "hint", text: v.limits })));
+    out.replaceChildren(...rows);
+  });
+  return block("Deleted files", "Save recovered files on another drive",
+    el("div", { cls: "row" }, drive, name, err, b), out);
+}
+
+// Which ransomware encrypted these files: offline, from names and markers (D-318).
+function identifyBlock() {
+  const out = el("div", { cls: "stack" });
+  const [b, err] = actionButton("Choose folder", "", "Examining…", "Done", "Couldn't examine it. Try again.", async () => {
+    const path = await invoke("choose_folder");
+    if (!path) return;
+    const v = await invoke("identify_ransomware", { path });
+    const rows = [el("div", { cls: "row" }, el("span", { cls: "hint", text: v.summary }))];
+    if (v.families.length === 0) rows.push(el("div", { cls: "row" }, el("span", { text: "No known ransomware family matched these files." })));
+    for (const f of v.families) {
+      const info = el("div", { cls: "stack grow" }, el("span", { text: f.name, style: "font-weight: 500" }));
+      for (const e of f.evidence) info.append(el("span", { cls: "hint", text: e }));
+      if (f.decryptors.length === 0) info.append(el("span", { cls: "hint", text: "No public decryptor is known for it." }));
+      for (const d of f.decryptors) info.append(el("span", { cls: "mono", text: `${d.title}: ${d.url} (${d.note})` }));
+      rows.push(el("div", { cls: "row two" }, el("span", { style: "width: 128px; flex-shrink: 0" }, word(f.word)), info));
+    }
+    for (const n of v.notes) rows.push(el("div", { cls: "row dense" }, el("span", { cls: "hint", text: "Ransom note", style: "width: 128px" }), el("span", { cls: "mono ellipsis grow", text: n })));
+    rows.push(el("div", { cls: "row" }, el("span", { cls: "hint", text: v.disclaimer })));
+    out.replaceChildren(...rows);
+  });
+  return block("Identify ransomware", "Offline: file names, note names and markers",
+    el("div", { cls: "row" }, el("span", { cls: "grow", text: "Choose a folder with encrypted files and the ransom note" }), err, b), out);
+}
+
+// One process's memory scanned by the service's memory scanner (D-319).
+function memoryBlock() {
+  const pick = el("select", { cls: "field grow", attrs: { "aria-label": "Process" } });
+  const note = el("span", { cls: "hint grow", text: "The result appears in the Event log" });
+  const [b, err] = actionButton("Scan memory", "", "Asking…", "Queued", "Couldn't ask for it. Try again.", async () => {
+    if (!pick.value) return;
+    note.textContent = await invoke("scan_memory", { pid: Number(pick.value) });
+  });
+  invoke("processes").then((list) => {
+    for (const p of list) pick.append(el("option", { text: `${p.name} (${p.pid})`, attrs: { value: String(p.pid) } }));
+  }).catch(() => { note.textContent = "Couldn't list the processes"; });
+  return block("Scan a process's memory", "Finds code that only exists in memory, such as a decrypted payload",
+    el("div", { cls: "row" }, pick, err, b), el("div", { cls: "row" }, note, el("button", { cls: "btn ghost", text: "Event log", attrs: { type: "button" }, on: { click: () => go("log") } })));
+}
+
+// A capture file analysed by the command-line tool as you (D-318).
+function captureBlock() {
+  const out = el("div", { cls: "stack" });
+  const [b, err] = actionButton("Choose file", "", "Analysing…", "Done", "Couldn't analyse it. Try again.", async () => {
+    const path = await invoke("choose_file");
+    if (!path) return;
+    const v = await invoke("analyze_capture", { path });
+    const rows = [el("div", { cls: "row" }, word(v.word), el("span", { cls: "hint grow", text: v.more > 0 ? `The first ${v.more} lines are not shown` : "" }))];
+    for (const l of v.lines) rows.push(el("div", { cls: "row dense" }, el("span", { cls: "mono", text: l })));
+    out.replaceChildren(...rows);
+  });
+  return block("Analyse a capture", "pcap or pcapng: TLS fingerprints, DNS and findings",
+    el("div", { cls: "row" }, el("span", { cls: "grow", text: "Choose a capture file (for example from Wireshark)" }), err, b), out);
 }
 
 async function renderProtection() {
@@ -543,7 +643,7 @@ async function renderProtection() {
   const pending = (label) => block(label, null, el("div", { cls: "row" }, el("span", { cls: "hint", text: "Checking…" })));
   const boot = pending("Boot records");
   const recovery = pending("Recovery");
-  show([...v.sections.map((s) => block(s.title, s.info || null, ...s.rows.map(checkRow))), boot, recovery]);
+  show([...v.sections.map((s) => block(s.title, s.info || null, ...s.rows.map(checkRow))), boot, recovery, undeleteBlock(), identifyBlock(), memoryBlock(), captureBlock()]);
   // The disk and WMI reads take a moment: each block fills in when its answer arrives.
   invoke("boot_records", { offset }).then((b) => boot.replaceWith(bootBlock(b)))
     .catch(() => boot.replaceWith(block("Boot records", null, el("div", { cls: "row" }, el("span", { cls: "hint tone-warn", text: "Couldn't check the boot records" })))));

@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use av_core::Verdict;
-use av_desktop_model::{machine, mark, view};
+use av_desktop_model::{machine, mark, tools, view};
 use av_ipc::app::{ScanAction, ScanKind};
 use av_ipc::{CallError, Endpoint, Request, Response};
 use serde::Serialize;
@@ -304,6 +304,65 @@ fn safe_argument(a: &str) -> bool {
 
 /// Runs `av-cli` next to this program elevated (a UAC prompt) with `args` and waits for it.
 fn elevated(s: &Service, args: &[&str]) -> Answer<()> {
+    let args: Vec<Arg<'_>> = args.iter().map(|a| Arg::Word(a)).collect();
+    elevated_args(s, &args)
+}
+
+/// One argument of an elevated command line, each kind with its own check (D-320).
+#[derive(Debug, Clone, Copy)]
+enum Arg<'a> {
+    /// A fixed word, number or id ([`safe_argument`]).
+    Word(&'a str),
+    /// An option name written in this program's source (`--to`), never from the web view.
+    Flag(&'static str),
+    /// A path the user picked ([`picked_path`], not ending in `\`), quoted.
+    Path(&'a str),
+    /// A drive (`C:`).
+    Drive(&'a str),
+    /// A shadow copy device (`\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopyN`).
+    Device(&'a str),
+    /// A name filter: letters, digits, space, `.`, `_`, `-`, not starting with `-`, quoted.
+    Text(&'a str),
+}
+
+impl Arg<'_> {
+    /// The argument as it goes onto the command line, or `None` when it fails its check.
+    fn render(self) -> Option<String> {
+        match self {
+            Self::Word(w) => safe_argument(w).then(|| w.to_owned()),
+            Self::Flag(f) => f
+                .strip_prefix("--")
+                .is_some_and(|n| {
+                    !n.is_empty() && n.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+                })
+                .then(|| f.to_owned()),
+            Self::Path(p) => (picked_path(p) && !p.ends_with('\\')).then(|| format!("\"{p}\"")),
+            Self::Drive(d) => {
+                let b = d.as_bytes();
+                (b.len() == 2
+                    && b.first().is_some_and(u8::is_ascii_alphabetic)
+                    && b.get(1) == Some(&b':'))
+                .then(|| d.to_owned())
+            }
+            Self::Device(d) => d
+                .strip_prefix("\\\\?\\GLOBALROOT\\Device\\HarddiskVolumeShadowCopy")
+                .is_some_and(|n| {
+                    !n.is_empty() && n.len() <= 10 && n.bytes().all(|b| b.is_ascii_digit())
+                })
+                .then(|| d.to_owned()),
+            Self::Text(t) => (!t.is_empty()
+                && t.len() <= 64
+                && !t.starts_with('-')
+                && t.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b" ._-".contains(&b)))
+            .then(|| format!("\"{t}\"")),
+        }
+    }
+}
+
+/// Runs `av-cli` next to this program elevated (a UAC prompt) with checked arguments and
+/// waits for it.
+fn elevated_args(s: &Service, args: &[Arg<'_>]) -> Answer<()> {
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, GetLastError};
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, INFINITE, WaitForSingleObject,
@@ -312,16 +371,20 @@ fn elevated(s: &Service, args: &[&str]) -> Answer<()> {
         SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
-    // Arguments are fixed words, numbers and vault ids ([A-Za-z0-9-], never starting with `-`):
-    // no quoting needed, nothing the web view could inject, and no value can reach the elevated
-    // command line as an option (audit B-18, D-279).
-    if !args.iter().all(|a| safe_argument(a)) {
+    // Every argument passes the check of its kind: fixed words, numbers and ids unquoted;
+    // picked paths and name filters quoted with no quote inside; nothing the web view could
+    // shape can reach the elevated command line as an option (audit B-18, D-279, D-320).
+    let Some(rendered) = args
+        .iter()
+        .map(|a| a.render())
+        .collect::<Option<Vec<String>>>()
+    else {
         return Err(failure("failed", "bad argument"));
-    }
+    };
     let wide = |t: &str| -> Vec<u16> { t.encode_utf16().chain(std::iter::once(0)).collect() };
     let cli = s.install.join("av-cli.exe");
     let file = wide(&cli.to_string_lossy());
-    let params = wide(&args.join(" "));
+    let params = wide(&rendered.join(" "));
     let verb = wide("runas");
     // SAFETY: SHELLEXECUTEINFOW is plain data; all zero is its empty value.
     let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
@@ -426,19 +489,20 @@ fn choose_folder(app: AppHandle) -> Answer<Option<String>> {
         .get_webview_window("main")
         .and_then(|w| w.hwnd().ok())
         .map(|h| h.0 as usize);
-    std::thread::spawn(move || pick_folder(owner))
+    std::thread::spawn(move || pick(owner, true))
         .join()
         .map_err(|_| failure("failed", "the folder picker failed"))?
 }
 
-fn pick_folder(owner: Option<usize>) -> Answer<Option<String>> {
+fn pick(owner: Option<usize>, folders: bool) -> Answer<Option<String>> {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
         CoTaskMemFree, CoUninitialize,
     };
     use windows::Win32::UI::Shell::{
-        FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
+        FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
+        SIGDN_FILESYSPATH,
     };
     let fail = |e: windows::core::Error| failure("failed", e.to_string());
     // SAFETY: COM initialised on this (new) thread and uninitialised before it ends; the
@@ -452,8 +516,13 @@ fn pick_folder(owner: Option<usize>) -> Answer<Option<String>> {
             let dialog: IFileOpenDialog =
                 CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).map_err(fail)?;
             let opts = dialog.GetOptions().map_err(fail)?;
+            let kind = if folders {
+                FOS_PICKFOLDERS
+            } else {
+                FOS_FILEMUSTEXIST
+            };
             dialog
-                .SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)
+                .SetOptions(opts | kind | FOS_FORCEFILESYSTEM)
                 .map_err(fail)?;
             let hwnd = owner.map(|h| HWND(h as *mut std::ffi::c_void));
             if dialog.Show(hwnd).is_err() {
@@ -471,6 +540,338 @@ fn pick_folder(owner: Option<usize>) -> Answer<Option<String>> {
         CoUninitialize();
         result
     }
+}
+
+/// A path the user picked, as the tools may receive it: an absolute DOS path (`C:\…`) or a
+/// UNC path (`\\server\share\…`), never one that could read as an option (D-318).
+fn picked_path(p: &str) -> bool {
+    let b = p.as_bytes();
+    let drive = b.len() >= 3
+        && b.first().is_some_and(u8::is_ascii_alphabetic)
+        && b.get(1) == Some(&b':')
+        && b.get(2) == Some(&b'\\');
+    let unc = p.starts_with("\\\\") && !p.starts_with("\\\\?\\") && !p.starts_with("\\\\.\\");
+    (drive || unc) && p.len() <= 4096 && !p.contains('"') && !p.contains('\0')
+}
+
+/// Most output read from a tool.
+const MAX_TOOL_OUTPUT: u64 = 4 * 1024 * 1024;
+
+/// Runs `av-cli` next to this program as the signed-in user (no elevation, no console window)
+/// and returns its exit code and bounded standard output; the hostile file is parsed in that
+/// process, never in this one (D-318).
+fn run_tool(s: &Service, args: &[&std::ffi::OsStr]) -> Answer<(i32, String)> {
+    use std::io::Read;
+    use std::os::windows::process::CommandExt;
+    /// `CREATE_NO_WINDOW`.
+    const NO_WINDOW: u32 = 0x0800_0000;
+    let mut child = std::process::Command::new(s.install.join("av-cli.exe"))
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(NO_WINDOW)
+        .spawn()
+        .map_err(|e| failure("failed", format!("could not start the command line: {e}")))?;
+    let mut out = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        stdout
+            .take(MAX_TOOL_OUTPUT)
+            .read_to_end(&mut out)
+            .map_err(|e| failure("failed", e.to_string()))?;
+    }
+    // Output beyond the bound is not read: end the tool instead of waiting on a full pipe.
+    if u64::try_from(out.len()).unwrap_or(u64::MAX) >= MAX_TOOL_OUTPUT {
+        let _ = child.kill();
+    }
+    let status = child.wait().map_err(|e| failure("failed", e.to_string()))?;
+    Ok((
+        status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out).into_owned(),
+    ))
+}
+
+/// Identifies the ransomware family from the files in a folder the user picked (offline,
+/// read-only; D-318).
+#[tauri::command(async)]
+fn identify_ransomware(app: AppHandle, path: String) -> Answer<tools::IdentifyView> {
+    if !picked_path(&path) {
+        return Err(failure("failed", "not a folder path"));
+    }
+    let (code, text) = run_tool(
+        &state(&app).service,
+        &[
+            "recover".as_ref(),
+            "identify".as_ref(),
+            "--jsonl".as_ref(),
+            "--".as_ref(),
+            path.as_ref(),
+        ],
+    )?;
+    if code != 0 {
+        return Err(failure(
+            "failed",
+            format!("the identification ended with {code}"),
+        ));
+    }
+    tools::identify(&text).map_err(|e| failure("failed", e))
+}
+
+/// Analyses a capture file the user picked (TLS fingerprints, DNS, findings against the
+/// installed indicator lists, if any; D-318).
+#[tauri::command(async)]
+fn analyze_capture(app: AppHandle, path: String) -> Answer<tools::CaptureView> {
+    if !picked_path(&path) {
+        return Err(failure("failed", "not a file path"));
+    }
+    let s = &state(&app).service;
+    let lists = s.install.join("net-lists");
+    let mut args: Vec<&std::ffi::OsStr> = vec!["net".as_ref(), "pcap".as_ref()];
+    if lists.is_dir() {
+        args.push("--lists".as_ref());
+        args.push(lists.as_os_str());
+    }
+    args.push("--".as_ref());
+    args.push(path.as_ref());
+    let (code, text) = run_tool(s, &args)?;
+    Ok(tools::capture(code, &text))
+}
+
+/// The Windows "Save as" picker for a recovered file, suggesting `name` (its separators and
+/// stream colons removed).
+#[tauri::command(async)]
+fn choose_save(app: AppHandle, name: String) -> Answer<Option<String>> {
+    let owner = app
+        .get_webview_window("main")
+        .and_then(|w| w.hwnd().ok())
+        .map(|h| h.0 as usize);
+    let name: String = name
+        .chars()
+        .filter(|c| !matches!(c, '\\' | '/' | ':' | '"') && !c.is_control())
+        .take(200)
+        .collect();
+    std::thread::spawn(move || pick_save(owner, &name))
+        .join()
+        .map_err(|_| failure("failed", "the save picker failed"))?
+}
+
+fn pick_save(owner: Option<usize>, name: &str) -> Answer<Option<String>> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        CoTaskMemFree, CoUninitialize,
+    };
+    use windows::Win32::UI::Shell::{
+        FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FileSaveDialog, IFileSaveDialog,
+        SIGDN_FILESYSPATH,
+    };
+    let fail = |e: windows::core::Error| failure("failed", e.to_string());
+    // SAFETY: as in `pick`: COM initialised and uninitialised on this thread, reference-counted
+    // objects released by `Drop`, the returned string freed with CoTaskMemFree once copied.
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+            .ok()
+            .map_err(fail)?;
+        let result = (|| -> Answer<Option<String>> {
+            let dialog: IFileSaveDialog =
+                CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).map_err(fail)?;
+            let opts = dialog.GetOptions().map_err(fail)?;
+            dialog
+                .SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT)
+                .map_err(fail)?;
+            if !name.is_empty() {
+                dialog
+                    .SetFileName(&windows::core::HSTRING::from(name))
+                    .map_err(fail)?;
+            }
+            let hwnd = owner.map(|h| HWND(h as *mut std::ffi::c_void));
+            if dialog.Show(hwnd).is_err() {
+                return Ok(None);
+            }
+            let item = dialog.GetResult().map_err(fail)?;
+            let path = item.GetDisplayName(SIGDN_FILESYSPATH).map_err(fail)?;
+            let text = path
+                .to_string()
+                .map_err(|e| failure("failed", e.to_string()));
+            CoTaskMemFree(Some(path.0 as *const std::ffi::c_void));
+            text.map(Some)
+        })();
+        CoUninitialize();
+        result
+    }
+}
+
+/// Copies a file out of a shadow copy into a new file (elevated `av-cli recover shadow-copy`,
+/// a UAC prompt; D-320).
+#[tauri::command(async)]
+fn restore_from_shadow(app: AppHandle, device: String, path: String, to: String) -> Answer<()> {
+    elevated_args(
+        &state(&app).service,
+        &[
+            Arg::Word("recover"),
+            Arg::Word("shadow-copy"),
+            Arg::Flag("--shadow"),
+            Arg::Device(&device),
+            Arg::Flag("--path"),
+            Arg::Path(&path),
+            Arg::Flag("--to"),
+            Arg::Path(&to),
+        ],
+    )
+}
+
+/// Most list output read back from the elevated run.
+const MAX_LIST_FILE: u64 = 16 * 1024 * 1024;
+
+/// Lists the deleted files of a drive (elevated `av-cli recover undelete list --out`, a UAC
+/// prompt): the list is written to a new file in this user's temporary folder and read back
+/// here (D-320).
+#[tauri::command(async)]
+fn undelete_list(
+    app: AppHandle,
+    drive: String,
+    name: Option<String>,
+) -> Answer<tools::DeletedView> {
+    use std::io::Read;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let out = std::env::temp_dir().join(format!(
+        "openav-undelete-{}-{nanos}.jsonl",
+        std::process::id()
+    ));
+    let out_text = out.to_string_lossy().into_owned();
+    let mut args = vec![
+        Arg::Word("recover"),
+        Arg::Word("undelete"),
+        Arg::Word("list"),
+        Arg::Flag("--volume"),
+        Arg::Drive(&drive),
+        Arg::Flag("--jsonl"),
+        Arg::Flag("--out"),
+        Arg::Path(&out_text),
+    ];
+    if let Some(n) = name.as_deref().filter(|n| !n.is_empty()) {
+        args.push(Arg::Flag("--name"));
+        args.push(Arg::Text(n));
+    }
+    let ran = elevated_args(&state(&app).service, &args);
+    let mut text = String::new();
+    let read =
+        std::fs::File::open(&out).and_then(|f| f.take(MAX_LIST_FILE).read_to_string(&mut text));
+    let _ = std::fs::remove_file(&out);
+    ran?;
+    read.map_err(|e| failure("failed", format!("the list could not be read back: {e}")))?;
+    tools::deleted(&text).map_err(|e| failure("failed", e))
+}
+
+/// Extracts one deleted file into a new file (elevated `av-cli recover undelete extract`, a UAC
+/// prompt; D-320).
+#[tauri::command(async)]
+fn undelete_extract(
+    app: AppHandle,
+    drive: String,
+    record: u64,
+    sequence: u16,
+    to: String,
+) -> Answer<()> {
+    let (record, sequence) = (record.to_string(), sequence.to_string());
+    elevated_args(
+        &state(&app).service,
+        &[
+            Arg::Word("recover"),
+            Arg::Word("undelete"),
+            Arg::Word("extract"),
+            Arg::Flag("--volume"),
+            Arg::Drive(&drive),
+            Arg::Flag("--record"),
+            Arg::Word(&record),
+            Arg::Flag("--sequence"),
+            Arg::Word(&sequence),
+            Arg::Flag("--to"),
+            Arg::Path(&to),
+        ],
+    )
+}
+
+#[derive(Debug, Serialize)]
+struct ProcessRow {
+    pid: u32,
+    name: String,
+}
+
+/// Most processes listed.
+const MAX_PROCESSES: usize = 2000;
+
+/// The running processes (a ToolHelp snapshot, as the user), sorted by name, for the memory
+/// scan picker (D-319).
+#[tauri::command(async)]
+fn processes() -> Answer<Vec<ProcessRow>> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    // SAFETY: a snapshot handle checked against INVALID_HANDLE_VALUE and closed once below.
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap == INVALID_HANDLE_VALUE {
+        return Err(failure("failed", "could not list the processes"));
+    }
+    let mut rows = Vec::new();
+    // SAFETY: PROCESSENTRY32W is plain data; all zero is a valid value before dwSize is set.
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = u32::try_from(std::mem::size_of::<PROCESSENTRY32W>()).unwrap_or(0);
+    // SAFETY: `snap` is a valid snapshot and `entry` a properly sized entry.
+    let mut more = unsafe { Process32FirstW(snap, &mut entry) } != 0;
+    while more && rows.len() < MAX_PROCESSES {
+        // The name is NUL-terminated inside its fixed array; never read past the array.
+        let len = entry
+            .szExeFile
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(entry.szExeFile.len());
+        let name = String::from_utf16_lossy(entry.szExeFile.get(..len).unwrap_or_default());
+        // pid 0 (idle) and 4 (System) are not user processes.
+        if entry.th32ProcessID > 4 {
+            rows.push(ProcessRow {
+                pid: entry.th32ProcessID,
+                name,
+            });
+        }
+        // SAFETY: as above.
+        more = unsafe { Process32NextW(snap, &mut entry) } != 0;
+    }
+    // SAFETY: closes the snapshot handle opened above, once.
+    unsafe { CloseHandle(snap) };
+    rows.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then(a.pid.cmp(&b.pid))
+    });
+    Ok(rows)
+}
+
+/// Asks the service's memory scanner to scan one process (D-319); the result is recorded in
+/// the event log.
+#[tauri::command(async)]
+fn scan_memory(app: AppHandle, pid: u32) -> Answer<String> {
+    match state(&app).service.call(&Request::ScanMemory { pid })? {
+        Response::Done { message } => Ok(message),
+        _ => Err(unexpected("scan_memory")),
+    }
+}
+
+/// The Windows file picker (a file, not a folder).
+#[tauri::command(async)]
+fn choose_file(app: AppHandle) -> Answer<Option<String>> {
+    let owner = app
+        .get_webview_window("main")
+        .and_then(|w| w.hwnd().ok())
+        .map(|h| h.0 as usize);
+    std::thread::spawn(move || pick(owner, false))
+        .join()
+        .map_err(|_| failure("failed", "the file picker failed"))?
 }
 
 #[derive(Debug, Serialize)]
@@ -529,7 +930,7 @@ fn settings(app: AppHandle) -> Answer<Settings> {
 #[tauri::command(async)]
 fn set_switch(app: AppHandle, key: String, on: bool) -> Answer<Settings> {
     let key = match key.as_str() {
-        "respond" | "terminate" | "rollback" | "block-network" => key,
+        "respond" | "terminate" | "rollback" | "block-network" | "network" => key,
         _ => return Err(failure("failed", "unknown switch")),
     };
     elevated(
@@ -965,6 +1366,15 @@ pub fn main() -> ExitCode {
             take_baseline,
             shadow_copies,
             verify_log,
+            identify_ransomware,
+            analyze_capture,
+            choose_file,
+            processes,
+            scan_memory,
+            choose_save,
+            restore_from_shadow,
+            undelete_list,
+            undelete_extract,
             open_source,
             tray_view,
             alert_view,
@@ -1067,6 +1477,70 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn every_argument_kind_is_checked() {
+        let ok = [
+            (Arg::Word("recover"), "recover"),
+            (Arg::Flag("--to"), "--to"),
+            (
+                Arg::Path("C:\\Users\\u\\a b.docx"),
+                "\"C:\\Users\\u\\a b.docx\"",
+            ),
+            (Arg::Drive("D:"), "D:"),
+            (
+                Arg::Device("\\\\?\\GLOBALROOT\\Device\\HarddiskVolumeShadowCopy12"),
+                "\\\\?\\GLOBALROOT\\Device\\HarddiskVolumeShadowCopy12",
+            ),
+            (Arg::Text("report 2026.docx"), "\"report 2026.docx\""),
+        ];
+        for (a, want) in ok {
+            assert_eq!(a.render().as_deref(), Some(want), "{a:?}");
+        }
+        for bad in [
+            Arg::Flag("-x"),
+            Arg::Flag("--To"),
+            Arg::Path("C:\\dir\\"),
+            Arg::Path("-C:\\x"),
+            Arg::Drive("C"),
+            Arg::Drive("1:"),
+            Arg::Drive("C:\\"),
+            Arg::Device("\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1"),
+            Arg::Device("\\\\?\\GLOBALROOT\\Device\\HarddiskVolumeShadowCopy1 x"),
+            Arg::Text("-x"),
+            Arg::Text("a\"b"),
+            Arg::Text("a&b"),
+            Arg::Text(""),
+        ] {
+            assert_eq!(bad.render(), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn picked_paths_never_read_as_options() {
+        for ok in [
+            "C:\\Users\\u\\Desktop",
+            "d:\\x.pcap",
+            "\\\\server\\share\\a",
+        ] {
+            assert!(picked_path(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "-x",
+            "--lists",
+            "C:",
+            "C:x",
+            "relative\\x",
+            "\\\\?\\C:\\x",
+            "\\\\.\\PhysicalDrive0",
+            "C:\\a\"b",
+            "C:\\a\0b",
+        ] {
+            assert!(!picked_path(bad), "{bad}");
+        }
+        assert!(!picked_path(&format!("C:\\{}", "a".repeat(4096))));
     }
 
     #[test]

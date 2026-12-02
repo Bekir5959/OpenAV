@@ -255,7 +255,10 @@ pub fn authorize(request: &Request, client: &ClientIdentity) -> Result<(), Denie
         // Reading the whole event log or the system disk costs work: interactive clients only
         // (Phase 12 WP F, D-314, D-315).
         | Request::VerifyLog
-        | Request::BootStatus => {
+        | Request::BootStatus
+        // A memory scan costs the scanner's per-minute budget and reveals only a verdict
+        // (D-319).
+        | Request::ScanMemory { .. } => {
             matches!(client.role, ClientRole::Cli | ClientRole::Agent)
         }
         // Restoring or deleting a vault entry and trusting a file weaken protection:
@@ -392,6 +395,7 @@ mod tests {
             },
             Request::VerifyLog,
             Request::BootStatus,
+            Request::ScanMemory { pid: 7 },
         ];
         let weakening = [
             Request::VaultRestore { id: "a".into() },

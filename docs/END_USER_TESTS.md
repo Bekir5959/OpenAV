@@ -25,6 +25,8 @@ protected and watched folders).
 | A2 | Open Overview | Today's figures, an empty "To review" list, and a Protection section that lists only components that are off or degraded. |
 | A3 | Settings → About | Version, GNU AGPL-3.0-or-later, source link, definitions fingerprint. |
 | A4 | `av-cli service status` | `running`, components listed, `log intact`. |
+| A5 | Open Protection | Network exposure, Script scanning and Secure Boot checks, each with its reason ("Unknown" with the reason where Windows did not answer); Boot records and Recovery fill in after a moment. |
+| A6 | Event log → Verify log | "The event log is intact: every record up to number N checks out". |
 
 ## B. Viruses and malicious files
 
@@ -59,7 +61,7 @@ dist\test-tools\av-sim.exe ransom-sim --i-am-in-a-vm --dir $t --undo
 | C2 | The same with Settings → Response switches off (passive) | Detected and reported (indicators, response record "allowed: none"), but nothing stopped. `--verify` fails until you run `--undo`. |
 | C3 | Two processes: add `--children 2` | Both children stopped; the rollback covers both. |
 | C4 | Unpaced (no `--pace-ms`) | Finished before detection: the rollback still restores the files after the fact. |
-| C5 | Recovery (`av-cli recover shadows`, `av-cli recover identify <note file>`) | Shadow copies listed, the family identified where known. |
+| C5 | Protection → Recovery: the shadow copies; "Restore a file" on one, type the file's path, choose where to save (UAC). Protection → Deleted files → "Find deleted files" on the drive (UAC), "Recover" one. Protection → Identify ransomware → choose the folder with the encrypted files and the note. | Shadow copies listed (or "No shadow copies"); the restored copy is saved where you chose; deleted files listed by what can be recovered; the family identified where known, with the disclaimer. |
 
 ## D. Behaviour (living-off-the-land tricks)
 
@@ -87,7 +89,7 @@ dist\test-tools\av-sim.exe run-key --i-am-in-a-vm --dir $d --undo
 
 ## F. Network
 
-The network monitor runs from the command line in this build (the service does not host it yet).
+The service can run the network monitor itself: Settings → "Watch network connections" (UAC). It reads the indicator lists from `C:\ProgramData\OpenAV\net-lists\*.txt` (copy the test list there first, then switch it on, or switch it off and on again after changing the lists). List hits appear in the Event log as `net.finding`. The command-line monitor below still works beside it, and is needed for TLS fingerprints (`--tls`).
 No third-party indicator list is shipped; make a test list:
 
 ```powershell
@@ -101,8 +103,10 @@ Resolve-DnsName openav-test.example                  # NXDOMAIN is fine: the que
 | # | Do | Expect |
 |---|---|---|
 | F1 | The steps above | A finding for the process that asked (PowerShell), `NET-TEST-DOMAIN`, score 50 → Suspicious. |
+| F1b | With the test list in `C:\ProgramData\OpenAV\net-lists\` and Settings → "Watch network connections" on, repeat the DNS query of F1 (no terminal monitor needed) | Overview: "network monitor" in the running sentence. Event log: a `net.finding` warning for the process, `NET-TEST-DOMAIN`. |
+| F5 | Protection → Analyse a capture → choose a pcap/pcapng file | The tool's lines (TLS ClientHellos, DNS, findings when lists are installed next to av-cli in `net-lists`), "Nothing found" / "Findings" / "Malicious". |
 | F2 | Browse a few HTTPS sites during `net watch --tls` | TLS facts (SNI, JA3, JA4) with `--events`; no findings without list hits. |
-| F3 | `av-cli net exposure` | SMBv1, Remote Desktop without NLA, SMB signing: each Exposed / Not exposed / Unknown. Nothing is changed. |
+| F3 | Protection → Network exposure (or `av-cli net exposure`) | SMBv1, Remote Desktop without NLA, SMB signing: each Fine / Needs attention / Unknown with the reason. An exposed SMBv1 or Remote Desktop also shows on the Overview. Nothing is changed. |
 | F4 | `av-cli net watch --lists $l --contain` and repeat F1 | The process's network access is blocked until the run ends (WFP dynamic session). |
 
 ## G. USB, downloads, archives
@@ -125,11 +129,12 @@ Resolve-DnsName openav-test.example                  # NXDOMAIN is fine: the que
 
 | # | Do | Expect |
 |---|---|---|
-| I1 | `av-cli boot baseline --disk 0 --out C:\ProgramData\OpenAV\boot.baseline --key C:\ProgramData\OpenAV\boot.key --new-key` (elevated), then `av-cli boot check --disk 0 --baseline C:\ProgramData\OpenAV\boot.baseline --key C:\ProgramData\OpenAV\boot.key` | Baseline saved; the check reports no difference. `av-cli boot secureboot` shows the Secure Boot state. |
+| I1 | Protection → Boot records → "Take baseline" (UAC prompt), then open Protection again | "Disk 0 · baseline taken just now", "Unchanged". Secure Boot's state is in the Secure Boot section. The command line keeps its own baselines for other disks: `av-cli boot baseline --disk N --out … --key … --new-key`. |
 
 ## J. Known limits of this build
 
-- **Remote analysis:** CAPE detonation and the AI analyst are configured from the command line (`av-cli consent`) unless the desktop app's newer Remote analysis screen is present in your build.
+- **Remote analysis:** CAPE detonation and the AI analyst are configured from the command line (`av-cli consent`, `detonate`, `analyze`): they need an endpoint configuration with your own server (D-317).
+- **Command line only (D-317, D-321):** TLS fingerprints from the packet capture (`av-cli net watch --tls`) and containment of one process by hand (`av-cli net contain`); the app's network monitor watches connections and DNS only and responds through the guard's "Cut a suspicious process's network access" switch. The app's Boot records check reads disk 0 only. Network findings are in the Event log, not in Findings (which lists files).
 - **Shared computers:** findings are visible to every user of the app on the same PC (T-412). From the integration branch on, another user's scan cannot be paused or stopped (audit A-3).
 - **The minifilter:** optional and test-signed; Driver Verifier is still open (D-268).
 - **The tray popup:** whether it closes when you click elsewhere is checked by hand only (D-312). Please note what you see.

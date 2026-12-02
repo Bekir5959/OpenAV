@@ -139,3 +139,87 @@ fn shadow_copies_are_listed_or_the_reason_is_given() {
         other => panic!("{other:?}"),
     }
 }
+
+#[test]
+fn a_memory_scan_request_says_why_it_cannot_run() {
+    // Default configuration: the guard and its memory feed are off.
+    let inst = Install::new();
+    let core = inst.start();
+    assert!(
+        authorize(
+            &Request::ScanMemory { pid: 1 },
+            &client(ClientRole::Watchdog, true)
+        )
+        .is_err()
+    );
+    assert!(Request::ScanMemory { pid: 0 }.validate().is_err());
+    let r = ask(
+        &core,
+        &client(ClientRole::Agent, false),
+        Request::ScanMemory {
+            pid: std::process::id(),
+        },
+    );
+    match r {
+        Response::Error { code, message } => {
+            assert_eq!(code, "failed");
+            assert!(
+                message.contains("off") || message.contains("process"),
+                "{message}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn the_network_monitor_is_a_switch_and_a_component() {
+    use av_ipc::app::Switch;
+    let inst = Install::new();
+    let core = inst.start();
+    let loops = av_service::host::run(&core);
+    let admin = client(ClientRole::Cli, true);
+    assert!(
+        authorize(
+            &Request::SetSwitch {
+                switch: Switch::NetworkMonitor,
+                on: true
+            },
+            &client(ClientRole::Agent, false)
+        )
+        .is_err()
+    );
+    let Response::Settings(before) = ask(&core, &admin, Request::Settings) else {
+        panic!("settings");
+    };
+    assert!(!before.network, "off by default");
+    let on = Request::SetSwitch {
+        switch: Switch::NetworkMonitor,
+        on: true,
+    };
+    let Response::Settings(after) = ask(&core, &admin, on) else {
+        panic!("set_switch");
+    };
+    assert!(after.network);
+    let text = std::fs::read_to_string(inst.data.join("config").join("service.toml")).unwrap();
+    assert!(text.contains("[network]\nenabled = true"), "{text}");
+    // Off Windows the component says why it does not run, never "running".
+    common::wait_until(
+        std::time::Duration::from_secs(30),
+        "the network component",
+        || {
+            core.status().components.iter().any(|c| {
+                c.name == "network"
+                    && if cfg!(windows) {
+                        c.state != "disabled"
+                    } else {
+                        c.state == "disabled"
+                            && c.reason
+                                .as_deref()
+                                .is_some_and(|r| r.contains("Windows only"))
+                    }
+            })
+        },
+    );
+    loops.stop();
+}

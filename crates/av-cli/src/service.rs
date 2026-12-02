@@ -474,7 +474,7 @@ pub fn render(action: &Action, response: &Response, json: bool) -> Rendered {
                 json!({"type": "service_settings", "switches": sw}).to_string()
             } else {
                 format!(
-                    "respond={} realtime={} devices={} guard={} terminate={} block_network={} memory_scan={} driver={} driver_enforce={}",
+                    "respond={} realtime={} devices={} guard={} terminate={} block_network={} memory_scan={} driver={} driver_enforce={} network={}",
                     sw.respond,
                     sw.realtime,
                     sw.devices,
@@ -483,7 +483,8 @@ pub fn render(action: &Action, response: &Response, json: bool) -> Rendered {
                     sw.block_network,
                     sw.memory_scan,
                     sw.driver,
-                    sw.driver_enforce
+                    sw.driver_enforce,
+                    sw.network
                 )
             });
         }

@@ -49,6 +49,7 @@ pub mod install;
 pub mod integrity;
 pub mod machine;
 pub mod memscan;
+pub mod netmon;
 pub mod platform;
 pub mod realtime;
 pub mod response;

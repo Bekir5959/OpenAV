@@ -134,6 +134,12 @@ pub enum Request {
     BootBaseline,
     /// The shadow copies of this machine (any verified client; D-316).
     ShadowCopies,
+    /// Queues a memory scan of one process for the service's memory scanner (agent or CLI;
+    /// D-319); the result is an event log record.
+    ScanMemory {
+        /// Process id.
+        pid: u32,
+    },
     /// An alarm observed by the watchdog while the service was unreachable (watchdog image
     /// only).
     ReportAlarm {
@@ -392,6 +398,8 @@ impl Request {
             | Self::BootStatus
             | Self::BootBaseline
             | Self::ShadowCopies => Ok(()),
+            Self::ScanMemory { pid } if *pid == 0 => Err("bad process id".into()),
+            Self::ScanMemory { .. } => Ok(()),
             Self::VaultRestore { id } | Self::VaultDelete { id } => {
                 if id.is_empty()
                     || id.len() > 64
@@ -453,6 +461,7 @@ impl Request {
             Self::BootStatus => "boot_status",
             Self::BootBaseline => "boot_baseline",
             Self::ShadowCopies => "shadow_copies",
+            Self::ScanMemory { .. } => "scan_memory",
         }
     }
 }
@@ -639,6 +648,7 @@ mod tests {
             Request::BootStatus,
             Request::BootBaseline,
             Request::ShadowCopies,
+            Request::ScanMemory { pid: 4242 },
         ] {
             let b = encode_request(&r).unwrap();
             assert_eq!(decode_request(&b).unwrap(), r, "{}", r.verb());
@@ -790,6 +800,7 @@ mod tests {
                     volume: "\\\\?\\Volume{2}\\".into(),
                     created: Some(1_700_000_000),
                     client_accessible: true,
+                    device: "\\\\?\\GLOBALROOT\\Device\\HarddiskVolumeShadowCopy3".into(),
                 }],
             },
         ] {

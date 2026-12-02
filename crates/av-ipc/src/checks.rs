@@ -160,11 +160,18 @@ pub struct ShadowCopy {
     pub created: Option<i64>,
     /// Shown as "Previous Versions" in Explorer.
     pub client_accessible: bool,
+    /// The snapshot's device (`\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopyN`), for
+    /// restoring a file from it (D-320).
+    #[serde(default)]
+    pub device: String,
 }
 
 impl Bounded for ShadowCopy {
     fn check(&self) -> Result<(), String> {
-        if self.id.len() > MAX_SHORT || self.volume.len() > MAX_SHORT {
+        if self.id.len() > MAX_SHORT
+            || self.volume.len() > MAX_SHORT
+            || self.device.len() > MAX_SHORT
+        {
             return Err("shadow copy text too long".into());
         }
         Ok(())
@@ -213,6 +220,7 @@ mod tests {
             volume: String::new(),
             created: None,
             client_accessible: true,
+            device: String::new(),
         };
         assert!(s.check().is_err());
         let l = LogCheck {

@@ -831,6 +831,16 @@ pub fn protection(
         "Pre-execution checks",
         &mut running,
     );
+    // The network monitor (D-321), when the service has one.
+    if component(s, "network").is_some() {
+        layer(
+            "Network monitor",
+            component(s, "network"),
+            Some(("Settings", "settings")),
+            "Network monitor",
+            &mut running,
+        );
+    }
     // Script scanning is the AMSI provider registered with Windows (D-313).
     let script = posture.and_then(|p| p.iter().find(|c| c.id == "script_scanning"));
     match script.map(|c| c.state) {
@@ -1245,6 +1255,12 @@ pub fn switch_rows(sw: &Switches) -> Vec<SwitchRow> {
             title: "Cut a suspicious process's network access",
             hint: "With the Windows Filtering Platform",
             on: sw.block_network,
+        },
+        SwitchRow {
+            key: "network",
+            title: "Watch network connections",
+            hint: "Matches connections and DNS against the indicator lists; findings go to the Event log",
+            on: sw.network,
         },
     ]
 }
@@ -1688,6 +1704,21 @@ mod tests {
         assert_eq!(p.rows[0].action, Some(("Settings", "settings")));
         assert_eq!(p.rows[3].state, "Not reported by the service");
         assert_eq!(p.rows[4].action, Some(("Open", "protection")));
+        // A running network monitor joins the sentence; one that is off is a row.
+        let mut with_net = s.clone();
+        with_net.components.push(comp("network", "running"));
+        assert_eq!(
+            protection(&with_net, &sw, None).healthy,
+            "File scanning, USB scanning and network monitor are running"
+        );
+        with_net.components.pop();
+        with_net.components.push(comp("network", "disabled"));
+        assert!(
+            protection(&with_net, &sw, None)
+                .rows
+                .iter()
+                .any(|r| r.name == "Network monitor" && r.state == "Off")
+        );
 
         // With the posture: a registered provider runs; an exposed service is a warning.
         let check = |id: &str, group, state, warning| av_ipc::checks::Check {
@@ -1827,6 +1858,7 @@ mod tests {
         );
         let rows = switch_rows(&Switches {
             guard: true,
+            network: true,
             ..Default::default()
         });
         assert_eq!(
@@ -1834,7 +1866,7 @@ mod tests {
                 .filter(|r| r.on)
                 .map(|r| r.key)
                 .collect::<Vec<_>>(),
-            vec!["rollback"]
+            vec!["rollback", "network"]
         );
         let about = about("0.0.1", None);
         assert_eq!(about[1].value, "GNU AGPL-3.0-or-later");
