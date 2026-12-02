@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use av_behavior::builtin::builtin_rules;
-use av_behavior::win::{device_map, run_etw_sensor};
+use av_behavior::win::{device_map, run_etw_sensor, run_etw_sensor_ticking};
 use av_behavior::{Engine, EngineConfig, EtwConfig, EventKind};
 
 #[derive(Debug, Clone)]
@@ -267,4 +267,31 @@ fn all_simulators_are_detected() {
         "acceptance failures:\n{}",
         failures.join("\n")
     );
+}
+
+/// Phase 9.5 WP 0: the ETW pump calls its tick about once a second whether or not events
+/// arrive, so time-driven work (deferred rollbacks, progress counters) never waits for an event.
+#[test]
+#[ignore = "needs administrator + ETW; run by the dedicated CI step"]
+fn the_etw_sensor_ticks_about_once_a_second() {
+    let ticks = AtomicU64::new(0);
+    let stop = AtomicBool::new(false);
+    let cfg = EtwConfig {
+        session_name: "av-sim-acceptance-tick".to_owned(),
+        max_duration: Some(Duration::from_secs(5)),
+        ..EtwConfig::default()
+    };
+    let started = Instant::now();
+    run_etw_sensor_ticking(
+        &cfg,
+        &mut |_| true,
+        &mut || {
+            ticks.fetch_add(1, Ordering::Relaxed);
+        },
+        &stop,
+    )
+    .unwrap();
+    let n = ticks.load(Ordering::Relaxed);
+    let secs = started.elapsed().as_secs();
+    assert!(n >= 3 && n <= secs + 1, "{n} ticks in {secs} s");
 }
