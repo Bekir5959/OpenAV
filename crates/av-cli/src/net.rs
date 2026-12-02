@@ -1185,6 +1185,8 @@ mod tests {
             smb1_client_driver_start: Ok(None),
             rdp_deny_connections: Ok(Some(1)),
             rdp_user_authentication: Ok(Some(1)),
+            rdp_policy_deny_connections: Ok(None),
+            rdp_policy_user_authentication: Ok(None),
             smb_require_signing: Ok(Some(0)),
         };
         // Info-level advice alone (signing) keeps 0.

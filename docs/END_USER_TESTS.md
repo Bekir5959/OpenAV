@@ -134,8 +134,11 @@ Resolve-DnsName openav-test.example                  # NXDOMAIN is fine: the que
 
 ## J. Known limits of this build
 
+- **Local sandbox analysis:** Windows Sandbox (`av-cli detonate --sandbox windows`) and the local CAPE VM (`tools/windows/cape-vm/`) are tested by the procedure in `docs/WSB_PLAN.md` §6 and the CAPE VM README, not in this list.
 - **Remote analysis:** set up in Settings → Remote analysis with your own CAPE server and/or AI analyst key (D-322); nothing is sent before you grant a consent there. "Submit to sandbox" / "Ask AI analyst" appear on a finding while the consent is granted and the file is still at its place.
 - **Command line only (D-317, D-321):** TLS fingerprints from the packet capture (`av-cli net watch --tls`) and containment of one process by hand (`av-cli net contain`); the app's network monitor watches connections and DNS only and responds through the guard's "Cut a suspicious process's network access" switch. The app's Boot records check reads disk 0 only. Network findings are in the Event log, not in Findings (which lists files).
 - **Shared computers:** findings are visible to every user of the app on the same PC (T-412). From the integration branch on, another user's scan cannot be paused or stopped (audit A-3).
 - **The minifilter:** optional and test-signed; Driver Verifier is still open (D-268).
+- **Administrator actions** (Restore, Trust, Take baseline, Settings, the CAPE VM steps) work only
+  in the installed copy under `C:\Program Files\OpenAV`; from `dist\` the app says so (D-327).
 - **The tray popup:** whether it closes when you click elsewhere is checked by hand only (D-312). Please note what you see.

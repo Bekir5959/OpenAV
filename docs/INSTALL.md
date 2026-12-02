@@ -99,6 +99,35 @@ security: use a test computer only.
 3. Driver Verifier (`verifier /standard /driver openav.sys`, then a reboot) is the one Phase 10
    check that is still open (D-268).
 
+## 5b. Optional: local sandbox analysis
+
+Two opt-in ways to run a suspicious file in isolation on this PC (`docs/WSB_PLAN.md`); both
+need Windows 10/11 Pro, Enterprise or Education and a consent you grant first
+(`av-cli consent --config <cfg> grant <scope> --accept`):
+
+- **Windows Sandbox** (quick): enable it once with
+  `Enable-WindowsOptionalFeature -Online -FeatureName Containers-DisposableClientVM -All` and
+  restart; then `av-cli detonate --sandbox windows --config <cfg> <file>` (scope
+  `local-sandbox`). The manual test is `docs/WSB_PLAN.md` §6.
+- **Local CAPE VM** (thorough, 1.5–3 hours of setup): follow
+  `tools\windows\cape-vm\README.md`; it ends with a configuration for
+  `av-cli detonate --config <cfg> <file>` (scope `cape-upload`). `install.ps1` copies the
+  scripts to `C:\Program Files\OpenAV\cape-vm\`, and the app runs them from Settings → Remote
+  analysis → Local CAPE VM (each step through UAC). The VM size follows the PC: **Balanced**
+  (default) takes about a third of the RAM plus 5 points and a matching share of the logical
+  processors, **Max** about 60 % of the RAM and all logical processors but one; the PC always keeps
+  at least 4 GB, and the VM gets at least 3 GB (a PC below about 7 GB is refused). Below 8 GB for
+  the VM the scripts warn and continue (slower analysis; a Windows 10 analysis guest fits better
+  than Windows 11). Resize any time with the app's Resize or `08-resize.ps1`. You supply the
+  Ubuntu ISO and the Windows ISO and licence for the analysis guest (Microsoft's evaluation edition
+  works); nothing is downloaded or bundled for you.
+
+Administrator actions in the app (UAC) run only from the installed copy in
+`C:\Program Files\OpenAV`; started from `dist\` or a build folder, the app refuses them (D-327).
+
+`av-cli detonate --config <cfg> --preflight [--sandbox windows]` says whether a backend can run
+and why not.
+
 ## 6. Uninstall
 
 Elevated PowerShell:
@@ -110,6 +139,9 @@ powershell -ExecutionPolicy Bypass -File tools\windows\uninstall.ps1 -RemoveData
 
 The service refuses to be stopped without authorisation (self-protection), so the script runs
 `av-cli service authorise-stop` first. If you installed the driver, add `-Driver <package>`.
+The local CAPE VM, if you set one up, is not removed: delete the VM and its disk in Hyper-V
+Manager, the switch (`Remove-VMSwitch OpenAV-CAPE-Internal`) and
+`%LOCALAPPDATA%\OpenAV\cape-vm` (`tools\windows\cape-vm\README.md`, "Start over").
 
 ## 7. Troubleshooting
 

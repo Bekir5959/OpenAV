@@ -7,7 +7,7 @@
 //! |---|---|---|
 //! | `EXPOSURE-SMB1-SERVER` | the SMBv1 server driver (`srv`) is installed and not disabled, and `LanmanServer\Parameters\SMB1` is not 0 (absent = enabled) | warning |
 //! | `EXPOSURE-SMB1-CLIENT` | the SMBv1 client driver (`mrxsmb10`) is installed and not disabled | warning |
-//! | `EXPOSURE-RDP-NO-NLA` | Remote Desktop accepts connections (`fDenyTSConnections` = 0) without Network Level Authentication (`RDP-Tcp\UserAuthentication` = 0) | warning |
+//! | `EXPOSURE-RDP-NO-NLA` | Remote Desktop accepts connections (`fDenyTSConnections` = 0) without Network Level Authentication (`UserAuthentication` = 0); each value is taken from the Group Policy key `SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services` when it is set there, else from the local `Terminal Server` keys; an absent `UserAuthentication` is the OS default, NLA required | warning |
 //! | `EXPOSURE-SMB-SIGNING-NOT-REQUIRED` | the SMB server does not require signing (`RequireSecuritySignature` ≠ 1) | info |
 //!
 //! The evaluation ([`evaluate`]) is a pure function of the registry values so every combination
@@ -32,6 +32,12 @@ pub struct ExposureInputs {
     pub rdp_deny_connections: Reading,
     /// `HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp\UserAuthentication`.
     pub rdp_user_authentication: Reading,
+    /// `HKLM\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services\fDenyTSConnections`
+    /// (Group Policy; wins over the local value when set).
+    pub rdp_policy_deny_connections: Reading,
+    /// `HKLM\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services\UserAuthentication`
+    /// (Group Policy; wins over the local value when set).
+    pub rdp_policy_user_authentication: Reading,
     /// `HKLM\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters\RequireSecuritySignature`.
     pub smb_require_signing: Reading,
 }
@@ -137,7 +143,21 @@ pub fn evaluate(i: &ExposureInputs) -> Vec<ExposureCheck> {
             |why| (false, why),
         )
     });
-    let rdp = match (&i.rdp_deny_connections, &i.rdp_user_authentication) {
+    // Group Policy wins over the local value when it sets one (audit B-17); a policy value that
+    // cannot be read leaves the effective setting unknown.
+    let effective = |policy: &Reading, local: &Reading| -> Reading {
+        match policy {
+            Ok(Some(v)) => Ok(Some(*v)),
+            Ok(None) => local.clone(),
+            Err(e) => Err(format!("policy: {e}")),
+        }
+    };
+    let deny = effective(&i.rdp_policy_deny_connections, &i.rdp_deny_connections);
+    let nla = effective(
+        &i.rdp_policy_user_authentication,
+        &i.rdp_user_authentication,
+    );
+    let rdp = match (&deny, &nla) {
         (Err(e), _) => Err(format!("fDenyTSConnections: {e}")),
         (Ok(None | Some(1..)), _) => Ok((
             false,
@@ -215,6 +235,14 @@ pub fn read_registry() -> ExposureInputs {
             r"SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp",
             "UserAuthentication",
         ),
+        rdp_policy_deny_connections: r(
+            r"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services",
+            "fDenyTSConnections",
+        ),
+        rdp_policy_user_authentication: r(
+            r"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services",
+            "UserAuthentication",
+        ),
         smb_require_signing: r(
             r"SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters",
             "RequireSecuritySignature",
@@ -280,6 +308,8 @@ mod tests {
             smb1_client_driver_start: Ok(None),
             rdp_deny_connections: Ok(Some(1)),
             rdp_user_authentication: Ok(Some(1)),
+            rdp_policy_deny_connections: Ok(None),
+            rdp_policy_user_authentication: Ok(None),
             smb_require_signing: Ok(Some(1)),
         }
     }
@@ -356,6 +386,42 @@ mod tests {
                 ..base()
             };
             assert_eq!(state(&i, id), want, "{deny:?} {nla:?}");
+        }
+    }
+
+    /// Audit B-17: a Group Policy value wins over the local one in both directions, and an
+    /// unreadable policy value makes the check unknown.
+    #[test]
+    fn rdp_group_policy_wins_over_the_local_values() {
+        let id = "EXPOSURE-RDP-NO-NLA";
+        // (policy deny, local deny, policy NLA, local NLA, expected)
+        let cases: [(Reading, Reading, Reading, Reading, ExposureState); 6] = [
+            // Local settings are safe, but policy allows connections without NLA.
+            (Ok(Some(0)), Ok(Some(1)), Ok(Some(0)), Ok(Some(1)), Exposed),
+            // Local settings are exposed, but policy denies connections.
+            (Ok(Some(1)), Ok(Some(0)), Ok(None), Ok(Some(0)), NotExposed),
+            // Local settings are exposed, but policy requires NLA.
+            (Ok(None), Ok(Some(0)), Ok(Some(1)), Ok(Some(0)), NotExposed),
+            // No policy: the local values decide, as before.
+            (Ok(None), Ok(Some(0)), Ok(None), Ok(Some(0)), Exposed),
+            (Err("x".into()), Ok(Some(1)), Ok(None), Ok(Some(1)), Unknown),
+            (
+                Ok(Some(0)),
+                Ok(Some(1)),
+                Err("x".into()),
+                Ok(Some(1)),
+                Unknown,
+            ),
+        ];
+        for (pdeny, deny, pnla, nla, want) in cases {
+            let i = ExposureInputs {
+                rdp_policy_deny_connections: pdeny.clone(),
+                rdp_deny_connections: deny.clone(),
+                rdp_policy_user_authentication: pnla.clone(),
+                rdp_user_authentication: nla.clone(),
+                ..base()
+            };
+            assert_eq!(state(&i, id), want, "{pdeny:?} {deny:?} {pnla:?} {nla:?}");
         }
     }
 

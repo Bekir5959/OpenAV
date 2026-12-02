@@ -50,12 +50,13 @@ impl ServiceCore {
             .ok()
             .flatten()
             .and_then(|m| m.zone);
+        let (shown, full_path) = shown_path(path.display().to_string());
         let record = FindingRecord {
             summary: FindingSummary {
                 id: 0,
                 at: now_unix(),
                 found_by,
-                path: cut(&path.display().to_string(), av_ipc::app::MAX_PATH),
+                path: shown,
                 verdict: report.verdict,
                 score: report.score,
                 complete: report.complete,
@@ -86,6 +87,7 @@ impl ServiceCore {
                 .as_deref()
                 .map(|s| cut(s, av_ipc::app::MAX_SHORT)),
             vault_id: responded.vault_id.clone(),
+            full_path,
         };
         match self.inner.app.add(record) {
             Ok(id) => Some(id),
@@ -109,7 +111,7 @@ impl ServiceCore {
                 Response::Findings { items, more }
             }
             Request::Finding { id } => match self.inner.app.get(*id) {
-                Some(f) => Response::Finding(Box::new(f)),
+                Some(f) => Response::Finding(Box::new(for_client(f))),
                 None => error("not_found", format!("no finding {id}")),
             },
             Request::ReviewFinding { id } => {
@@ -179,7 +181,11 @@ impl ServiceCore {
             let Some(store) = guard.as_ref() else {
                 return error("failed", "the vault is unavailable");
             };
-            store.quarantine(Path::new(&finding.summary.path), &request)
+            let path = finding
+                .full_path
+                .as_deref()
+                .unwrap_or(&finding.summary.path);
+            store.quarantine(Path::new(path), &request)
         };
         match outcome {
             Ok(out) => {
@@ -408,5 +414,66 @@ impl ServiceCore {
             .field("user", &client.peer.user),
         );
         done("trusted")
+    }
+}
+
+/// The path a finding shows, and the exact path when it had to be shortened: a path too long to
+/// show whole is kept exactly, server-side only, so the app can still move the file into the
+/// vault (audit B-8).
+fn shown_path(display: String) -> (String, Option<String>) {
+    let shown = cut(&display, av_ipc::app::MAX_PATH);
+    let full = (shown != display).then_some(display);
+    (shown, full)
+}
+
+/// A finding as clients see it: without the server-side exact path (audit B-8).
+fn for_client(mut f: FindingRecord) -> FindingRecord {
+    f.full_path = None;
+    f
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Audit B-8: a path longer than the display bound keeps its exact form server-side, and
+    /// clients never get it.
+    #[test]
+    fn a_long_path_is_kept_exactly_and_never_sent_to_clients() {
+        let short = "C:\\Users\\a\\eicar.com".to_owned();
+        assert_eq!(shown_path(short.clone()), (short, None));
+        let long = format!("C:\\{}eicar.com", "dir\\".repeat(av_ipc::app::MAX_PATH));
+        let (shown, full) = shown_path(long.clone());
+        assert!(shown.len() <= av_ipc::app::MAX_PATH);
+        assert_eq!(full.as_deref(), Some(long.as_str()));
+        let mut record = FindingRecord {
+            summary: FindingSummary {
+                id: 1,
+                at: 0,
+                found_by: FoundBy::Realtime,
+                path: shown,
+                verdict: av_core::Verdict::Malicious,
+                score: 100,
+                complete: true,
+                reviewed: false,
+                trusted: false,
+                in_vault: false,
+                signals: Vec::new(),
+            },
+            sha256: "ab".repeat(32),
+            size: None,
+            zone: None,
+            reasons: Vec::new(),
+            explanation: None,
+            response_planned: "alert".into(),
+            response_taken: "alert".into(),
+            softened: None,
+            vault_id: None,
+            full_path: full,
+        };
+        record = for_client(record);
+        assert_eq!(record.full_path, None);
+        let wire = serde_json::to_string(&record).unwrap();
+        assert!(!wire.contains("full_path"), "{wire}");
     }
 }

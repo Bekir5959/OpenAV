@@ -3,10 +3,11 @@
 //! Fuzz target: the NDIS capture fragment assembler (`av_net::capture::Assembler`) over a
 //! sequence of arbitrary events (8-byte keywords, 2-byte length, user data), with every
 //! assembled frame decoded by the flow tracker. Never panics; frames never exceed `MAX_FRAME`;
-//! the counters add up.
+//! partial packets never hold more than `MAX_ADAPTERS * MAX_FRAME` bytes (D-298); the counters
+//! add up.
 #![no_main]
 
-use av_net::capture::{Assembler, MAX_FRAME};
+use av_net::capture::{Assembler, MAX_ADAPTERS, MAX_FRAME};
 use av_net::flow::{FlowLimits, FlowTracker};
 use libfuzzer_sys::fuzz_target;
 
@@ -32,6 +33,7 @@ fuzz_target!(|data: &[u8]| {
             tracker.frame(link, &frame, &mut out);
             out.clear();
         }
+        assert!(asm.held_bytes() <= MAX_ADAPTERS * MAX_FRAME);
         rest = next;
     }
     let s = asm.stats();

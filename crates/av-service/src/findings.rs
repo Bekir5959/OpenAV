@@ -382,6 +382,7 @@ mod tests {
             response_taken: "alert".into(),
             softened: None,
             vault_id: None,
+            full_path: None,
         }
     }
 
@@ -414,6 +415,14 @@ mod tests {
         let s = Findings::open(d.path()).unwrap();
         assert!(s.get(b).is_none());
         assert!(s.get(a).is_some());
+        // Audit B-8: the exact path of a long-path finding is kept by the store.
+        let mut long = record("/l");
+        long.full_path = Some(format!("/{}", "d/".repeat(av_ipc::app::MAX_PATH)));
+        let l = s.add(long.clone()).unwrap();
+        assert_eq!(s.get(l).unwrap().full_path, long.full_path);
+        let mut too_long = record("/t");
+        too_long.full_path = Some("x".repeat(av_ipc::app::MAX_FULL_PATH + 1));
+        assert!(s.add(too_long).is_err());
         // An oversized record is refused before anything is written.
         let mut big = record("/x");
         big.summary.path = "x".repeat(av_ipc::app::MAX_PATH + 1);

@@ -1528,6 +1528,7 @@ mod tests {
             response_taken: "alert".into(),
             softened: Some("passive mode".into()),
             vault_id: None,
+            full_path: None,
         }
     }
 

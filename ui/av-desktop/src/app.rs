@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use av_core::Verdict;
-use av_desktop_model::{machine, mark, remote, tools, view};
+use av_desktop_model::{capevm, machine, mark, remote, tools, view};
 use av_ipc::app::{ScanAction, ScanKind};
 use av_ipc::{CallError, Endpoint, Request, Response};
 use serde::Serialize;
@@ -363,14 +363,6 @@ impl Arg<'_> {
 /// Runs `av-cli` next to this program elevated (a UAC prompt) with checked arguments and
 /// waits for it.
 fn elevated_args(s: &Service, args: &[Arg<'_>]) -> Answer<()> {
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, GetLastError};
-    use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, INFINITE, WaitForSingleObject,
-    };
-    use windows_sys::Win32::UI::Shell::{
-        SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
-    };
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
     // Every argument passes the check of its kind: fixed words, numbers and ids unquoted;
     // picked paths and name filters quoted with no quote inside; nothing the web view could
     // shape can reach the elevated command line as an option (audit B-18, D-279, D-320).
@@ -381,10 +373,26 @@ fn elevated_args(s: &Service, args: &[Arg<'_>]) -> Answer<()> {
     else {
         return Err(failure("failed", "bad argument"));
     };
+    run_elevated(&s.install.join("av-cli.exe"), &rendered.join(" "))
+}
+
+/// Starts `program` elevated (a UAC prompt) with the already checked `params`, hidden, and
+/// waits for it; its exit code 0 is success.
+fn run_elevated(program: &Path, params: &str) -> Answer<()> {
+    // Only an installed program is started elevated: it and every folder above it can be
+    // changed by administrators alone (audit B-19, D-327).
+    av_ipc::trust::check_elevation_target(program).map_err(|e| failure("not_installed", e))?;
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, GetLastError};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, INFINITE, WaitForSingleObject,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
     let wide = |t: &str| -> Vec<u16> { t.encode_utf16().chain(std::iter::once(0)).collect() };
-    let cli = s.install.join("av-cli.exe");
-    let file = wide(&cli.to_string_lossy());
-    let params = wide(&rendered.join(" "));
+    let file = wide(&program.to_string_lossy());
+    let params = wide(params);
     let verb = wide("runas");
     // SAFETY: SHELLEXECUTEINFOW is plain data; all zero is its empty value.
     let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
@@ -810,8 +818,65 @@ fn remote_files(dir: &Path) -> remote::RemoteFiles {
     }
 }
 
+/// Whether the installed command line has the sandbox interface of D-427 (`detonate
+/// --preflight`, `[detonation] backend`, Windows Sandbox); asked once (D-324).
+fn wsb_supported(s: &Service) -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        run_tool(s, &["detonate".as_ref(), "--help".as_ref()])
+            .is_ok_and(|(_, text)| text.contains("--preflight"))
+    })
+}
+
+/// The local CAPE VM's configuration written by its set-up (`%LOCALAPPDATA%\OpenAV\
+/// cape-local.toml`, D-325), if any.
+fn local_cape() -> Option<remote::LocalCape> {
+    use std::io::Read;
+    let dir = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("OpenAV"))?;
+    let mut text = String::new();
+    std::fs::File::open(dir.join("cape-local.toml"))
+        .ok()?
+        .take(64 * 1024)
+        .read_to_string(&mut text)
+        .ok()?;
+    remote::local_cape(&text)
+}
+
+/// The local CAPE VM's token, read only from inside the user's own OpenAV folder.
+fn local_cape_token() -> Answer<String> {
+    use std::io::Read;
+    let c = local_cape().ok_or_else(|| failure("failed", "no local CAPE VM set-up found"))?;
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(|d| PathBuf::from(d).join("OpenAV"))
+        .ok_or_else(|| failure("failed", "no local application data folder"))?;
+    let path = PathBuf::from(&c.token_file);
+    let inside = path
+        .canonicalize()
+        .ok()
+        .zip(base.canonicalize().ok())
+        .is_some_and(|(p, b)| p.starts_with(b));
+    if !inside {
+        return Err(failure(
+            "failed",
+            "the local CAPE VM's token is not in your OpenAV folder",
+        ));
+    }
+    let mut text = String::new();
+    std::fs::File::open(&path)
+        .and_then(|f| f.take(4096).read_to_string(&mut text))
+        .map_err(|e| failure("failed", format!("the local CAPE VM's token: {e}")))?;
+    key_text(&text).map(str::to_owned).ok_or_else(|| {
+        failure(
+            "failed",
+            "the local CAPE VM's token is not one printable line",
+        )
+    })
+}
+
 #[derive(Debug, Serialize)]
 struct RemoteSettings {
+    wsb_supported: bool,
+    local_cape: Option<remote::LocalCape>,
     form: remote::RemoteForm,
     has_cape_token: bool,
     has_llm_key: bool,
@@ -847,6 +912,8 @@ fn remote_settings(app: AppHandle) -> Answer<RemoteSettings> {
         (Vec::new(), None)
     };
     Ok(RemoteSettings {
+        wsb_supported: wsb_supported(&state(&app).service),
+        local_cape: local_cape(),
         form,
         has_cape_token: dir.join("cape.token").is_file(),
         has_llm_key: dir.join("llm.key").is_file(),
@@ -883,8 +950,21 @@ fn save_remote(
     form: remote::RemoteForm,
     cape_token: Option<String>,
     llm_key: Option<String>,
+    use_local_token: bool,
 ) -> Answer<RemoteSettings> {
+    // The local CAPE VM's token replaces a typed one (D-325).
+    let cape_token = if use_local_token {
+        Some(local_cape_token()?)
+    } else {
+        cape_token
+    };
     let dir = remote_dir()?;
+    if form.sandbox == "windows-sandbox" && !wsb_supported(&state(&app).service) {
+        return Err(failure(
+            "invalid",
+            "this installation's command line has no Windows Sandbox support",
+        ));
+    }
     let text =
         remote::config_text(&form, &remote_files(&dir)).map_err(|e| failure("invalid", e))?;
     let io = |e: std::io::Error| failure("failed", e.to_string());
@@ -907,26 +987,31 @@ fn save_remote(
 }
 
 fn scope_ok(scope: &str) -> Answer<&str> {
-    matches!(scope, "cape-lookup" | "cape-upload" | "llm")
-        .then_some(scope)
-        .ok_or_else(|| failure("failed", "unknown consent scope"))
+    matches!(
+        scope,
+        "cape-lookup" | "cape-upload" | "llm" | "local-sandbox"
+    )
+    .then_some(scope)
+    .ok_or_else(|| failure("failed", "unknown consent scope"))
 }
 
 /// The consent notice for `scope` as the command line shows it (nothing is recorded).
 #[tauri::command(async)]
-fn consent_notice(app: AppHandle, scope: String) -> Answer<String> {
+fn consent_notice(app: AppHandle, scope: String, networking: bool) -> Answer<String> {
     let scope = scope_ok(&scope)?;
     let config = remote_dir()?.join("remote.toml");
-    let (_, text) = run_tool(
-        &state(&app).service,
-        &[
-            "consent".as_ref(),
-            "--config".as_ref(),
-            config.as_os_str(),
-            "grant".as_ref(),
-            scope.as_ref(),
-        ],
-    )?;
+    let mut args: Vec<&std::ffi::OsStr> = vec![
+        "consent".as_ref(),
+        "--config".as_ref(),
+        config.as_os_str(),
+        "grant".as_ref(),
+        scope.as_ref(),
+    ];
+    // The local sandbox has one consent without and one with network access (D-427).
+    if networking && scope == "local-sandbox" {
+        args.push("--networking".as_ref());
+    }
+    let (_, text) = run_tool(&state(&app).service, &args)?;
     // The notice without the command-line hint about --accept.
     Ok(text
         .lines()
@@ -939,7 +1024,12 @@ fn consent_notice(app: AppHandle, scope: String) -> Answer<String> {
 
 /// Grants (after the user agreed to the notice) or revokes the consent for `scope` (D-322).
 #[tauri::command(async)]
-fn consent_set(app: AppHandle, scope: String, grant: bool) -> Answer<RemoteSettings> {
+fn consent_set(
+    app: AppHandle,
+    scope: String,
+    grant: bool,
+    networking: bool,
+) -> Answer<RemoteSettings> {
     let scope = scope_ok(&scope)?;
     let config = remote_dir()?.join("remote.toml");
     let mut args: Vec<&std::ffi::OsStr> = vec![
@@ -949,6 +1039,9 @@ fn consent_set(app: AppHandle, scope: String, grant: bool) -> Answer<RemoteSetti
         if grant { "grant" } else { "revoke" }.as_ref(),
         scope.as_ref(),
     ];
+    if networking && scope == "local-sandbox" {
+        args.push("--networking".as_ref());
+    }
     if grant {
         args.push("--accept".as_ref());
     }
@@ -967,22 +1060,49 @@ fn test_sandbox(app: AppHandle) -> Answer<RemoteResult> {
     let s = &state(&app).service;
     let config = remote_dir()?.join("remote.toml");
     let probe = s.install.join("av-cli.exe");
-    let (code, text) = run_tool(
+    let mut args: Vec<&std::ffi::OsStr> = vec!["detonate".as_ref(), "--config".as_ref()];
+    args.push(config.as_os_str());
+    // The connection test is a CAPE hash lookup; a command line that knows other backends
+    // would otherwise follow `[detonation] backend` and refuse `--lookup-only` (D-427).
+    if wsb_supported(s) {
+        args.extend([
+            std::ffi::OsStr::new("--sandbox"),
+            std::ffi::OsStr::new("cape"),
+        ]);
+    }
+    args.extend([
+        std::ffi::OsStr::new("--lookup-only"),
+        std::ffi::OsStr::new("--consent-once"),
+        std::ffi::OsStr::new("--"),
+        probe.as_os_str(),
+    ]);
+    let (code, text) = run_tool(s, &args)?;
+    Ok(RemoteResult {
+        ok: code != 3,
+        lines: tools::capture(code, &text).lines,
+    })
+}
+
+/// The configured sandbox's readiness (`detonate --preflight`; sends nothing, D-324).
+#[tauri::command(async)]
+fn sandbox_preflight(app: AppHandle) -> Answer<remote::PreflightView> {
+    let s = &state(&app).service;
+    if !wsb_supported(s) {
+        return Err(failure("failed", "this command line has no sandbox check"));
+    }
+    let config = remote_dir()?.join("remote.toml");
+    let (_, text) = run_tool(
         s,
         &[
             "detonate".as_ref(),
             "--config".as_ref(),
             config.as_os_str(),
-            "--lookup-only".as_ref(),
-            "--consent-once".as_ref(),
-            "--".as_ref(),
-            probe.as_os_str(),
+            "--preflight".as_ref(),
+            "--format".as_ref(),
+            "jsonl".as_ref(),
         ],
     )?;
-    Ok(RemoteResult {
-        ok: code != 3,
-        lines: tools::capture(code, &text).lines,
-    })
+    remote::preflight(&text).map_err(|e| failure("failed", e))
 }
 
 #[derive(Debug, Serialize)]
@@ -1025,6 +1145,253 @@ fn ask_remote(app: AppHandle, id: u64, kind: String) -> Answer<RemoteResult> {
         ok: code == 0 || code == 1 || code == 2,
         lines: v.lines,
     })
+}
+
+/// The installed local CAPE VM scripts (`<install>\cape-vm`), if any (D-326).
+fn cape_vm_dir(s: &Service) -> Option<PathBuf> {
+    let d = s.install.join("cape-vm");
+    d.join("00-preflight.ps1").is_file().then_some(d)
+}
+
+/// Where the app keeps each script's last result and the progress of the running one.
+fn cape_vm_work() -> Answer<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(|d| PathBuf::from(d).join("OpenAV").join("cape-vm-app"))
+        .ok_or_else(|| failure("failed", "no local application data folder"))
+}
+
+/// Base64 (standard alphabet, padded) for `-EncodedCommand`.
+fn base64(bytes: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3).saturating_mul(4));
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk.first().copied().unwrap_or(0),
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for (i, shift) in [18_u32, 12, 6, 0].into_iter().enumerate() {
+            if i <= chunk.len() {
+                let idx = usize::try_from((n >> shift) & 63).unwrap_or(0);
+                out.push(char::from(A.get(idx).copied().unwrap_or(b'A')));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// A path inside a PowerShell single-quoted string that itself holds a double-quoted argument:
+/// no quote of either kind, no NUL or line break.
+fn ps_path_ok(p: &str) -> bool {
+    !p.is_empty() && p.len() <= 4096 && !p.contains(['\'', '"', '\0', '\n', '\r', '`'])
+}
+
+/// The PowerShell program that runs one set-up script with `-Json`, its standard output to
+/// `result` and its progress (standard error) to `progress`, and exits with its exit code.
+/// Every value is a checked path or a word from the closed script list (D-326).
+fn cape_vm_command(
+    script: &Path,
+    args: &[String],
+    result: &Path,
+    progress: &Path,
+) -> Option<String> {
+    let paths = [script, result, progress];
+    if !paths.iter().all(|p| ps_path_ok(&p.to_string_lossy())) {
+        return None;
+    }
+    let mut arg_line = format!(
+        "-NoProfile -ExecutionPolicy Bypass -File \"{}\"",
+        script.to_string_lossy()
+    );
+    for a in args {
+        arg_line.push(' ');
+        arg_line.push_str(a);
+    }
+    arg_line.push_str(" -Json");
+    Some(format!(
+        "$p = Start-Process -FilePath 'powershell.exe' -ArgumentList '{arg_line}' \
+         -RedirectStandardOutput '{}' -RedirectStandardError '{}' -WindowStyle Hidden -Wait \
+         -PassThru; exit $p.ExitCode",
+        result.to_string_lossy(),
+        progress.to_string_lossy()
+    ))
+}
+
+#[derive(Debug, Serialize)]
+struct CapeVm {
+    available: bool,
+    scripts: Vec<capevm::Script>,
+    last: Vec<Option<capevm::ScriptResult>>,
+}
+
+fn last_result(work: &Path, id: &str) -> Option<capevm::ScriptResult> {
+    use std::io::Read;
+    let mut text = String::new();
+    std::fs::File::open(work.join(format!("{id}.json")))
+        .ok()?
+        .take(
+            u64::try_from(capevm::MAX_OUTPUT)
+                .unwrap_or(u64::MAX)
+                .saturating_add(1),
+        )
+        .read_to_string(&mut text)
+        .ok()?;
+    capevm::parse(id, &text).ok()
+}
+
+/// The local CAPE VM row: whether the scripts are installed and each script's last result.
+#[tauri::command(async)]
+fn cape_vm(app: AppHandle) -> Answer<CapeVm> {
+    let available = cape_vm_dir(&state(&app).service).is_some();
+    let work = cape_vm_work()?;
+    Ok(CapeVm {
+        available,
+        scripts: capevm::SCRIPTS.to_vec(),
+        last: capevm::SCRIPTS
+            .iter()
+            .map(|s| last_result(&work, s.id))
+            .collect(),
+    })
+}
+
+/// Runs one set-up script (elevated through UAC unless it is read-only) and returns its
+/// result (D-326).
+#[tauri::command(async)]
+fn cape_vm_run(
+    app: AppHandle,
+    script: String,
+    profile: String,
+    dry_run: bool,
+    final_check: bool,
+    files: Vec<String>,
+) -> Answer<capevm::ScriptResult> {
+    use std::io::Read;
+    let s = &state(&app).service;
+    let dir =
+        cape_vm_dir(s).ok_or_else(|| failure("failed", "the CAPE VM scripts are not installed"))?;
+    let sc = capevm::script_by_id(&script).ok_or_else(|| failure("failed", "unknown script"))?;
+    let mut args = Vec::new();
+    if sc.profile {
+        if !capevm::profile_ok(&profile) {
+            return Err(failure("failed", "unknown profile"));
+        }
+        args.push(format!("-Profile {profile}"));
+    }
+    if dry_run && sc.dry_run {
+        args.push("-DryRun".to_owned());
+    }
+    // `00-preflight -Final`: the isolation check after the set-up (no sizing then).
+    if final_check {
+        if sc.id != "00-preflight" {
+            return Err(failure("failed", "only the PC check has a final mode"));
+        }
+        args.retain(|a| !a.starts_with("-Profile"));
+        args.push("-Final".to_owned());
+    }
+    if files.len() != usize::from(sc.files)
+        || !files.iter().all(|f| picked_path(f) && ps_path_ok(f))
+    {
+        return Err(failure("failed", "choose the files this step needs"));
+    }
+    match (sc.id, files.as_slice()) {
+        ("03-ubuntu-autoinstall", [iso, sums]) => {
+            args.push(format!("-IsoPath \"{iso}\" -Sha256SumsPath \"{sums}\""));
+        }
+        ("09-guest-install", [iso]) => args.push(format!("-WindowsIso \"{iso}\"")),
+        _ => {}
+    }
+    let work = cape_vm_work()?;
+    std::fs::create_dir_all(&work).map_err(|e| failure("failed", e.to_string()))?;
+    let result = work.join(format!("{}.run.json", sc.id));
+    let progress = work.join("progress.log");
+    for f in [&result, &progress] {
+        match std::fs::remove_file(f) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(failure("failed", e.to_string())),
+        }
+    }
+    let script_path = dir.join(format!("{}.ps1", sc.id));
+    // The script runs elevated: the same rule as for the program (D-327).
+    if sc.elevated {
+        av_ipc::trust::check_elevation_target(&script_path)
+            .map_err(|e| failure("not_installed", e))?;
+    }
+    let command = cape_vm_command(&script_path, &args, &result, &progress)
+        .ok_or_else(|| failure("failed", "a path cannot be passed to PowerShell"))?;
+    let encoded: Vec<u8> = command.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let params = format!(
+        "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand {}",
+        base64(&encoded)
+    );
+    let ps = std::env::var_os("SystemRoot")
+        .map(|r| PathBuf::from(r).join("System32\\WindowsPowerShell\\v1.0\\powershell.exe"))
+        .ok_or_else(|| failure("failed", "no Windows folder"))?;
+    let ran = if sc.elevated {
+        run_elevated(&ps, &params)
+    } else {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new(&ps)
+            .args(params.split(' '))
+            .creation_flags(0x0800_0000)
+            .status()
+            .map(|_| ())
+            .map_err(|e| failure("failed", e.to_string()))
+    };
+    // A script that ended with 1 (failed) or 2 (blocked) still wrote its result.
+    if let Err(f) = &ran
+        && f.kind == "cancelled"
+    {
+        return Err(failure("cancelled", f.message.clone()));
+    }
+    let mut text = String::new();
+    std::fs::File::open(&result)
+        .and_then(|f| {
+            f.take(
+                u64::try_from(capevm::MAX_OUTPUT)
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(1),
+            )
+            .read_to_string(&mut text)
+        })
+        .map_err(|e| failure("failed", format!("the script gave no result: {e}")))?;
+    let r = capevm::parse(sc.id, &text).map_err(|e| failure("failed", e))?;
+    // Kept as the step's last result for the next start of the page.
+    let _ = std::fs::rename(&result, work.join(format!("{}.json", sc.id)));
+    Ok(r)
+}
+
+/// The last lines of the running script's progress.
+#[tauri::command(async)]
+fn cape_vm_progress() -> Answer<Vec<String>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let path = cape_vm_work()?.join("progress.log");
+    let Ok(mut f) = std::fs::File::open(&path) else {
+        return Ok(Vec::new());
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let _ = f.seek(SeekFrom::Start(len.saturating_sub(16 * 1024)));
+    let mut bytes = Vec::new();
+    let _ = f.take(16 * 1024).read_to_end(&mut bytes);
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<String> = text
+        .lines()
+        .map(|l| {
+            l.chars()
+                .filter(|c| !c.is_control())
+                .take(500)
+                .collect::<String>()
+        })
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    Ok(lines
+        .iter()
+        .skip(lines.len().saturating_sub(20))
+        .cloned()
+        .collect())
 }
 
 #[derive(Debug, Serialize)]
@@ -1614,6 +1981,10 @@ pub fn main() -> ExitCode {
             consent_set,
             ask_remote,
             test_sandbox,
+            sandbox_preflight,
+            cape_vm,
+            cape_vm_run,
+            cape_vm_progress,
             open_source,
             tray_view,
             alert_view,
@@ -1719,13 +2090,43 @@ mod tests {
     }
 
     #[test]
+    fn base64_matches_the_standard() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn cape_vm_commands_take_only_checked_paths() {
+        let p = |s: &str| PathBuf::from(s);
+        let c = cape_vm_command(
+            &p("C:\\Program Files\\OpenAV\\cape-vm\\02-create-vm.ps1"),
+            &["-Profile Balanced".to_owned()],
+            &p("C:\\Users\\u\\AppData\\Local\\OpenAV\\cape-vm-app\\02-create-vm.run.json"),
+            &p("C:\\Users\\u\\AppData\\Local\\OpenAV\\cape-vm-app\\progress.log"),
+        )
+        .unwrap();
+        assert!(c.contains("-File \"C:\\Program Files\\OpenAV\\cape-vm\\02-create-vm.ps1\" -Profile Balanced -Json'"), "{c}");
+        assert!(c.ends_with("exit $p.ExitCode"));
+        for bad in ["C:\\it's\\x.ps1", "C:\\a\"b.ps1", "C:\\a`b.ps1", ""] {
+            assert!(
+                cape_vm_command(&p(bad), &[], &p("C:\\r"), &p("C:\\g")).is_none(),
+                "{bad}"
+            );
+        }
+        assert!(!ps_path_ok("C:\\a\nb"));
+    }
+
+    #[test]
     fn keys_and_scopes_are_checked() {
         assert_eq!(key_text("  sk-ant-abc123 \n"), Some("sk-ant-abc123"));
         assert_eq!(key_text("a b"), None);
         assert_eq!(key_text("a\nb"), None);
         assert_eq!(key_text(""), None);
         assert_eq!(key_text(&"k".repeat(4097)), None);
-        for ok in ["cape-lookup", "cape-upload", "llm"] {
+        for ok in ["cape-lookup", "cape-upload", "llm", "local-sandbox"] {
             assert_eq!(scope_ok(ok).ok(), Some(ok));
         }
         for bad in ["", "--accept", "all", "llm "] {

@@ -750,6 +750,7 @@ mod tests {
                 response_taken: "alert".into(),
                 softened: None,
                 vault_id: None,
+                full_path: None,
             })),
             Response::Vault {
                 items: vec![crate::app::VaultItem {

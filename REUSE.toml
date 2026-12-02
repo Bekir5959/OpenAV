@@ -55,6 +55,17 @@ precedence = "override"
 SPDX-FileCopyrightText = "2026 Bekir <195922150+Bekir5959@users.noreply.github.com>"
 SPDX-License-Identifier = "MIT OR Apache-2.0"
 
+# ---------------------------------------------------------------- licence logo
+# The Turkish adaptation of the GNU Project's AGPLv3 logo (the official logos by José Obed are
+# public domain, https://www.gnu.org/graphics/license-logos.html; the adaptation is offered as
+# public domain too), shown in the README's licence section (D-294).
+
+[[annotations]]
+path = "docs/assets/agplv3-with-text-tr.png"
+precedence = "override"
+SPDX-FileCopyrightText = "NONE"
+SPDX-License-Identifier = "LicenseRef-PublicDomain"
+
 # ---------------------------------------------------------------- vendored rule data
 # Mandiant capa-rules (Apache-2.0; the upstream LICENSE.txt is the standard text in
 # LICENSES/Apache-2.0.txt, without a NOTICE file or per-file headers), vendored unmodified at

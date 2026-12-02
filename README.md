@@ -124,7 +124,7 @@ in [LICENSES/](LICENSES/).
 
 ## Lisans
 
-[![AGPL v3](https://www.gnu.org/graphics/agplv3-with-text-162x68.png)](https://www.gnu.org/licenses/agpl-3.0.html)
+[![GNU AGPL v3](docs/assets/agplv3-with-text-tr.png)](https://www.gnu.org/licenses/agpl-3.0.html)
 
 Bu proje [GNU AGPL-3.0-or-later](LICENSE) lisansı ile sunulmaktadır; ek izinler için [LICENSE-EXCEPTION](LICENSE-EXCEPTION) dosyasına bakın.
 `License: relicense to AGPL-3.0-or-later` commit'inden önceki sürümler MIT OR Apache-2.0 lisanslıdır.

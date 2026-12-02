@@ -602,6 +602,8 @@ fn open_settings(data_dir: &Path) -> Result<(), String> {
     use windows_sys::Win32::UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     let exe = std::env::current_exe().map_err(|e| format!("own path: {e}"))?;
+    // Only an installed copy is started elevated (audit B-19, D-327).
+    av_ipc::trust::check_elevation_target(&exe)?;
     let dir = data_dir
         .to_str()
         .ok_or("the data directory is not valid Unicode")?;

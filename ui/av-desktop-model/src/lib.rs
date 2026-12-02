@@ -5,6 +5,7 @@
 //! and the AV mark with the icons drawn from it ([`mark`]). The Tauri shell (`av-desktop`,
 //! Windows only) turns service answers into these view models; the front end only draws them.
 
+pub mod capevm;
 pub mod format;
 pub mod machine;
 pub mod mark;

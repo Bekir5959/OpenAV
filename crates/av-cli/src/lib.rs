@@ -37,6 +37,7 @@ pub mod remote;
 pub mod service;
 pub mod volume;
 pub mod watch;
+pub mod wsb;
 
 /// JSON report schema version.
 ///

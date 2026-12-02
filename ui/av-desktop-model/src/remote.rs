@@ -12,8 +12,7 @@ use crate::view::Word;
 /// The form the user fills in (no secrets: keys are written to their own files).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteForm {
-    /// The sandbox backend: empty (none) or `cape`. Further backends get their own value and
-    /// section (D-322).
+    /// The sandbox backend: empty (none), `cape` or `windows-sandbox` (D-322, D-324).
     #[serde(default)]
     pub sandbox: String,
     /// CAPE `apiv2` base URL.
@@ -22,6 +21,12 @@ pub struct RemoteForm {
     /// IPv4 addresses only); off by default.
     #[serde(default)]
     pub cape_allow_http: bool,
+    /// Windows Sandbox recording time in seconds (10..=600; 0: the command line's default).
+    #[serde(default)]
+    pub wsb_run_secs: u32,
+    /// Windows Sandbox runs get a network adapter (needs its own consent).
+    #[serde(default)]
+    pub wsb_networking: bool,
     /// `anthropic` or `openai-compatible`; empty: no analyst.
     pub llm_provider: String,
     /// LLM API base URL.
@@ -113,6 +118,18 @@ pub fn config_text(form: &RemoteForm, files: &RemoteFiles) -> Result<String, Str
                 t.push_str("allow_insecure_http = true\n");
             }
         }
+        // A local Windows Sandbox: the command line's `[detonation]` and `[wsb]` sections
+        // (D-324); `cape` stays the default without `[detonation]`.
+        "windows-sandbox" => {
+            t.push_str("\n[detonation]\nbackend = 'windows-sandbox'\n\n[wsb]\n");
+            if form.wsb_run_secs != 0 {
+                if !(10..=600).contains(&form.wsb_run_secs) {
+                    return Err("the recording time must be 10 to 600 seconds".into());
+                }
+                t.push_str(&format!("run_secs = {}\n", form.wsb_run_secs));
+            }
+            t.push_str(&format!("networking = {}\n", form.wsb_networking));
+        }
         _ => return Err("unknown sandbox".into()),
     }
     let provider = form.llm_provider.trim();
@@ -148,6 +165,147 @@ pub fn config_text(form: &RemoteForm, files: &RemoteFiles) -> Result<String, Str
     Ok(t)
 }
 
+#[derive(Debug, Deserialize)]
+struct Preflight {
+    backend: String,
+    ready: bool,
+    checks: Vec<PreflightCheckIn>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PreflightCheckIn {
+    id: String,
+    state: String,
+    detail: String,
+}
+
+/// One preflight check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PreflightRow {
+    /// What it checks.
+    pub title: String,
+    /// `Fine`, `Needs attention`, `Blocks`, `Unknown`.
+    pub word: Word,
+    /// Why.
+    pub detail: String,
+}
+
+/// The sandbox's readiness, from `av-cli detonate --preflight --format jsonl` (sends nothing).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PreflightView {
+    /// The backend can run.
+    pub ready: bool,
+    /// `CAPE` or `Windows Sandbox`.
+    pub backend: String,
+    /// The checks, blocking ones first.
+    pub rows: Vec<PreflightRow>,
+}
+
+fn check_title(id: &str) -> String {
+    match id {
+        "platform" => "Windows".into(),
+        "edition" => "Windows edition".into(),
+        "feature" => "Windows Sandbox feature".into(),
+        "virtualization" => "Virtualization".into(),
+        "instance" => "No other sandbox running".into(),
+        "memory" => "Memory".into(),
+        "disk" => "Disk space".into(),
+        "endpoint" => "Server address".into(),
+        "transport" => "Connection".into(),
+        "token" => "Token".into(),
+        other => other.chars().take(64).collect(),
+    }
+}
+
+/// The preflight view from the tool's JSON line.
+///
+/// # Errors
+/// Output that is not a preflight report.
+pub fn preflight(json: &str) -> Result<PreflightView, String> {
+    let line = json
+        .lines()
+        .find(|l| l.trim_start().starts_with('{'))
+        .ok_or("the sandbox check gave no report")?;
+    let p: Preflight =
+        serde_json::from_str(line).map_err(|e| format!("unexpected tool output: {e}"))?;
+    let mut rows: Vec<(u8, PreflightRow)> = p
+        .checks
+        .iter()
+        .take(32)
+        .map(|c| {
+            let (rank, text, tone) = match c.state.as_str() {
+                "blocking" => (0, "Blocks", "danger"),
+                "attention" => (1, "Needs attention", "warn"),
+                "ok" => (3, "Fine", "plain"),
+                _ => (2, "Unknown", "muted"),
+            };
+            (
+                rank,
+                PreflightRow {
+                    title: check_title(&c.id),
+                    word: Word { text, tone },
+                    detail: c.detail.chars().take(1000).collect(),
+                },
+            )
+        })
+        .collect();
+    rows.sort_by_key(|(r, _)| *r);
+    Ok(PreflightView {
+        ready: p.ready,
+        backend: match p.backend.as_str() {
+            "windows-sandbox" => "Windows Sandbox".into(),
+            "cape" => "CAPE".into(),
+            other => other.chars().take(64).collect(),
+        },
+        rows: rows.into_iter().map(|(_, r)| r).collect(),
+    })
+}
+
+/// The CAPE settings the local CAPE VM set-up wrote (`cape-local.toml`, script
+/// `05-api-token.ps1`, D-428).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LocalCape {
+    /// The VM's `apiv2` address.
+    pub endpoint: String,
+    /// Where the set-up stored the token.
+    #[serde(skip)]
+    pub token_file: String,
+}
+
+/// Reads the `[cape]` endpoint and token file of the local CAPE VM's configuration (TOML literal
+/// strings, as the set-up writes them); `None` when there is no complete `[cape]` section.
+#[must_use]
+pub fn local_cape(text: &str) -> Option<LocalCape> {
+    let mut in_cape = false;
+    let (mut endpoint, mut token) = (None, None);
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_cape = line == "[cape]";
+            continue;
+        }
+        if !in_cape {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        let Some(v) = value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) else {
+            continue;
+        };
+        match key.trim() {
+            "endpoint" => endpoint = Some(v.to_owned()),
+            "token_file" => token = Some(v.to_owned()),
+            _ => {}
+        }
+    }
+    let endpoint = endpoint.filter(|e| endpoint_ok(e, true))?;
+    Some(LocalCape {
+        endpoint,
+        token_file: token?,
+    })
+}
+
 /// One consent scope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ConsentRow {
@@ -170,15 +328,27 @@ pub struct ConsentRow {
 pub fn consent_rows(text: &str) -> Vec<ConsentRow> {
     text.lines()
         .filter_map(|line| {
-            let scope = line.get(..12)?.trim();
-            let title = match scope {
-                "cape-lookup" => "Look up a file's hash in your sandbox",
-                "cape-upload" => "Upload a file to your sandbox",
-                "llm" => "Send an evidence summary to the AI analyst",
+            // Words, not columns: the scope, the state (`not granted` is two words, `-` means
+            // not configured), the endpoint (D-323).
+            let line = line.trim();
+            let (scope, rest) = line.split_once(char::is_whitespace)?;
+            let rest = rest.trim_start();
+            let (state, endpoint) = if let Some(e) = rest.strip_prefix("not granted") {
+                ("not granted", e)
+            } else {
+                rest.split_once(char::is_whitespace).unwrap_or((rest, ""))
+            };
+            let endpoint = endpoint.trim();
+            let title = match (scope, endpoint) {
+                ("cape-lookup", _) => "Look up a file's hash in your sandbox",
+                ("cape-upload", _) => "Upload a file to your sandbox",
+                ("llm", _) => "Send an evidence summary to the AI analyst",
+                ("local-sandbox", e) if e.ends_with(":networked") => {
+                    "Run a file in Windows Sandbox with network access"
+                }
+                ("local-sandbox", _) => "Run a file in Windows Sandbox without network",
                 _ => return None,
             };
-            let state = line.get(13..25).unwrap_or_default().trim();
-            let endpoint = line.get(25..).unwrap_or_default().trim().to_owned();
             let (text, tone, configured, granted) = match state {
                 "granted" => ("Granted", "plain", true, true),
                 "revoked" => ("Revoked", "muted", true, false),
@@ -189,7 +359,11 @@ pub fn consent_rows(text: &str) -> Vec<ConsentRow> {
                 scope: scope.to_owned(),
                 title,
                 word: Word { text, tone },
-                endpoint: if configured { endpoint } else { String::new() },
+                endpoint: if configured {
+                    endpoint.to_owned()
+                } else {
+                    String::new()
+                },
                 configured,
                 granted,
             })
@@ -223,6 +397,7 @@ mod tests {
             llm_provider: "anthropic".into(),
             llm_endpoint: "https://api.anthropic.com".into(),
             llm_model: String::new(),
+            ..Default::default()
         };
         let t = config_text(&form, &files()).unwrap();
         assert!(t.contains("[cape]\nendpoint = 'https://cape.lab.example/apiv2'\ntoken_file = '"));
@@ -293,6 +468,54 @@ mod tests {
     }
 
     #[test]
+    fn the_local_cape_vm_configuration_is_read() {
+        let text = "[log]\npath = 'analysis.jsonl'\n\n[detonation]\nbackend = 'cape'\n\n[cape]\nendpoint = 'http://192.168.250.2:8000/apiv2'\n# comment\nallow_insecure_http = true\ntoken_file = 'C:\\Users\\u\\AppData\\Local\\OpenAV\\cape-vm\\cape.token'\n";
+        let c = local_cape(text).unwrap();
+        assert_eq!(c.endpoint, "http://192.168.250.2:8000/apiv2");
+        assert!(c.token_file.ends_with("cape-vm\\cape.token"));
+        assert!(
+            local_cape("[cape]\nendpoint = 'http://8.8.8.8/apiv2'\ntoken_file = 'x'\n").is_none()
+        );
+        assert!(local_cape("[cape]\nendpoint = 'http://192.168.250.2:8000/apiv2'\n").is_none());
+        assert!(
+            local_cape("[llm]\nendpoint = 'http://192.168.250.2:8000/apiv2'\ntoken_file = 'x'\n")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn windows_sandbox_config_and_preflight() {
+        let form = RemoteForm {
+            sandbox: "windows-sandbox".into(),
+            wsb_run_secs: 120,
+            wsb_networking: false,
+            ..Default::default()
+        };
+        let t = config_text(&form, &files()).unwrap();
+        assert!(t.contains("[detonation]\nbackend = 'windows-sandbox'\n\n[wsb]\nrun_secs = 120\nnetworking = false\n"), "{t}");
+        assert!(!t.contains("[cape]"));
+        let mut bad = form.clone();
+        bad.wsb_run_secs = 5;
+        assert!(config_text(&bad, &files()).is_err());
+        let mut default_secs = form;
+        default_secs.wsb_run_secs = 0;
+        assert!(
+            !config_text(&default_secs, &files())
+                .unwrap()
+                .contains("run_secs")
+        );
+
+        let v = preflight(r#"{"backend":"windows-sandbox","ready":false,"checks":[{"id":"memory","state":"ok","detail":"16 GiB"},{"id":"edition","state":"blocking","detail":"Windows Home has no Windows Sandbox"},{"id":"instance","state":"attention","detail":"x"}]}"#).unwrap();
+        assert!(!v.ready);
+        assert_eq!(v.backend, "Windows Sandbox");
+        assert_eq!(v.rows[0].title, "Windows edition");
+        assert_eq!(v.rows[0].word.text, "Blocks");
+        assert_eq!(v.rows[1].word.text, "Needs attention");
+        assert_eq!(v.rows[2].word.text, "Fine");
+        assert!(preflight("error: no config").is_err());
+    }
+
+    #[test]
     fn consent_rows_from_the_status_columns() {
         let text = format!(
             "{:<12} {:<12} {}\n{:<12} {:<12} {}\n{:<12} {:<12} (not configured)\n",
@@ -316,5 +539,20 @@ mod tests {
             ("Not set up", false)
         );
         assert!(consent_rows("error: invalid configuration").is_empty());
+        // The wider scope column of a newer command line, and the local sandbox's two rows.
+        let wide = format!(
+            "{:<13} {:<12} {}\n{:<13} {:<12} {}\n",
+            "local-sandbox",
+            "granted",
+            "windows-sandbox:offline",
+            "local-sandbox",
+            "not granted",
+            "windows-sandbox:networked"
+        );
+        let rows = consent_rows(&wide);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].granted && rows[0].title.ends_with("without network"));
+        assert_eq!(rows[0].endpoint, "windows-sandbox:offline");
+        assert!(!rows[1].granted && rows[1].title.ends_with("with network access"));
     }
 }

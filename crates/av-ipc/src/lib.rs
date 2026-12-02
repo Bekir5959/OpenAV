@@ -28,6 +28,7 @@ pub mod checks;
 pub mod frame;
 pub mod message;
 pub mod policy;
+pub mod trust;
 
 #[cfg(unix)]
 mod unix;

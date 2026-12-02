@@ -71,3 +71,9 @@ jobs:
           key: quick
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo build --workspace --all-targets --locked
+      # The PowerShell tools (install scripts, the local CAPE VM setup) must parse (D-428).
+      - name: PowerShell tools parse and sizing tests
+        shell: pwsh
+        run: |
+          ./tools/windows/check-scripts.ps1
+          ./tools/windows/cape-vm/tests/sizing.tests.ps1

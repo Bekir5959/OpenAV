@@ -73,6 +73,18 @@ The commands `av-cli detonate` and `av-cli analyze` can send data to servers **y
 - **Effect:** a sandbox report or an LLM vote can only add capped suspicion; neither can clear a
   finding of another layer or convict a file on its own.
 
+### Local detonation in Windows Sandbox
+
+`av-cli detonate --sandbox windows` (D-420..D-426) **executes** the file inside Windows Sandbox,
+a disposable virtual machine on your own PC. Consent scope `local-sandbox`, with the same rules as
+the sandbox upload: a persistent consent for the exact endpoint or `--consent-once`, refusals
+logged. Endpoint `windows-sandbox:offline` (no network adapter: nothing leaves the PC) or
+`windows-sandbox:networked` (`--networking`: the file can reach your network and the internet),
+each with its own consent. The run directory (by default `wsb` next to the analysis log) keeps
+the generated `.wsb` file, the job and the result; the copies of the file and of `av-cli.exe` are
+deleted after the run. The result (process tree, file, registry and network events, behaviour
+alerts) stays on the PC and is summarised in the analysis log.
+
 ## Network telemetry (`av-cli net`)
 
 - `net watch` reads connection and DNS-query events of local processes from Windows (ETW). With

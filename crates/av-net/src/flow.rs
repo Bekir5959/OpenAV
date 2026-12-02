@@ -78,7 +78,9 @@ pub struct FlowStats {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum FlowEvent {
-    /// A new TCP flow (its first SYN or, when the handshake was not captured, its first data).
+    /// A new TCP flow (its first SYN or, when the handshake was not captured, its first data;
+    /// data from a lower port to an ephemeral one is taken as the server's and waits for the
+    /// client's, so a mid-stream capture names the server by its service port).
     TcpConnect {
         /// Client endpoint.
         client: SocketAddr,
@@ -125,6 +127,9 @@ impl FlowEvent {
         }
     }
 }
+
+/// Lowest port of the ephemeral ranges in use (Linux 32768–60999, Windows 49152–65535).
+const EPHEMERAL_PORTS: u16 = 32_768;
 
 #[derive(Debug)]
 enum State {
@@ -229,11 +234,23 @@ impl FlowTracker {
         out: &mut Vec<FlowEvent>,
     ) {
         let reverse = (key.1, key.0);
+        let syn_only = flags & TCP_SYN != 0 && flags & TCP_ACK == 0;
+        if syn_only && matches!(self.flows.get(&key), Some(State::Done)) {
+            // A new connection on the same four-tuple (the client reused its port): track it
+            // from the start again instead of ignoring it as part of the finished flow.
+            self.flows.remove(&key);
+            self.order.retain(|k| *k != key);
+        }
         if !self.flows.contains_key(&key) {
             // The server's direction of a tracked flow, a SYN-ACK, or a pure ACK/FIN/RST of an
             // unknown flow: not the start of a client flow.
-            let syn_only = flags & TCP_SYN != 0 && flags & TCP_ACK == 0;
             if self.flows.contains_key(&reverse) || !(syn_only || !payload.is_empty()) {
+                return;
+            }
+            // Data without a captured handshake sent from a lower port to an ephemeral one is
+            // taken as the server's, so it does not start a flow the wrong way round (audit
+            // B-14). The client's next segment starts it.
+            if !syn_only && key.0.port() < key.1.port() && key.1.port() >= EPHEMERAL_PORTS {
                 return;
             }
             self.insert(key);
@@ -587,6 +604,51 @@ mod tests {
         t.frame(228, &seg(1000, TCP_SYN, &[]), &mut out);
         t.frame(228, &seg(1001 + 4000, TCP_ACK, &filler), &mut out);
         assert_eq!(t.buffered_bytes(), 96);
+    }
+
+    /// Audit B-13: a new SYN on a four-tuple whose earlier flow is finished starts a new flow
+    /// (connect event, and the new connection's ClientHello is parsed).
+    #[test]
+    fn a_new_syn_on_a_finished_flow_starts_tracking_again() {
+        let h = hello();
+        let mut t = FlowTracker::new(FlowLimits::default());
+        let first = run(&mut t, &[seg(100, TCP_SYN, &[]), seg(101, TCP_ACK, &h)]);
+        assert_eq!(first.len(), 2, "connect and hello of the first connection");
+        // Data after the decision on the finished flow is ignored, as before.
+        assert!(run(&mut t, &[seg(101 + 500, TCP_ACK, &h)]).is_empty());
+        let again = run(&mut t, &[seg(9_000, TCP_SYN, &[]), seg(9_001, TCP_ACK, &h)]);
+        assert!(
+            matches!(
+                again.as_slice(),
+                [FlowEvent::TcpConnect { .. }, FlowEvent::TlsHello { .. }]
+            ),
+            "{again:?}"
+        );
+        assert_eq!(t.stats().tcp_flows, 2);
+        assert_eq!(t.stats().tls_hellos, 2);
+    }
+
+    /// Audit B-14: in a capture that starts mid-stream, the server's data arriving first does not
+    /// make the server the client; the flow starts with the client's next segment.
+    #[test]
+    fn a_mid_stream_capture_names_the_server_by_its_port() {
+        let h = hello();
+        let mut t = FlowTracker::new(FlowLimits::default());
+        let inbound = ipv4_tcp(S, C, 8443, 49_000, 77, TCP_ACK, &h);
+        assert!(
+            run(&mut t, &[inbound]).is_empty(),
+            "server data alone starts nothing"
+        );
+        let ev = run(&mut t, &[seg(5_000, TCP_ACK, &h)]);
+        let [
+            FlowEvent::TcpConnect { client, server },
+            FlowEvent::TlsHello { .. },
+        ] = ev.as_slice()
+        else {
+            panic!("{ev:?}")
+        };
+        assert_eq!(server.port(), 8443);
+        assert_eq!(client.port(), 49_000);
     }
 
     #[test]

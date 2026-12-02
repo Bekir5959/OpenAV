@@ -90,7 +90,14 @@ pub struct FindingRecord {
     pub softened: Option<String>,
     /// The vault entry holding the file.
     pub vault_id: Option<String>,
+    /// The exact path when `summary.path` had to be shortened to [`MAX_PATH`] bytes (audit B-8).
+    /// The service keeps it to act on the file and never sends it to clients; absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_path: Option<String>,
 }
+
+/// Longest exact path a finding keeps: 32,767 UTF-16 units, up to three UTF-8 bytes each.
+pub const MAX_FULL_PATH: usize = 32_767 * 3;
 
 /// Who moved a file into the vault.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -343,6 +350,9 @@ impl Bounded for FindingRecord {
         }
         if let Some(v) = &self.vault_id {
             text("vault id", v, MAX_SHORT)?;
+        }
+        if let Some(p) = &self.full_path {
+            text("full path", p, MAX_FULL_PATH)?;
         }
         if let Some(e) = &self.explanation {
             let n = 64;

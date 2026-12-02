@@ -65,6 +65,17 @@ foreach ($f in Get-ChildItem $From -File) {
 $lists = Join-Path $install 'net-lists'
 New-Item -ItemType Directory -Force $lists | Out-Null
 Copy-Item (Join-Path $repo 'rules\net\README.md') (Join-Path $lists 'README.md') -Force
+# The local CAPE VM set-up scripts (tools\windows\cape-vm\README.md), run elevated by the app's
+# Settings -> Remote analysis -> Local CAPE VM. Copied only when this tree has them; the app hides
+# the row when <install>\cape-vm is missing. Their tests stay in the repository.
+$capeVm = Join-Path $repo 'tools\windows\cape-vm'
+if (Test-Path $capeVm) {
+    $capeDest = Join-Path $install 'cape-vm'
+    New-Item -ItemType Directory -Force $capeDest | Out-Null
+    foreach ($f in Get-ChildItem $capeVm -File) {
+        Copy-Item $f.FullName (Join-Path $capeDest $f.Name) -Force
+    }
+}
 Write-Output "Programs copied to $install"
 
 # 2. Optional: the test-signed minifilter (test-signing mode only; docs/INSTALL.md section 5).

@@ -17,7 +17,7 @@
 //! (an alarm) and `guard.warning`. Every response gets an incident id; the full response and
 //! rollback records are appended to `guard/incidents.jsonl` under that id.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -374,28 +374,49 @@ fn sensor_loop(
     }
 }
 
+/// Subjects whose incident id is remembered at most; the oldest is forgotten first (audit B-9).
+const MAX_OPEN_INCIDENTS: usize = 4096;
+
 /// Response incidents and the file with their full records.
 struct Incidents {
     file: PathBuf,
+    /// Start stamp of this guard run (seconds since 1970), part of every id so that ids stay
+    /// unique in the incident file across component restarts (audit B-9).
+    run: u64,
     next: u64,
     by_subject: BTreeMap<ProcessKey, String>,
+    /// Subjects in the order their incidents were opened, for the bound.
+    order: VecDeque<ProcessKey>,
     full_warned: bool,
 }
 
 impl Incidents {
-    fn new(dir: &Path) -> Self {
+    fn new(dir: &Path, run: u64) -> Self {
         Self {
             file: dir.join(INCIDENT_FILE),
+            run,
             next: 1,
             by_subject: BTreeMap::new(),
+            order: VecDeque::new(),
             full_warned: false,
         }
     }
 
     fn open(&mut self, subject: ProcessKey) -> String {
-        let id = format!("{}-{}-{}", subject.pid, subject.start_time, self.next);
+        let id = format!(
+            "{}-{}-{:x}-{}",
+            subject.pid, subject.start_time, self.run, self.next
+        );
         self.next = self.next.saturating_add(1);
-        self.by_subject.insert(subject, id.clone());
+        if self.by_subject.insert(subject, id.clone()).is_some() {
+            self.order.retain(|k| *k != subject);
+        }
+        self.order.push_back(subject);
+        while self.order.len() > MAX_OPEN_INCIDENTS {
+            if let Some(old) = self.order.pop_front() {
+                self.by_subject.remove(&old);
+            }
+        }
         id
     }
 
@@ -710,7 +731,10 @@ pub fn run_hub(core: &ServiceCore, component: &Component) -> Result<(), String> 
         }
     };
     let mut guard = guard.with_quarantine(Box::new(ServiceStore(core.clone())));
-    let mut incidents = Incidents::new(&core.layout().guard_dir());
+    let run = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mut incidents = Incidents::new(&core.layout().guard_dir(), run);
     log_all(core, &mut incidents, &records);
     core.inner.guard_inbox.set(Some(tx));
     component.set(State::Running);
@@ -762,4 +786,46 @@ pub fn run_hub(core: &ServiceCore, component: &Component) -> Result<(), String> 
     let (records, _summary) = guard.finish();
     log_all(core, &mut incidents, &records);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(pid: u32) -> ProcessKey {
+        ProcessKey {
+            pid,
+            start_time: 1000 + u64::from(pid),
+        }
+    }
+
+    /// Audit B-9: ids differ between guard runs for the same subject, and the map of open
+    /// incidents is bounded, forgetting the oldest subject first.
+    #[test]
+    fn incident_ids_are_unique_across_runs_and_the_map_is_bounded() {
+        let dir = Path::new("unused");
+        let mut first = Incidents::new(dir, 0x10);
+        let mut second = Incidents::new(dir, 0x11);
+        let a = first.open(key(7));
+        let b = second.open(key(7));
+        assert_ne!(a, b, "a restarted guard does not reuse an id");
+        assert_eq!(first.of(&key(7)), a);
+
+        let mut many = Incidents::new(dir, 1);
+        let total = u32::try_from(MAX_OPEN_INCIDENTS).unwrap() + 10;
+        for pid in 0..total {
+            many.open(key(pid));
+        }
+        assert_eq!(many.by_subject.len(), MAX_OPEN_INCIDENTS);
+        assert_eq!(many.order.len(), MAX_OPEN_INCIDENTS);
+        assert!(
+            many.of(&key(0)).is_empty(),
+            "the oldest subject is forgotten"
+        );
+        assert!(!many.of(&key(total - 1)).is_empty());
+        // Reopening a remembered subject moves it to the newest end instead of duplicating it.
+        let again = many.open(key(20));
+        assert_eq!(many.order.len(), MAX_OPEN_INCIDENTS);
+        assert_eq!(many.of(&key(20)), again);
+    }
 }

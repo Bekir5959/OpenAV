@@ -35,8 +35,9 @@
 //! av-cli net pcap <FILE> [--lists DIR] [--format human|jsonl] | lists check <DIR>  (see net.rs)
 //! av-cli net watch [--lists DIR] [--tls] [--events] [--contain] [--for-secs N]   (Windows, admin)
 //! av-cli net contain --pid N [--for-secs N] | exposure [--format human|jsonl]
-//! av-cli consent --config CFG grant <cape-lookup|cape-upload|llm> [--accept] | revoke <SCOPE> | status
+//! av-cli consent --config CFG grant <cape-lookup|cape-upload|llm|local-sandbox> [--accept] | revoke <SCOPE> | status
 //! av-cli detonate --config CFG <FILE> [--lookup-only] [--consent-once] [--format human|jsonl]
+//! av-cli detonate --sandbox windows --config CFG <FILE> [--consent-once] [--run-secs N] [--networking]
 //! av-cli analyze --config CFG <FILE> [--detonate] [--lookup-only] [--consent-once] [--dry-run] …
 //! av-cli analysis-log verify (--config CFG | --log FILE) [--format human|jsonl]
 //! ```
@@ -278,6 +279,20 @@ enum Command {
     },
     /// Print version, rule and limit information.
     Version,
+    /// Inside Windows Sandbox only: record one detonation (started by the sandbox's logon
+    /// command that `detonate --sandbox windows` writes; refuses to run anywhere else).
+    #[command(hide = true)]
+    WsbRecord {
+        /// Confirms that this runs inside Windows Sandbox.
+        #[arg(long)]
+        inside_windows_sandbox: bool,
+        /// The job file (`C:\OpenAV\in\job.json`).
+        #[arg(long)]
+        job: PathBuf,
+        /// The output folder (`C:\OpenAV\out`).
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Phase 11: consent, detonate, analyze, analysis-log (opt-in; `av_cli::remote`).
     #[command(flatten)]
     Remote(av_cli::remote::RemoteCommand),
@@ -739,6 +754,11 @@ fn main() -> ExitCode {
         Command::Boot { command } => ExitCode::from(av_cli::boot::run(&mut out, command)),
         Command::Net { command } => ExitCode::from(av_cli::net::run(&mut out, command)),
         Command::Remote(command) => av_cli::remote::run(&mut out, command),
+        Command::WsbRecord {
+            inside_windows_sandbox,
+            job,
+            out: out_dir,
+        } => av_cli::wsb::run_record(inside_windows_sandbox, &job, &out_dir),
         Command::Quarantine { store, command } => {
             run_quarantine(&mut out, store.as_deref(), command)
         }

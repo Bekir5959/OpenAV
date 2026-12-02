@@ -419,6 +419,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "wsb_result_parse"
+path = "fuzz_targets/wsb_result_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "cape_api_parse"
 path = "fuzz_targets/cape_api_parse.rs"
 test = false

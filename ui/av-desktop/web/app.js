@@ -97,7 +97,9 @@ function actionButton(label, cls, pending, done, fail, run) {
     } catch (e) {
       b.textContent = label;
       b.disabled = false;
-      if (!e || e.kind !== "cancelled") err.textContent = fail;
+      // An uninstalled copy may not elevate (D-327): say why instead of "try again".
+      if (e && e.kind === "not_installed") err.textContent = "Administrator actions are available only for an installed OpenAV";
+      else if (!e || e.kind !== "cancelled") err.textContent = fail;
     }
   });
   return [b, err];
@@ -349,9 +351,21 @@ async function renderFinding(id) {
       return [err, b];
     };
     const row = el("div", { cls: "row" }, el("span", { cls: "hint grow", text: "Sent only with the consent you gave in Settings" }));
-    if (granted("cape-lookup") || granted("cape-upload")) row.append(...ask("Submit to sandbox", "sandbox"));
+    const sandboxReady = async () => {
+      // With the sandbox interface, the configured backend must pass its checks first (D-324).
+      if (!r.wsb_supported) return true;
+      try {
+        const v = await invoke("sandbox_preflight");
+        if (!v.ready) out.replaceChildren(...v.rows.filter((c) => c.word.text !== "Fine").map((c) => el("div", { cls: "row dense" }, word(c.word), el("span", { cls: "hint", text: `${c.title}: ${c.detail}` }))));
+        return v.ready;
+      } catch {
+        return false;
+      }
+    };
+    const sandboxConsent = granted("cape-lookup") || granted("cape-upload") || granted("local-sandbox");
     if (granted("llm")) row.append(...ask("Ask AI analyst", "analyst"));
-    if (row.childNodes.length > 1) canvas.append(block("Remote analysis", null, row, out));
+    if (row.childNodes.length > 1 || sandboxConsent) canvas.append(block("Remote analysis", null, row, out));
+    if (sandboxConsent) sandboxReady().then((ok) => { if (ok) row.append(...ask("Submit to sandbox", "sandbox")); });
   }).catch(() => {});
 }
 
@@ -695,7 +709,8 @@ async function renderSettings(anchor) {
         renderSettings().catch(fail(renderSettings));
       } catch (e) {
         sw.disabled = false;
-        if (!e || e.kind !== "cancelled") err.textContent = "Couldn't change it. Try again.";
+        if (e && e.kind === "not_installed") err.textContent = "Administrator actions are available only for an installed OpenAV";
+        else if (!e || e.kind !== "cancelled") err.textContent = "Couldn't change it. Try again.";
       }
     });
     return el("div", { cls: "row setting" }, el("div", { cls: "stack grow" }, el("span", { text: s.title }), el("span", { cls: "hint", text: s.hint })), err, sw);
@@ -709,9 +724,11 @@ async function renderSettings(anchor) {
   });
   const aboutBlock = block("About", null, ...about);
   aboutBlock.id = "about";
+  const capeVm = await capeVmBlock();
   show([
     block("Response", "While off, OpenAV only reports", ...switches),
     block("Remote analysis", "Nothing leaves this computer without your consent", ...remote),
+    capeVm,
     aboutBlock,
   ]);
   if (anchor === "about") aboutBlock.scrollIntoView();
@@ -728,7 +745,9 @@ async function remoteRows() {
   }
   const input = (value, placeholder, label, secret) => el("input", { cls: "field grow", attrs: { type: secret ? "password" : "text", value, placeholder, "aria-label": label, spellcheck: "false", autocomplete: "off" } });
   const sandbox = el("select", { cls: "field", attrs: { "aria-label": "Sandbox" } });
-  for (const [v, t] of [["", "No sandbox"], ["cape", "CAPE (your server)"]]) {
+  const backends = [["", "No sandbox"], ["cape", "CAPE (your server)"]];
+  if (r.wsb_supported) backends.push(["windows-sandbox", "Windows Sandbox (on this PC)"]);
+  for (const [v, t] of backends) {
     const o = el("option", { text: t, attrs: { value: v } });
     if (v === r.form.sandbox) o.setAttribute("selected", "");
     sandbox.append(o);
@@ -737,7 +756,25 @@ async function remoteRows() {
   const token = input("", r.has_cape_token ? "Token saved (leave empty to keep it)" : "API token", "Sandbox token", true);
   const http = el("input", { attrs: { type: "checkbox", "aria-label": "Allow unencrypted HTTP on my local network" } });
   http.checked = !!r.form.cape_allow_http;
+  const runSecs = el("input", { cls: "field", attrs: { type: "number", min: "10", max: "600", value: String(r.form.wsb_run_secs || 60), "aria-label": "Recording time in seconds" }, style: "width: 96px" });
+  const wsbNet = el("input", { attrs: { type: "checkbox", "aria-label": "Give the sandbox network access" } });
+  wsbNet.checked = !!r.form.wsb_networking;
   const testOut = el("div", { cls: "stack" });
+  let useLocalToken = false;
+  const useLocal = r.local_cape ? el("button", { cls: "btn ghost", text: "Use the local CAPE VM", attrs: { type: "button" }, on: { click: () => {
+    sandbox.value = "cape";
+    cape.value = r.local_cape.endpoint;
+    http.checked = true;
+    useLocalToken = true;
+    token.value = "";
+    token.setAttribute("placeholder", "The local CAPE VM's token is used");
+  } } }) : null;
+  const [check, checkErr] = actionButton("Check sandbox", "ghost", "Checking…", "Checked", "Couldn't check it. Save first.", async () => {
+    const v = await invoke("sandbox_preflight");
+    testOut.replaceChildren(el("div", { cls: "row" }, el("span", { cls: v.ready ? "hint" : "hint tone-warn", text: `${v.backend}: ${v.ready ? "ready" : "not ready"}` })),
+      ...v.rows.map((c) => el("div", { cls: "row two" }, el("span", { style: "width: 128px; flex-shrink: 0" }, word(c.word)),
+        el("div", { cls: "stack grow" }, el("span", { text: c.title }), el("span", { cls: "hint", text: c.detail })))));
+  });
   const [test, testErr] = actionButton("Test connection", "ghost", "Testing…", "Done", "Couldn't test it. Save first.", async () => {
     const v = await invoke("test_sandbox");
     testOut.replaceChildren(...v.lines.map((l) => el("div", { cls: "row dense" }, el("span", { cls: v.ok ? "mono" : "mono tone-warn", text: l }))));
@@ -756,9 +793,10 @@ async function remoteRows() {
     note.textContent = "";
     try {
       await invoke("save_remote", {
-        form: { sandbox: sandbox.value, cape_endpoint: cape.value.trim(), cape_allow_http: http.checked, llm_provider: provider.value, llm_endpoint: llm.value.trim(), llm_model: model.value.trim() },
+        form: { sandbox: sandbox.value, cape_endpoint: cape.value.trim(), cape_allow_http: http.checked, wsb_run_secs: Number(runSecs.value) || 0, wsb_networking: wsbNet.checked, llm_provider: provider.value, llm_endpoint: llm.value.trim(), llm_model: model.value.trim() },
         capeToken: token.value || null,
         llmKey: key.value || null,
+        useLocalToken: useLocalToken && !token.value,
       });
       setTimeout(() => renderSettings().catch(fail(renderSettings)), 1600);
     } catch (e) {
@@ -767,8 +805,10 @@ async function remoteRows() {
     }
   });
   const rows = [
-    el("div", { cls: "row setting" }, el("span", { text: "Sandbox", style: "width: 160px" }), sandbox, cape, token),
+    el("div", { cls: "row setting" }, el("span", { text: "Sandbox", style: "width: 160px" }), sandbox, cape, token, useLocal),
     el("div", { cls: "row setting" }, el("span", { style: "width: 160px" }), el("label", { cls: "hint grow" }, http, el("span", { text: " Allow unencrypted HTTP to a CAPE server on my local or internal network (private addresses only)" })), testErr, test),
+    r.wsb_supported ? el("div", { cls: "row setting" }, el("span", { text: "Windows Sandbox", style: "width: 160px" }), runSecs, el("span", { cls: "hint", text: "seconds recorded" }),
+      el("label", { cls: "hint grow" }, wsbNet, el("span", { text: " Give the sandbox network access (its own consent)" })), checkErr, check) : null,
     testOut,
     el("div", { cls: "row setting" }, el("span", { text: "AI analyst", style: "width: 160px" }), provider, llm, model, key),
     el("div", { cls: "row" }, el("span", { cls: "hint grow", text: "Your own servers. Nothing is sent until you grant a consent below" }), note, saveErr, save),
@@ -779,7 +819,7 @@ async function remoteRows() {
       el("div", { cls: "stack grow" }, el("span", { text: c.title }), el("span", { cls: "mono ellipsis", text: c.endpoint })));
     if (c.configured && c.granted) {
       const [rv, rvErr] = actionButton("Revoke", "ghost", "Revoking…", "Revoked", "Couldn't revoke it.", async () => {
-        await invoke("consent_set", { scope: c.scope, grant: false });
+        await invoke("consent_set", { scope: c.scope, grant: false, networking: c.endpoint.endsWith(":networked") });
         setTimeout(() => renderSettings().catch(fail(renderSettings)), 1600);
       });
       row.append(rvErr, rv);
@@ -788,9 +828,10 @@ async function remoteRows() {
       grant.addEventListener("click", async () => {
         grant.disabled = true;
         try {
-          const notice = await invoke("consent_notice", { scope: c.scope });
+          const networking = c.endpoint.endsWith(":networked");
+          const notice = await invoke("consent_notice", { scope: c.scope, networking });
           const [ok, okErr] = actionButton("I agree", "primary", "Recording…", "Granted", "Couldn't record it.", async () => {
-            await invoke("consent_set", { scope: c.scope, grant: true });
+            await invoke("consent_set", { scope: c.scope, grant: true, networking });
             setTimeout(() => renderSettings().catch(fail(renderSettings)), 1600);
           });
           const cancel = el("button", { cls: "btn ghost", text: "Cancel", attrs: { type: "button" } });
@@ -807,6 +848,73 @@ async function remoteRows() {
     rows.push(row);
   }
   return rows;
+}
+
+// The local CAPE VM (D-326): the set-up scripts installed with OpenAV, each run on request
+// (elevated through UAC unless read-only), with its result and live progress.
+async function capeVmBlock() {
+  let v;
+  try {
+    v = await invoke("cape_vm");
+  } catch {
+    return null;
+  }
+  if (!v.available) return null;
+  const profile = el("select", { cls: "field", attrs: { "aria-label": "VM size" } });
+  for (const [val, t] of [["Balanced", "Balanced (about a third of this PC)"], ["Max", "Max (about half of this PC)"]]) profile.append(el("option", { text: t, attrs: { value: val } }));
+  const progress = el("div", { cls: "stack" });
+  const out = el("div", { cls: "stack" });
+  const showResult = (r) => {
+    const rows = [el("div", { cls: "row" }, word(r.word), el("span", { cls: "grow", text: r.message }))];
+    for (const l of r.sizing) rows.push(el("div", { cls: "row dense" }, el("span", { cls: "mono", text: l })));
+    if (r.sizing_problem) rows.push(el("div", { cls: "row dense" }, el("span", { cls: "hint tone-warn", text: r.sizing_problem })));
+    for (const w of r.warnings) rows.push(el("div", { cls: "row dense" }, el("span", { cls: "hint tone-warn", text: w })));
+    for (const c of r.checks.concat(r.steps)) {
+      rows.push(el("div", { cls: "row two" }, el("span", { style: "width: 128px; flex-shrink: 0" }, word(c.word)),
+        el("div", { cls: "stack grow" }, el("span", { text: c.title }), c.detail ? el("span", { cls: "hint", text: c.detail }) : null)));
+    }
+    out.replaceChildren(...rows);
+  };
+  const run = async (script, dryRun, finalCheck, needs) => {
+    const files = [];
+    for (let i = 0; i < needs; i++) {
+      const f = await invoke("choose_file");
+      if (!f) return null;
+      files.push(f);
+    }
+    const timer = setInterval(() => invoke("cape_vm_progress").then((lines) =>
+      progress.replaceChildren(...lines.map((l) => el("div", { cls: "mono faint", text: l })))).catch(() => {}), 2000);
+    try {
+      const r = await invoke("cape_vm_run", { script, profile: profile.value, dryRun, finalCheck, files });
+      showResult(r);
+      return r;
+    } finally {
+      clearInterval(timer);
+    }
+  };
+  const rows = [el("div", { cls: "row setting" }, el("span", { text: "VM size", style: "width: 160px" }), profile, el("span", { cls: "hint grow", text: "The numbers come from the check; nothing is changed by it" }))];
+  v.scripts.forEach((sc, i) => {
+    if (!sc.setup) return;
+    const last = v.last[i];
+    const buttons = [];
+    if (sc.dry_run) {
+      const [d, dErr] = actionButton("Dry run", "ghost", "Running…", "Done", "Couldn't run it.", () => run(sc.id, true, false, sc.files));
+      buttons.push(dErr, d);
+    }
+    const [r, rErr] = actionButton(sc.files > 0 ? "Choose files and run" : "Run", "", "Running…", "Done", "Couldn't run it.", () => run(sc.id, false, false, sc.files));
+    buttons.push(rErr, r);
+    rows.push(el("div", { cls: "row two" }, el("span", { style: "width: 128px; flex-shrink: 0" }, last ? word(last.word) : el("span", { cls: "meta", text: "Not run" })),
+      el("div", { cls: "stack grow" }, el("span", { text: sc.title }), last ? el("span", { cls: "hint", text: last.message }) : null), ...buttons));
+  });
+  const [rd, rdErr] = actionButton("Resize: dry run", "ghost", "Running…", "Done", "Couldn't run it.", () => run("08-resize", true, false, 0));
+  const [rs, rsErr] = actionButton("Resize", "", "Resizing…", "Done", "Couldn't resize it.", () => run("08-resize", false, false, 0));
+  const [st, stErr] = actionButton("Status", "", "Checking…", "Checked", "Couldn't check it.", async () => {
+    await run("00-preflight", false, true, 0);
+    const g = await run("07-guest-check", false, false, 0);
+    if (g) showResult(g);
+  });
+  rows.push(el("div", { cls: "row" }, el("span", { cls: "hint grow", text: "Each step asks for an administrator; steps can be run again and continue where they stopped" }), rdErr, stErr, rsErr, rd, rs, st));
+  return block("Local CAPE VM", "CAPE in a Hyper-V VM on this PC, isolated on an internal network", ...rows, progress, out);
 }
 
 function fail(retry) {

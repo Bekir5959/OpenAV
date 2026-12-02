@@ -12,8 +12,10 @@
 //!
 //! and the event keywords say where a packet starts and ends and which media it is
 //! (`KW_PACKET_START`, `KW_PACKET_END`, `KW_MEDIA_*`). [`Assembler`] joins fragments into frames
-//! (bounded by [`MAX_FRAME`]); [`run_capture`] runs a real-time session `OpenAV-Net-Capture` on
-//! Windows and hands every frame to a sink, which parses it in memory and drops it. Loopback
+//! per adapter (bounded by [`MAX_FRAME`] and [`MAX_ADAPTERS`]); [`run_capture`] runs a real-time
+//! session `OpenAV-Net-Capture` on Windows and hands every frame to a sink, which parses it in
+//! memory and drops it. Frames waiting for the sink are bounded in number and in bytes
+//! ([`QueueBytes`], [`MAX_QUEUE_BYTES`]). Loopback
 //! traffic never passes NDIS and is not seen. Needs an elevated administrator.
 //!
 //! Nothing is written to disk and no frame is kept after the sink returns.
@@ -34,6 +36,11 @@ pub const KW_PACKET_START: u64 = 0x4000_0000;
 pub const KW_PACKET_END: u64 = 0x8000_0000;
 /// Largest frame assembled (jumbo frames and segmentation offload stay below it).
 pub const MAX_FRAME: usize = 64 * 1024;
+/// Adapters with a packet in assembly at the same time; beyond it the oldest partial packet is
+/// abandoned (counted as a sequence error).
+pub const MAX_ADAPTERS: usize = 32;
+/// Bytes of frames waiting for the consumer at most (audit B-16).
+pub const MAX_QUEUE_BYTES: usize = 32 * 1024 * 1024;
 
 /// One fragment event's payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,12 +96,18 @@ impl CaptureStats {
     }
 }
 
-/// Joins fragments into frames.
+/// A packet in assembly on one adapter.
+#[derive(Debug, Default)]
+struct Partial {
+    buf: Vec<u8>,
+    oversize: bool,
+}
+
+/// Joins fragments into frames, separately per adapter (`MiniportIfIndex`), so fragments of
+/// packets on two adapters that interleave do not corrupt each other (audit B-15).
 #[derive(Debug, Default)]
 pub struct Assembler {
-    buf: Vec<u8>,
-    active: bool,
-    oversize: bool,
+    open: std::collections::BTreeMap<u32, Partial>,
     stats: CaptureStats,
 }
 
@@ -119,36 +132,41 @@ impl Assembler {
             return None;
         };
         self.stats.fragments = self.stats.fragments.saturating_add(1);
+        let key = frag.if_index;
         if keywords & KW_PACKET_START != 0 {
-            if self.active {
+            if self.open.remove(&key).is_some() {
                 self.stats.sequence_errors = self.stats.sequence_errors.saturating_add(1);
             }
-            self.buf.clear();
-            self.active = true;
-            self.oversize = false;
-        } else if !self.active {
+            while self.open.len() >= MAX_ADAPTERS {
+                if self.open.pop_first().is_none() {
+                    break;
+                }
+                self.stats.sequence_errors = self.stats.sequence_errors.saturating_add(1);
+            }
+            self.open.insert(key, Partial::default());
+        }
+        let Some(partial) = self.open.get_mut(&key) else {
             self.stats.sequence_errors = self.stats.sequence_errors.saturating_add(1);
             return None;
-        }
-        if !self.oversize {
-            if self.buf.len().saturating_add(frag.data.len()) > MAX_FRAME {
-                self.oversize = true;
-                self.buf.clear();
+        };
+        if !partial.oversize {
+            if partial.buf.len().saturating_add(frag.data.len()) > MAX_FRAME {
+                partial.oversize = true;
+                partial.buf = Vec::new();
             } else {
-                self.buf.extend_from_slice(frag.data);
+                partial.buf.extend_from_slice(frag.data);
             }
         }
         if keywords & KW_PACKET_END == 0 {
             return None;
         }
-        self.active = false;
-        if self.oversize {
+        let partial = self.open.remove(&key)?;
+        if partial.oversize {
             self.stats.oversize = self.stats.oversize.saturating_add(1);
             return None;
         }
         let link = if keywords & KW_MEDIA_NATIVE_802_11 != 0 {
             self.stats.unsupported_media = self.stats.unsupported_media.saturating_add(1);
-            self.buf.clear();
             return None;
         } else if keywords & KW_MEDIA_WWAN != 0 {
             101
@@ -156,12 +174,55 @@ impl Assembler {
             1
         };
         self.stats.frames = self.stats.frames.saturating_add(1);
-        Some((link, std::mem::take(&mut self.buf)))
+        Some((link, partial.buf))
+    }
+
+    /// Bytes held in packets still being assembled (at most `MAX_ADAPTERS * MAX_FRAME`).
+    #[must_use]
+    pub fn held_bytes(&self) -> usize {
+        self.open
+            .values()
+            .fold(0usize, |n, p| n.saturating_add(p.buf.len()))
     }
 
     /// Counts a frame the consumer could not take.
     pub fn count_queue_full(&mut self) {
         self.stats.queue_full = self.stats.queue_full.saturating_add(1);
+    }
+}
+
+/// Bytes of frames between the ETW callback and the consumer, bounded by [`MAX_QUEUE_BYTES`]:
+/// the callback reserves a frame's size before queueing it and the consumer releases it after
+/// taking the frame off the queue (audit B-16).
+#[derive(Debug, Default)]
+pub struct QueueBytes(std::sync::atomic::AtomicUsize);
+
+impl QueueBytes {
+    /// Reserves `n` bytes; `false` (nothing reserved) when that would pass the bound.
+    pub fn reserve(&self, n: usize) -> bool {
+        use std::sync::atomic::Ordering;
+        self.0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                held.checked_add(n)
+                    .filter(|&total| total <= MAX_QUEUE_BYTES)
+            })
+            .is_ok()
+    }
+
+    /// Releases `n` bytes reserved earlier.
+    pub fn release(&self, n: usize) {
+        use std::sync::atomic::Ordering;
+        let _ = self
+            .0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                Some(held.saturating_sub(n))
+            });
+    }
+
+    /// Bytes reserved now.
+    #[must_use]
+    pub fn held(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 
@@ -219,7 +280,7 @@ mod imp {
     };
     use windows_sys::core::GUID;
 
-    use super::{Assembler, CaptureStats, CapturedFrame, EVENT_FRAGMENT};
+    use super::{Assembler, CaptureStats, CapturedFrame, EVENT_FRAGMENT, QueueBytes};
 
     /// `Microsoft-Windows-NDIS-PacketCapture`.
     static NDIS_CAPTURE: GUID = GUID::from_u128(0x2ed6006e_4729_4609_b423_3ee7bcd678ef);
@@ -365,6 +426,7 @@ mod imp {
     struct Ctx {
         asm: Mutex<Assembler>,
         tx: SyncSender<CapturedFrame>,
+        queued: QueueBytes,
     }
 
     unsafe extern "system" fn callback(rec: *mut EVENT_RECORD) {
@@ -397,10 +459,16 @@ mod imp {
             let Ok(mut asm) = ctx.asm.lock() else {
                 return;
             };
-            if let Some((link, data)) = asm.push(h.EventDescriptor.Keyword, user)
-                && let Err(TrySendError::Full(_)) = ctx.tx.try_send(CapturedFrame { link, data })
-            {
-                asm.count_queue_full();
+            if let Some((link, data)) = asm.push(h.EventDescriptor.Keyword, user) {
+                let n = data.len();
+                if !ctx.queued.reserve(n) {
+                    asm.count_queue_full();
+                } else if let Err(e) = ctx.tx.try_send(CapturedFrame { link, data }) {
+                    ctx.queued.release(n);
+                    if matches!(e, TrySendError::Full(_)) {
+                        asm.count_queue_full();
+                    }
+                }
             }
         });
     }
@@ -448,15 +516,18 @@ mod imp {
 
     fn drain(
         rx: &Receiver<CapturedFrame>,
+        queued: &QueueBytes,
         sink: &mut dyn FnMut(CapturedFrame) -> bool,
         open: &mut bool,
     ) -> bool {
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(f) => {
+                queued.release(f.data.len());
                 if *open && !sink(f) {
                     *open = false;
                 }
                 for f in rx.try_iter().take(4096) {
+                    queued.release(f.data.len());
                     if *open && !sink(f) {
                         *open = false;
                     }
@@ -479,6 +550,7 @@ mod imp {
         let ctx = Ctx {
             asm: Mutex::new(Assembler::new()),
             tx,
+            queued: QueueBytes::default(),
         };
         let mut trace = Some(Trace::open(&name, &ctx)?);
         let handle = trace
@@ -493,7 +565,7 @@ mod imp {
             });
             let mut open = true;
             while !stop.load(Ordering::SeqCst) && open && !worker.is_finished() {
-                drain(&rx, sink, &mut open);
+                drain(&rx, &ctx.queued, sink, &mut open);
             }
             // ProcessTrace returned although nobody asked: the session was stopped from outside.
             stopped_externally = worker.is_finished() && open && !stop.load(Ordering::SeqCst);
@@ -506,6 +578,7 @@ mod imp {
         // Frames still queued after the session ended are delivered too.
         let mut open = true;
         for f in rx.try_iter() {
+            ctx.queued.release(f.data.len());
             if open && !sink(f) {
                 open = false;
             }
@@ -523,8 +596,12 @@ mod tests {
     use super::*;
 
     fn ev(data: &[u8]) -> Vec<u8> {
+        ev_on(7, data)
+    }
+
+    fn ev_on(if_index: u32, data: &[u8]) -> Vec<u8> {
         let mut v = Vec::new();
-        v.extend_from_slice(&7u32.to_le_bytes());
+        v.extend_from_slice(&if_index.to_le_bytes());
         v.extend_from_slice(&0u32.to_le_bytes());
         v.extend_from_slice(&(data.len() as u32).to_le_bytes());
         v.extend_from_slice(data);
@@ -601,6 +678,55 @@ mod tests {
         // Malformed events.
         assert_eq!(a.push(KW_PACKET_START, &[1, 2, 3]), None);
         assert_eq!(a.stats().malformed_events, 1);
+    }
+
+    /// Audit B-15: fragments of packets on two adapters that interleave are assembled
+    /// separately, and the number of adapters with a partial packet is bounded.
+    #[test]
+    fn interleaved_adapters_are_assembled_separately() {
+        let mut a = Assembler::new();
+        assert_eq!(a.push(KW_PACKET_START, &ev_on(1, b"a1")), None);
+        assert_eq!(a.push(KW_PACKET_START, &ev_on(2, b"b1")), None);
+        assert_eq!(a.push(0, &ev_on(1, b"a2")), None);
+        assert_eq!(
+            a.push(KW_PACKET_END, &ev_on(2, b"b2")),
+            Some((1, b"b1b2".to_vec()))
+        );
+        assert_eq!(
+            a.push(KW_PACKET_END, &ev_on(1, b"a3")),
+            Some((1, b"a1a2a3".to_vec()))
+        );
+        assert_eq!(a.stats().sequence_errors, 0);
+        assert_eq!(a.held_bytes(), 0);
+        // More adapters with partial packets than the bound: the oldest are abandoned.
+        let extra = 5u32;
+        for i in 0..(MAX_ADAPTERS as u32 + extra) {
+            a.push(KW_PACKET_START, &ev_on(100 + i, &[0u8; 1000]));
+        }
+        assert_eq!(a.stats().sequence_errors, u64::from(extra));
+        assert!(a.held_bytes() <= MAX_ADAPTERS * 1000);
+    }
+
+    /// Audit B-16: queued frames are bounded in bytes.
+    #[test]
+    fn queued_bytes_are_bounded() {
+        let q = QueueBytes::default();
+        assert!(q.reserve(MAX_FRAME));
+        let frames = MAX_QUEUE_BYTES / MAX_FRAME;
+        for _ in 1..frames {
+            assert!(q.reserve(MAX_FRAME));
+        }
+        assert_eq!(q.held(), frames * MAX_FRAME);
+        assert!(!q.reserve(1), "the bound holds");
+        assert_eq!(
+            q.held(),
+            frames * MAX_FRAME,
+            "a refused reservation takes nothing"
+        );
+        q.release(MAX_FRAME);
+        assert!(q.reserve(MAX_FRAME));
+        q.release(usize::MAX);
+        assert_eq!(q.held(), 0, "release saturates");
     }
 
     #[cfg(not(windows))]

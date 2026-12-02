@@ -363,6 +363,10 @@ fn apply(text: &str, cli: &Path) -> Outcome {
     use std::os::windows::process::CommandExt;
     /// No console window for the CLI.
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    // This window runs elevated: it starts only an installed av-cli (audit B-19, D-327).
+    if let Err(e) = av_ipc::trust::check_elevation_target(cli) {
+        return Outcome::Failed(e);
+    }
     let child = Command::new(cli)
         .args(["service", "set-config", "-"])
         .stdin(Stdio::piped())

@@ -501,6 +501,8 @@ mod tests {
             smb1_client_driver_start: Ok(Some(4)),
             rdp_deny_connections: Ok(Some(1)),
             rdp_user_authentication: Err("access denied".into()),
+            rdp_policy_deny_connections: Ok(None),
+            rdp_policy_user_authentication: Ok(None),
             smb_require_signing: Ok(Some(1)),
         };
         let checks = exposure(&av_net::exposure::evaluate(&inputs));
