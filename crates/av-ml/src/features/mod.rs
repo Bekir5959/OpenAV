@@ -46,6 +46,9 @@ pub enum FeatureError {
     Limit(LimitHit),
     /// An internal invariant failed (e.g. a built-in regex did not compile).
     Internal(&'static str),
+    /// A model could not evaluate the vector; the text names the model and the evaluator's
+    /// error (D-258).
+    Model(String),
 }
 
 impl From<LimitHit> for FeatureError {
@@ -60,6 +63,7 @@ impl std::fmt::Display for FeatureError {
             Self::Empty => f.write_str("empty input"),
             Self::Limit(l) => write!(f, "feature extraction stopped: {l}"),
             Self::Internal(what) => write!(f, "internal error: {what}"),
+            Self::Model(what) => write!(f, "model evaluation failed: {what}"),
         }
     }
 }
@@ -121,7 +125,7 @@ pub fn extract(data: &[u8], budget: &Budget) -> Result<RawFeatures, FeatureError
             .map(|v| v.iter().map(|x| u64::from(*x)).collect())
             .unwrap_or_default();
         raw.authenticode = Some(authenticode::features(data, pe.file.timestamp));
-        raw.pefilewarnings = normalize_warnings(pe.warnings());
+        raw.pefilewarnings = pe.warnings();
     }
     Ok(raw)
 }
@@ -325,34 +329,49 @@ fn exports(pe: &pe::Pe<'_>) -> Vec<String> {
 /// thrember iterates Python sets there, so for the few warnings that match two entries its
 /// choice depends on the interpreter's hash seed; we take the longest (most specific) match
 /// (`docs/PHASE7_FEATURES.md`).
+#[cfg(test)]
 fn normalize_warnings(warnings: &[String]) -> Vec<String> {
-    let table = thrember_tables::PEFILE_WARNINGS;
-    let mut suffixes: Vec<&str> = table.iter().filter_map(|l| l.strip_prefix("...")).collect();
-    let mut prefixes: Vec<&str> = table
+    let mut out: Vec<String> = warnings
         .iter()
-        .filter(|l| !l.starts_with("..."))
-        .filter_map(|l| l.strip_suffix("..."))
+        .filter_map(|w| normalize_warning(w))
         .collect();
-    suffixes.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    prefixes.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    let mut out: Vec<String> = Vec::new();
-    for w in warnings {
-        let norm = if let Some(s) = suffixes.iter().find(|s| w.ends_with(*s)) {
-            Some(format!("...{s}"))
-        } else {
-            prefixes
-                .iter()
-                .find(|p| w.starts_with(*p))
-                .map(|p| format!("{p}..."))
-        };
-        if let Some(n) = norm {
-            out.push(n);
-        }
-    }
     out.sort();
     out.dedup();
     out
 }
+
+/// The entry of `pefile_warnings.txt` one pefile warning is normalised to (see
+/// [`normalize_warnings`]); `None` for a warning thrember does not know. The PE reader keeps
+/// only these entries, so what it retains is bounded by the table, not by the input (D-249).
+pub(crate) fn normalize_warning(warning: &str) -> Option<String> {
+    static TABLES: std::sync::OnceLock<(Vec<&'static str>, Vec<&'static str>)> =
+        std::sync::OnceLock::new();
+    let (suffixes, prefixes) = TABLES.get_or_init(|| {
+        let table = thrember_tables::PEFILE_WARNINGS;
+        let mut suffixes: Vec<&str> = table.iter().filter_map(|l| l.strip_prefix("...")).collect();
+        let mut prefixes: Vec<&str> = table
+            .iter()
+            .filter(|l| !l.starts_with("..."))
+            .filter_map(|l| l.strip_suffix("..."))
+            .collect();
+        suffixes.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        prefixes.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        (suffixes, prefixes)
+    });
+    if let Some(s) = suffixes.iter().find(|s| warning.ends_with(*s)) {
+        Some(format!("...{s}"))
+    } else {
+        prefixes
+            .iter()
+            .find(|p| warning.starts_with(*p))
+            .map(|p| format!("{p}..."))
+    }
+}
+
+/// The PE builders of the parity corpus (`tests/corpus`), for the unit tests of the PE reader.
+#[cfg(test)]
+#[path = "../../tests/corpus/mod.rs"]
+mod test_corpus;
 
 #[cfg(test)]
 mod tests {

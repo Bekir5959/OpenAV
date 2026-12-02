@@ -474,6 +474,55 @@ fn tamper_binary_modified_and_planted() {
     );
 }
 
+/// D-231: the installer records the programs' digests under the installation key, so a
+/// program replaced **while the service was stopped** is found at the next start (the
+/// monitor's own baseline would be the replaced file). An untouched installation starts
+/// clean; a removed or forged record is an alarm too.
+#[test]
+fn tamper_binary_replaced_while_the_service_was_stopped() {
+    let inst = Install::new();
+    let layout = av_service::Layout::new(&inst.data);
+    layout.create().unwrap();
+    let recorded = av_service::install::prepare(&layout, &inst.install).unwrap();
+    assert_eq!(recorded, ["av-worker"]);
+
+    // Nothing changed: the first start is clean (and the installer's log is continued).
+    let core = inst.start();
+    assert_eq!(core.check_integrity(), Vec::<String>::new());
+    assert!(alarms_of(&core, "tamper.binary").is_empty());
+    assert!(alarms_of(&core, "log.tampered").is_empty());
+    assert!(records(&core).iter().any(|r| r.kind == "install.programs"));
+    drop(core);
+
+    // The service is stopped; the worker program is replaced.
+    let mut patched = std::fs::read(&inst.worker).unwrap();
+    patched.extend_from_slice(b"patched while stopped");
+    std::fs::write(&inst.worker, patched).unwrap();
+    let core = inst.start();
+    let a = check_alarms(&core, "tamper.binary");
+    assert!(
+        a.iter()
+            .any(|r| field(r, "item") == Some("binary av-worker")
+                && field(r, "change") == Some("modified")),
+        "{a:?}"
+    );
+    drop(core);
+
+    // Records brought in line with the replaced file without the key are not believed.
+    let record = layout.config_file().with_file_name("av-worker.digest");
+    let mut forged = file_sha256(&inst.worker).unwrap().to_vec();
+    forged.extend_from_slice(&[0u8; 32]);
+    std::fs::write(&record, forged).unwrap();
+    let core = inst.start();
+    assert!(
+        alarms_of(&core, "tamper.binary")
+            .iter()
+            .any(|r| r.detail.contains("cannot be trusted")),
+        "a forged record is an alarm"
+    );
+    drop(core);
+}
+
 #[test]
 fn tamper_key_file_replaced() {
     let inst = Install::new();

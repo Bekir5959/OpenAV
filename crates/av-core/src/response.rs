@@ -29,6 +29,49 @@ use serde::{Deserialize, Serialize};
 
 use crate::decision::Verdict;
 
+/// File names of script hosts, interpreters and LOLBins: the image is trusted, the code it runs
+/// is not (V-1 b, V-9). The **one** list of the project (D-234): the ransomware guard and the
+/// service's default response both ask [`is_interpreter`], so an image is an interpreter for
+/// every layer or for none. Trust never softens a response to one of these, and such an image
+/// is never quarantined.
+pub const INTERPRETERS: &[&str] = &[
+    "powershell.exe",
+    "pwsh.exe",
+    "powershell_ise.exe",
+    "cmd.exe",
+    "wscript.exe",
+    "cscript.exe",
+    "mshta.exe",
+    "rundll32.exe",
+    "regsvr32.exe",
+    "msiexec.exe",
+    "installutil.exe",
+    "msbuild.exe",
+    "certutil.exe",
+    "bitsadmin.exe",
+    "wmic.exe",
+    "python.exe",
+    "pythonw.exe",
+    "node.exe",
+    "java.exe",
+    "javaw.exe",
+    "bash.exe",
+    "wsl.exe",
+    "sh",
+    "bash",
+    "python3",
+    "perl",
+    "node",
+];
+
+/// Whether the file name of `path` (any directory, either separator) is one of
+/// [`INTERPRETERS`] (ASCII case-insensitive).
+#[must_use]
+pub fn is_interpreter(path: &str) -> bool {
+    let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    INTERPRETERS.iter().any(|i| base.eq_ignore_ascii_case(i))
+}
+
 /// How a process tree is stopped. Ordered from mildest to strongest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -226,6 +269,87 @@ mod tests {
         ResponseFacts {
             image_known: true,
             ..ResponseFacts::default()
+        }
+    }
+
+    /// D-234: one interpreter list. Every name of the two lists it replaces (the ransomware
+    /// guard's and the service's) is in it, whatever the directory or the case.
+    #[test]
+    fn one_interpreter_list_for_every_layer() {
+        // The guard's former list (`av_ransom::guard::INTERPRETERS`).
+        let guard = [
+            "powershell.exe",
+            "pwsh.exe",
+            "cmd.exe",
+            "wscript.exe",
+            "cscript.exe",
+            "mshta.exe",
+            "rundll32.exe",
+            "regsvr32.exe",
+            "msbuild.exe",
+            "installutil.exe",
+            "python.exe",
+            "pythonw.exe",
+            "node.exe",
+            "java.exe",
+            "javaw.exe",
+            "bash",
+            "sh",
+            "python3",
+            "perl",
+            "node",
+        ];
+        // The service's former list (`av_service::response::INTERPRETERS`).
+        let service = [
+            "powershell.exe",
+            "pwsh.exe",
+            "powershell_ise.exe",
+            "cmd.exe",
+            "wscript.exe",
+            "cscript.exe",
+            "mshta.exe",
+            "rundll32.exe",
+            "regsvr32.exe",
+            "msiexec.exe",
+            "installutil.exe",
+            "msbuild.exe",
+            "certutil.exe",
+            "bitsadmin.exe",
+            "wmic.exe",
+            "python.exe",
+            "pythonw.exe",
+            "node.exe",
+            "java.exe",
+            "javaw.exe",
+            "bash.exe",
+            "wsl.exe",
+            "sh",
+            "bash",
+            "python3",
+            "perl",
+        ];
+        for name in guard.iter().chain(&service) {
+            assert!(INTERPRETERS.contains(name), "{name}");
+            assert!(is_interpreter(name), "{name}");
+            assert!(is_interpreter(&name.to_uppercase()), "{name}");
+        }
+        // Nothing else was added: the list is exactly the union.
+        for name in INTERPRETERS {
+            assert!(guard.contains(name) || service.contains(name), "{name}");
+        }
+        assert!(is_interpreter(
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\PowerShell.exe"
+        ));
+        assert!(is_interpreter("/usr/bin/python3"));
+        assert!(is_interpreter(r"C:\Windows\System32\certutil.exe"));
+        for other in [
+            "notepad.exe",
+            "powershell.exe.txt",
+            "mycmd.exe",
+            "",
+            "sh.exe",
+        ] {
+            assert!(!is_interpreter(other), "{other}");
         }
     }
 

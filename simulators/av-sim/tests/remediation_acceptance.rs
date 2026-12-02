@@ -139,7 +139,7 @@ fn remediate(
     }
     // Files: the journal rollback of the simulator's process.
     let subject = key_of(pid).unwrap_or(attr);
-    let (steps, results, bad) = Guard::offline_rollback(
+    let (steps, results, bad, dropped) = Guard::offline_rollback(
         state,
         av_ransom::backup::BackupConfig::default(),
         if system {
@@ -152,6 +152,7 @@ fn remediate(
     )
     .unwrap();
     assert_eq!(bad, 0);
+    assert_eq!(dropped, 0, "no journal record was dropped");
     assert_eq!(
         steps.len(),
         remediation::CREATED + remediation::EXISTING,

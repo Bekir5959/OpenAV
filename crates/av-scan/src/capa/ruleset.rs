@@ -22,7 +22,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 
-use super::matcher::{Evaluator, Exhausted, Expr, FeatureSet, Key, Loc, Predicate};
+use super::matcher::{DeferredRegex, Evaluator, Exhausted, Expr, FeatureSet, Key, Loc, Predicate};
 use super::rule::{self, Feature, Meta, Node, ParsedRule, Scope, Scopes};
 use super::yaml;
 
@@ -35,6 +35,8 @@ pub const MAX_RULES: usize = 65_536;
 /// Compiled-size limit of one regex (the `regex` crate's `size_limit`).
 pub const REGEX_SIZE_LIMIT: usize = 1 << 20;
 /// Compiled-size limit of the combined string-predicate set.
+/// Rule dependencies (edges of the dependency graph) the whole set keeps at most (D-258).
+pub const MAX_DEPENDENCY_EDGES: usize = 1_000_000;
 const REGEX_SET_SIZE_LIMIT: usize = 64 << 20;
 /// capa `SPAN_SIZE`: a span of calls is the 20 calls up to each call.
 pub const SPAN_SIZE: usize = 20;
@@ -152,6 +154,10 @@ pub struct LoadReport {
     pub span_scope: usize,
     /// Every rule that is not matched, in path order, with its first reason.
     pub skipped: Vec<SkippedRule>,
+    /// Notes about the set as a whole (empty when everything was built): e.g. the combined
+    /// regex set could not be built and the regex predicates are tested one by one instead
+    /// (same results, slower).
+    pub notes: Vec<String>,
 }
 
 impl LoadReport {
@@ -221,10 +227,55 @@ pub struct Inner {
     pub report: LoadReport,
 }
 
+/// When the regex predicates of a rule set are compiled one by one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RegexCheck {
+    /// While loading: a pattern that does not compile within [`REGEX_SIZE_LIMIT`] is the
+    /// issue of its rule ([`SkipReason::Regex`]).
+    AtLoad,
+    /// On first use ([`DeferredRegex`]); loading compiles the patterns in the combined set
+    /// only.
+    OnUse,
+}
+
 /// Loads the rule set from `(path, text)` sources. Never fails: rules that cannot be loaded or
 /// matched are listed in the report.
 #[must_use]
-pub fn build(mut sources: Vec<(String, String)>) -> Inner {
+pub fn build(sources: Vec<(String, String)>) -> Inner {
+    build_with(sources, RegexCheck::AtLoad)
+}
+
+/// [`build`] for the rules compiled into the program (D-241). Compiling every regex on its
+/// own allocates and frees some 200 MB for the vendored rules (each compilation starts with
+/// fresh caches), only to be told what the test
+/// `bundled_rules_load_the_same_with_every_regex_checked_at_load` already asserts for these
+/// rule files: every pattern compiles within [`REGEX_SIZE_LIMIT`]. So the patterns are compiled
+/// once, together, in the combined set, and one by one only where a predicate is tested
+/// outside the set. If the set does not build (a pattern with a syntax error, or the whole
+/// over its size limit), the sources are loaded again exactly as [`build`] loads them, so a
+/// broken pattern is still the reported issue of its rule.
+#[must_use]
+pub fn build_bundled(sources: Vec<(String, String)>) -> Inner {
+    let deferred = build_with(sources.clone(), RegexCheck::OnUse);
+    if deferred.predicate_set.is_some() {
+        deferred
+    } else {
+        build_with(sources, RegexCheck::AtLoad)
+    }
+}
+
+/// Compiles one regex predicate from its Rust pattern ([`regex_pattern`]).
+///
+/// # Errors
+/// A pattern the `regex` crate refuses, or one larger than [`REGEX_SIZE_LIMIT`] when compiled.
+pub fn compile_regex(pattern: &str) -> Result<regex::Regex, regex::Error> {
+    regex::RegexBuilder::new(pattern)
+        .dot_matches_new_line(true)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .build()
+}
+
+fn build_with(mut sources: Vec<(String, String)>, check: RegexCheck) -> Inner {
     sources.sort_by(|a, b| a.0.cmp(&b.0));
     let mut report = LoadReport {
         files: sources.len(),
@@ -304,6 +355,7 @@ pub fn build(mut sources: Vec<(String, String)>) -> Inner {
     let mut pred_ids: HashMap<(bool, String), usize> = HashMap::new();
     let mut set_patterns: Vec<String> = Vec::new();
     let mut own_issue: Vec<Option<SkipReason>> = Vec::with_capacity(rules.len());
+    let mut dependency_edges: usize = 0;
     for (idx, root) in roots.iter().enumerate() {
         let mut features = Vec::new();
         collect_features(root, &mut features);
@@ -325,12 +377,24 @@ pub fn build(mut sources: Vec<(String, String)>) -> Inner {
         }
         deps.sort_unstable();
         deps.dedup();
+        // Namespace matches can multiply into rules × rules edges; the whole set keeps at most
+        // MAX_DEPENDENCY_EDGES, a rule beyond that is skipped as invalid (D-258).
+        if dependency_edges.saturating_add(deps.len()) > MAX_DEPENDENCY_EDGES {
+            if issue.is_none() {
+                issue = Some(SkipReason::Invalid(format!(
+                    "the rule set exceeds {MAX_DEPENDENCY_EDGES} rule dependencies"
+                )));
+            }
+            deps.clear();
+        }
+        dependency_edges = dependency_edges.saturating_add(deps.len());
         let mut expr = None;
         if issue.is_none() {
             let mut compiler = Compiler {
                 predicates: &mut predicates,
                 ids: &mut pred_ids,
                 patterns: &mut set_patterns,
+                check,
             };
             match compiler.compile(root) {
                 Ok(e) => expr = Some(e),
@@ -472,11 +536,22 @@ pub fn build(mut sources: Vec<(String, String)>) -> Inner {
             collect_strings(e, &mut wanted_strings);
         }
     }
-    let predicate_set = regex::RegexSetBuilder::new(&set_patterns)
+    let predicate_set = match regex::RegexSetBuilder::new(&set_patterns)
         .dot_matches_new_line(true)
         .size_limit(REGEX_SET_SIZE_LIMIT)
         .build()
-        .ok();
+    {
+        Ok(set) => Some(set),
+        Err(e) => {
+            // Never silent: the predicates still work one by one, and the report says so.
+            let why: String = e.to_string().chars().take(200).collect();
+            report.notes.push(format!(
+                "the combined regex set was not built ({why}); regex predicates are tested one \
+                 by one"
+            ));
+            None
+        }
+    };
     Inner {
         rules,
         predicates,
@@ -682,6 +757,7 @@ struct Compiler<'c> {
     predicates: &'c mut Vec<Predicate>,
     ids: &'c mut HashMap<(bool, String), usize>,
     patterns: &'c mut Vec<String>,
+    check: RegexCheck,
 }
 
 impl Compiler<'_> {
@@ -721,17 +797,19 @@ impl Compiler<'_> {
                 Predicate::Substring(source.to_owned()),
                 regex::escape(source),
             )
+        } else if self.check == RegexCheck::OnUse {
+            let pattern = regex_pattern(source);
+            (
+                Predicate::Deferred(DeferredRegex::new(pattern.clone())),
+                pattern,
+            )
         } else {
             let pattern = regex_pattern(source);
-            let re = regex::RegexBuilder::new(&pattern)
-                .dot_matches_new_line(true)
-                .size_limit(REGEX_SIZE_LIMIT)
-                .build()
-                .map_err(|e| {
-                    let first = e.to_string();
-                    let first = first.lines().last().unwrap_or("").trim().to_owned();
-                    format!("{source}: {first}")
-                })?;
+            let re = compile_regex(&pattern).map_err(|e| {
+                let first = e.to_string();
+                let first = first.lines().last().unwrap_or("").trim().to_owned();
+                format!("{source}: {first}")
+            })?;
             (Predicate::Regex(re), pattern)
         };
         let id = self.predicates.len();

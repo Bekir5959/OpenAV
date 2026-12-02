@@ -34,7 +34,7 @@
 
 mod common;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -44,17 +44,10 @@ use av_tlog::{LogKey, Record, Severity};
 const SERVICE: &str = "OpenAV";
 const WATCHDOG: &str = "OpenAVWatchdog";
 
-/// A program Cargo built next to the test binaries.
+/// A program Cargo built for this profile (`cargo build -p av-service -p av-worker -p av-cli`);
+/// a missing program fails the test.
 fn built(name: &str) -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let dir = exe.parent().and_then(Path::parent).unwrap();
-    let p = dir.join(format!("{name}.exe"));
-    assert!(
-        p.is_file(),
-        "{} is missing: build it first (cargo build -p av-service -p av-worker -p av-cli)",
-        p.display()
-    );
-    p
+    av_testkit::built_program(name)
 }
 
 fn sc(args: &[&str]) -> String {

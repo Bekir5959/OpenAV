@@ -34,15 +34,9 @@ static OB_HANDLE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 /// Whether the process notification routine is registered.
 static NOTIFY_REGISTERED: AtomicBool = AtomicBool::new(false);
 
-/// The object-callback altitude, UTF-16 "328010" (the filter's test altitude, D-206).
-static ALTITUDE: [u16; 6] = [
-    b'3' as u16,
-    b'2' as u16,
-    b'8' as u16,
-    b'0' as u16,
-    b'1' as u16,
-    b'0' as u16,
-];
+/// The object-callback altitude in UTF-16: the filter's test altitude
+/// (`av_driver_logic::altitude`, D-206, D-232).
+static ALTITUDE: [u16; 8] = av_driver_logic::altitude::ALTITUDE_UTF16;
 
 /// A process ID as the kernel's `HANDLE`, widened to the logic's `u64`.
 fn pid_of(handle: HANDLE) -> u64 {
@@ -91,7 +85,7 @@ pub fn register() -> NTSTATUS {
         },
     ];
     let altitude_bytes = core::mem::size_of_val(&ALTITUDE);
-    // A 12-byte constant; it always fits a USHORT.
+    // A 16-byte constant; it always fits a USHORT.
     #[allow(clippy::cast_possible_truncation)]
     let altitude_len = altitude_bytes as u16;
     let mut registration = _OB_CALLBACK_REGISTRATION {

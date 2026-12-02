@@ -17,6 +17,25 @@ the software as it is today, not a legal compliance claim.
 - Quarantined files are stored locally, encrypted with a per-store key, and can be restored or
   purged by you.
 
+## The ransomware guard's backup copies (service)
+
+When the service's ransomware guard is turned on with protected folders (`[guard]` in the
+service configuration, off by default), it copies the files of those folders into its backup
+cache in the service's private data directory (`guard/`, readable only by SYSTEM and
+Administrators), encrypted and integrity-checked like quarantined files, within a quota
+(`backup_quota_mb`, 1 GiB by default; the oldest copies go first). These copies exist so that
+files a convicted process encrypted can be restored; they never leave the machine. The guard's
+journal and incident file there record file paths and process ids, never file contents.
+Turning the guard off stops the copying; the copies stay until the data directory is removed.
+
+## Local alarms and other users of the same machine
+
+The service's tamper-evident event log records detections and alarms with the file paths
+involved. Its alarm feed (the `alarms` IPC verb that `av-agent` polls) is readable by every interactive
+user of the machine, so one user can see the paths of files detected in another user's profile
+(D-258). Only warning and alarm records are served (never informational records), and nothing
+leaves the machine; a per-session filter is planned with the settings work of Phase 12.
+
 ## Transparency commitments
 
 - No undocumented backdoors, hidden functionality, remote control or "test detection" behaviour.
@@ -42,8 +61,9 @@ The commands `av-cli detonate` and `av-cli analyze` can send data to servers **y
 - **Consent** is recorded in the hash-chained analysis log (`[log] path`), per scope **and exact
   endpoint**, together with the version and SHA-256 of the notice text you were shown
   (`av-cli consent --config CFG grant <scope>` prints the notice and records nothing without
-  `--accept`; `revoke` withdraws it; `status` shows it). `--consent-once` records a consent for a
-  single run. Without consent nothing is sent and the refusal is logged.
+  `--accept`; `revoke` withdraws it; `status` shows it). One-run consents are per scope
+  and cover a single run: `--consent-once` the hash lookup only, `--consent-once-upload` the
+  upload and `--consent-once-llm` the evidence summary for the LLM (D-258). Without consent nothing is sent and the refusal is logged.
 - **Hash first:** detonation always asks for an existing report by SHA-256 before it uploads, and
   `--lookup-only` never uploads.
 - **Transparency:** the exact evidence sent to the LLM is printed and stored in the log;
@@ -52,6 +72,19 @@ The commands `av-cli detonate` and `av-cli analyze` can send data to servers **y
   never written in the configuration, never logged.
 - **Effect:** a sandbox report or an LLM vote can only add capped suspicion; neither can clear a
   finding of another layer or convict a file on its own.
+
+## Network telemetry (`av-cli net`)
+
+- `net watch` reads connection and DNS-query events of local processes from Windows (ETW). With
+  `--tls` it also turns on the packet capture that Windows itself provides (the NDIS capture
+  provider) for the duration of the run: every packet is parsed in memory and dropped at once.
+  Only derived facts are reported — endpoints, the TLS server name, ALPN, JA3/JA4 client
+  fingerprints, DNS names and addresses, and list matches. **No packet content is stored, logged
+  or sent anywhere**; no capture file is written.
+- `net pcap` reads a capture file you name, with the same rule: facts out, no content kept.
+- Indicator lists are local files; nothing is looked up online.
+- `net exposure` only reads registry settings. `net contain` changes the firewall state only
+  while it runs and only when you ask for it.
 
 ## If this ever changes
 

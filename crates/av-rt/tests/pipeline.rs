@@ -713,3 +713,31 @@ fn names_ending_in_a_dot_or_space_are_walked_and_opened_exactly() {
     assert_eq!(seen, want);
     fs::remove_dir_all(&base).unwrap();
 }
+
+/// Phase 9.5 WP 1: a pipeline is armed once every started sensor said so; a sensor that never
+/// does keeps it not armed, and an embedder's sender cannot arm anything.
+#[test]
+fn readiness_counts_armed_sensors() {
+    let armed_one = Pipeline::builder(RecordingTarget::new())
+        .sensor(Box::new(SyntheticSensor::new(Vec::new())))
+        .start()
+        .unwrap();
+    let r = armed_one.readiness();
+    assert!(wait_until(LONG, || r.all_armed()));
+    assert_eq!(r.counts(), (1, 1));
+    armed_one.shutdown(DrainPolicy::Abandon);
+
+    let silent = Pipeline::builder(RecordingTarget::new())
+        .sensor(Box::new(FnSensor(|_tx, stop: av_rt::StopToken| {
+            stop.wait(Duration::from_secs(30));
+            Ok(())
+        })))
+        .start()
+        .unwrap();
+    silent.sender().armed();
+    std::thread::sleep(Duration::from_millis(100));
+    let r = silent.readiness();
+    assert_eq!(r.counts(), (0, 1));
+    assert!(!r.all_armed());
+    silent.shutdown(DrainPolicy::Abandon);
+}

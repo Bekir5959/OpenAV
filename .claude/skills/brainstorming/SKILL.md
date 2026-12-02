@@ -247,8 +247,9 @@ builder check.
 Otherwise, pick a sensible place and say where. Your human partner's
 preferences override both.
 
-**Builder check** (for a project): dispatch a fresh subagent with
-`builder-check-prompt.md` in this directory. When you tell your human
+**Builder check** (for a project): read the design yourself with the questions of
+`builder-check-prompt.md` in this directory, as if you had not written it (no sub-agent:
+`general-purpose` agents are denied in this repository). When you tell your human
 partner you're writing it up, say a reviewer will read it first and you
 may come back once with a few questions. Don't hand over the document
 until the check is back. Sort what the builder asks into three piles:

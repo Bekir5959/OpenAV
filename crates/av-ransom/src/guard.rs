@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! The ransomware guard: one pipeline from behaviour events to detection, opt-in response and
 //! rollback (Phase 8 WP A–D, D-149). `av-cli guard` drives it with the ETW sensor (Windows) or
-//! the polling development sensor (Linux); the Phase 9 service will drive the same type.
+//! the polling development sensor (Linux). It runs only as that foreground command: the
+//! service (`av-service`) does not drive it yet (D-233).
 //!
 //! Per event:
 //!
@@ -26,9 +27,10 @@
 //! Outside the protected folders events are counted (`out_of_scope`), not processed; the guard's
 //! own process and its state directory are never counted.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use av_behavior::{DeviceMap, Engine, EngineConfig, Event, EventKind, ProcessKey, RuleSet};
@@ -50,31 +52,24 @@ use crate::rollback::{self, Convicted, StepResult};
 use crate::sample::{ContentState, assess, sample_reader};
 
 /// Script hosts, interpreters and LOLBins: the image is trusted, the code is not (V-1 b, V-9).
-pub const INTERPRETERS: &[&str] = &[
-    "powershell.exe",
-    "pwsh.exe",
-    "cmd.exe",
-    "wscript.exe",
-    "cscript.exe",
-    "mshta.exe",
-    "rundll32.exe",
-    "regsvr32.exe",
-    "msbuild.exe",
-    "installutil.exe",
-    "python.exe",
-    "pythonw.exe",
-    "node.exe",
-    "java.exe",
-    "javaw.exe",
-    "bash",
-    "sh",
-    "python3",
-    "perl",
-    "node",
-];
+/// The project's one list lives in `av-core` (D-234); the service's default response uses the
+/// same one.
+pub use av_core::INTERPRETERS;
 
-/// Activities kept in memory for rollback planning (older ones stay in the journal file).
+/// Activities kept in memory for rollback planning by default; the oldest are evicted first
+/// (they stay in the journal file until it is compacted).
 pub const MAX_ACTIVITIES: usize = 1_000_000;
+/// Files tracked in memory by default (identity, original path, first writer); the entries
+/// seen longest ago are evicted first.
+pub const MAX_FILES: usize = 1_000_000;
+/// Processes with results from other components kept at most (the oldest go first).
+pub const MAX_EXTERNAL_SUBJECTS: usize = 4096;
+/// Signals from other components kept per process at most.
+pub const MAX_EXTERNAL_SIGNALS: usize = 64;
+/// Image judgements kept (by SHA-256 of the image).
+pub const MAX_JUDGED: usize = 4096;
+/// Judgements started ahead of a response that may run at the same time.
+const MAX_JUDGING: usize = 16;
 
 /// What the static scanner says about a process image, for the response policy (V-1 b).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -94,6 +89,33 @@ pub trait ImageJudge {
     fn judge(&self, image: &Path) -> ImageFacts;
 }
 
+/// Where the image of a convicted process is quarantined. The service passes its own store, so
+/// every quarantined item is in one place (Phase 9.5 WP 0); without one the guard uses the
+/// store of its backup cache.
+pub trait ImageQuarantine {
+    /// Quarantines `image`; the item id.
+    ///
+    /// # Errors
+    /// Why it was not quarantined.
+    fn quarantine(
+        &self,
+        image: &Path,
+        request: &av_quarantine::QuarantineRequest,
+    ) -> Result<String, String>;
+}
+
+impl ImageQuarantine for av_quarantine::Store {
+    fn quarantine(
+        &self,
+        image: &Path,
+        request: &av_quarantine::QuarantineRequest,
+    ) -> Result<String, String> {
+        av_quarantine::Store::quarantine(self, image, request)
+            .map(|o| o.id)
+            .map_err(|e| e.to_string())
+    }
+}
+
 /// Trusts nothing and lists nothing (tests, or no scanner available).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoTrust;
@@ -107,7 +129,8 @@ impl ImageJudge for NoTrust {
 /// Guard configuration.
 #[derive(Debug, Clone)]
 pub struct GuardOptions {
-    /// Protected folders (baseline backup, canaries, scope).
+    /// Protected folders (baseline backup, canaries, scope). Empty: behaviour-only mode (the
+    /// behaviour rules and the response, no file scope).
     pub protect: Vec<PathBuf>,
     /// State directory (backup store, journal); private to the user.
     pub state_dir: PathBuf,
@@ -130,6 +153,14 @@ pub struct GuardOptions {
     /// Longest wait for the sensor to deliver the events up to the stop; the rollback then runs
     /// with what is known and a warning says so.
     pub max_drain: Duration,
+    /// Activities kept in memory for rollback planning (the oldest are evicted first).
+    pub max_activities: usize,
+    /// Files tracked in memory (the entries seen longest ago are evicted first).
+    pub max_files: usize,
+    /// Longest wait for the image judge in a response; without an answer the image counts as
+    /// untrusted (no softening) and a warning says so. Judging starts as soon as a process
+    /// becomes `Suspicious`, so the answer is usually ready.
+    pub judge_timeout: Duration,
 }
 
 impl Default for GuardOptions {
@@ -146,6 +177,9 @@ impl Default for GuardOptions {
             ransom: RansomConfig::default(),
             drain: Duration::from_secs(6),
             max_drain: Duration::from_secs(120),
+            max_activities: MAX_ACTIVITIES,
+            max_files: MAX_FILES,
+            judge_timeout: Duration::from_secs(3),
         }
     }
 }
@@ -221,6 +255,17 @@ pub enum GuardRecord {
         /// Each action.
         actions: Vec<ActionResult>,
     },
+    /// Another component (memory scanner, static scan, AMSI) reported about a process.
+    External {
+        /// The process.
+        subject: ProcessKey,
+        /// Ids of the signals reported.
+        ids: Vec<String>,
+        /// The report is a memory-scanner finding (no response softening for the process).
+        memory_finding: bool,
+        /// The combined decision after it.
+        decision: Decision,
+    },
     /// A rollback finished.
     Rollback {
         /// Convicted subject.
@@ -258,8 +303,13 @@ pub struct GuardSummary {
     pub rollback_failed: u64,
     /// Lost-event notices from the sensor.
     pub lost: u64,
-    /// Activities not kept in memory (the journal still has them).
+    /// Activities evicted from memory, oldest first (the journal still has them until it is
+    /// compacted; a rollback cannot use them).
     pub activities_dropped: u64,
+    /// File entries evicted from memory (seen longest ago first).
+    pub files_evicted: u64,
+    /// Journal compactions while running.
+    pub journal_compactions: u64,
     /// Warnings emitted.
     pub warnings: u64,
     /// Backup cache counters.
@@ -269,8 +319,8 @@ pub struct GuardSummary {
 }
 
 impl GuardSummary {
-    /// 2 Malicious, 1 Suspicious, 3 incomplete (lost events, evictions, failed backups or
-    /// rollback steps, warnings), else 0.
+    /// 2 Malicious, 1 Suspicious, 3 incomplete (lost events, evictions, failed or refused
+    /// backups or rollback steps, warnings), else 0.
     #[must_use]
     pub fn exit_code(&self) -> u8 {
         if self.malicious > 0 {
@@ -281,6 +331,8 @@ impl GuardSummary {
             || self.warnings > 0
             || self.rollback_failed > 0
             || self.backup.failed > 0
+            || self.backup.skipped_quota > 0
+            || self.backup.journal_failed > 0
             || self.backup.evicted > 0
             || self.ransom.state_evictions > 0
             || self.activities_dropped > 0
@@ -299,6 +351,15 @@ struct FileInfo {
     first: Option<(ProcessKey, bool)>,
     evidence_for: BTreeSet<ProcessKey>,
     sampled: Option<Instant>,
+    /// When the guard last saw the file (the guard's own counter): eviction order.
+    seen: u64,
+}
+
+/// What other components reported about one process.
+#[derive(Debug, Clone, Default)]
+struct External {
+    signals: Vec<Signal>,
+    memory_finding: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -367,9 +428,16 @@ fn late_stop(key: ProcessKey, stop: StopAction, ancestors: &[u32]) -> (Late, Str
     if stop < StopAction::Suspend {
         return (held, "running; stopping is not allowed".to_owned());
     }
+    if let Some(why) = &facts.stop_refused {
+        return (held, stop_refused_alarm(key, why));
+    }
     match process::suspend(key) {
         Ok(process::Acted::AlreadyGone(why)) => (Late::Stopped, why),
         Err(e) => (held, format!("suspend failed: {e}")),
+        Ok(process::Acted::Done) if facts.suspend_only.is_some() => (
+            Late::Stopped,
+            format!("suspended ({})", facts.suspend_only.unwrap_or_default()),
+        ),
         Ok(process::Acted::Done) if stop == StopAction::Terminate => {
             match process::terminate(key) {
                 Ok(_) => (Late::Stopped, "suspended and terminated".to_owned()),
@@ -378,6 +446,17 @@ fn late_stop(key: ProcessKey, stop: StopAction, ancestors: &[u32]) -> (Late, Str
         }
         Ok(process::Acted::Done) => (Late::Stopped, "suspended".to_owned()),
     }
+}
+
+/// The alarm text for a process of a convicted tree that refuses to be stopped (D-224): the
+/// operating system does not protect it, it denied the stop rights itself.
+fn stop_refused_alarm(key: ProcessKey, why: &str) -> String {
+    format!(
+        "ALARM: process {}:{} of a convicted tree refuses to be stopped and is NOT protected \
+         by the operating system ({why}); it keeps running — run the guard as an elevated \
+         administrator (SeDebugPrivilege) or stop it by hand",
+        key.pid, key.start_time
+    )
 }
 
 /// `PID:START` of each key, as `av-cli guard rollback` takes them.
@@ -395,6 +474,17 @@ const BLOCKER_RECHECK: Duration = Duration::from_secs(1);
 /// (FILETIME ticks, one second: events from one moment can carry slightly different stamps).
 const WATERMARK_MARGIN: u64 = 10_000_000;
 
+/// The service builds and owns the guard on one thread (Phase 9.5 WP 0): the guard itself is
+/// not `Send` on Windows (`NetworkBlock` holds raw WFP handles), so everything needed to build
+/// it on that thread must be. Checked at compile time, also by the Windows type-check.
+const _: () = {
+    const fn sendable<T: Send>() {}
+    sendable::<GuardOptions>();
+    sendable::<RuleSet>();
+    sendable::<DeviceMap>();
+    sendable::<Box<dyn ImageJudge + Send + Sync>>();
+};
+
 /// The guard. See the module documentation.
 pub struct Guard {
     opts: GuardOptions,
@@ -403,9 +493,13 @@ pub struct Guard {
     ransom: RansomEngine,
     cache: BackupCache,
     canaries: CanarySet,
-    activities: Vec<Record>,
+    activities: VecDeque<Record>,
     files: HashMap<FileIdentity, FileInfo>,
     by_path: HashMap<String, FileIdentity>,
+    /// Counter for [`FileInfo::seen`].
+    file_clock: u64,
+    /// Results from other components per process ([`Guard::external`]), oldest first.
+    external: VecDeque<(ProcessKey, External)>,
     responded: BTreeSet<ProcessKey>,
     /// The convicted set of every response so far: one incident is often split over several
     /// convictions, and no convicted process is ever "someone else" to a rollback's
@@ -420,7 +514,16 @@ pub struct Guard {
     /// Newest event time delivered by the sensor (FILETIME ticks).
     sensor_time: u64,
     netblock: Option<NetworkBlock>,
-    trust: Box<dyn ImageJudge + Send>,
+    trust: Arc<dyn ImageJudge + Send + Sync>,
+    /// Image judgements by SHA-256 of the image, oldest first.
+    judged: VecDeque<([u8; 32], ImageFacts)>,
+    /// Judgements running on their own threads (started when a process became `Suspicious`,
+    /// or by a response that stopped waiting for them).
+    judging: HashMap<[u8; 32], mpsc::Receiver<ImageFacts>>,
+    /// The embedder's quarantine store ([`Guard::with_quarantine`]).
+    quarantine: Option<Box<dyn ImageQuarantine + Send>>,
+    /// Why `SeDebugPrivilege` could not be enabled, if so (said with a refused stop).
+    debug_privilege: Option<String>,
     own_pid: u32,
     ancestors: Vec<u32>,
     policy: Policy,
@@ -511,10 +614,28 @@ impl Guard {
         opts: GuardOptions,
         rules: RuleSet,
         devices: DeviceMap,
-        trust: Box<dyn ImageJudge + Send>,
+        trust: Box<dyn ImageJudge + Send + Sync>,
     ) -> Result<(Self, Vec<GuardRecord>), String> {
-        if opts.protect.is_empty() {
-            return Err("no protected folder given".to_owned());
+        Self::start_reporting(opts, rules, devices, trust, &mut || {})
+    }
+
+    /// [`Guard::start`] that calls `progress` while the baseline copies files (every 256
+    /// files), so an embedder that supervises its components sees the start making progress
+    /// (Phase 9.5 WP A).
+    ///
+    /// # Errors
+    /// As [`Guard::start`].
+    pub fn start_reporting(
+        opts: GuardOptions,
+        rules: RuleSet,
+        devices: DeviceMap,
+        trust: Box<dyn ImageJudge + Send + Sync>,
+        progress: &mut dyn FnMut(),
+    ) -> Result<(Self, Vec<GuardRecord>), String> {
+        // No protected folder is the behaviour-only mode (Phase 9.5 WP 0): the behaviour rules
+        // and the response run, no file is in scope (no baseline, journal activity or rollback).
+        if opts.protect.is_empty() && opts.canaries {
+            return Err("canary files need a protected folder".to_owned());
         }
         let protect: Vec<PathBuf> = opts
             .protect
@@ -537,6 +658,14 @@ impl Guard {
             .map_err(|e| e.to_string())?;
         let netblock = if opts.block_network {
             Some(NetworkBlock::open()?)
+        } else {
+            None
+        };
+        // A stop must also reach a process that denies the stop rights in its own DACL
+        // (D-224). Only asked for when the user allowed stopping; without it (not elevated)
+        // such a refusal is reported as an alarm when it happens.
+        let debug_privilege = if opts.mode.allow_suspend || opts.mode.allow_terminate {
+            process::enable_debug_privilege().err()
         } else {
             None
         };
@@ -564,6 +693,8 @@ impl Guard {
                 .collect(),
             files: HashMap::new(),
             by_path: HashMap::new(),
+            file_clock: 0,
+            external: VecDeque::new(),
             responded: BTreeSet::new(),
             convicted: Vec::new(),
             rolled_back: rollback::rolled_back(&parsed.records),
@@ -572,13 +703,38 @@ impl Guard {
             pending: Vec::new(),
             sensor_time: 0,
             netblock,
-            trust,
+            trust: Arc::from(trust),
+            judged: VecDeque::new(),
+            judging: HashMap::new(),
+            quarantine: None,
+            debug_privilege,
             own_pid: std::process::id(),
             ancestors: process::ancestors_of_self(),
             policy,
             summary: GuardSummary::default(),
         };
+        // The newest activities of the journal, within the memory cap.
+        let excess = guard
+            .activities
+            .len()
+            .saturating_sub(guard.opts.max_activities);
+        guard.activities.drain(..excess);
+        guard.summary.activities_dropped = u64::try_from(excess).unwrap_or(u64::MAX);
         let mut records = Vec::new();
+        if parsed.dropped_activities > 0 {
+            records.push(GuardRecord::Warning {
+                message: format!(
+                    "the journal grew beyond its limit: the {} oldest activity records were \
+                     dropped; files changed only in them cannot be rolled back",
+                    parsed.dropped_activities
+                ),
+            });
+        }
+        if let Some(e) = &parsed.compact_error {
+            records.push(GuardRecord::Warning {
+                message: format!("the journal is larger than its limit and was not compacted: {e}"),
+            });
+        }
         let (mut baseline_files, mut baseline_errors) = (0u64, 0u64);
         if guard.opts.baseline {
             let (files, errors) = walk_files(
@@ -592,7 +748,10 @@ impl Guard {
                     message: format!("baseline: {}: {e}", p.display()),
                 });
             }
-            for path in files {
+            for (n, path) in files.into_iter().enumerate() {
+                if n % 256 == 0 {
+                    progress();
+                }
                 let Some((id, state)) = identity_and_state(&path) else {
                     baseline_errors = baseline_errors.saturating_add(1);
                     continue;
@@ -619,13 +778,43 @@ impl Guard {
                         first: None,
                         evidence_for: BTreeSet::new(),
                         sampled: None,
+                        seen: 0,
                     },
                 );
             }
+            guard.evict_files();
+        }
+        // Canaries an earlier run left behind (crash, kill) go first, whether or not this run
+        // plants its own.
+        match CanarySet::reconcile(&guard.opts.state_dir) {
+            Ok((removed, left)) => {
+                if removed > 0 {
+                    records.push(GuardRecord::Warning {
+                        message: format!(
+                            "{removed} canary file(s) left behind by an earlier run were removed"
+                        ),
+                    });
+                }
+                for (p, why) in left {
+                    records.push(GuardRecord::Warning {
+                        message: format!(
+                            "canary {} of an earlier run not removed: {why}",
+                            p.display()
+                        ),
+                    });
+                }
+            }
+            Err(e) => records.push(GuardRecord::Warning {
+                message: format!("canary list of an earlier run: {e}"),
+            }),
         }
         if guard.opts.canaries {
             guard.canaries =
                 CanarySet::plant(&guard.opts.protect).map_err(|e| format!("canaries: {e}"))?;
+            if let Err(e) = guard.canaries.save(&guard.opts.state_dir) {
+                let _ = guard.canaries.remove_all();
+                return Err(format!("canary list: {e}"));
+            }
         }
         records.push(GuardRecord::Started {
             protected: guard
@@ -641,6 +830,105 @@ impl Guard {
         });
         guard.count_warnings(&records);
         Ok((guard, records))
+    }
+
+    /// The judgement of an image already known, or ready from a thread that ran it.
+    fn cached_judgement(&mut self, sha: [u8; 32]) -> Option<ImageFacts> {
+        if let Some(rx) = self.judging.get(&sha) {
+            match rx.try_recv() {
+                Ok(facts) => {
+                    self.judging.remove(&sha);
+                    self.remember_judgement(sha, facts);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.judging.remove(&sha);
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        self.judged.iter().find(|(k, _)| *k == sha).map(|(_, f)| *f)
+    }
+
+    fn remember_judgement(&mut self, sha: [u8; 32], facts: ImageFacts) {
+        if self.judged.iter().any(|(k, _)| *k == sha) {
+            return;
+        }
+        if self.judged.len() >= MAX_JUDGED {
+            self.judged.pop_front();
+        }
+        self.judged.push_back((sha, facts));
+    }
+
+    /// Starts judging `image` (content `sha`) on its own thread, unless known or running.
+    fn start_judging(&mut self, image: &Path, sha: [u8; 32]) {
+        if self.cached_judgement(sha).is_some() || self.judging.contains_key(&sha) {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let judge = Arc::clone(&self.trust);
+        let image = image.to_path_buf();
+        let started = std::thread::Builder::new()
+            .name("openav-judge".to_owned())
+            .spawn(move || {
+                let _ = tx.send(judge.judge(&image));
+            });
+        if started.is_ok() {
+            self.judging.insert(sha, rx);
+        }
+    }
+
+    /// The judgement for a response: known, or waited for at most
+    /// [`GuardOptions::judge_timeout`]; without an answer the image counts as untrusted and a
+    /// warning says so (the judgement goes on and is kept when it arrives).
+    fn judge_image(
+        &mut self,
+        image: &Path,
+        sha: [u8; 32],
+        out: &mut Vec<GuardRecord>,
+    ) -> ImageFacts {
+        if let Some(f) = self.cached_judgement(sha) {
+            return f;
+        }
+        self.start_judging(image, sha);
+        let answer = self
+            .judging
+            .get(&sha)
+            .map(|rx| rx.recv_timeout(self.opts.judge_timeout));
+        match answer {
+            Some(Ok(facts)) => {
+                self.judging.remove(&sha);
+                self.remember_judgement(sha, facts);
+                facts
+            }
+            Some(Err(mpsc::RecvTimeoutError::Timeout)) => {
+                out.push(GuardRecord::Warning {
+                    message: format!(
+                        "the image judge did not answer within {:?}: {} is treated as untrusted",
+                        self.opts.judge_timeout,
+                        image.display()
+                    ),
+                });
+                ImageFacts::default()
+            }
+            Some(Err(mpsc::RecvTimeoutError::Disconnected)) | None => {
+                self.judging.remove(&sha);
+                out.push(GuardRecord::Warning {
+                    message: format!(
+                        "the image judge failed: {} is treated as untrusted",
+                        image.display()
+                    ),
+                });
+                ImageFacts::default()
+            }
+        }
+    }
+
+    /// Quarantines the images of convicted processes in `store` (the service's) instead of the
+    /// backup cache's store.
+    #[must_use]
+    pub fn with_quarantine(mut self, store: Box<dyn ImageQuarantine + Send>) -> Self {
+        self.quarantine = Some(store);
+        self
     }
 
     fn count_warnings(&mut self, records: &[GuardRecord]) {
@@ -716,9 +1004,20 @@ impl Guard {
                     message: format!("journal: {e}"),
                 });
             }
-            if self.activities.len() < MAX_ACTIVITIES {
-                self.activities.push(rec);
-            } else {
+            match self.cache.journal().compact_if_large() {
+                Ok(true) => {
+                    self.summary.journal_compactions =
+                        self.summary.journal_compactions.saturating_add(1);
+                }
+                Ok(false) => {}
+                Err(e) => out.push(GuardRecord::Warning {
+                    message: format!("journal compaction: {e}"),
+                }),
+            }
+            // The oldest activity makes room: a recent conviction must find its writes.
+            self.activities.push_back(rec);
+            while self.activities.len() > self.opts.max_activities {
+                self.activities.pop_front();
                 self.summary.activities_dropped = self.summary.activities_dropped.saturating_add(1);
             }
             for alert in self.ransom.observe(&activity) {
@@ -753,7 +1052,68 @@ impl Guard {
     fn combined(&self, subject: &ProcessKey) -> Decision {
         let mut signals: Vec<Signal> = self.ransom.signals(subject);
         signals.extend(self.behavior.signals(subject));
+        if let Some(e) = self.external_of(subject) {
+            signals.extend(e.signals.iter().cloned());
+        }
         decide(&signals, &self.policy)
+    }
+
+    fn external_of(&self, subject: &ProcessKey) -> Option<&External> {
+        self.external
+            .iter()
+            .find(|(k, _)| k == subject)
+            .map(|(_, e)| e)
+    }
+
+    /// Results about `subject` from another component (the memory scanner, a static scan of
+    /// its image, AMSI; Phase 9.5 WP 0). The signals join the process's ransom and behaviour
+    /// signals in its decision (repeats of a (source, id) pair are kept once); a
+    /// `memory_finding` cancels the response softening for a trusted image. A decision that
+    /// becomes `Malicious` is answered like any other. Results that arrive after the process
+    /// was answered count for the decision and the record, not for a second response.
+    pub fn external(
+        &mut self,
+        subject: ProcessKey,
+        signals: Vec<Signal>,
+        memory_finding: bool,
+    ) -> Vec<GuardRecord> {
+        let mut out = Vec::new();
+        if subject == ProcessKey::NONE {
+            return out;
+        }
+        let ids: Vec<String> = signals.iter().map(|s| s.id.clone()).collect();
+        let at = match self.external.iter().position(|(k, _)| *k == subject) {
+            Some(i) => i,
+            None => {
+                if self.external.len() >= MAX_EXTERNAL_SUBJECTS {
+                    self.external.pop_front();
+                }
+                self.external.push_back((subject, External::default()));
+                self.external.len().saturating_sub(1)
+            }
+        };
+        if let Some((_, e)) = self.external.get_mut(at) {
+            e.memory_finding |= memory_finding;
+            for s in signals {
+                let known = e
+                    .signals
+                    .iter()
+                    .any(|k| k.source == s.source && k.id == s.id);
+                if !known && e.signals.len() < MAX_EXTERNAL_SIGNALS {
+                    e.signals.push(s);
+                }
+            }
+        }
+        out.push(GuardRecord::External {
+            subject,
+            ids,
+            memory_finding,
+            decision: self.combined(&subject),
+        });
+        self.check(subject, &mut out);
+        self.run_due(false, &mut out);
+        self.count_warnings(&out);
+        out
     }
 
     fn record_of(&self, a: &Activity, state: Option<ContentState>) -> Record {
@@ -823,13 +1183,20 @@ impl Guard {
         } else {
             self.by_path.insert(norm(&path), file);
         }
+        if !self.files.contains_key(&file) {
+            self.evict_files();
+        }
+        self.file_clock = self.file_clock.saturating_add(1);
+        let seen = self.file_clock;
         let info = self.files.entry(file).or_insert_with(|| FileInfo {
             path: from.clone().unwrap_or_else(|| path.clone()),
             before: None,
             first: None,
             evidence_for: BTreeSet::new(),
             sampled: None,
+            seen,
         });
+        info.seen = seen;
         if info.first.is_none() {
             info.first = Some((ev.process, op == FileOp::Create));
         }
@@ -861,11 +1228,13 @@ impl Guard {
         let note = matches!(op, FileOp::Create | FileOp::Modify)
             && note_name_hint(file_name(&path))
             && read_prefix(Path::new(&path)).is_some_and(|b| match_note(&b).is_note());
-        // Backup on first sight (best effort; the baseline is the reliable copy).
+        // Backup on first sight (best effort; the baseline is the reliable copy). The copy is
+        // taken after the event that changed the file: a late copy, which never pushes a
+        // baseline copy out of the cache (D-227). Failures are counted in the cache's stats.
         if op != FileOp::Delete && pre_existing && !self.cache.has(&file) && opened.is_some() {
             let _ = self
                 .cache
-                .capture(Path::new(&path), file, after, filetime_now);
+                .capture_late(Path::new(&path), file, after, filetime_now);
         }
         Some((
             Activity {
@@ -884,6 +1253,44 @@ impl Guard {
         ))
     }
 
+    /// Keeps the file table within [`GuardOptions::max_files`]: when it is full, the tenth seen
+    /// longest ago is evicted (with its path entries). An evicted file loses its baseline state
+    /// and first writer: later content evidence for it is weaker, its backup copies stay.
+    fn evict_files(&mut self) {
+        let cap = self.opts.max_files.max(1);
+        if self.files.len() < cap && self.by_path.len() < cap.saturating_mul(2) {
+            return;
+        }
+        let mut order: Vec<(u64, FileIdentity)> =
+            self.files.iter().map(|(id, f)| (f.seen, *id)).collect();
+        let keep = cap
+            .saturating_sub((cap / 10).saturating_add(1))
+            .min(order.len());
+        let cut = order.len().saturating_sub(keep);
+        if cut > 0 && cut < order.len() {
+            order.select_nth_unstable(cut);
+        }
+        for (_, id) in order.iter().take(cut) {
+            self.files.remove(id);
+        }
+        self.summary.files_evicted = self
+            .summary
+            .files_evicted
+            .saturating_add(u64::try_from(cut).unwrap_or(u64::MAX));
+        let files = &self.files;
+        self.by_path.retain(|_, id| files.contains_key(id));
+        // Paths of files still tracked can outnumber them (hard links, renames without the
+        // old name): drop the excess, which only costs an identity lookup through the file.
+        let path_cap = cap.saturating_mul(2);
+        if self.by_path.len() >= path_cap {
+            let excess = self.by_path.len().saturating_sub(cap);
+            let gone: Vec<String> = self.by_path.keys().take(excess).cloned().collect();
+            for k in gone {
+                self.by_path.remove(&k);
+            }
+        }
+    }
+
     fn check(&mut self, subject: ProcessKey, out: &mut Vec<GuardRecord>) {
         if subject == ProcessKey::NONE {
             return;
@@ -893,6 +1300,14 @@ impl Guard {
             Verdict::Suspicious => {
                 if self.suspicious.insert(subject) {
                     self.summary.suspicious = self.summary.suspicious.saturating_add(1);
+                    // A response may follow: its image judgement starts now.
+                    if let Ok(facts) = process::inspect(subject, &self.ancestors)
+                        && let Some(image) = facts.image
+                        && let Some(sha) = sha256_file(&image)
+                        && self.judging.len() < MAX_JUDGING
+                    {
+                        self.start_judging(&image, sha);
+                    }
                 }
             }
             Verdict::Malicious => self.convict(subject, d, out),
@@ -920,31 +1335,26 @@ impl Guard {
         // The subject's image and protection (a subject that is not running any more has
         // neither; its tree is still walked below: a dropper often exits after starting its
         // worker).
-        let subject_by_name = self.subject_name_protection(subject);
-        let (image, protected) = match process::inspect(subject, &self.ancestors) {
-            Ok(f) => {
-                let protected = f.protection(subject_by_name).map(str::to_owned);
-                (f.image, protected)
-            }
-            Err(_) => (None, None),
-        };
-        let image_name = image
+        let inspected = process::inspect(subject, &self.ancestors).ok();
+        let image = inspected.as_ref().and_then(|f| f.image.clone());
+        let subject_by_name = self.subject_name_protection(subject, image.as_deref());
+        let protected = inspected.and_then(|f| f.protection(subject_by_name).map(str::to_owned));
+        let interpreter = image
             .as_ref()
-            .and_then(|p| p.file_name())
-            .map(|n| n.to_string_lossy().to_lowercase());
-        let interpreter = image_name
-            .as_deref()
-            .is_some_and(|n| INTERPRETERS.contains(&n));
+            .is_some_and(|p| av_core::is_interpreter(&p.to_string_lossy()));
         let image_sha = image.as_ref().and_then(|p| sha256_file(p));
-        let judged = image
-            .as_ref()
-            .map(|p| self.trust.judge(p))
-            .unwrap_or_default();
+        let judged = match (&image, image_sha) {
+            (Some(p), Some(sha)) => self.judge_image(p, sha, out),
+            // An image that cannot be read (for its hash) cannot be judged either: untrusted,
+            // and `image_known` below says why.
+            _ => ImageFacts::default(),
+        };
         let facts = ResponseFacts {
             trusted_image: judged.trusted,
             interpreter,
-            // The foreground CLI has no memory-scanner feed; the Phase 9 service adds it.
-            memory_finding: false,
+            // A memory-scanner finding reported through `external` (none when the guard runs
+            // as a foreground command without the service's memory feed).
+            memory_finding: self.external_of(&subject).is_some_and(|e| e.memory_finding),
             listed_signer: judged.listed_signer,
             hash_mismatch: judged.hash_mismatch,
             protected,
@@ -992,29 +1402,48 @@ impl Guard {
             // Name protection never shields a process of the convicted tree: a real service
             // host is a child of services.exe / wininit.exe, never of the attacker.
             let by_name = *t == subject && subject_by_name;
-            let r = match process::inspect(*t, &self.ancestors) {
-                Err(e) => action("not-running", true, e),
-                Ok(f) if f.protection(by_name).is_some() => {
-                    hold(f.observable);
-                    action(
-                        "skip",
-                        true,
-                        format!("not touched: {}", f.protection(by_name).unwrap_or_default()),
-                    )
+            let facts = match process::inspect(*t, &self.ancestors) {
+                Err(e) => {
+                    actions.push(action("not-running", true, e));
+                    continue;
                 }
-                Ok(f) if taken.stop >= StopAction::Suspend => match process::suspend(*t) {
+                Ok(f) => f,
+            };
+            let r = match target_plan(&facts, by_name, taken.stop) {
+                TargetPlan::Protected(why) => {
+                    hold(facts.observable);
+                    action("skip", true, format!("not touched: {why}"))
+                }
+                // The stop rights were refused and nothing says the process is protected: it
+                // denied them itself. Never a quiet "skip" (D-224).
+                TargetPlan::Refused(why) => {
+                    hold(facts.observable);
+                    let mut alarm = stop_refused_alarm(*t, &why);
+                    if let Some(e) = &self.debug_privilege {
+                        alarm.push_str(&format!("; SeDebugPrivilege is not enabled: {e}"));
+                    }
+                    out.push(GuardRecord::Warning {
+                        message: alarm.clone(),
+                    });
+                    action("stop-refused", false, alarm)
+                }
+                TargetPlan::Suspend { terminate, note } => match process::suspend(*t) {
                     Ok(process::Acted::Done) => {
-                        suspended.push(*t);
-                        action("suspend", true, String::new())
+                        // A process marked critical without being a system image stays
+                        // suspended (a terminated critical process stops the machine).
+                        if terminate {
+                            suspended.push(*t);
+                        }
+                        action("suspend", true, note)
                     }
                     Ok(process::Acted::AlreadyGone(why)) => action("already-stopped", true, why),
                     Err(e) => {
-                        hold(f.observable);
+                        hold(facts.observable);
                         action("suspend", false, e)
                     }
                 },
-                Ok(f) => {
-                    hold(f.observable);
+                TargetPlan::Leave => {
+                    hold(facts.observable);
                     continue;
                 }
             };
@@ -1064,21 +1493,17 @@ impl Guard {
         {
             // The image is released once the process has exited.
             let mut r = Err(String::new());
+            let request = av_quarantine::QuarantineRequest {
+                expected_sha256: Some(sha),
+                reason: format!("image of convicted process {}", subject.pid),
+                verdict: Some("Malicious (ransomware guard)".to_owned()),
+                force: false,
+            };
             for _ in 0..20 {
-                r = self
-                    .cache
-                    .store()
-                    .quarantine(
-                        img,
-                        &av_quarantine::QuarantineRequest {
-                            expected_sha256: Some(sha),
-                            reason: format!("image of convicted process {}", subject.pid),
-                            verdict: Some("Malicious (ransomware guard)".to_owned()),
-                            force: false,
-                        },
-                    )
-                    .map(|o| o.id)
-                    .map_err(|e| e.to_string());
+                r = match &self.quarantine {
+                    Some(store) => store.quarantine(img, &request),
+                    None => ImageQuarantine::quarantine(self.cache.store(), img, &request),
+                };
                 if r.is_ok() {
                     break;
                 }
@@ -1171,48 +1596,19 @@ impl Guard {
             p.checked = now;
             p.blockers
                 .retain(|k| process::inspect(*k, &self.ancestors).is_ok());
-            if p.blockers.is_empty() {
-                // Processes the blockers started meanwhile belong to the tree too. Only those
-                // new to the convicted set are looked at (members the response suspended stay
-                // suspended and must not block): they get the response's allowed stop; a
-                // running one that is not stopped becomes a blocker, one whose exit cannot be
-                // observed refuses the rollback.
-                let mut later: Vec<ProcessKey> = self.ransom.tree().descendants(&p.subject);
-                later.extend(self.ransom.family_members(&p.subject));
-                let mut unverifiable: Vec<ProcessKey> = Vec::new();
-                for k in later {
-                    if p.members.contains(&k) {
-                        continue;
-                    }
-                    p.members.push(k);
-                    let what = late_stop(k, p.stop, &self.ancestors);
-                    out.push(GuardRecord::Warning {
-                        message: format!(
-                            "process {}:{} started by the tree of {}:{} while its rollback was \
-                             deferred: {}",
-                            k.pid, k.start_time, p.subject.pid, p.subject.start_time, what.1
-                        ),
-                    });
-                    match what.0 {
-                        Late::Stopped => {}
-                        Late::Blocker => p.blockers.push(k),
-                        Late::Unverifiable => unverifiable.push(k),
-                    }
-                }
-                if !unverifiable.is_empty() {
-                    out.push(GuardRecord::Warning {
-                        message: format!(
-                            "rollback of {}:{} not started: process(es) {} of the tree are \
-                             running and cannot be verified; run `{}` once they have exited",
-                            p.subject.pid,
-                            p.subject.start_time,
-                            keys_text(&unverifiable),
-                            rollback_command(&self.opts.state_dir, p.subject, &p.members)
-                        ),
-                    });
-                    refused.push(index);
-                    continue;
-                }
+            if p.blockers.is_empty()
+                && take_late(
+                    &self.ransom,
+                    &self.ancestors,
+                    &self.opts.state_dir,
+                    p,
+                    "deferred",
+                    out,
+                )
+                .is_err()
+            {
+                refused.push(index);
+                continue;
             }
             if p.blockers.is_empty() {
                 p.due = now.checked_add(self.opts.drain).unwrap_or(now);
@@ -1241,12 +1637,48 @@ impl Guard {
         }
         let sensor_time = self.sensor_time;
         let delivered = |p: &Pending| sensor_time >= p.stopped_at.saturating_add(WATERMARK_MARGIN);
+        let is_due = |p: &Pending| {
+            p.blockers.is_empty() && (all || (p.due <= now && (delivered(p) || p.deadline <= now)))
+        };
+        // Audit M-15: right before a rollback runs, the processes its tree started that the
+        // response has not seen yet (their start arrived late) get the same handling as those
+        // found when the last blocker exits: stopped, a blocker, or the rollback is refused. A
+        // newly stopped one restarts the drain, so its writes up to its stop are delivered.
+        let mut refused: Vec<usize> = Vec::new();
+        for (index, p) in self.pending.iter_mut().enumerate() {
+            if !is_due(p) {
+                continue;
+            }
+            let before = p.members.len();
+            if take_late(
+                &self.ransom,
+                &self.ancestors,
+                &self.opts.state_dir,
+                p,
+                "pending",
+                out,
+            )
+            .is_err()
+            {
+                refused.push(index);
+                continue;
+            }
+            if p.members.len() > before && p.blockers.is_empty() && !all {
+                p.due = now.checked_add(self.opts.drain).unwrap_or(now);
+                p.stopped_at = filetime_now();
+                p.deadline = now
+                    .checked_add(self.opts.drain.max(self.opts.max_drain))
+                    .unwrap_or(now);
+            }
+        }
+        for index in refused.into_iter().rev() {
+            if index < self.pending.len() {
+                self.pending.remove(index);
+            }
+        }
         let (due, later): (Vec<Pending>, Vec<Pending>) = std::mem::take(&mut self.pending)
             .into_iter()
-            .partition(|p| {
-                p.blockers.is_empty()
-                    && (all || (p.due <= now && (delivered(p) || p.deadline <= now)))
-            });
+            .partition(|p| is_due(p));
         self.pending = later;
         for p in due {
             if !delivered(&p) {
@@ -1262,7 +1694,7 @@ impl Guard {
                 Convicted::new(p.subject.into(), p.members.iter().map(|m| Proc::from(*m)));
             // Every conviction so far is an attacker to this plan, not only this tree.
             let steps = rollback::plan(
-                &self.activities,
+                self.activities.make_contiguous(),
                 &convicted,
                 &self.convicted,
                 &self.cache,
@@ -1272,11 +1704,9 @@ impl Guard {
                 rollback::execute(&steps, &mut self.cache, p.subject.into(), &filetime_now);
             let handled_at = filetime_now();
             // The same rule as for the journal's records (rollback::rolled_back): only a
-            // complete restore at the original path counts as handled.
-            for r in results
-                .iter()
-                .filter(|r| r.ok && matches!(r.step, rollback::Step::Restore { .. }))
-            {
+            // complete restore at the original path, or a created file that is gone, counts
+            // as handled (D-226).
+            for r in results.iter().filter(|r| rollback::handled(r)) {
                 self.rolled_back.insert(r.step.file(), handled_at);
             }
             for r in &results {
@@ -1286,10 +1716,15 @@ impl Guard {
                     self.summary.rollback_failed = self.summary.rollback_failed.saturating_add(1);
                 }
             }
+            let retry = unfinished_retry(&p, &results, &self.ancestors, &self.opts);
             out.push(GuardRecord::Rollback {
                 subject: p.subject,
                 steps: results,
             });
+            if let Some((again, message)) = retry {
+                out.push(GuardRecord::Warning { message });
+                self.pending.push(again);
+            }
         }
     }
 
@@ -1328,7 +1763,13 @@ impl Guard {
                 ),
             });
         }
-        match self.canaries.remove_all() {
+        let removed = self.canaries.remove_all();
+        if let Err(e) = CanarySet::forget(&self.opts.state_dir) {
+            out.push(GuardRecord::Warning {
+                message: format!("canary list: {e}"),
+            });
+        }
+        match removed {
             Ok((_, left)) => {
                 for (p, why) in left {
                     out.push(GuardRecord::Warning {
@@ -1354,6 +1795,9 @@ impl Guard {
     /// rollback`): `members` are extra processes of the convicted set. The process tree must
     /// already be stopped.
     ///
+    /// Returns the plan, the results, the number of damaged journal lines and the number of
+    /// activity records dropped from an oversized journal (D-228).
+    ///
     /// # Errors
     /// State-directory errors.
     pub fn offline_rollback(
@@ -1362,7 +1806,7 @@ impl Guard {
         subject: ProcessKey,
         members: &[ProcessKey],
         execute: bool,
-    ) -> Result<(Vec<rollback::Step>, Vec<StepResult>, usize), String> {
+    ) -> Result<(Vec<rollback::Step>, Vec<StepResult>, usize, u64), String> {
         let (mut cache, parsed) =
             BackupCache::open(state_dir, backup).map_err(|e| format!("state directory: {e}"))?;
         let convicted = Convicted::new(subject.into(), members.iter().map(|m| Proc::from(*m)));
@@ -1375,7 +1819,12 @@ impl Guard {
         } else {
             Vec::new()
         };
-        Ok((steps, results, parsed.bad_lines.len()))
+        Ok((
+            steps,
+            results,
+            parsed.bad_lines.len(),
+            parsed.dropped_activities,
+        ))
     }
 
     /// The offline rollback command for `subject` and its tree `members`.
@@ -1383,29 +1832,32 @@ impl Guard {
         rollback_command(&self.opts.state_dir, subject, members)
     }
 
-    /// Whether name protection may shield the convicted `subject`: only when nothing says it
-    /// was started by the attacker — its parent (or creator) is unknown to the tree or a
-    /// placeholder (started before the guard), or is itself protected (a real service host
-    /// is started by `services.exe` / `wininit.exe`). A genuine system image started by
-    /// anything else (hollowing) is stopped like any process.
-    fn subject_name_protection(&self, subject: ProcessKey) -> bool {
-        let tree = self.ransom.tree();
-        let Some(node) = tree.get(&subject) else {
-            return true;
+    /// Whether name protection may shield the convicted `subject` running `image` (D-225).
+    /// Decided from operating-system facts at the time of the response: the subject's **live
+    /// parent** must be the system program that starts `image`, at its exact path
+    /// (`services.exe` for a service host, `winlogon.exe` for the desktop window manager, …;
+    /// [`process::system_parent_images_for`], D-239; older than the subject, so not a reused
+    /// PID). What the process tree does
+    /// not know never grants protection — a launcher that starts a hollowed genuine
+    /// `svchost.exe` and exits leaves it without a live system parent. The tree is used only
+    /// as evidence against: a creator the sensor recorded that is not that parent (parent-PID
+    /// spoofing) removes the protection.
+    fn subject_name_protection(&self, subject: ProcessKey, image: Option<&Path>) -> bool {
+        let Some(image) = image else {
+            return false;
         };
-        let Some(parent) = node
-            .creator
-            .or(node.parent)
-            .filter(|p| *p != ProcessKey::NONE)
-        else {
-            return true;
-        };
-        match tree.get(&parent) {
-            None => true,
-            Some(pn) if pn.placeholder => true,
-            Some(_) => process::inspect(parent, &self.ancestors)
-                .is_ok_and(|f| f.protection(true).is_some()),
-        }
+        let parent = process::live_parent(subject);
+        let creator = self
+            .ransom
+            .tree()
+            .get(&subject)
+            .and_then(|n| n.creator)
+            .filter(|c| *c != ProcessKey::NONE);
+        name_protection_allowed(
+            parent.as_ref(),
+            creator,
+            &process::system_parent_images_for(image),
+        )
     }
 
     /// Tells the guard that its sensor has delivered every event up to `sensor_time` (FILETIME
@@ -1438,6 +1890,48 @@ impl Guard {
     }
 }
 
+/// What the response does with one running process of the convicted tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TargetPlan {
+    /// Protected by the operating system (or, for the subject, by its name): never touched.
+    Protected(String),
+    /// A stop is allowed but the process refused the stop rights and is not protected: alarm.
+    Refused(String),
+    /// Suspend it; `terminate` says whether a termination may follow.
+    Suspend { terminate: bool, note: String },
+    /// Stopping is not allowed by the mode: left running.
+    Leave,
+}
+
+/// Decides [`TargetPlan`] from the inspected facts (D-224): protection first, then the
+/// allowed stop; a refusal is reported only when a stop was allowed at all.
+fn target_plan(facts: &process::ProcessFacts, by_name: bool, stop: StopAction) -> TargetPlan {
+    if let Some(why) = facts.protection(by_name) {
+        return TargetPlan::Protected(why.to_owned());
+    }
+    if stop < StopAction::Suspend {
+        return TargetPlan::Leave;
+    }
+    if let Some(why) = &facts.stop_refused {
+        return TargetPlan::Refused(why.clone());
+    }
+    TargetPlan::Suspend {
+        terminate: facts.suspend_only.is_none(),
+        note: facts.suspend_only.clone().unwrap_or_default(),
+    }
+}
+
+/// See [`Guard::subject_name_protection`]: a live system parent, and no recorded creator
+/// that is someone else.
+fn name_protection_allowed(
+    parent: Option<&process::ParentFacts>,
+    recorded_creator: Option<ProcessKey>,
+    system_parents: &[PathBuf],
+) -> bool {
+    process::started_by_system(parent, system_parents)
+        && recorded_creator.is_none_or(|c| parent.is_some_and(|p| p.key == c))
+}
+
 fn read_prefix(path: &Path) -> Option<Vec<u8>> {
     let f = open_file_no_follow(path, false).ok()?;
     let mut buf = Vec::new();
@@ -1446,6 +1940,108 @@ fn read_prefix(path: &Path) -> Option<Vec<u8>> {
         .read_to_end(&mut buf)
         .ok()?;
     Some(buf)
+}
+
+/// D-275, D-276: a rollback that ran while members of its tree still exist (stopped by
+/// suspension only) is queued again. A suspended member keeps its handles, so a file it holds
+/// open cannot be moved away (an undone step), and an operation it was inside when it was
+/// suspended (an emptying open, a write) completes after the stop and reaches the journal after
+/// the first run planned. The live members are its blockers, so the usual deferral applies: the
+/// rollback is planned and run again once every one of them has exited, and files handled by
+/// the first run are not planned again. `None` when no member is left (nothing more can change:
+/// the result stands). The second element is the warning to record.
+fn unfinished_retry(
+    p: &Pending,
+    results: &[StepResult],
+    ancestors: &[u32],
+    opts: &GuardOptions,
+) -> Option<(Pending, String)> {
+    let undone = results.iter().filter(|r| !r.ok).count();
+    // Only members whose exit can be observed: a deferral must be able to end.
+    let holders: Vec<ProcessKey> = p
+        .members
+        .iter()
+        .copied()
+        .filter(|k| process::inspect(*k, ancestors).is_ok_and(|facts| facts.observable))
+        .collect();
+    if holders.is_empty() {
+        return None;
+    }
+    let message = format!(
+        "rollback of {}:{}: {undone} step(s) not completed while process(es) {} of the stopped \
+         tree still exist (a suspended process keeps its files open and may finish an operation \
+         it was inside); the rollback is run again once they have exited, or run `{}` then",
+        p.subject.pid,
+        p.subject.start_time,
+        keys_text(&holders),
+        rollback_command(&opts.state_dir, p.subject, &p.members)
+    );
+    let now = Instant::now();
+    let again = Pending {
+        subject: p.subject,
+        members: p.members.clone(),
+        due: now,
+        stopped_at: p.stopped_at,
+        deadline: now
+            .checked_add(opts.drain.max(opts.max_drain))
+            .unwrap_or(now),
+        blockers: holders,
+        checked: now,
+        long_warned: false,
+        stop: p.stop,
+    };
+    Some((again, message))
+}
+
+/// Processes the tree of a pending rollback started that it does not know yet (descendants and
+/// family members not among `p.members`) get the response's allowed stop: stopped ones join the
+/// members, running ones that are not stopped become blockers. `Err` when one cannot be
+/// observed (the rollback is refused, with the offline command in a warning).
+fn take_late(
+    ransom: &RansomEngine,
+    ancestors: &[u32],
+    state_dir: &Path,
+    p: &mut Pending,
+    phase: &str,
+    out: &mut Vec<GuardRecord>,
+) -> Result<(), ()> {
+    // Only those new to the convicted set are looked at (members the response suspended stay
+    // suspended and must not block).
+    let mut later: Vec<ProcessKey> = ransom.tree().descendants(&p.subject);
+    later.extend(ransom.family_members(&p.subject));
+    let mut unverifiable: Vec<ProcessKey> = Vec::new();
+    for k in later {
+        if p.members.contains(&k) {
+            continue;
+        }
+        p.members.push(k);
+        let what = late_stop(k, p.stop, ancestors);
+        out.push(GuardRecord::Warning {
+            message: format!(
+                "process {}:{} started by the tree of {}:{} while its rollback was {phase}: {}",
+                k.pid, k.start_time, p.subject.pid, p.subject.start_time, what.1
+            ),
+        });
+        match what.0 {
+            Late::Stopped => {}
+            Late::Blocker => p.blockers.push(k),
+            Late::Unverifiable => unverifiable.push(k),
+        }
+    }
+    if unverifiable.is_empty() {
+        return Ok(());
+    }
+    out.push(GuardRecord::Warning {
+        message: format!(
+            "rollback of {}:{} not started: process(es) {} of the tree are running and cannot be \
+             verified; run `{}` once they have exited",
+            p.subject.pid,
+            p.subject.start_time,
+            keys_text(&unverifiable),
+            rollback_command(state_dir, p.subject, &p.members)
+        ),
+    });
+    Err(())
 }
 
 fn sha256_file(path: &Path) -> Option<[u8; 32]> {
@@ -1770,7 +2366,7 @@ mod tests {
         assert!(rollback(&out) && g.pending() == 0, "{out:?}");
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn start_event(key: ProcessKey, parent: ProcessKey) -> Event {
         Event {
             time: key.start_time,
@@ -1790,7 +2386,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn malicious(g: &Guard) -> Decision {
         decide(
             &[
@@ -1809,6 +2405,191 @@ mod tests {
                 _ => None,
             })
             .unwrap()
+    }
+
+    /// D-275: a rollback with an undone step is queued again while a member of its tree still
+    /// exists (suspended, not terminated), waits for that member's exit and then runs again; a
+    /// rollback whose steps all completed, or whose tree is gone, is final.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unfinished_rollback_is_run_again_once_the_suspended_tree_has_exited() {
+        let t = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(t.path()).unwrap();
+        let mut g = test_guard(&base, ResponseMode::default());
+        let mut holder = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let h = process::key_of(holder.id()).unwrap();
+        let subject = ProcessKey {
+            pid: 4244,
+            start_time: 1,
+        };
+        let past = Instant::now() - Duration::from_secs(2);
+        let done = Pending {
+            subject,
+            members: vec![subject, h],
+            due: past,
+            stopped_at: 0,
+            deadline: past,
+            blockers: Vec::new(),
+            checked: past,
+            long_warned: false,
+            stop: StopAction::Suspend,
+        };
+        let step = |ok: bool| StepResult {
+            step: rollback::Step::RemoveCreated {
+                file: FileIdentity::Id {
+                    volume: 1,
+                    index: 1,
+                },
+                path: "/docs/held.txt".to_owned(),
+                expected: rollback::Expected {
+                    changed: 0,
+                    state: None,
+                },
+            },
+            ok,
+            outcome: if ok { "created-gone" } else { "failed" }.to_owned(),
+            detail: String::new(),
+        };
+        // D-276: even a complete first run is run again while a member lives, because an
+        // operation the suspended member was inside completes after the plan.
+        let (complete, _) = unfinished_retry(&done, &[step(true)], &g.ancestors, &g.opts)
+            .expect("a live member: one more run after its exit");
+        assert_eq!(complete.blockers, vec![h], "only the live member blocks");
+        let gone = Pending {
+            members: vec![subject],
+            ..done.clone()
+        };
+        assert!(
+            unfinished_retry(&gone, &[step(false)], &g.ancestors, &g.opts).is_none(),
+            "no member is left: a retry would change nothing"
+        );
+        assert!(
+            unfinished_retry(&gone, &[step(true)], &g.ancestors, &g.opts).is_none(),
+            "a complete rollback without a live member is final"
+        );
+        let (again, message) =
+            unfinished_retry(&done, &[step(true), step(false)], &g.ancestors, &g.opts).unwrap();
+        assert_eq!(again.blockers, vec![h], "only the live member blocks");
+        assert_eq!(again.members, done.members);
+        assert!(
+            message.contains("1 step(s) not completed") && message.contains("guard rollback"),
+            "{message}"
+        );
+        g.pending.push(again);
+        let rollback =
+            |r: &[GuardRecord]| r.iter().any(|x| matches!(x, GuardRecord::Rollback { .. }));
+        g.advance(filetime_now() + 2 * WATERMARK_MARGIN);
+        g.pending[0].checked = past;
+        assert!(
+            !rollback(&g.tick()) && g.pending() == 1,
+            "the retry waits while the suspended member exists"
+        );
+        holder.kill().unwrap();
+        holder.wait().unwrap();
+        g.pending[0].checked = past;
+        let mut out = g.tick();
+        g.advance(filetime_now() + 2 * WATERMARK_MARGIN);
+        out.extend(g.tick());
+        assert!(rollback(&out) && g.pending() == 0, "{out:?}");
+    }
+
+    /// D-275 on the real thing (Windows CI run 46740683194): the tree is stopped by suspension
+    /// only and a file is still open for writing, so the attacker's version cannot be moved
+    /// away (sharing violation; `av-fs` never opens a file that others may write). The first
+    /// rollback puts the original next to it and reports the step as undone; once the
+    /// suspended process has exited the rollback runs again and the original is back at its
+    /// own path, byte-identical.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_held_by_the_suspended_tree_is_rolled_back_after_its_exit() {
+        let t = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(t.path()).unwrap();
+        let docs = base.join("docs");
+        std::fs::create_dir(&docs).unwrap();
+        let doc = docs.join("avsim-doc-000.txt");
+        let original = "original text of the document\n".repeat(40).into_bytes();
+        std::fs::write(&doc, &original).unwrap();
+        let mode = ResponseMode {
+            allow_suspend: true,
+            allow_rollback: true,
+            ..ResponseMode::default()
+        };
+        let mut g = test_guard(&base, mode);
+        // Events must be younger than the baseline copies (plus the capture margin).
+        std::thread::sleep(Duration::from_millis(400));
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "120", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let k = process::key_of(child.id()).unwrap();
+        g.on_event(&start_event(k, ProcessKey::NONE));
+        std::fs::write(&doc, vec![0xA5u8; 4096]).unwrap();
+        g.on_event(&Event {
+            time: filetime_now(),
+            process: k,
+            thread_id: None,
+            kind: EventKind::FileWrite {
+                path: av_fs::display_path(&doc),
+            },
+            source: av_behavior::EventSource::Synthetic,
+        });
+        // The handle the suspended process would keep: open for writing.
+        let held = std::fs::OpenOptions::new().write(true).open(&doc).unwrap();
+        let steps = |out: &[GuardRecord]| -> Vec<Vec<StepResult>> {
+            out.iter()
+                .filter_map(|r| match r {
+                    GuardRecord::Rollback { steps, .. } => Some(steps.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let past = Instant::now() - Duration::from_secs(2);
+        let far = |g: &mut Guard| g.advance(filetime_now() + 100 * WATERMARK_MARGIN);
+
+        let mut out = Vec::new();
+        g.convict(k, malicious(&g), &mut out);
+        far(&mut g);
+        out.extend(g.tick());
+        let first = steps(&out);
+        assert_eq!(first.len(), 1, "{out:#?}");
+        assert_eq!(first[0].len(), 1, "{out:#?}");
+        assert!(
+            !first[0][0].ok && first[0][0].outcome == "restored-incomplete",
+            "{first:#?}"
+        );
+        assert_eq!(
+            std::fs::read(rollback::beside(&doc.to_string_lossy())).unwrap(),
+            original,
+            "the original is next to the held file meanwhile"
+        );
+        assert_eq!(g.pending(), 1, "the rollback is queued again: {out:#?}");
+        assert_eq!(g.pending[0].blockers, vec![k]);
+
+        // The suspended process still exists: nothing runs, however long it takes.
+        drop(held);
+        g.pending[0].checked = past;
+        far(&mut g);
+        let out = g.tick();
+        assert!(steps(&out).is_empty() && g.pending() == 1, "{out:#?}");
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        g.pending[0].checked = past;
+        let mut out = g.tick();
+        far(&mut g);
+        out.extend(g.tick());
+        let second = steps(&out);
+        assert_eq!(second.len(), 1, "{out:#?}");
+        assert!(
+            second[0].iter().all(|s| s.ok) && second[0].iter().any(|s| s.outcome == "restored"),
+            "{second:#?}"
+        );
+        assert_eq!(std::fs::read(&doc).unwrap(), original);
+        assert_eq!(g.pending(), 0);
     }
 
     /// Through `respond`: a running tree that may not be stopped (rollback allowed, stopping
@@ -2002,6 +2783,80 @@ mod tests {
         }
     }
 
+    /// Audit M-15: a rollback without blockers looks for processes its tree started (their
+    /// start arrived after the response) right before it runs: they get the allowed stop and
+    /// the drain starts again, so the rollback does not race a process still writing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn late_processes_are_stopped_before_a_rollback_without_blockers() {
+        let t = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(t.path()).unwrap();
+        let mode = ResponseMode {
+            allow_suspend: true,
+            allow_rollback: true,
+            ..ResponseMode::default()
+        };
+        let mut g = test_guard(&base, mode);
+        let spawn = || {
+            std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap()
+        };
+        let (mut subject, mut late) = (spawn(), spawn());
+        let k = process::key_of(subject.id()).unwrap();
+        let n = process::key_of(late.id()).unwrap();
+        g.on_event(&start_event(k, ProcessKey::NONE));
+        let mut out = Vec::new();
+        g.respond(k, malicious(&g), &mut out);
+        assert_eq!(g.pending.len(), 1);
+        assert!(g.pending[0].blockers.is_empty());
+        // The sensor has delivered everything up to the stop: the rollback is due.
+        let stopped_at = g.pending[0].stopped_at;
+        // The start of a child of the subject arrives only now, before the rollback ran.
+        let mut late_start = start_event(n, k);
+        late_start.time = late_start.time.max(stopped_at + WATERMARK_MARGIN);
+        let out = g.on_event(&late_start);
+        assert!(
+            !out.iter()
+                .any(|r| matches!(r, GuardRecord::Rollback { .. })),
+            "the rollback waits for the late process's writes: {out:?}"
+        );
+        assert!(g.pending[0].members.contains(&n));
+        assert!(
+            g.pending[0].stopped_at > stopped_at,
+            "the drain starts again from the late stop"
+        );
+        assert!(
+            out.iter()
+                .any(|r| matches!(r, GuardRecord::Warning { message }
+                if message.contains("while its rollback was pending"))),
+            "{out:?}"
+        );
+        for _ in 0..200 {
+            if state_of(n.pid) == 'T' {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            state_of(n.pid),
+            'T',
+            "the late process got the allowed stop"
+        );
+        g.advance(filetime_now() + 2 * WATERMARK_MARGIN);
+        let out = g.tick();
+        assert!(
+            out.iter()
+                .any(|r| matches!(r, GuardRecord::Rollback { .. })),
+            "{out:?}"
+        );
+        for child in [&mut subject, &mut late] {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+    }
+
     /// A process the tree started while deferred whose exit cannot be observed (unknown
     /// creation time) refuses the rollback with the offline command instead of blocking.
     #[cfg(target_os = "linux")]
@@ -2053,15 +2908,21 @@ mod tests {
         );
     }
 
-    /// Name protection shields the convicted subject only when nothing says the attacker
-    /// started it: unknown or placeholder parent yes; a running unprotected parent (the
-    /// attacker's launcher starting and hollowing a genuine system image) no.
+    /// Name protection of the convicted subject comes from operating-system facts at the
+    /// time of the response (D-225), never from what the process tree does not know: a
+    /// subject whose parent is unknown to the tree, a placeholder or missing — the cases a
+    /// launcher creates by exiting or by starting before the guard — is **not** shielded, and
+    /// neither is one whose live parent is an ordinary process.
     #[cfg(target_os = "linux")]
     #[test]
-    fn subject_name_protection_needs_an_innocent_parent() {
+    fn subject_name_protection_comes_from_the_live_parent() {
         let t = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(t.path()).unwrap();
         let mut g = test_guard(&base, ResponseMode::default());
+        // Every subject is taken to run a name-protected image, so the parent decides.
+        let protected_image = process::protected_images().remove(0);
+        assert!(!process::system_parent_images_for(&protected_image).is_empty());
+        let image = Some(protected_image.as_path());
         let mut launcher = std::process::Command::new("sleep")
             .arg("30")
             .spawn()
@@ -2088,23 +2949,152 @@ mod tests {
         g.on_event(&start_event(orphan, ProcessKey::NONE));
         g.on_event(&start_event(under_placeholder, unseen_parent));
         assert!(
-            !g.subject_name_protection(hollowed),
+            !g.subject_name_protection(hollowed, image),
             "started by a running unprotected launcher"
         );
-        assert!(g.subject_name_protection(orphan), "no parent known");
         assert!(
-            g.subject_name_protection(under_placeholder),
-            "parent started before the guard"
+            !g.subject_name_protection(orphan, image),
+            "no parent known to the tree: no live system parent either"
         );
         assert!(
-            g.subject_name_protection(ProcessKey {
-                pid: 4250,
-                start_time: 9
-            }),
+            !g.subject_name_protection(under_placeholder, image),
+            "a parent the guard never saw grants nothing"
+        );
+        assert!(
+            !g.subject_name_protection(
+                ProcessKey {
+                    pid: 4250,
+                    start_time: 9
+                },
+                image
+            ),
             "not in the tree"
+        );
+        // A real running process whose live parent is this test (an ordinary program), and
+        // which the tree has never seen: not shielded.
+        assert!(
+            !g.subject_name_protection(l, image),
+            "the live parent is not a system parent"
         );
         launcher.kill().unwrap();
         launcher.wait().unwrap();
+    }
+
+    /// D-224 in the response: a process that refuses the stop rights without being protected
+    /// is an alarm (never a quiet skip), a self-made critical process is suspended but not
+    /// terminated, and real protection still wins.
+    #[test]
+    fn refused_and_critical_targets_are_not_skipped_quietly() {
+        let facts = |protected: Option<&str>, refused: Option<&str>, only: Option<&str>| {
+            process::ProcessFacts {
+                image: None,
+                protected: protected.map(str::to_owned),
+                stop_refused: refused.map(str::to_owned),
+                suspend_only: only.map(str::to_owned),
+                name_protected: Some("session-critical system process".to_owned()),
+                observable: true,
+            }
+        };
+        let refused = facts(None, Some("access denied"), None);
+        for stop in [StopAction::Suspend, StopAction::Terminate] {
+            assert_eq!(
+                target_plan(&refused, false, stop),
+                TargetPlan::Refused("access denied".to_owned())
+            );
+        }
+        assert_eq!(
+            target_plan(&refused, false, StopAction::None),
+            TargetPlan::Leave,
+            "no alarm about a stop that was not allowed anyway"
+        );
+        assert!(
+            matches!(
+                target_plan(&refused, true, StopAction::Terminate),
+                TargetPlan::Protected(_)
+            ),
+            "the subject's name protection (live system parent) still applies"
+        );
+        assert!(matches!(
+            target_plan(
+                &facts(Some("protected process"), Some("x"), None),
+                false,
+                StopAction::Terminate
+            ),
+            TargetPlan::Protected(_)
+        ));
+        assert_eq!(
+            target_plan(
+                &facts(None, None, Some("marked critical")),
+                false,
+                StopAction::Terminate
+            ),
+            TargetPlan::Suspend {
+                terminate: false,
+                note: "marked critical".to_owned()
+            }
+        );
+        assert_eq!(
+            target_plan(&facts(None, None, None), false, StopAction::Terminate),
+            TargetPlan::Suspend {
+                terminate: true,
+                note: String::new()
+            }
+        );
+        let alarm = stop_refused_alarm(
+            ProcessKey {
+                pid: 7,
+                start_time: 9,
+            },
+            "access denied",
+        );
+        assert!(
+            alarm.starts_with("ALARM") && alarm.contains("7:9") && alarm.contains("NOT protected")
+        );
+    }
+
+    /// The rule behind it: a live system parent at its exact path, and no recorded creator
+    /// that is someone else (parent-PID spoofing).
+    #[test]
+    fn name_protection_needs_a_system_parent_and_no_other_creator() {
+        let image = if cfg!(windows) {
+            r"C:\Windows\System32\services.exe"
+        } else {
+            "/usr/lib/systemd/systemd"
+        };
+        let parents = vec![PathBuf::from(image)];
+        let services = process::ParentFacts {
+            key: ProcessKey {
+                pid: 700,
+                start_time: 3,
+            },
+            image: Some(PathBuf::from(image)),
+        };
+        let launcher = process::ParentFacts {
+            key: ProcessKey {
+                pid: 900,
+                start_time: 4,
+            },
+            image: Some(PathBuf::from(if cfg!(windows) {
+                r"C:\Users\a\launcher.exe"
+            } else {
+                "/tmp/launcher"
+            })),
+        };
+        assert!(name_protection_allowed(Some(&services), None, &parents));
+        assert!(name_protection_allowed(
+            Some(&services),
+            Some(services.key),
+            &parents
+        ));
+        assert!(
+            !name_protection_allowed(Some(&services), Some(launcher.key), &parents),
+            "the sensor recorded another creator: spoofed parent"
+        );
+        assert!(!name_protection_allowed(Some(&launcher), None, &parents));
+        assert!(
+            !name_protection_allowed(None, None, &parents),
+            "no live parent"
+        );
     }
 
     /// The tree's head is convicted first but cannot be touched (unknown creation time: a
@@ -2282,6 +3272,547 @@ mod tests {
         out.extend(g.tick());
         assert!(rollbacks(&out).is_empty(), "{out:#?}");
         assert_eq!(listing(&docs), ["avsim-doc-000.docx", "avsim-doc-001.docx"]);
+        assert_eq!(g.summary().rollback_failed, 0);
+    }
+
+    /// Trusts every image (to see the softening).
+    #[cfg(target_os = "linux")]
+    struct TrustAll;
+    #[cfg(target_os = "linux")]
+    impl ImageJudge for TrustAll {
+        fn judge(&self, _image: &Path) -> ImageFacts {
+            ImageFacts {
+                trusted: true,
+                ..ImageFacts::default()
+            }
+        }
+    }
+
+    /// Phase 9.5 WP 0: results from other components join the decision; a memory finding
+    /// cancels the softening of a trusted image (terminate stays terminate).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn external_memory_findings_convict_and_cancel_softening() {
+        let t = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(t.path()).unwrap();
+        let docs = base.join("docs");
+        std::fs::create_dir(&docs).unwrap();
+        let mode = ResponseMode {
+            allow_suspend: true,
+            allow_terminate: true,
+            allow_quarantine: false,
+            allow_rollback: false,
+        };
+        let opts = GuardOptions {
+            protect: vec![docs],
+            state_dir: base.join("state"),
+            drain: Duration::ZERO,
+            mode,
+            ..GuardOptions::default()
+        };
+        let rules = av_behavior::builtin::builtin_rules().unwrap();
+        let mut g = Guard::start(opts, rules, DeviceMap::new(), Box::new(TrustAll))
+            .unwrap()
+            .0;
+        let planned_for = |g: &mut Guard, memory: bool| {
+            let mut child = std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap();
+            let key = process::key_of(child.id()).unwrap();
+            g.on_event(&start_event(key, ProcessKey::NONE));
+            // A YARA rule matched a region of the process (the memory scanner's decisive
+            // finding).
+            let signal = Signal::malicious(
+                av_core::SignalSource::Yara,
+                95,
+                100,
+                "MEM_TEST_PAYLOAD",
+                "a payload in memory",
+            );
+            let out = g.external(key, vec![signal], memory);
+            let _ = child.kill();
+            let _ = child.wait();
+            assert!(
+                out.iter()
+                    .any(|r| matches!(r, GuardRecord::External { subject, .. } if *subject == key)),
+                "{out:#?}"
+            );
+            out.into_iter()
+                .find_map(|r| match r {
+                    GuardRecord::Response { facts, planned, .. } => Some((facts, planned)),
+                    _ => None,
+                })
+                .expect("the external signal convicts")
+        };
+        let (facts, softened) = planned_for(&mut g, false);
+        assert!(facts.trusted_image && !facts.memory_finding);
+        assert_eq!(
+            softened.stop,
+            av_core::StopAction::Suspend,
+            "a trusted image is softened: {softened:?}"
+        );
+        let (facts, plain) = planned_for(&mut g, true);
+        assert!(facts.trusted_image && facts.memory_finding);
+        assert_eq!(
+            plain.stop,
+            av_core::StopAction::Terminate,
+            "a memory finding cancels the softening: {plain:?}"
+        );
+    }
+
+    /// Records what it was asked to quarantine.
+    #[cfg(target_os = "linux")]
+    struct FakeStore(std::sync::Arc<std::sync::Mutex<Vec<PathBuf>>>);
+    #[cfg(target_os = "linux")]
+    impl ImageQuarantine for FakeStore {
+        fn quarantine(
+            &self,
+            image: &Path,
+            request: &av_quarantine::QuarantineRequest,
+        ) -> Result<String, String> {
+            assert!(request.expected_sha256.is_some());
+            self.0.lock().unwrap().push(image.to_path_buf());
+            Ok("item-1".to_owned())
+        }
+    }
+
+    /// Phase 9.5 WP 0: the embedder's store receives the convicted image.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_injected_store_receives_the_convicted_image() {
+        let t = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(t.path()).unwrap();
+        let mode = ResponseMode {
+            allow_suspend: true,
+            allow_terminate: true,
+            allow_quarantine: true,
+            allow_rollback: false,
+        };
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut g = test_guard(&base, mode)
+            .with_quarantine(Box::new(FakeStore(std::sync::Arc::clone(&asked))));
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let key = process::key_of(child.id()).unwrap();
+        g.on_event(&start_event(key, ProcessKey::NONE));
+        let mut out = Vec::new();
+        g.respond(key, malicious(&g), &mut out);
+        let _ = child.kill();
+        let _ = child.wait();
+        let actions = out
+            .iter()
+            .find_map(|r| match r {
+                GuardRecord::Response { actions, .. } => Some(actions.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let q = actions
+            .iter()
+            .find(|a| a.action == "quarantine-image")
+            .expect("the image is quarantined");
+        assert!(q.ok && q.detail.ends_with("item item-1"), "{q:?}");
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].ends_with("sleep"), "{asked:?}");
+    }
+
+    /// A judge that answers after `delay` and counts its calls.
+    #[cfg(target_os = "linux")]
+    struct SlowJudge {
+        delay: Duration,
+        trusted: bool,
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+    #[cfg(target_os = "linux")]
+    impl ImageJudge for SlowJudge {
+        fn judge(&self, _image: &Path) -> ImageFacts {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(self.delay);
+            ImageFacts {
+                trusted: self.trusted,
+                ..ImageFacts::default()
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn judged_guard(base: &Path, judge: SlowJudge, timeout: Duration) -> Guard {
+        let docs = base.join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        let opts = GuardOptions {
+            protect: vec![docs],
+            state_dir: base.join("state"),
+            drain: Duration::ZERO,
+            mode: ResponseMode {
+                allow_suspend: true,
+                allow_terminate: true,
+                allow_quarantine: false,
+                allow_rollback: false,
+            },
+            judge_timeout: timeout,
+            ..GuardOptions::default()
+        };
+        let rules = av_behavior::builtin::builtin_rules().unwrap();
+        Guard::start(opts, rules, DeviceMap::new(), Box::new(judge))
+            .unwrap()
+            .0
+    }
+
+    #[cfg(target_os = "linux")]
+    fn facts_of(out: &[GuardRecord]) -> ResponseFacts {
+        out.iter()
+            .find_map(|r| match r {
+                GuardRecord::Response { facts, .. } => Some(facts.clone()),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    /// Phase 9.5 WP 0: a judge that does not answer in time does not hold the response up:
+    /// the image counts as untrusted and a warning says so.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_slow_judge_makes_the_image_untrusted_not_the_response_late() {
+        let t = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(t.path()).unwrap();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let judge = SlowJudge {
+            delay: Duration::from_secs(5),
+            trusted: true,
+            calls: std::sync::Arc::clone(&calls),
+        };
+        let mut g = judged_guard(&base, judge, Duration::from_millis(200));
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let key = process::key_of(child.id()).unwrap();
+        g.on_event(&start_event(key, ProcessKey::NONE));
+        let started = Instant::now();
+        let mut out = Vec::new();
+        g.respond(key, malicious(&g), &mut out);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(!facts_of(&out).trusted_image);
+        assert!(
+            out.iter()
+                .any(|r| matches!(r, GuardRecord::Warning { message }
+                if message.contains("did not answer"))),
+            "{out:#?}"
+        );
+    }
+
+    /// Phase 9.5 WP 0: judging starts when a process becomes `Suspicious`; the response uses
+    /// that judgement, and a second process with the same image uses the cached one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_judgement_starts_at_suspicion_and_is_cached_by_content() {
+        let t = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(t.path()).unwrap();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let judge = SlowJudge {
+            delay: Duration::from_millis(300),
+            trusted: true,
+            calls: std::sync::Arc::clone(&calls),
+        };
+        let mut g = judged_guard(&base, judge, Duration::from_secs(10));
+        let spawn = || {
+            std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap()
+        };
+        let mut first = spawn();
+        let key = process::key_of(first.id()).unwrap();
+        g.on_event(&start_event(key, ProcessKey::NONE));
+        let hint = Signal::suspicious(
+            av_core::SignalSource::Ransom,
+            60,
+            50,
+            "RANSOM-NOTE",
+            "a note",
+        );
+        let out = g.external(key, vec![hint], false);
+        assert!(
+            out.iter()
+                .any(|r| matches!(r, GuardRecord::External { decision, .. }
+                if decision.verdict == Verdict::Suspicious)),
+            "{out:#?}"
+        );
+        // The judgement runs in the background now.
+        for _ in 0..100 {
+            if calls.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let mut out = Vec::new();
+        g.respond(key, malicious(&g), &mut out);
+        assert!(facts_of(&out).trusted_image);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // Same image, another process: the cached judgement.
+        let mut second = spawn();
+        let other = process::key_of(second.id()).unwrap();
+        g.on_event(&start_event(other, ProcessKey::NONE));
+        let mut out = Vec::new();
+        g.respond(other, malicious(&g), &mut out);
+        assert!(facts_of(&out).trusted_image);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        for c in [&mut first, &mut second] {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
+    /// Phase 9.5 WP 0: without protected folders the guard runs the behaviour rules only; no
+    /// file is in scope, and canaries without a folder are refused.
+    #[test]
+    fn behaviour_only_mode_has_no_file_scope() {
+        let t = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(t.path()).unwrap();
+        let opts = GuardOptions {
+            state_dir: base.join("state"),
+            ..GuardOptions::default()
+        };
+        let rules = av_behavior::builtin::builtin_rules().unwrap();
+        let (mut g, records) = Guard::start(
+            opts.clone(),
+            rules.clone(),
+            DeviceMap::new(),
+            Box::new(NoTrust),
+        )
+        .unwrap();
+        assert!(records.iter().any(|r| matches!(r,
+            GuardRecord::Started { protected, baseline_files: 0, canaries: 0, .. } if protected.is_empty())));
+        let p = ProcessKey {
+            pid: 999_970,
+            start_time: 1,
+        };
+        g.on_event(&Event {
+            time: 10,
+            process: p,
+            thread_id: None,
+            kind: EventKind::FileWrite {
+                path: av_fs::display_path(&base.join("a.docx")),
+            },
+            source: av_behavior::EventSource::Synthetic,
+        });
+        let s = g.summary();
+        assert_eq!(s.events, 1);
+        assert_eq!(s.activities, 0);
+        assert_eq!(s.out_of_scope, 1);
+        let canaries = GuardOptions {
+            canaries: true,
+            ..opts
+        };
+        assert!(Guard::start(canaries, rules, DeviceMap::new(), Box::new(NoTrust)).is_err());
+    }
+
+    /// Phase 9.5 WP 0: weeks of activity stay within the memory caps (the oldest activities
+    /// and the files seen longest ago go first), and a recent conviction still rolls back.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn long_runs_stay_within_the_caps_and_recent_files_still_roll_back() {
+        let t = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(t.path()).unwrap();
+        let docs = base.join("docs");
+        std::fs::create_dir(&docs).unwrap();
+        let victim = docs.join("avsim-doc-recent.docx");
+        let original = b"PK\x03\x04 the original".to_vec();
+        std::fs::write(&victim, &original).unwrap();
+        let opts = GuardOptions {
+            protect: vec![docs.clone()],
+            state_dir: base.join("state"),
+            drain: Duration::ZERO,
+            mode: ResponseMode {
+                allow_suspend: true,
+                allow_terminate: true,
+                allow_quarantine: false,
+                allow_rollback: true,
+            },
+            max_activities: 500,
+            max_files: 200,
+            ..GuardOptions::default()
+        };
+        let rules = av_behavior::builtin::builtin_rules().unwrap();
+        let mut g = Guard::start(opts, rules, DeviceMap::new(), Box::new(NoTrust))
+            .unwrap()
+            .0;
+        std::thread::sleep(Duration::from_millis(400));
+        let t0 = filetime_now();
+        let key = |pid: u32, start_time: u64| ProcessKey { pid, start_time };
+        let busy = key(999_980, t0 - 50);
+        let attacker = key(999_981, t0 - 40);
+        g.on_event(&start_event(busy, ProcessKey::NONE));
+        g.on_event(&start_event(attacker, ProcessKey::NONE));
+        let event = |time: u64, process: ProcessKey, kind: EventKind| Event {
+            time,
+            process,
+            thread_id: None,
+            kind,
+            source: av_behavior::EventSource::Synthetic,
+        };
+        // A long, harmless history over many (missing) files.
+        let history = 20_000u64;
+        for n in 0..history {
+            let path = av_fs::display_path(&docs.join(format!("tmp-{n}.txt")));
+            g.on_event(&event(t0 + n, busy, EventKind::FileWrite { path }));
+            assert!(g.activities.len() <= 500);
+            assert!(g.files.len() <= 200);
+            assert!(g.by_path.len() <= 400);
+        }
+        let summary = g.summary();
+        assert!(summary.activities_dropped >= history - 500, "{summary:?}");
+        assert!(summary.files_evicted > 0, "{summary:?}");
+        // The attack comes last: its write is in memory and is rolled back.
+        std::fs::write(&victim, vec![0xA5; 4096]).unwrap();
+        g.on_event(&event(
+            t0 + history + 10,
+            attacker,
+            EventKind::FileWrite {
+                path: av_fs::display_path(&victim),
+            },
+        ));
+        let mut out = Vec::new();
+        g.convict(attacker, malicious(&g), &mut out);
+        g.advance(filetime_now() + 100 * WATERMARK_MARGIN);
+        out.extend(g.tick());
+        let restored = out.iter().any(|r| {
+            matches!(r, GuardRecord::Rollback { steps, .. }
+                if steps.iter().any(|s| s.ok && matches!(s.step, rollback::Step::Restore { .. })))
+        });
+        assert!(restored, "{out:#?}");
+        assert_eq!(std::fs::read(&victim).unwrap(), original);
+    }
+
+    /// Windows CI run 62: the tree was stopped while each worker was inside the open that
+    /// truncates its next file (`TRUNCATE_EXISTING`), before any write. The sensor reports
+    /// such an open as a write (the content is gone), so the rollback of the launcher's tree
+    /// restores the emptied files in place, next to the files that were encrypted and
+    /// renamed; the workers convicted on their own afterwards find nothing left to do.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn files_emptied_by_an_overwriting_open_are_rolled_back() {
+        let t = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(t.path()).unwrap();
+        let docs = base.join("docs");
+        std::fs::create_dir(&docs).unwrap();
+        let originals: Vec<(PathBuf, Vec<u8>)> = (0..4u8)
+            .map(|i| {
+                (
+                    docs.join(format!("avsim-doc-00{i}.txt")),
+                    format!("original text of document {i}\n")
+                        .repeat(40)
+                        .into_bytes(),
+                )
+            })
+            .collect();
+        for (p, data) in &originals {
+            std::fs::write(p, data).unwrap();
+        }
+        let mode = ResponseMode {
+            allow_suspend: true,
+            allow_terminate: true,
+            allow_quarantine: false,
+            allow_rollback: true,
+        };
+        let mut g = test_guard(&base, mode);
+        // Events must be younger than the baseline copies (plus the capture margin).
+        std::thread::sleep(Duration::from_millis(400));
+        let t0 = filetime_now();
+        // Not running any more when the guard responds (the tree was killed).
+        let key = |pid: u32, start_time: u64| ProcessKey { pid, start_time };
+        let launcher = key(999_990, t0 - 30);
+        let workers = [key(999_991, t0 - 20), key(999_992, t0 - 10)];
+        g.on_event(&start_event(launcher, ProcessKey::NONE));
+        for w in workers {
+            g.on_event(&start_event(w, launcher));
+        }
+        let file_event = |time: u64, process: ProcessKey, kind: EventKind| Event {
+            time,
+            process,
+            thread_id: None,
+            kind,
+            source: av_behavior::EventSource::Synthetic,
+        };
+        let shown = |p: &Path| av_fs::display_path(p);
+        let locked = |p: &Path| PathBuf::from(format!("{}.avsimlocked", p.display()));
+        // Each worker encrypts and renames one file (0, 1) and is stopped inside the
+        // truncating open of its next one (2, 3).
+        for (i, w) in workers.iter().enumerate() {
+            let n = u64::try_from(i).unwrap() * 1000;
+            let (done, _) = &originals[i];
+            std::fs::write(done, vec![0xA5 ^ u8::try_from(i).unwrap(); 4096]).unwrap();
+            std::fs::rename(done, locked(done)).unwrap();
+            let (emptied, _) = &originals[i + 2];
+            std::fs::File::create(emptied).unwrap();
+            g.on_event(&file_event(
+                t0 + n,
+                *w,
+                EventKind::FileWrite { path: shown(done) },
+            ));
+            g.on_event(&file_event(
+                t0 + n + 1,
+                *w,
+                EventKind::FileRename {
+                    from: shown(done),
+                    to: shown(&locked(done)),
+                },
+            ));
+            g.on_event(&file_event(
+                t0 + n + 2,
+                *w,
+                EventKind::FileWrite {
+                    path: shown(emptied),
+                },
+            ));
+        }
+        let listing = |dir: &Path| {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        let rollbacks = |out: &[GuardRecord]| -> Vec<Vec<StepResult>> {
+            out.iter()
+                .filter_map(|r| match r {
+                    GuardRecord::Rollback { steps, .. } => Some(steps.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // The family head first, then each worker on its own (as in the run).
+        let mut out = Vec::new();
+        g.convict(launcher, malicious(&g), &mut out);
+        for w in workers {
+            g.convict(w, malicious(&g), &mut out);
+        }
+        g.advance(filetime_now() + 100 * WATERMARK_MARGIN);
+        out.extend(g.tick());
+        let steps = rollbacks(&out);
+        assert_eq!(steps.len(), 3, "{out:#?}");
+        assert_eq!(steps[0].len(), 4, "{out:#?}");
+        assert!(
+            steps[0].iter().all(|s| s.ok && s.outcome == "restored"),
+            "{steps:#?}"
+        );
+        assert!(steps[1].is_empty() && steps[2].is_empty(), "{steps:#?}");
+        let names: Vec<String> = originals
+            .iter()
+            .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(listing(&docs), names);
+        for (p, data) in &originals {
+            assert_eq!(&std::fs::read(p).unwrap(), data, "{}", p.display());
+        }
         assert_eq!(g.summary().rollback_failed, 0);
     }
 

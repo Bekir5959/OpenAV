@@ -7,8 +7,10 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$script:ServiceName = 'OpenAV'
-$script:Altitude = '328010'
+$script:ServiceName = 'OpenAVFilter'
+# The test altitude (not allocated by Microsoft; D-232). The same text is in openav.inf and in
+# av-driver-logic (altitude.rs), whose test compares the three.
+$script:Altitude = '324570.7'
 $script:DriverFile = Join-Path $env:windir 'System32\drivers\openav.sys'
 $script:ServiceKey = "HKLM:\SYSTEM\CurrentControlSet\Services\$script:ServiceName"
 
@@ -22,14 +24,31 @@ function Assert-TestVm([switch]$Confirmed) {
     }
 }
 
+# Whether the running boot has test signing on. The kernel's own record of the boot options
+# (SystemStartOptions, e.g. "... TESTSIGNING ...") is language-independent; bcdedit's "Yes" is
+# localised, so it is only the fallback when the value cannot be read.
 function Test-TestSigning {
+    $options = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control' -Name SystemStartOptions -ErrorAction SilentlyContinue).SystemStartOptions
+    if ($null -ne $options) {
+        return (" $options " -match '(?i)\sTESTSIGNING\s')
+    }
     $out = & bcdedit.exe /enum '{current}' 2>&1 | Out-String
     if ($LASTEXITCODE -ne 0) { throw "bcdedit failed: $out" }
     return ($out -match '(?im)^\s*testsigning\s+Yes\s*$')
 }
 
+# Runs a program and returns its exit code and its output (stdout and stderr) as text.
+#
+# Windows PowerShell 5.1 turns every stderr line of a native program whose stderr is redirected
+# into an error record, and under $ErrorActionPreference = 'Stop' the first such record ends the
+# script at this line: the caller never sees the exit code or the text (CI run 63: a failing
+# `av-cli driver status` ended the acceptance script here, not at the caller's check), and a
+# program that succeeds with a note on stderr would end the script as well. Inside this function
+# stderr is data: the preference is 'Continue' for this scope only, and every record is turned
+# into its text.
 function Invoke-Checked([string]$File, [string[]]$Arguments) {
-    $output = & $File @Arguments 2>&1 | Out-String
+    $ErrorActionPreference = 'Continue'
+    $output = & $File @Arguments 2>&1 | ForEach-Object { "$_" } | Out-String
     $code = $LASTEXITCODE
     return [pscustomobject]@{ Code = $code; Output = $output.Trim() }
 }
@@ -42,9 +61,53 @@ function Get-FilterLines {
 
 function Test-FilterLoaded {
     foreach ($line in Get-FilterLines) {
-        if ($line -match "^\s*$script:ServiceName\s+\d+\s+$script:Altitude") { return $true }
+        if ($line -match "^\s*$script:ServiceName\s+\d+\s+$([regex]::Escape($script:Altitude))(\s|$)") { return $true }
     }
     return $false
+}
+
+# Loaded filters other than ours that use our altitude (name and line), from `fltmc filters`.
+# Two filters cannot share an altitude on a volume: the load would fail with
+# ERROR_FLT_INSTANCE_ALTITUDE_COLLISION (0x801F0011).
+function Get-AltitudeCollisions {
+    $hits = @()
+    foreach ($line in Get-FilterLines) {
+        if ($line -match "^\s*(\S+)\s+\d+\s+$([regex]::Escape($script:Altitude))(\s|$)" -and $Matches[1] -ne $script:ServiceName) {
+            $hits += $line.Trim()
+        }
+    }
+    return $hits
+}
+
+# Runs a program with a time limit; a program that does not finish is killed and reported.
+# Its output is returned and also written to "$LogBase.out" / "$LogBase.err".
+#
+# The program is started through .NET, not with Start-Process -PassThru: on Windows PowerShell 5.1
+# the process object of Start-Process has no process handle of its own, so a program that ends
+# before anything read that handle reports an empty ExitCode (CI run 62: "fltmc unload failed
+# (): "). A process object from Process.Start owns its handle from the start, so ExitCode is
+# always the program's exit code. The output is read asynchronously, so a program that fills
+# a pipe cannot block the wait.
+function Invoke-WithTimeout([string]$File, [string[]]$Arguments, [int]$Seconds, [string]$LogBase) {
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = $File
+    $info.Arguments = ($Arguments -join ' ')
+    $info.UseShellExecute = $false
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $p = [System.Diagnostics.Process]::Start($info)
+    $stdout = $p.StandardOutput.ReadToEndAsync()
+    $stderr = $p.StandardError.ReadToEndAsync()
+    if (-not $p.WaitForExit($Seconds * 1000)) {
+        try { $p.Kill() } catch { }
+        return [pscustomobject]@{ TimedOut = $true; Code = $null; Output = '' }
+    }
+    $p.WaitForExit()
+    $out = $stdout.GetAwaiter().GetResult()
+    $err = $stderr.GetAwaiter().GetResult()
+    [IO.File]::WriteAllText("$LogBase.out", $out)
+    [IO.File]::WriteAllText("$LogBase.err", $err)
+    return [pscustomobject]@{ TimedOut = $false; Code = $p.ExitCode; Output = "$out $err".Trim() }
 }
 
 # The state the install changes, as one object that serialises to stable JSON (D-208).

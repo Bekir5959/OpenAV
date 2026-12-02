@@ -1,0 +1,268 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
+name: UI screenshots (viewing aid)
+
+# Builds the tray and captures PNG screenshots of its surfaces on a Windows runner,
+# driven by a real foreground service with a throw-away configuration and one synthetic EICAR
+# detection (the EICAR string is assembled at run time, never stored in one piece). A viewing
+# aid for the maintainer, not an acceptance test; the images are uploaded as a short-lived
+# artifact and never committed (Phase 12, D-304). Started by hand, or by a branch push whose
+# head commit message contains `[ui-screens]` (a dispatch by API needs the workflow on the
+# default branch, and session tokens cannot create tags).
+on:
+  workflow_dispatch:
+  push:
+    branches-ignore:
+      - main
+
+permissions:
+  contents: read
+
+# Not cancelled by later pushes: every push starts a run whose job is skipped unless asked for.
+concurrency:
+  group: ui-screens-${{ github.ref }}-${{ github.run_id }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  screens:
+    name: Tray, notification, recent alerts and settings
+    # Only in the public repository (D-271); there only when asked for.
+    if: ${{ !github.event.repository.private && (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[ui-screens]')) }}
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: false
+      - name: Build
+        run: cargo build --release -p av-service -p av-worker -p av-agent -p av-cli -p av-rar-worker -p av-emu-worker
+      - name: Build the desktop app (ui workspace)
+        working-directory: ui
+        run: |
+          cargo build -p av-desktop --release --locked
+          Copy-Item target\release\av-desktop.exe ..\target\release\av-desktop.exe
+      - name: Capture screenshots
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = Join-Path $env:GITHUB_WORKSPACE 'target\release'
+          $out = Join-Path $env:RUNNER_TEMP 'ui-screens'
+          $data = Join-Path $env:RUNNER_TEMP 'openav-data'
+          $watch = Join-Path $env:RUNNER_TEMP 'openav-watch'
+          New-Item -ItemType Directory -Force $out, $watch, (Join-Path $data 'config') | Out-Null
+
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          Add-Type @"
+          using System;
+          using System.Collections.Generic;
+          using System.Runtime.InteropServices;
+          public static class W {
+            public delegate bool EnumProc(IntPtr h, IntPtr l);
+            [DllImport("user32.dll")]
+            static extern bool EnumWindows(EnumProc f, IntPtr l);
+            [DllImport("user32.dll")]
+            static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+            [DllImport("user32.dll")]
+            static extern bool IsWindowVisible(IntPtr h);
+            // The visible top-level windows of one process.
+            public static IntPtr[] Visible(int pid) {
+              var found = new List<IntPtr>();
+              EnumWindows((h, l) => {
+                uint p;
+                GetWindowThreadProcessId(h, out p);
+                if (p == (uint)pid && IsWindowVisible(h)) found.Add(h);
+                return true;
+              }, IntPtr.Zero);
+              return found.ToArray();
+            }
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+            public static extern IntPtr FindWindow(string cls, string title);
+            [DllImport("user32.dll")]
+            public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+            [DllImport("user32.dll")]
+            public static extern bool SetCursorPos(int x, int y);
+            [DllImport("user32.dll")]
+            public static extern bool SetProcessDPIAware();
+            [DllImport("user32.dll")]
+            public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);
+            [DllImport("user32.dll")]
+            public static extern bool GetWindowRect(IntPtr h, out RECT r);
+            [StructLayout(LayoutKind.Sequential)]
+            public struct RECT { public int Left, Top, Right, Bottom; }
+          }
+          "@
+          [W]::SetProcessDPIAware() | Out-Null
+
+          function Shot([string] $name) {
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $bmp.Save((Join-Path $out "$name.png"), [System.Drawing.Imaging.ImageFormat]::Png)
+            $g.Dispose(); $bmp.Dispose()
+            Write-Host "captured $name.png"
+          }
+          # A whole window, also where it is larger than the screen (PrintWindow, full content).
+          function Capture([IntPtr] $h, [string] $path) {
+            $r = New-Object W+RECT
+            if (-not [W]::GetWindowRect($h, [ref] $r)) { return }
+            $w = $r.Right - $r.Left; $ht = $r.Bottom - $r.Top
+            if ($w -le 0 -or $ht -le 0) { return }
+            $bmp = New-Object System.Drawing.Bitmap $w, $ht
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $dc = $g.GetHdc()
+            [W]::PrintWindow($h, $dc, 2) | Out-Null
+            $g.ReleaseHdc($dc)
+            $bmp.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
+            $g.Dispose(); $bmp.Dispose()
+            Write-Host "captured $path"
+          }
+          function WaitWindow([string] $cls, [string] $title) {
+            for ($i = 0; $i -lt 60; $i++) {
+              $h = [W]::FindWindow($cls, $title)
+              if ($h -ne [IntPtr]::Zero) { return $h }
+              Start-Sleep -Milliseconds 500
+            }
+            throw "window $cls / $title did not appear"
+          }
+
+          # A throw-away configuration: passive, real-time protection of one scratch folder.
+          $config = @"
+          response = "passive"
+          [realtime]
+          enabled = true
+          roots = ['$watch']
+          [guard]
+          enabled = false
+          "@
+          Set-Content -Path (Join-Path $data 'config\service.toml') -Value $config -Encoding utf8NoBOM
+
+          $service = Start-Process -PassThru -WindowStyle Hidden -FilePath (Join-Path $bin 'av-service.exe') `
+            -ArgumentList @('run', '--data-dir', $data) `
+            -RedirectStandardOutput (Join-Path $env:RUNNER_TEMP 'service.out') `
+            -RedirectStandardError (Join-Path $env:RUNNER_TEMP 'service.err')
+          $up = $false
+          for ($i = 0; $i -lt 120 -and -not $up; $i++) {
+            & (Join-Path $bin 'av-service.exe') ctl --data-dir $data status *> $null
+            $up = ($LASTEXITCODE -eq 0)
+            if (-not $up) { Start-Sleep -Seconds 1 }
+          }
+          if (-not $up) { Get-Content (Join-Path $env:RUNNER_TEMP 'service.err') -Tail 20; throw 'service did not start' }
+
+          $tray = Start-Process -PassThru -FilePath (Join-Path $bin 'av-tray.exe') `
+            -ArgumentList @('--data-dir', $data, '--interval-secs', '1')
+          $trayWnd = WaitWindow 'OpenAV.Tray' 'OpenAV'
+          Start-Sleep -Seconds 5
+          Shot '1-tray-protected'
+
+          # One synthetic detection: the EICAR test string, assembled here from three parts.
+          $e = 'X5O!P%@AP[4\PZX54(P^)7CC)7}$' + 'EICAR-STANDARD-' + 'ANTIVIRUS-TEST-FILE!$H+H*'
+          [System.IO.File]::WriteAllText((Join-Path $watch 'eicar-sample.txt'), $e)
+          Start-Sleep -Seconds 6
+          Shot '2-alarm-notification'
+
+          # The tray menu, opened through the icon's own callback (WM_APP+1, WM_CONTEXTMENU).
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          [W]::SetCursorPos($b.Width - 260, $b.Height - 220) | Out-Null
+          [W]::PostMessage($trayWnd, 0x8001, [IntPtr]::Zero, [IntPtr]0x007B) | Out-Null
+          Start-Sleep -Seconds 2
+          Shot '3-tray-menu'
+          [W]::PostMessage($trayWnd, 0x001F, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null  # WM_CANCELMODE
+          Start-Sleep -Seconds 1
+
+          # The recent alerts, as a click on the notification opens them (NIN_BALLOONUSERCLICK).
+          [W]::PostMessage($trayWnd, 0x8001, [IntPtr]::Zero, [IntPtr]0x0405) | Out-Null
+          $box = WaitWindow '#32770' 'OpenAV — recent alerts'
+          Start-Sleep -Seconds 1
+          Shot '4-recent-alerts'
+          [W]::PostMessage($box, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null  # WM_CLOSE
+          Start-Sleep -Seconds 1
+
+          # The settings window (the runner is elevated, so no UAC prompt).
+          $settings = Start-Process -PassThru -FilePath (Join-Path $bin 'av-tray.exe') `
+            -ArgumentList @('--settings', '--data-dir', $data)
+          $sw = WaitWindow 'OpenAV.Settings' 'OpenAV settings'
+          Start-Sleep -Seconds 2
+          Shot '5-settings'
+          [W]::PostMessage($sw, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+          if (-not $tray.HasExited) { Stop-Process -Id $tray.Id -Force }
+
+          # The desktop app (Phase 12 WP E): each screen in its own start (`--route`), captured
+          # as a whole window (PrintWindow) because the runner's screen is smaller than the
+          # design's 1280 px. The window is looked up among the process's visible windows by its
+          # width (the main window, the 520 px alert, the 340 px tray popup), since the process's
+          # "main window" may be one of the hidden helper windows; the first start also waits for
+          # the WebView2 runtime to initialise.
+          $missing = @()
+          function AppWindow($p, [int] $minW, [int] $maxW) {
+            for ($i = 0; $i -lt 90; $i++) {
+              if ($p.HasExited) { Write-Warning "av-desktop exited with $($p.ExitCode)"; return [IntPtr]::Zero }
+              foreach ($h in [W]::Visible($p.Id)) {
+                $r = New-Object W+RECT
+                if ([W]::GetWindowRect($h, [ref] $r)) {
+                  $w = $r.Right - $r.Left
+                  if ($w -ge $minW -and $w -le $maxW -and ($r.Bottom - $r.Top) -gt 60) { return $h }
+                }
+              }
+              Start-Sleep -Milliseconds 500
+            }
+            return [IntPtr]::Zero
+          }
+          function Grab($p, [int] $minW, [int] $maxW, [string] $name) {
+            $h = AppWindow $p $minW $maxW
+            if ($h -eq [IntPtr]::Zero) { $script:missing += $name; Write-Warning "no window for $name"; return }
+            Start-Sleep -Seconds 3   # let the page draw its data
+            Shot "$name-screen"
+            Capture $h (Join-Path $out "$name.png")
+          }
+          function AppShot([string] $route, [string] $name) {
+            $p = Start-Process -PassThru -FilePath (Join-Path $bin 'av-desktop.exe') -ArgumentList @('--route', $route)
+            Grab $p 800 100000 $name
+            if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
+            Start-Sleep -Seconds 1
+          }
+          AppShot 'overview' '10-app-overview'
+          AppShot 'findings' '11-app-findings'
+          AppShot 'finding/1' '12-app-finding'
+          AppShot 'scan' '13-app-scan'
+          AppShot 'vault' '14-app-vault'
+          AppShot 'log' '15-app-event-log'
+          AppShot 'settings' '16-app-settings'
+
+          # The alert: the app is running, then a new Malicious file appears.
+          $app = Start-Process -PassThru -FilePath (Join-Path $bin 'av-desktop.exe') -ArgumentList @('--background')
+          Start-Sleep -Seconds 6
+          [System.IO.File]::WriteAllText((Join-Path $watch 'eicar-second.txt'), $e)
+          Grab $app 400 700 '17-app-alert'
+          if (-not $app.HasExited) { Stop-Process -Id $app.Id -Force }
+          Start-Sleep -Seconds 2
+
+          # The tray popup, in a fresh start so the alert cannot cover it (`--popup` opens it
+          # where a click on the icon at the screen's corner would and keeps it open without
+          # the focus, which a program started from this script need not get; D-312).
+          $app = Start-Process -PassThru -FilePath (Join-Path $bin 'av-desktop.exe') -ArgumentList @('--background', '--popup')
+          Grab $app 250 399 '18-app-tray'
+          if (-not $app.HasExited) { Stop-Process -Id $app.Id -Force }
+
+          foreach ($p in @($settings, $service)) {
+            if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
+          }
+          Get-ChildItem $out
+          if ($missing.Count -gt 0) { throw "not captured: $($missing -join ', ')" }
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ui-screens
+          path: ${{ runner.temp }}/ui-screens/*.png
+          retention-days: 7
+          if-no-files-found: warn

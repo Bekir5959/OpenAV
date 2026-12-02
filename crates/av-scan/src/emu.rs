@@ -26,9 +26,10 @@
 //!   with the time limit as reason.
 //! - **Never silent.** No worker (not configured, missing, not startable, wrong handshake) →
 //!   `Partial` "emulation unavailable: …"; a worker that dies → `Partial` with its exit status;
-//!   a budget that ran out, something unsupported, an unhandled exception or a failed emulator →
-//!   `Partial` with the reason. `Complete` means the worker reported that the sample ended by
-//!   itself with nothing unsupported and no budget exhausted.
+//!   a budget that ran out, something unsupported, an unhandled exception, a failed emulator or
+//!   a region that ran without its whole dump (D-254) → `Partial` with the reason. `Complete`
+//!   means the worker reported that the sample ended by itself with nothing unsupported and no
+//!   budget exhausted.
 //! - Text from the worker (names, details, version) is bounded by the protocol and control and
 //!   bidirectional-formatting characters are replaced before it reaches a report.
 //!
@@ -46,7 +47,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use av_core::ScanStatus;
+use av_core::{Entropy, ScanStatus};
 pub use av_emu_proto::{
     ApiCall, Arch, Budget as EmuBudget, Event as EmuEvent, Limits as EmuLimits, SampleKind,
     Status as EmuStatus, Unsupported as EmuUnsupported,
@@ -77,9 +78,12 @@ pub const MAX_REASONS: usize = 32;
 /// explains where the `<emu-dump:0x…>` children come from; the verdict comes from scanning them.
 pub const EMU_WX_EXEC_ID: &str = "EMU-WX-EXEC";
 /// Info (Phase 6.5 WP C, D-110, H-14): emulation dumped what the sample wrote and then ran,
-/// and every dump scanned `Clean` and complete; the packer indicators of the PE analysis are
-/// then capped together at [`UNPACKED_CLEAN_PACKER_CAP`] points. Never lowers a signal of
-/// another source and never turns a Malicious or Suspicious child into anything else.
+/// and every dump scanned `Clean` and complete; when every emulation of the object also ended
+/// by itself (no budget, unsupported API, fault or run that could not start, D-246) or handed
+/// over to the program it unpacked ([`EmuOutcome::handed_over`], D-253), the packer indicators
+/// of the PE analysis are capped together at [`UNPACKED_CLEAN_PACKER_CAP`] points. Never lowers
+/// a signal of another source and never turns a Malicious or Suspicious child into anything
+/// else.
 pub const EMU_UNPACKED_CLEAN_ID: &str = "EMU-UNPACKED-CLEAN";
 /// Most points the PE packer indicators ([`crate::pe::PACKER_SECTION_ID`],
 /// [`crate::pe::HIGH_ENTROPY_CODE_ID`], [`crate::pe::FEW_IMPORTS_ID`],
@@ -135,16 +139,78 @@ pub fn wx_exec_signal(regions: usize, first: u64) -> av_core::Signal {
     .with_attack(["T1027.002", "T1140"])
 }
 
-/// `EMU-UNPACKED-CLEAN` for `dumps` dumps that all scanned clean.
+/// Block size of the content check of [`EmuOutcome::handed_over`] (one page).
+pub const PROGRAM_BLOCK: usize = 4096;
+/// A block of a dump below this Shannon entropy holds no program: zeros, one repeated byte,
+/// or a few bytes set in an otherwise empty page. Code, its tables and its strings lie above
+/// it (D-254).
+pub const PROGRAM_ENTROPY_MIN: Entropy = Entropy::threshold(3.0);
+/// A block of a dump above this Shannon entropy is still packed or encrypted data: the
+/// threshold of [`crate::pe::HIGH_ENTROPY_CODE_ID`], the indicator the cap would lower.
+pub const PROGRAM_ENTROPY_MAX: Entropy = crate::pe::CODE_ENTROPY_THRESHOLD;
+
+/// The bytes of `data` that lie in blocks which look like a program (D-254): `data` is cut
+/// into blocks of [`PROGRAM_BLOCK`] bytes, and a block counts when its Shannon entropy is
+/// within [`PROGRAM_ENTROPY_MIN`] `..=` [`PROGRAM_ENTROPY_MAX`]. Blank filler and data that
+/// is still packed count nothing.
+///
+/// This recognises what is plainly *not* an unpacked program; it cannot prove that the rest
+/// is one (bytes a stub computes, or copies from other code, pass).
 #[must_use]
-pub fn unpacked_clean_signal(dumps: usize) -> av_core::Signal {
+pub fn program_bytes(data: &[u8]) -> usize {
+    data.chunks(PROGRAM_BLOCK)
+        .filter(|block| {
+            let entropy = Entropy::of(block);
+            entropy >= PROGRAM_ENTROPY_MIN && entropy <= PROGRAM_ENTROPY_MAX
+        })
+        .map(<[u8]>::len)
+        .sum()
+}
+
+/// What the emulations of one object showed about its unpacking: whether clean dumps may lower
+/// the packer indicators (D-246, D-253).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unpacking {
+    /// Every emulation that was due ran and ended by itself.
+    Complete,
+    /// Every emulation that was due ran, and each one that did not end by itself handed over
+    /// to the program it unpacked ([`EmuOutcome::handed_over`]).
+    HandedOver,
+    /// Anything else: a run was cut, stopped elsewhere, failed or did not start.
+    Incomplete,
+}
+
+impl Unpacking {
+    /// Whether clean dumps cap the packer indicators.
+    #[must_use]
+    pub fn caps_packer_indicators(self) -> bool {
+        self != Self::Incomplete
+    }
+}
+
+/// `EMU-UNPACKED-CLEAN` for `dumps` dumps that all scanned clean. `unpacking` says what the
+/// emulations of the object showed; the packer indicators are capped only when it
+/// [`Unpacking::caps_packer_indicators`] (D-246, D-253).
+#[must_use]
+pub fn unpacked_clean_signal(dumps: usize, unpacking: Unpacking) -> av_core::Signal {
+    let capped =
+        format!("the packer indicators count at most {UNPACKED_CLEAN_PACKER_CAP} points together");
+    let effect = match unpacking {
+        Unpacking::Complete => capped,
+        Unpacking::HandedOver => format!(
+            "the emulation stopped only at an API the emulator does not implement, called by \
+             the unpacked program itself, so {capped}"
+        ),
+        Unpacking::Incomplete => {
+            "the emulation did not complete, so the packer indicators keep their points".to_owned()
+        }
+    };
     av_core::Signal::info(
         av_core::SignalSource::Emulation,
         EMU_UNPACKED_CLEAN_ID,
         format!(
             "all {dumps} memory dump(s) of what the sample unpacked and ran during emulation \
-             scanned clean; the packer indicators count at most {UNPACKED_CLEAN_PACKER_CAP} \
-             points together"
+             scanned clean; {effect}"
         ),
     )
 }
@@ -270,6 +336,15 @@ pub struct EmuDump {
     pub data: Vec<u8>,
 }
 
+impl EmuDump {
+    /// Whether this dump holds the address `executed` and at least `size` bytes: the whole
+    /// write → execute region the worker reported there.
+    fn covers(&self, executed: u64, size: u64) -> bool {
+        let len = u64::try_from(self.data.len()).unwrap_or(u64::MAX);
+        executed >= self.address && executed < self.address.saturating_add(len) && len >= size
+    }
+}
+
 impl fmt::Debug for EmuDump {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EmuDump")
@@ -283,7 +358,8 @@ impl fmt::Debug for EmuDump {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmuOutcome {
     /// `Complete` only when the worker reported that the sample ended by itself with nothing
-    /// unsupported and no budget exhausted; otherwise `Partial` with the reasons (never
+    /// unsupported and no budget exhausted, and every region it wrote and then ran was dumped
+    /// whole (D-254); otherwise `Partial` with the reasons (never
     /// `Unscanned`: emulation is one stage of an object that is scanned anyway).
     pub status: ScanStatus,
     /// The worker's version string (cleaned), once the handshake succeeded.
@@ -346,6 +422,86 @@ impl EmuOutcome {
             EmuEvent::WriteExecute { address, size } => Some((*address, *size)),
             _ => None,
         })
+    }
+
+    /// Whether an emulation that did not end by itself **handed over to the program it
+    /// unpacked** (D-253, amends D-246 (b)): the unpacker finished, the unpacked program ran,
+    /// and what ended the run is the emulator's API coverage, not the sample's unpacking. All
+    /// of this must hold:
+    ///
+    /// 1. *Only unimplemented API calls stopped the run.* The worker's final status is
+    ///    `Unsupported`, every unsupported thing it reported is an API call with a known
+    ///    call site, no budget ran out, and the outcome has no other reason (no fault,
+    ///    failure, lost worker or protocol violation).
+    /// 2. *The unpacked code made those calls.* The instruction that transferred to each of
+    ///    them lies inside one dump of this run: the calling code is code the sample wrote
+    ///    and then executed, and it is scanned as that dump. The worker reports the address
+    ///    of that instruction, not the return address on the emulated stack, which the
+    ///    sample chooses (D-254). The dump is a whole write → execute region (as long as the
+    ///    region the worker reported, so no part of the unpacked code went unscanned).
+    /// 3. *That dump holds a program at least as large as the sample.* Its bytes in blocks
+    ///    that look like a program ([`program_bytes`]) are at least `sample_len`: an
+    ///    unpacker's output is larger than the packed file it came from, while a first stage,
+    ///    or a decoy in front of a payload that is still packed in the file, is smaller than
+    ///    that file. Blank filler and data that is still packed do not count (D-254): padding
+    ///    a small stub with zeros or with a copy of the packed payload up to the size of the
+    ///    file is no program of that size.
+    ///
+    /// A stop in the packer's own code, a budget, a fault, an unsupported instruction, a small
+    /// or padded stub, a dump that was cut, or a call from memory that was not dumped never
+    /// qualifies. The caller still has to scan the dumps: this only says which run counts as
+    /// having unpacked the program.
+    ///
+    /// This is a heuristic, not a proof (D-254): a sample written against it can compute, or
+    /// copy from other code, a harmless region of its own size that passes the content check,
+    /// and call an unimplemented API from it. Like a sample that detects the emulator and
+    /// exits (D-246), it earns the cap on the packing heuristics and nothing else.
+    #[must_use]
+    pub fn handed_over(&self, sample_len: usize) -> bool {
+        if self.final_status != Some(EmuStatus::Unsupported) {
+            return false;
+        }
+        let mut callers = Vec::new();
+        let mut expected = Vec::new();
+        for event in &self.events {
+            match event {
+                EmuEvent::Unsupported {
+                    what: what @ EmuUnsupported::Api,
+                    address,
+                    name,
+                } if *address != 0 => {
+                    callers.push(*address);
+                    expected.push(unsupported_reason(*what, name));
+                }
+                EmuEvent::Unsupported { .. } | EmuEvent::BudgetExhausted(_) => return false,
+                EmuEvent::WriteExecute { .. }
+                | EmuEvent::SelfModification { .. }
+                | EmuEvent::Exception { .. } => {}
+            }
+        }
+        if callers.is_empty() || !self.status.reasons().iter().all(|r| expected.contains(r)) {
+            return false;
+        }
+        self.dumps.iter().any(|dump| {
+            let len = u64::try_from(dump.data.len()).unwrap_or(u64::MAX);
+            let end = dump.address.saturating_add(len);
+            let inside = |address: u64| address >= dump.address && address < end;
+            dump.data.len() >= sample_len
+                && callers.iter().all(|caller| inside(*caller))
+                && self
+                    .write_execute()
+                    .any(|(executed, size)| inside(executed) && size == len)
+                && program_bytes(&dump.data) >= sample_len
+        })
+    }
+}
+
+/// The `Partial` reason for something the emulator does not handle.
+fn unsupported_reason(what: EmuUnsupported, name: &str) -> String {
+    if name.is_empty() {
+        format!("emulation hit an unsupported {what}")
+    } else {
+        format!("emulation hit an unsupported {what}: {name}")
     }
 }
 
@@ -490,11 +646,7 @@ impl EmuOutcome {
                 }
                 EmuEvent::Unsupported { what, name, .. } => {
                     unsupported_reported = true;
-                    reasons.push(if name.is_empty() {
-                        format!("emulation hit an unsupported {what}")
-                    } else {
-                        format!("emulation hit an unsupported {what}: {name}")
-                    });
+                    reasons.push(unsupported_reason(*what, name));
                 }
                 EmuEvent::WriteExecute { .. }
                 | EmuEvent::SelfModification { .. }
@@ -517,6 +669,25 @@ impl EmuOutcome {
                 reasons.push("emulation failed".to_owned());
             }
             Some(EmuStatus::Failed) => reasons.push(format!("emulation failed: {detail}")),
+        }
+        // A region that ran must have been dumped whole (D-254): the worker reads a dump from
+        // the emulated memory, and a region it could not read to its end (unmapped by the time
+        // it ran) would otherwise leave a clean prefix standing for all of it. A dump cut by
+        // the dump budgets already has its budget reason above.
+        let dumps_cut = self.events.iter().any(|e| {
+            matches!(
+                e,
+                EmuEvent::BudgetExhausted(EmuBudget::Dumps | EmuBudget::DumpBytes)
+            )
+        });
+        if !dumps_cut {
+            for (executed, size) in self.write_execute() {
+                if !self.dumps.iter().any(|d| d.covers(executed, size)) {
+                    reasons.push(format!(
+                        "emulation dump shorter than the region that ran at 0x{executed:X}"
+                    ));
+                }
+            }
         }
         for reason in reasons {
             self.partial(reason);

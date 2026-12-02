@@ -212,6 +212,10 @@ The target CPU baseline is x86-64-v1 (SSE2). Release binaries must also run on o
   maps-folder-creating, guest-file-system or endpoint API.
 - Fuzz target `emu_worker_run` (raw bytes into `emulate` with tiny budgets; no panic escapes,
   budgets and caps hold, the outcome round-trips through the worker's frame writer).
+  Since D-250 it also asserts that a run ends within its wall-clock limit plus 8 s. **Not
+  fuzzed:** the worker loads PE images only on Windows, and the fuzz job runs on Linux, so of
+  the image path only the header checks (`image_start`, `import_names`) are fuzzed; the load
+  itself is covered by the Windows tests of the real worker (T-152).
 
 ## 13. Engine emulation stage (Phase 6.5 WP C, D-110..D-112)
 
@@ -229,6 +233,48 @@ The target CPU baseline is x86-64-v1 (SSE2). Release binaries must also run on o
   statically, 10 with a clean dump → Clean; still 35 and `Partial` when the dump budget cut the
   dumps (D-112); a Malicious dump leaves the packer points untouched); identical packed members are
   emulated once.
+- **Audit of Phases 6.5 and 7 (D-246, D-247):** decoy `call rel32` into the last section do not
+  replace the entry-point run (`decoy_candidates_do_not_replace_the_entry_point_run`: three
+  candidate runs, the fourth candidate `Partial`, the entry-point run finds the EICAR dump; with a
+  cap of 1 "entry point not emulated: …"); an emulation that ended in an unsupported API, the
+  instruction budget or a fault reports `EMU-UNPACKED-CLEAN` but keeps every packer point
+  (`incomplete_emulation_does_not_cap_the_packer_indicators`); a dump that does not fit into
+  the per-file budget is not scanned (`dumps_are_charged_to_the_scan_budget`).
+- **Table bounds (D-248):** `pe::bounds` unit tests and
+  `capabilities.rs::import_table_over_the_parsing_bound_is_partial` with the testkit fixtures
+  `host_with_shared_import_table` / `host_with_shared_export_name` (many descriptors sharing one
+  table, many names sharing one string); the `pe_analyze` fuzz target asserts that goblin never
+  returns more imports than the bound. An export table over its bound is left out of the parse
+  and nothing else (D-251: `export_names_over_the_bound_are_left_out_of_the_parse` compares the
+  facts and signals with the same image carrying one export name;
+  `declared_export_counts_are_bounded`; `lookup_work_is_bounded_and_imports_are_walked_only_on_request`;
+  `emulation.rs::oversized_export_table_does_not_turn_off_packer_signals_or_emulation`).
+- **Second reading of the emulation fixes (D-252):** a cut candidate search keeps every packer
+  point (`a_cut_candidate_search_does_not_cap_the_packer_indicators`), an entry-point candidate
+  of a packed file runs with the entry-point limits
+  (`an_entry_point_candidate_of_a_packed_file_gets_the_entry_point_limits`); the UPX acceptance
+  scans a second time with the bundled ML models and must be Clean in both scans.
+- **Handover to the unpacked program (D-253):** a run shaped like the real UPX one (the stub
+  runs a patched byte, unpacks a clean region larger than the file, the unpacked code calls an
+  unimplemented API) caps the packer indicators and stays `Partial`
+  (`a_run_that_hands_over_to_the_unpacked_program_caps_the_packer_indicators`); a tiny stub that
+  makes the call, a call from the packer's own code, a budget or a fault after a full-size
+  region, and a dump shorter than its region keep every point
+  (`a_stop_that_is_not_a_handover_does_not_cap_the_packer_indicators`); the predicate itself in
+  `emu::tests` (`other_stops_never_count_as_a_handover`); the worker dumps a range across
+  adjacent maps (`av-emu-worker` `a_dump_follows_its_range_across_adjacent_maps`).
+- **Second reading of the handover rule (D-254):** a stub padded up to the size of the file
+  with zeros, one repeated byte or packed data is no handover
+  (`emu::tests::a_padded_stub_never_counts_as_a_handover`, thresholds pinned in
+  `program_bytes_counts_only_blocks_that_look_like_a_program`; engine:
+  `a_stop_that_is_not_a_handover_does_not_cap_the_packer_indicators`); a region that ran
+  without its whole dump is `Partial` and caps nothing
+  (`emu::tests::a_region_that_ran_without_its_whole_dump_is_partial`,
+  `a_dump_shorter_than_the_region_that_ran_does_not_cap_the_packer_indicators`); the worker
+  dumps pages the sample made execute-only or inaccessible
+  (`av-emu-worker` `a_dump_does_not_depend_on_the_guest_read_permission`) and reports an API
+  stop at the calling instruction, not at the return address on the emulated stack
+  (`an_api_stop_is_reported_at_the_transferring_instruction`).
 - **Real worker, Windows only** (`#[cfg(windows)]`, normal test step): the testkit write → execute
   PE (x64 and x86) is Malicious with the EICAR detection at `x.exe / <emu-dump:0x…>`. Debug
   builds of the emulator are slow, so these tests raise the wall clock to 60 s and the memory to
@@ -383,6 +429,12 @@ The target CPU baseline is x86-64-v1 (SSE2). Release binaries must also run on o
 - A changed golden is a changed expectation (CLAUDE.md §5): regenerate with the pinned
   environment, explain the behaviour change in the commit message.
 - Fuzz target `ml_features` (bytes → raw features → vector; bytes as raw JSON).
+  Since D-249 a counting allocator in the target bounds the peak allocation of every
+  extraction (16 MiB + 256 bytes per input byte), its time (20 s) and the number of warning
+  names (87). Fuzz inputs are small, so this finds large per-byte amplification; growth that is
+  linear in a very large file is bounded by fixed caps tested in `features::pe::tests`
+  (`repeated_warnings_are_kept_once`, `forwarder_strings_are_not_read_in_the_export_loops`,
+  `runtime_function_count_is_capped`).
 
 ## 17. Model file and evaluator (Phase 7 WP C, D-124)
 
@@ -528,7 +580,10 @@ The target CPU baseline is x86-64-v1 (SSE2). Release binaries must also run on o
   nothing) and for an incident split over two convictions that are not each other's
   descendants; `guard` test that a member convicted after an unstoppable head (unknown
   creation time) still gets its own response and is suspended and terminated, and (Linux) the
-  same children case through the guard's own events, journal samples and rollbacks. The Windows ETW cases share one session name and run one at a time (a lock in
+  same children case through the guard's own events, journal samples and rollbacks, and
+  `files_emptied_by_an_overwriting_open_are_rolled_back` (workers stopped inside the open that
+  empties their next file, Windows CI run 62, D-244; the sensor side is
+  `etw::tests::an_overwriting_open_is_reported_as_a_write`). The Windows ETW cases share one session name and run one at a time (a lock in
   the test).
 - `av-cli`: `ransom::tests::guard_run_on_linux_is_passive_and_reports` (start record, canaries
   planted and removed, user file untouched).
@@ -793,7 +848,10 @@ decodes replies and control messages with the driver's own entry points (`decode
   reply each with the right message and request IDs; a refused mode or a bad setting (zero
   threads, a deadline at or above the driver timeout) prevents start; controls and `read_stats`
   without a dispatcher (requests meanwhile answered `Allow` and counted, driver refusals passed
-  on, no statistics → error).
+  on, no statistics → error); the mock delivers statistics like the driver (inside the
+  `QueryStats` call, withdrawn with `0x80070079` when no `get_message` picks them up: a
+  `request_stats` nobody reads for fails, `read_stats` on the same port succeeds; Windows CI
+  run 63, D-245); a refused request or a lost port ends `read_stats` at once.
 - Windows-only unit tests (`av-driver-client::windows`, Windows CI runner):
   `FILTER_MESSAGE_HEADER` / `FILTER_REPLY_HEADER` sizes and offsets match the protocol's
   statement; connecting to a port that does not exist fails cleanly; `HRESULT_FROM_NT` and Win32

@@ -1,0 +1,42 @@
+[package]
+name = "av-desktop"
+description = "The OpenAV desktop app: main window, tray popup and detection alert (Tauri 2, Windows only)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+av-desktop-model.workspace = true
+av-core.workspace = true
+av-ipc.workspace = true
+av-tlog.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# D-305: wry only, no plugins (no shell, fs, http, opener or updater plugin).
+tauri = { version = "=2.13.0", features = ["tray-icon"] }
+# Already in Tauri's tree: the folder picker (COM) and the UAC / single-instance calls.
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+] }
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+av-desktop-model.workspace = true
+tauri-build = { version = "2" }
+
+[lints]
+workspace = true

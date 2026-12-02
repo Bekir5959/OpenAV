@@ -1,0 +1,666 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
+//! The minifilter driver dispatcher inside the service (Phase 9.5 WP C, D-265).
+//!
+//! The supervised component `driver` connects to the driver's port (`\OpenAvPort`), starts an
+//! `av_driver_client::Dispatcher` with [`DriverScan`] as its scan service, registers the
+//! processes the driver protects (the service and its watchdog) after every connection, and
+//! reconnects with back-off when the port goes away. Every request is answered below the
+//! driver's timeout:
+//!
+//! * the service itself and its own worker processes are answered `Allow` at once;
+//! * the file is opened without following links and must be the file the driver named
+//!   (`FileIdInformation`); otherwise `Allow` and a `driver.identity_mismatch` warning (T-263);
+//! * a shared verdict cache (volume serial, file id, size, change time, definitions
+//!   fingerprint) answers files the real-time scans or earlier requests already decided;
+//! * otherwise a pre-warmed pool of exec-profile workers decides (hashes, signers, YARA, ML),
+//!   never starting a worker on a dispatcher thread (no idle worker → fallback `Allow`); the
+//!   full scan of the file follows on the deep-scan thread and goes into `respond` and, for a
+//!   finding, to the guard for the requesting process.
+//!
+//! Enforce mode and blocking suspicious images are off by default (`[driver]`).
+
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use av_behavior::ProcessKey;
+use av_core::{Direction, Signal, Verdict};
+use av_driver_client::{
+    Answer, Dispatcher, DispatcherConfig, Incident, Port, ScanOutcome, ScanRequest, ScanService,
+};
+use av_driver_proto::{Mode, Stats};
+use av_ipc::message::DriverStatus;
+use av_tlog::{Entry, Severity};
+use av_worker::report::WorkerReport;
+
+use crate::components::{Component, State};
+use crate::core::ServiceCore;
+
+/// Opens the driver's port.
+pub type MakePort = dyn Fn() -> Result<Arc<dyn Port>, String> + Send + Sync;
+
+/// Makes a port for every (re)connect (`CommPort` on Windows; tests pass a `MockPort`).
+#[derive(Clone)]
+pub struct PortFactory(pub Arc<MakePort>);
+
+impl std::fmt::Debug for PortFactory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PortFactory")
+    }
+}
+
+/// The platform's port: the minifilter's communication port on Windows.
+///
+/// # Errors
+/// The port cannot be opened (driver not loaded, another client connected, no Windows).
+pub fn platform_port() -> Result<Arc<dyn Port>, String> {
+    #[cfg(windows)]
+    {
+        av_driver_client::windows::CommPort::connect(av_driver_proto::PORT_NAME)
+            .map(|p| Arc::new(p) as Arc<dyn Port>)
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        Err("the minifilter driver exists only on Windows".to_owned())
+    }
+}
+
+/// Longest time between two progress reports of the component.
+pub const DRIVER_STALL: Duration = Duration::from_secs(120);
+/// Verdicts kept in the shared cache.
+pub const CACHE_ENTRIES: usize = 16_384;
+/// Deep scans waiting at most (further ones are counted and dropped: the fast verdict stands).
+pub const DEEP_QUEUE: usize = 64;
+/// Decision latencies kept for the percentiles.
+const LATENCIES: usize = 1024;
+/// Longest wait before the port is opened again.
+const RECONNECT_MAX: Duration = Duration::from_secs(30);
+/// A service without heartbeat progress for this long while the driver protects it ends itself
+/// (the watchdog cannot terminate a protected process; twice its 15 s window, D-265).
+pub const SELF_TERMINATE_AFTER: Duration = Duration::from_secs(30);
+/// Exit code of a self-termination.
+pub const SELF_TERMINATE_EXIT: i32 = 70;
+
+/// Whether a protected service whose progress last changed `since_change` ago must end itself.
+#[must_use]
+pub fn must_self_terminate(since_change: Duration, protected: bool) -> bool {
+    protected && since_change >= SELF_TERMINATE_AFTER
+}
+
+/// Watches the heartbeat while the dispatcher is active: a protected service that makes no
+/// progress writes to the platform's fallback log and exits, so the watchdog can start it again.
+fn self_watch(core: &ServiceCore, epoch: u64) {
+    let mut last = core.progress();
+    let mut changed = Instant::now();
+    while !core.sleep(Duration::from_secs(1)) && !core.must_stop(epoch) {
+        let now = core.progress();
+        if now != last {
+            last = now;
+            changed = Instant::now();
+        }
+        if must_self_terminate(
+            changed.elapsed(),
+            core.inner.driver.connected.load(Ordering::Relaxed),
+        ) {
+            crate::platform::report_alarm(&format!(
+                "openav service: no progress for {} s while protected by the driver; ending \
+                 the process so that the watchdog starts it again",
+                changed.elapsed().as_secs()
+            ));
+            std::process::exit(SELF_TERMINATE_EXIT);
+        }
+    }
+}
+
+/// The identity and state of a file for the verdict cache.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct CacheKey {
+    id: av_fs::FileId,
+    size: u64,
+    changed: u128,
+    fingerprint: [u8; 32],
+}
+
+impl CacheKey {
+    /// The key of an open file under the definitions `fingerprint` (`None` when the file's id
+    /// or times cannot be read).
+    pub(crate) fn of(file: &std::fs::File, fingerprint: [u8; 32]) -> Option<Self> {
+        let id = av_fs::file_id(file).ok()?;
+        let meta = file.metadata().ok()?;
+        let changed = meta
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_nanos();
+        Some(Self {
+            id,
+            size: meta.len(),
+            changed,
+            fingerprint,
+        })
+    }
+}
+
+/// Verdicts of complete scans, shared by real-time protection and the dispatcher.
+#[derive(Debug, Default)]
+pub(crate) struct VerdictCache {
+    inner: Mutex<(HashMap<CacheKey, Verdict>, VecDeque<CacheKey>)>,
+}
+
+impl VerdictCache {
+    pub(crate) fn get(&self, key: &CacheKey) -> Option<Verdict> {
+        self.inner.lock().ok()?.0.get(key).copied()
+    }
+
+    pub(crate) fn put(&self, key: CacheKey, verdict: Verdict) {
+        let Ok(mut g) = self.inner.lock() else { return };
+        let (map, order) = &mut *g;
+        if map.insert(key.clone(), verdict).is_none() {
+            order.push_back(key);
+            while order.len() > CACHE_ENTRIES {
+                if let Some(old) = order.pop_front() {
+                    map.remove(&old);
+                }
+            }
+        }
+    }
+}
+
+/// The dispatcher's state for `status`.
+#[derive(Debug, Default)]
+pub(crate) struct DriverRuntime {
+    connected: AtomicBool,
+    enforce: AtomicBool,
+    connects: AtomicU64,
+    cache_hits: AtomicU64,
+    metrics: Mutex<av_driver_client::MetricsSnapshot>,
+    latencies: Mutex<VecDeque<u64>>,
+    active: AtomicBool,
+}
+
+impl DriverRuntime {
+    fn latency(&self, d: Duration) {
+        if let Ok(mut l) = self.latencies.lock() {
+            if l.len() >= LATENCIES {
+                l.pop_front();
+            }
+            l.push_back(u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        }
+    }
+
+    /// The status (`None` while the dispatcher is off).
+    pub(crate) fn status(&self) -> Option<Box<DriverStatus>> {
+        if !self.active.load(Ordering::Relaxed) {
+            return None;
+        }
+        let m = self.metrics.lock().map(|m| *m).unwrap_or_default();
+        let mut l: Vec<u64> = self
+            .latencies
+            .lock()
+            .map(|l| l.iter().copied().collect())
+            .unwrap_or_default();
+        l.sort_unstable();
+        let pct = |p: usize| -> u64 {
+            if l.is_empty() {
+                return 0;
+            }
+            let i = (l.len().saturating_sub(1)).saturating_mul(p) / 100;
+            l.get(i).copied().unwrap_or(0)
+        };
+        Some(Box::new(DriverStatus {
+            connected: self.connected.load(Ordering::Relaxed),
+            mode: if self.enforce.load(Ordering::Relaxed) {
+                "enforce"
+            } else {
+                "audit"
+            }
+            .to_owned(),
+            received: m.received,
+            blocks: m.blocks_sent,
+            fallbacks: m
+                .fallback_timeout
+                .saturating_add(m.fallback_overloaded)
+                .saturating_add(m.fallback_error),
+            cache_hits: self.cache_hits.load(Ordering::Relaxed),
+            connects: self.connects.load(Ordering::Relaxed),
+            p50_ms: pct(50),
+            p95_ms: pct(95),
+            p99_ms: pct(99),
+        }))
+    }
+}
+
+/// A deep scan to do after the fast verdict.
+struct Deep {
+    path: PathBuf,
+    process: ProcessKey,
+}
+
+/// The dispatcher's scan service.
+pub struct DriverScan {
+    core: ServiceCore,
+    deep: SyncSender<Deep>,
+    deep_dropped: AtomicU64,
+}
+
+impl std::fmt::Debug for DriverScan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DriverScan")
+    }
+}
+
+fn outcome_of(r: &WorkerReport) -> ScanOutcome {
+    match r.verdict {
+        Verdict::Malicious => ScanOutcome::Malicious,
+        Verdict::Suspicious => ScanOutcome::Suspicious,
+        Verdict::Clean if r.complete => ScanOutcome::Clean,
+        Verdict::Clean => ScanOutcome::Failed,
+    }
+}
+
+fn outcome_of_verdict(v: Verdict) -> ScanOutcome {
+    match v {
+        Verdict::Malicious => ScanOutcome::Malicious,
+        Verdict::Suspicious => ScanOutcome::Suspicious,
+        Verdict::Clean => ScanOutcome::Clean,
+    }
+}
+
+fn outcome_text(o: ScanOutcome) -> &'static str {
+    match o {
+        ScanOutcome::Clean => "clean",
+        ScanOutcome::Suspicious => "suspicious",
+        ScanOutcome::Malicious => "malicious",
+        ScanOutcome::Failed => "failed",
+    }
+}
+
+/// The harmful signals of a report as engine signals (for the guard).
+fn signals_of(r: &WorkerReport) -> Vec<Signal> {
+    r.signals
+        .iter()
+        .filter_map(|s| {
+            let score = u16::try_from(s.score.max(0)).unwrap_or(u16::MAX);
+            let reason = "found in the executed image by the deep scan";
+            match s.direction {
+                Direction::Malicious => Some(Signal::malicious(
+                    s.source,
+                    if r.decisive { 95 } else { 70 },
+                    score,
+                    s.id.clone(),
+                    reason,
+                )),
+                Direction::Suspicious => Some(Signal::suspicious(
+                    s.source,
+                    60,
+                    score,
+                    s.id.clone(),
+                    reason,
+                )),
+                Direction::Benign | Direction::Info => None,
+            }
+        })
+        .collect()
+}
+
+impl DriverScan {
+    fn decide(&self, request: &ScanRequest) -> ScanOutcome {
+        let pid = u32::try_from(request.pid).unwrap_or(u32::MAX);
+        if pid == std::process::id() || self.core.owns_worker(pid) {
+            return ScanOutcome::Clean;
+        }
+        let nt_path = request.path_lossy();
+        let path = av_cli::driver::local_path(&nt_path);
+        let Ok(file) = av_fs::open_file_no_follow(&path, false) else {
+            return ScanOutcome::Failed;
+        };
+        // The file opened here must be the file the driver named (T-263).
+        if let Some(want) = av_cli::driver::requested_identity(request)
+            && av_fs::file_id(file.file()).ok() != Some(want)
+        {
+            self.core.record(
+                Entry::new(
+                    Severity::Warning,
+                    "driver.identity_mismatch",
+                    "driver",
+                    &format!("{nt_path} is not the file the driver named; allowed unscanned"),
+                )
+                .field("pid", request.pid),
+            );
+            return ScanOutcome::Failed;
+        }
+        let key = CacheKey::of(file.file(), self.core.fingerprint());
+        if let Some(v) = key.as_ref().and_then(|k| self.core.inner.verdicts.get(k)) {
+            self.core
+                .inner
+                .driver
+                .cache_hits
+                .fetch_add(1, Ordering::Relaxed);
+            return outcome_of_verdict(v);
+        }
+        let data = {
+            use std::io::Read;
+            let mut data = Vec::new();
+            let limit = u64::try_from(av_worker::proto::MAX_DATA).unwrap_or(u64::MAX);
+            if file.file().take(limit).read_to_end(&mut data).is_err() {
+                return ScanOutcome::Failed;
+            }
+            data
+        };
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let outcome = match self
+            .core
+            .driver_pool()
+            .and_then(|p| p.scan_idle(&name, &data).map_err(|e| e.to_string()))
+        {
+            Ok(r) => {
+                if r.complete
+                    && let Some(k) = key
+                {
+                    self.core.inner.verdicts.put(k, r.verdict);
+                }
+                outcome_of(&r)
+            }
+            Err(_) => ScanOutcome::Failed,
+        };
+        if outcome != ScanOutcome::Malicious {
+            let deep = Deep {
+                path,
+                process: ProcessKey {
+                    pid,
+                    start_time: request.process_create_time,
+                },
+            };
+            if self.deep.try_send(deep).is_err() {
+                self.deep_dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if matches!(outcome, ScanOutcome::Malicious | ScanOutcome::Suspicious) {
+            let blocked = self.core.inner.driver.enforce.load(Ordering::Relaxed)
+                && (outcome == ScanOutcome::Malicious
+                    || self.core.config().driver.block_suspicious);
+            self.core.record(
+                Entry::new(
+                    if outcome == ScanOutcome::Malicious {
+                        Severity::Alarm
+                    } else {
+                        Severity::Warning
+                    },
+                    "driver.detection",
+                    "driver",
+                    &format!("{nt_path} is {}", outcome_text(outcome)),
+                )
+                .field("pid", request.pid)
+                .field("verdict", outcome_text(outcome))
+                .field("blocked", blocked),
+            );
+        }
+        outcome
+    }
+}
+
+impl ScanService for DriverScan {
+    fn scan(&self, request: &ScanRequest) -> ScanOutcome {
+        let started = Instant::now();
+        let outcome = self.decide(request);
+        self.core.inner.driver.latency(started.elapsed());
+        outcome
+    }
+
+    fn late_result(&self, request: &ScanRequest, outcome: ScanOutcome, sent: Answer) {
+        self.core.record(
+            Entry::new(
+                Severity::Warning,
+                "driver.late",
+                "driver",
+                &format!(
+                    "the verdict for {} came after the fallback answer",
+                    request.path_lossy()
+                ),
+            )
+            .field("pid", request.pid)
+            .field("outcome", outcome_text(outcome))
+            .field("sent", format!("{:?}", sent.verdict).to_lowercase()),
+        );
+    }
+
+    fn stats(&self, _stats: &Stats) {}
+
+    fn incident(&self, incident: Incident) {
+        match incident {
+            // Counted in the dispatcher's metrics (status).
+            Incident::Fallback { .. } | Incident::Disconnected => {}
+            other => self.core.record(Entry::new(
+                Severity::Warning,
+                "driver.incident",
+                "driver",
+                &format!("{other:?}"),
+            )),
+        }
+    }
+}
+
+/// Runs the deep scans until shutdown.
+fn deep_loop(core: &ServiceCore, rx: &Receiver<Deep>) {
+    while !core.is_shutting_down() {
+        let job = match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(job) => job,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            // The dispatcher's scan service is gone (component restart or stop).
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        };
+        // The full engine, with the service's response policy and records.
+        let Ok(report) = core.scan_file_as(&job.path, av_ipc::app::FoundBy::Execution) else {
+            continue;
+        };
+        if report.complete
+            && let Ok(f) = av_fs::open_file_no_follow(&job.path, false)
+            && let Some(k) = CacheKey::of(f.file(), core.fingerprint())
+        {
+            core.inner.verdicts.put(k, report.verdict);
+        }
+        if report.verdict != Verdict::Clean && job.process.start_time != 0 {
+            core.guard_external(job.process, signals_of(&report), false);
+        }
+    }
+}
+
+/// The processes the driver protects: the service and its watchdog (the driver table is
+/// small; agents run per session and are not protected).
+fn protected_pids(core: &ServiceCore) -> Vec<u64> {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut pids = vec![u64::from(std::process::id())];
+    #[cfg(windows)]
+    if let Some((_, watchdog)) = core.options().scm_names.as_ref()
+        && let Some(pid) = crate::platform::win::service_pid(watchdog)
+    {
+        pids.push(u64::from(pid));
+    }
+    #[cfg(not(windows))]
+    let _ = core;
+    pids
+}
+
+/// One run of the `driver` component: connect, dispatch, reconnect, until shutdown.
+///
+/// # Errors
+/// None so far (the signature is the supervisor's).
+pub fn run_driver(core: &ServiceCore, component: &Component) -> Result<(), String> {
+    let epoch = core.config_epoch();
+    if !core.config().driver.enabled {
+        component.set(State::Disabled("off in the configuration".into()));
+        core.wait_reconfigured(epoch);
+        return Ok(());
+    }
+    let cfg = core.config().driver.clone();
+    let rt = &core.inner.driver;
+    rt.active.store(true, Ordering::Relaxed);
+    rt.enforce.store(cfg.enforce, Ordering::Relaxed);
+    let (deep_tx, deep_rx) = mpsc::sync_channel::<Deep>(DEEP_QUEUE);
+    let deep = {
+        let core = core.clone();
+        std::thread::Builder::new()
+            .name("av-service-driver-deep".into())
+            .spawn(move || deep_loop(&core, &deep_rx))
+            .map_err(|e| format!("deep-scan thread: {e}"))?
+    };
+    let watch = {
+        let core = core.clone();
+        std::thread::Builder::new()
+            .name("av-service-self-watch".into())
+            .spawn(move || self_watch(&core, epoch))
+            .map_err(|e| format!("self-watch thread: {e}"))?
+    };
+    let service = Arc::new(DriverScan {
+        core: core.clone(),
+        deep: deep_tx,
+        deep_dropped: AtomicU64::new(0),
+    });
+    let factory = core
+        .options()
+        .driver_port
+        .clone()
+        .unwrap_or_else(|| PortFactory(Arc::new(platform_port)));
+    let mut backoff = Duration::from_secs(1);
+    let mut reported = false;
+    while !core.must_stop(epoch) {
+        // The exec pool is warm before the driver sends anything.
+        if let Err(e) = core
+            .driver_pool()
+            .and_then(|p| p.warm(cfg.workers.max(1)).map_err(|e| e.to_string()))
+        {
+            component.set(State::Degraded(format!("exec workers: {e}")));
+        }
+        let port = match (factory.0)() {
+            Ok(p) => p,
+            Err(e) => {
+                if !reported {
+                    reported = true;
+                    core.record(Entry::new(
+                        Severity::Warning,
+                        "driver.unavailable",
+                        "driver",
+                        &format!("the driver's port cannot be opened: {e}"),
+                    ));
+                }
+                component.set(State::Degraded(format!("driver port: {e}")));
+                component.progress();
+                if core.sleep(backoff) {
+                    break;
+                }
+                backoff = backoff.saturating_mul(2).min(RECONNECT_MAX);
+                continue;
+            }
+        };
+        let config = DispatcherConfig {
+            mode: if cfg.enforce {
+                Mode::Enforce
+            } else {
+                Mode::Audit
+            },
+            block_suspicious: cfg.block_suspicious,
+            workers: cfg.workers.max(1),
+            ..DispatcherConfig::default()
+        };
+        let dispatcher = match Dispatcher::start(
+            Arc::clone(&port),
+            Arc::clone(&service) as Arc<dyn ScanService>,
+            config,
+        ) {
+            Ok(d) => d,
+            Err(e) => {
+                component.set(State::Degraded(format!("dispatcher: {e:?}")));
+                if core.sleep(backoff) {
+                    break;
+                }
+                backoff = backoff.saturating_mul(2).min(RECONNECT_MAX);
+                continue;
+            }
+        };
+        let mut failed = Vec::new();
+        for pid in protected_pids(core) {
+            if let Err(e) = dispatcher.protect_pid(pid) {
+                failed.push(format!("{pid}: {e:?}"));
+            }
+        }
+        if !failed.is_empty() {
+            core.record(Entry::new(
+                Severity::Warning,
+                "driver.protect_failed",
+                "driver",
+                &format!("the driver did not protect: {}", failed.join(", ")),
+            ));
+        }
+        rt.connected.store(true, Ordering::Relaxed);
+        rt.connects.fetch_add(1, Ordering::Relaxed);
+        reported = false;
+        backoff = Duration::from_secs(1);
+        component.set(State::Running);
+        core.record(
+            Entry::new(
+                Severity::Info,
+                "driver.connected",
+                "driver",
+                "driver connected",
+            )
+            .field("mode", if cfg.enforce { "enforce" } else { "audit" })
+            .field("protected", protected_pids(core).len()),
+        );
+        while !core.must_stop(epoch) && dispatcher.is_receiving() {
+            if let Ok(mut m) = rt.metrics.lock() {
+                *m = dispatcher.metrics();
+            }
+            if let Ok(p) = core.driver_pool() {
+                let _ = p.warm(cfg.workers.max(1));
+            }
+            component.progress();
+            if core.sleep(Duration::from_secs(1)) {
+                break;
+            }
+        }
+        let last = dispatcher.stop();
+        if let Ok(mut m) = rt.metrics.lock() {
+            *m = last;
+        }
+        rt.connected.store(false, Ordering::Relaxed);
+        if core.must_stop(epoch) {
+            break;
+        }
+        core.record(Entry::new(
+            Severity::Warning,
+            "driver.disconnected",
+            "driver",
+            "the driver's port went away; reconnecting",
+        ));
+        component.set(State::Degraded("reconnecting".into()));
+        if core.sleep(backoff) {
+            break;
+        }
+    }
+    drop(service);
+    let _ = deep.join();
+    let _ = watch.join();
+    rt.active.store(false, Ordering::Relaxed);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_protected_service_ends_itself_after_the_limit() {
+        assert!(!must_self_terminate(Duration::from_secs(29), true));
+        assert!(must_self_terminate(SELF_TERMINATE_AFTER, true));
+        assert!(!must_self_terminate(Duration::from_secs(3600), false));
+    }
+}

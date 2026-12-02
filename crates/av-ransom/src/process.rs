@@ -7,12 +7,23 @@
 //! time equals the one in the [`ProcessKey`] the verdict was made for: the handle pins the
 //! process object, so a reused PID can never be hit. A process is never touched when
 //!
-//! * it cannot be opened with the needed rights, or its creation time is unknown (`0`) or
-//!   differs;
+//! * its creation time is unknown (`0`) or differs;
 //! * it is the System / idle process, a session-critical system process (by image name),
-//!   system-critical (`IsProcessCritical`) or protected / PPL (`ProcessProtectionLevelInfo`);
+//!   system-critical (`IsProcessCritical`) **with a system image**, or protected / PPL
+//!   (`ProcessProtectionLevelInfo`);
 //! * it is our own process or one of our ancestors (the shell, terminal or service host running
 //!   the guard).
+//!
+//! Protection is only what the operating system itself vouches for (D-224). Two things a
+//! process can arrange for itself are **not** protection:
+//!
+//! * **refusing the stop rights** (any process can deny `PROCESS_SUSPEND_RESUME` /
+//!   `PROCESS_TERMINATE` in its own DACL): [`ProcessFacts::stop_refused`] — the guard reports
+//!   it as an alarm. [`enable_debug_privilege`] lets an elevated guard open such a process
+//!   anyway;
+//! * **marking itself critical** (`RtlSetProcessIsCritical`, an elevated process): a critical
+//!   process whose image is not one of the system images is suspended, never terminated
+//!   ([`ProcessFacts::suspend_only`]; terminating a critical process stops the machine).
 //!
 //! Windows: `NtSuspendProcess` / `NtResumeProcess` (ntdll; undocumented but stable, linked with
 //! `raw-dylib`) and `TerminateProcess`. Linux (development backend): a pidfd is opened first,
@@ -54,15 +65,60 @@ pub const NEVER_STOP_LINUX: &[&str] = &[
     "/usr/lib/systemd/systemd",
 ];
 
+/// The system programs that start the session-critical ones (file names under
+/// `<Windows directory>\System32`): a process is shielded by its image name only when its live
+/// parent is one of these at its exact path ([`started_by_system`], D-225) — and, of these,
+/// the one that starts *that* program ([`LEGITIMATE_PARENTS_WINDOWS`], D-239).
+pub const SYSTEM_PARENTS_WINDOWS: &[&str] =
+    &["smss.exe", "wininit.exe", "winlogon.exe", "services.exe"];
+
+/// Which system program starts each program of [`NEVER_STOP_WINDOWS`] (D-239). Name
+/// protection asks for exactly this parent: `winlogon.exe` is not a protected process, so an
+/// elevated attacker can name it as the (spoofed) parent of a new process — that must not make
+/// a `svchost.exe`, which only `services.exe` starts, untouchable. The session manager's own
+/// children usually have no live parent (the `smss.exe` instance that starts a session exits)
+/// and the first `smss.exe` is started by the kernel: those are shielded by the
+/// critical-process and protected-process checks, as before.
+pub const LEGITIMATE_PARENTS_WINDOWS: &[(&str, &[&str])] = &[
+    ("smss.exe", &["smss.exe"]),
+    ("csrss.exe", &["smss.exe"]),
+    ("wininit.exe", &["smss.exe"]),
+    ("winlogon.exe", &["smss.exe"]),
+    ("services.exe", &["wininit.exe"]),
+    ("lsass.exe", &["wininit.exe"]),
+    ("lsaiso.exe", &["wininit.exe"]),
+    ("svchost.exe", &["services.exe"]),
+    // Session 0 and the user sessions.
+    ("fontdrvhost.exe", &["wininit.exe", "winlogon.exe"]),
+    ("dwm.exe", &["winlogon.exe"]),
+];
+
+/// The file names of the programs that legitimately start the name-protected Windows program
+/// `name` (compared without regard to case); empty for any other name.
+#[must_use]
+pub fn legitimate_parents_windows(name: &str) -> &'static [&'static str] {
+    LEGITIMATE_PARENTS_WINDOWS
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map_or(&[], |(_, parents)| parents)
+}
+
 /// What [`inspect`] learned.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProcessFacts {
     /// Full image path as the operating system reports it for the live process.
     pub image: Option<PathBuf>,
-    /// Why the process must not be touched, if so (operating-system checks: critical,
-    /// protected, could not be opened or checked; the guard's own process and its ancestors;
-    /// PID 0/4; an unknown creation time).
+    /// Why the process must not be touched, if so (operating-system checks: critical with a
+    /// system image, protected / PPL, could not be checked; the guard's own process and its
+    /// ancestors; PID 0/4; an unknown creation time).
     pub protected: Option<String>,
+    /// The operating system refused the rights needed to stop the process, and nothing says
+    /// it is protected: **not** protection (a process can deny these rights itself). The
+    /// guard cannot stop it and raises an alarm.
+    pub stop_refused: Option<String>,
+    /// The process is marked critical but its image is not a system image: it may be
+    /// suspended, never terminated.
+    pub suspend_only: Option<String>,
     /// The image is a session-critical system program at its exact path ([`protected_images`]).
     /// The guard honours this only for a process outside the convicted tree.
     pub name_protected: Option<String>,
@@ -101,6 +157,48 @@ pub fn protected_images() -> Vec<PathBuf> {
     }
 }
 
+/// The exact paths of the programs whose children may be shielded by their image name
+/// ([`SYSTEM_PARENTS_WINDOWS`]; the init system on Linux); empty when the Windows directory
+/// cannot be determined.
+#[must_use]
+pub fn system_parent_images() -> Vec<PathBuf> {
+    if cfg!(windows) {
+        imp::windows_dir().map_or_else(Vec::new, |w| {
+            SYSTEM_PARENTS_WINDOWS
+                .iter()
+                .map(|n| w.join("System32").join(n))
+                .collect()
+        })
+    } else {
+        NEVER_STOP_LINUX.iter().map(PathBuf::from).collect()
+    }
+}
+
+/// The exact paths of the programs that legitimately start the name-protected program
+/// `image` (D-239): on Windows the parents [`LEGITIMATE_PARENTS_WINDOWS`] names for it, on
+/// Linux the init system. Empty when `image` is not a name-protected program at its exact
+/// path ([`protected_images`]) or the Windows directory cannot be determined.
+#[must_use]
+pub fn system_parent_images_for(image: &std::path::Path) -> Vec<PathBuf> {
+    if !is_one_of(image, &protected_images()) {
+        return Vec::new();
+    }
+    if cfg!(windows) {
+        let name = image
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        imp::windows_dir().map_or_else(Vec::new, |w| {
+            legitimate_parents_windows(&name)
+                .iter()
+                .map(|n| w.join("System32").join(n))
+                .collect()
+        })
+    } else {
+        system_parent_images()
+    }
+}
+
 /// Whether `image` is exactly one of `paths` (case-insensitive on Windows).
 fn is_one_of(image: &std::path::Path, paths: &[PathBuf]) -> bool {
     let norm = |p: &std::path::Path| {
@@ -126,6 +224,8 @@ fn verified(image: Option<PathBuf>, protected: Option<String>) -> ProcessFacts {
     ProcessFacts {
         image,
         protected,
+        stop_refused: None,
+        suspend_only: None,
         name_protected: None,
         observable: true,
     }
@@ -135,9 +235,63 @@ fn unobservable(reason: &str) -> ProcessFacts {
     ProcessFacts {
         image: None,
         protected: Some(reason.to_owned()),
+        stop_refused: None,
+        suspend_only: None,
         name_protected: None,
         observable: false,
     }
+}
+
+/// What the operating system reported about a verified running instance.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+struct OsFacts {
+    image: Option<PathBuf>,
+    /// `IsProcessCritical`; `None` when it could not be determined.
+    critical: Option<bool>,
+    /// The protection level when the process is protected (PPL); `Err` when it could not be
+    /// determined.
+    protection_level: Result<Option<u32>, ()>,
+    /// The stop rights were refused (the facts were read through a query-only handle).
+    refused: Option<String>,
+}
+
+/// Turns the operating system's answers into [`ProcessFacts`] (D-224): only a protected
+/// (PPL) process and a critical process with a system image (or none at all) are protected;
+/// a critical process with any other image is suspend-only; refused stop rights on a process
+/// that is not protected are reported as refused, never as protection.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn classify(os: OsFacts, system_images: &[PathBuf]) -> ProcessFacts {
+    let mut facts = verified(os.image, None);
+    match (os.protection_level, os.critical) {
+        (Ok(Some(level)), _) => {
+            facts.protected = Some(format!("protected process (level {level:#x})"));
+        }
+        (Err(()), _) => {
+            facts.protected = Some("protection level could not be determined".to_owned());
+        }
+        (Ok(None), None) => {
+            facts.protected = Some("criticality could not be determined".to_owned());
+        }
+        (Ok(None), Some(true)) => match &facts.image {
+            None => {
+                facts.protected = Some("system-critical process without an image".to_owned());
+            }
+            Some(image) if is_one_of(image, system_images) => {
+                facts.protected = Some("system-critical process".to_owned());
+            }
+            Some(image) => {
+                facts.suspend_only = Some(format!(
+                    "marked critical, but {} is not a system image: suspended, never terminated",
+                    image.display()
+                ));
+            }
+        },
+        (Ok(None), Some(false)) => {}
+    }
+    if facts.protected.is_none() {
+        facts.stop_refused = os.refused;
+    }
+    facts
 }
 
 /// Inspects `key` without changing it.
@@ -150,6 +304,7 @@ fn unobservable(reason: &str) -> ProcessFacts {
 /// # Errors
 /// A message saying why the instance is not running.
 pub fn inspect(key: ProcessKey, ancestors_of_self: &[u32]) -> Result<ProcessFacts, String> {
+    // (The checks below need no handle; everything else is read from the opened instance.)
     if key.pid == 0 || key.pid == 4 {
         return Ok(unobservable("System / idle process"));
     }
@@ -202,6 +357,62 @@ pub fn terminate(key: ProcessKey) -> Result<Acted, String> {
     imp::act(key, imp::Action::Terminate)
 }
 
+/// The Windows directory from `GetSystemWindowsDirectoryW` (never an environment variable);
+/// `None` on other platforms or when it cannot be determined.
+#[must_use]
+pub fn windows_dir() -> Option<PathBuf> {
+    imp::windows_dir()
+}
+
+/// Enables `SeDebugPrivilege` in the guard's own token (Windows; an elevated administrator
+/// holds it disabled), so that a process which denies the stop rights in its own DACL can
+/// still be opened (D-224). A no-op on other platforms.
+///
+/// # Errors
+/// A message when the token does not hold the privilege (not elevated) or it cannot be
+/// enabled; the guard then reports refused stops as alarms.
+pub fn enable_debug_privilege() -> Result<(), String> {
+    imp::enable_debug_privilege()
+}
+
+/// The live parent of a process, read from the operating system at the time of the call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParentFacts {
+    /// The parent instance (PID and creation time).
+    pub key: ProcessKey,
+    /// Its image.
+    pub image: Option<PathBuf>,
+}
+
+/// The parent of the running instance `key` as the operating system reports it now: `None`
+/// when `key` is not running, its parent has exited, or the process with the parent's PID was
+/// created after `key` (the PID was reused: not the parent).
+#[must_use]
+pub fn live_parent(key: ProcessKey) -> Option<ParentFacts> {
+    let (pid, start, image) = imp::parent_of(key)?;
+    // A parent exists before its child.
+    (pid != 0 && pid != key.pid && start != 0 && start <= key.start_time).then_some(ParentFacts {
+        key: ProcessKey {
+            pid,
+            start_time: start,
+        },
+        image,
+    })
+}
+
+/// Whether a process started by `parent` may be shielded by its image name (D-225): the
+/// parent is running and is one of `system_parents` ([`system_parent_images`]) at its exact
+/// path (a real service host is started by `services.exe`, `services.exe` by `wininit.exe`,
+/// the desktop window manager by `winlogon.exe`; on Linux by the init system). Decided from
+/// operating-system facts at the time of the response — what the guard's process tree knows
+/// or has forgotten never grants protection.
+#[must_use]
+pub fn started_by_system(parent: Option<&ParentFacts>, system_parents: &[PathBuf]) -> bool {
+    parent
+        .and_then(|p| p.image.as_ref())
+        .is_some_and(|image| is_one_of(image, system_parents))
+}
+
 /// Process ids of our ancestors (parent first), as far as they can be read.
 #[must_use]
 pub fn ancestors_of_self() -> Vec<u32> {
@@ -241,10 +452,13 @@ impl OpenFailure {
         match self {
             Self::Gone(e) | Self::Mismatch(e) => Err(e),
             Self::Unverifiable(e) => Ok(unobservable(&e)),
-            // Refused at the open: it becomes "no such process" once it exits.
+            // Refused at the open: nothing about it can be read, so nothing says it is
+            // protected (D-224). It becomes "no such process" once it exits.
             Self::Refused(e) => Ok(ProcessFacts {
                 image: None,
-                protected: Some(e),
+                protected: None,
+                stop_refused: Some(e),
+                suspend_only: None,
                 name_protected: None,
                 observable: true,
             }),
@@ -275,6 +489,20 @@ mod imp {
 
     pub(super) fn windows_dir() -> Option<std::path::PathBuf> {
         None
+    }
+
+    pub(super) fn enable_debug_privilege() -> Result<(), String> {
+        Ok(())
+    }
+
+    /// `(pid, start time, image)` of the parent of the running instance `key`.
+    pub(super) fn parent_of(key: ProcessKey) -> Option<(u32, u64, Option<std::path::PathBuf>)> {
+        let _fd = open_checked(key).ok()?;
+        let (ppid, _) = stat(key.pid).ok()?;
+        let (_, start) = stat(ppid).ok()?;
+        let image = std::fs::read_link(format!("/proc/{ppid}/exe")).ok();
+        // The parent must still be the same instance after its image was read.
+        (stat(ppid).ok()?.1 == start).then_some((ppid, start, image))
     }
 
     pub(super) enum Action {
@@ -438,7 +666,7 @@ mod imp {
         QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
     };
 
-    use super::{Acted, OpenFailure, ProcessFacts, verified};
+    use super::{Acted, OpenFailure, OsFacts, ProcessFacts, classify};
 
     /// The Windows directory (`GetSystemWindowsDirectoryW`), never an environment variable.
     pub(super) fn windows_dir() -> Option<PathBuf> {
@@ -548,29 +776,85 @@ mod imp {
         )))
     }
 
+    pub(super) fn enable_debug_privilege() -> Result<(), String> {
+        crate::recovery::privilege::enable("SeDebugPrivilege").map_err(|e| e.to_string())
+    }
+
+    /// `(pid, creation time, image)` of the parent of the running instance `key`: the parent
+    /// PID from a process snapshot, checked on a handle of `key` (same instance, running) and
+    /// read from a handle of the parent.
+    pub(super) fn parent_of(key: ProcessKey) -> Option<(u32, u64, Option<PathBuf>)> {
+        let _child = open_checked(key, PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
+        let ppid = *parent_pids().get(&key.pid)?;
+        // SAFETY: plain call; a null result is checked.
+        let h = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                ppid,
+            )
+        };
+        if h.is_null() {
+            return None;
+        }
+        let h = Handle(h);
+        let created = creation_time(&h).ok()?;
+        // An exited parent whose object is kept alive by a handle is not a live parent.
+        if exit_code(&h).is_some() {
+            return None;
+        }
+        Some((ppid, created, image(&h)))
+    }
+
+    /// PID → parent PID of every process in a snapshot (empty when it cannot be taken).
+    fn parent_pids() -> std::collections::HashMap<u32, u32> {
+        let mut parents = std::collections::HashMap::new();
+        // SAFETY: plain call; INVALID_HANDLE_VALUE is checked.
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snap == INVALID_HANDLE_VALUE {
+            return parents;
+        }
+        let snap = Handle(snap);
+        let mut entry = PROCESSENTRY32W {
+            dwSize: u32::try_from(std::mem::size_of::<PROCESSENTRY32W>()).unwrap_or(0),
+            ..PROCESSENTRY32W::default()
+        };
+        // SAFETY: valid snapshot handle; `entry` has dwSize set.
+        let mut ok = unsafe { Process32FirstW(snap.0, &raw mut entry) };
+        while ok != 0 {
+            parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+            // SAFETY: as above.
+            ok = unsafe { Process32NextW(snap.0, &raw mut entry) };
+        }
+        parents
+    }
+
     pub(super) fn inspect(key: ProcessKey) -> Result<ProcessFacts, String> {
-        let h = match open_checked(
+        let (h, refused) = match open_checked(
             key,
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SUSPEND_RESUME | PROCESS_TERMINATE,
         ) {
-            Ok(h) => h,
-            // Gone or another instance: not running. Any other failure to open with the
-            // needed rights: never touch it.
+            Ok(h) => (h, None),
+            // The stop rights were refused. That alone says nothing: any process can deny
+            // them in its own DACL. Read the facts through a query-only handle (which the
+            // system grants also for protected processes) and let them decide.
+            Err(OpenFailure::Refused(why)) => {
+                match open_checked(key, PROCESS_QUERY_LIMITED_INFORMATION) {
+                    Ok(h) => (h, Some(why)),
+                    Err(OpenFailure::Refused(_)) => {
+                        return OpenFailure::Refused(why).inspect_result();
+                    }
+                    Err(f) => return f.inspect_result(),
+                }
+            }
+            // Gone or another instance: not running.
             Err(f) => return f.inspect_result(),
         };
         let image = image(&h);
         let mut critical = 0;
         // SAFETY: valid handle with query rights; out pointer to a local BOOL.
         let ok = unsafe { IsProcessCritical(h.0, &raw mut critical) };
-        if ok == 0 {
-            return Ok(verified(
-                image,
-                Some("criticality could not be determined".to_owned()),
-            ));
-        }
-        if critical != 0 {
-            return Ok(verified(image, Some("system-critical process".to_owned())));
-        }
+        let critical = (ok != 0).then_some(critical != 0);
         let mut info = PROCESS_PROTECTION_LEVEL_INFORMATION { ProtectionLevel: 0 };
         let size =
             u32::try_from(std::mem::size_of::<PROCESS_PROTECTION_LEVEL_INFORMATION>()).unwrap_or(0);
@@ -583,22 +867,20 @@ mod imp {
                 size,
             )
         };
-        if ok == 0 {
-            return Ok(verified(
+        let protection_level = if ok == 0 {
+            Err(())
+        } else {
+            Ok((info.ProtectionLevel != PROTECTION_LEVEL_NONE).then_some(info.ProtectionLevel))
+        };
+        Ok(classify(
+            OsFacts {
                 image,
-                Some("protection level could not be determined".to_owned()),
-            ));
-        }
-        if info.ProtectionLevel != PROTECTION_LEVEL_NONE {
-            return Ok(verified(
-                image,
-                Some(format!(
-                    "protected process (level {:#x})",
-                    info.ProtectionLevel
-                )),
-            ));
-        }
-        Ok(verified(image, None))
+                critical,
+                protection_level,
+                refused,
+            },
+            &super::protected_images(),
+        ))
     }
 
     /// `STATUS_PROCESS_IS_TERMINATING`.
@@ -680,24 +962,7 @@ mod imp {
     }
 
     pub(super) fn ancestors_of_self() -> Vec<u32> {
-        // SAFETY: plain call; INVALID_HANDLE_VALUE is checked.
-        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-        if snap == INVALID_HANDLE_VALUE {
-            return Vec::new();
-        }
-        let snap = Handle(snap);
-        let mut parents = std::collections::HashMap::new();
-        let mut entry = PROCESSENTRY32W {
-            dwSize: u32::try_from(std::mem::size_of::<PROCESSENTRY32W>()).unwrap_or(0),
-            ..PROCESSENTRY32W::default()
-        };
-        // SAFETY: valid snapshot handle; `entry` has dwSize set.
-        let mut ok = unsafe { Process32FirstW(snap.0, &raw mut entry) };
-        while ok != 0 {
-            parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
-            // SAFETY: as above.
-            ok = unsafe { Process32NextW(snap.0, &raw mut entry) };
-        }
+        let parents = parent_pids();
         let mut out = Vec::new();
         let mut pid = std::process::id();
         while let Some(&ppid) = parents.get(&pid) {
@@ -729,6 +994,12 @@ mod imp {
     pub(super) fn windows_dir() -> Option<std::path::PathBuf> {
         None
     }
+    pub(super) fn enable_debug_privilege() -> Result<(), String> {
+        Ok(())
+    }
+    pub(super) fn parent_of(_key: ProcessKey) -> Option<(u32, u64, Option<std::path::PathBuf>)> {
+        None
+    }
     pub(super) fn act(_key: ProcessKey, _a: Action) -> Result<super::Acted, String> {
         Err("process response is supported on Windows and Linux only".to_owned())
     }
@@ -751,6 +1022,8 @@ mod name_tests {
         let named = ProcessFacts {
             image: None,
             protected: None,
+            stop_refused: None,
+            suspend_only: None,
             name_protected: Some("session-critical system process svchost.exe".to_owned()),
             observable: true,
         };
@@ -764,6 +1037,186 @@ mod name_tests {
             ..named
         };
         assert!(critical.protection(false).is_some());
+    }
+
+    fn os(image: Option<&str>, critical: Option<bool>, level: Result<Option<u32>, ()>) -> OsFacts {
+        OsFacts {
+            image: image.map(PathBuf::from),
+            critical,
+            protection_level: level,
+            refused: None,
+        }
+    }
+
+    /// D-224: refused stop rights are never protection. Only a protected (PPL) process and a
+    /// critical process with a system image (or without any) are protected; a process that
+    /// marked itself critical is suspend-only.
+    #[test]
+    fn refused_rights_and_self_made_criticality_are_not_protection() {
+        let system = if cfg!(windows) {
+            r"C:\Windows\System32\svchost.exe"
+        } else {
+            "/usr/lib/systemd/systemd"
+        };
+        let user = if cfg!(windows) {
+            r"C:\Users\a\AppData\Local\Temp\x.exe"
+        } else {
+            "/tmp/x"
+        };
+        let images = vec![PathBuf::from(system)];
+        let denied = || Some("cannot open (access denied); not touched".to_owned());
+
+        // Total refusal at the open: nothing says "protected".
+        let f = OpenFailure::Refused("cannot open".to_owned())
+            .inspect_result()
+            .unwrap();
+        assert_eq!(f.protected, None, "a refused open is not protection");
+        assert!(f.stop_refused.is_some() && f.observable);
+        assert!(f.protection(true).is_none());
+
+        // Stop rights refused, facts readable: an ordinary process is "refused", not protected.
+        let f = classify(
+            OsFacts {
+                refused: denied(),
+                ..os(Some(user), Some(false), Ok(None))
+            },
+            &images,
+        );
+        assert_eq!(f.protected, None);
+        assert!(f.stop_refused.is_some());
+        // ... a protected (PPL) or genuinely critical one stays protected, without the alarm.
+        for genuine in [
+            os(Some(user), Some(false), Ok(Some(0x31))),
+            os(Some(system), Some(true), Ok(None)),
+            os(None, Some(true), Ok(None)),
+        ] {
+            let f = classify(
+                OsFacts {
+                    refused: denied(),
+                    ..genuine
+                },
+                &images,
+            );
+            assert!(f.protected.is_some(), "{f:?}");
+            assert_eq!(f.stop_refused, None, "{f:?}");
+            assert_eq!(f.suspend_only, None, "{f:?}");
+        }
+
+        // Critical with an image that is not a system image: suspended, never terminated.
+        let f = classify(os(Some(user), Some(true), Ok(None)), &images);
+        assert_eq!(f.protected, None, "self-made criticality is not protection");
+        assert!(f.suspend_only.is_some());
+        // Critical with a system image, or facts that could not be read: untouched as before.
+        assert!(
+            classify(os(Some(system), Some(true), Ok(None)), &images)
+                .protected
+                .is_some()
+        );
+        assert!(
+            classify(os(Some(user), None, Ok(None)), &images)
+                .protected
+                .is_some()
+        );
+        assert!(
+            classify(os(Some(user), Some(false), Err(())), &images)
+                .protected
+                .is_some()
+        );
+        // An ordinary process: nothing.
+        let f = classify(os(Some(user), Some(false), Ok(None)), &images);
+        assert_eq!(
+            (f.protected, f.stop_refused, f.suspend_only),
+            (None, None, None)
+        );
+    }
+
+    /// D-225: name protection needs a live parent that is a system parent at its exact path.
+    #[test]
+    fn name_protection_needs_a_live_system_parent() {
+        let (parent_image, other) = if cfg!(windows) {
+            (
+                r"C:\Windows\System32\services.exe",
+                r"C:\Users\a\launcher.exe",
+            )
+        } else {
+            ("/usr/lib/systemd/systemd", "/tmp/launcher")
+        };
+        let parents = vec![PathBuf::from(parent_image)];
+        let parent = |image: Option<&str>| ParentFacts {
+            key: ProcessKey {
+                pid: 700,
+                start_time: 5,
+            },
+            image: image.map(PathBuf::from),
+        };
+        assert!(started_by_system(
+            Some(&parent(Some(parent_image))),
+            &parents
+        ));
+        assert!(
+            !started_by_system(None, &parents),
+            "no live parent (launcher exited, or never known): no name protection"
+        );
+        assert!(!started_by_system(Some(&parent(Some(other))), &parents));
+        assert!(!started_by_system(Some(&parent(None)), &parents));
+        assert!(!started_by_system(Some(&parent(Some(parent_image))), &[]));
+        if cfg!(windows) {
+            assert_eq!(system_parent_images().len(), SYSTEM_PARENTS_WINDOWS.len());
+            // A service host is not a parent that grants name protection.
+            assert!(
+                !system_parent_images()
+                    .iter()
+                    .any(|p| p.ends_with("svchost.exe"))
+            );
+        }
+    }
+
+    /// D-239: every name-protected program has its own legitimate parent, all of them system
+    /// parents; `winlogon.exe` (not a protected process, so usable as a spoofed parent) vouches
+    /// only for the programs it really starts, never for a service host.
+    #[test]
+    fn each_protected_name_has_its_own_parent() {
+        for name in NEVER_STOP_WINDOWS {
+            let parents = legitimate_parents_windows(name);
+            assert!(!parents.is_empty(), "{name} has no parent row");
+            for p in parents {
+                assert!(SYSTEM_PARENTS_WINDOWS.contains(p), "{name}: {p}");
+            }
+        }
+        assert_eq!(LEGITIMATE_PARENTS_WINDOWS.len(), NEVER_STOP_WINDOWS.len());
+        assert_eq!(legitimate_parents_windows("svchost.exe"), ["services.exe"]);
+        assert_eq!(legitimate_parents_windows("SvcHost.EXE"), ["services.exe"]);
+        assert_eq!(legitimate_parents_windows("lsass.exe"), ["wininit.exe"]);
+        assert_eq!(legitimate_parents_windows("dwm.exe"), ["winlogon.exe"]);
+        for (name, parents) in LEGITIMATE_PARENTS_WINDOWS {
+            let by_winlogon = parents.contains(&"winlogon.exe");
+            assert_eq!(
+                by_winlogon,
+                matches!(*name, "dwm.exe" | "fontdrvhost.exe"),
+                "{name}"
+            );
+        }
+        assert!(legitimate_parents_windows("notepad.exe").is_empty());
+        // The paths: only for a protected image at its exact path.
+        let protected = protected_images();
+        assert!(system_parent_images_for(std::path::Path::new("/tmp/svchost.exe")).is_empty());
+        if cfg!(windows) {
+            let svchost = protected
+                .iter()
+                .find(|p| p.ends_with("svchost.exe"))
+                .unwrap();
+            let parents = system_parent_images_for(svchost);
+            assert_eq!(parents.len(), 1);
+            assert!(parents[0].ends_with("services.exe"));
+            assert_eq!(parents[0].parent(), svchost.parent());
+            let copy = svchost.parent().unwrap().join("Tasks").join("svchost.exe");
+            assert!(system_parent_images_for(&copy).is_empty());
+        } else {
+            assert_eq!(
+                system_parent_images_for(&protected[0]),
+                system_parent_images()
+            );
+        }
     }
 
     /// A protected name counts only for an image at its exact path: a copy named
@@ -885,6 +1338,34 @@ mod tests {
         child.wait().unwrap();
     }
 
+    /// The live parent comes from the operating system: a child of this test process has it
+    /// as its parent (not a system parent → no name protection); a wrong instance or an
+    /// exited process has none.
+    #[test]
+    fn live_parent_is_read_from_the_operating_system() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let key = key_of(child.id()).unwrap();
+        let parent = live_parent(key).expect("the test process is the live parent");
+        assert_eq!(parent.key, key_of(std::process::id()).unwrap());
+        assert_eq!(parent.image, std::env::current_exe().ok());
+        assert!(!started_by_system(Some(&parent), &system_parent_images()));
+        let wrong = ProcessKey {
+            pid: key.pid,
+            start_time: key.start_time + 1,
+        };
+        assert_eq!(live_parent(wrong), None, "another instance");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(
+            live_parent(key),
+            None,
+            "an exited process has no live parent"
+        );
+    }
+
     #[test]
     fn own_and_ancestor_processes_are_protected() {
         let me = key_of(std::process::id()).unwrap();
@@ -935,6 +1416,10 @@ mod win_tests {
         let mut running = ping();
         let key = key_of(running.id()).unwrap();
         assert_eq!(inspect(key, &[]).unwrap().protected, None);
+        // Its live parent is this test process: not a system parent.
+        let parent = live_parent(key).expect("live parent");
+        assert_eq!(parent.key.pid, std::process::id());
+        assert!(!started_by_system(Some(&parent), &system_parent_images()));
         let wrong = ProcessKey {
             pid: key.pid,
             start_time: key.start_time + 1,
@@ -964,5 +1449,84 @@ mod win_tests {
             Err(e) => assert!(e.contains("different instance"), "{e}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// A process that denies the stop rights in its own DACL (D-224): inspection reports
+    /// "stop refused" (never "protected"); once `SeDebugPrivilege` is enabled (an elevated
+    /// run, as on the CI runner) the same process is opened and stopped anyway.
+    #[test]
+    fn a_process_that_denies_the_stop_rights_is_not_protected() {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        use windows_sys::Win32::Security::{
+            DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SetKernelObjectSecurity,
+        };
+
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let key = key_of(child.id()).unwrap();
+        // Deny PROCESS_TERMINATE (0x1) and PROCESS_SUSPEND_RESUME (0x800) to everyone, allow
+        // the rest: what a process can do to itself.
+        let sddl: Vec<u16> = "D:(D;;0x0801;;;WD)(A;;GA;;;WD)"
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: `sddl` is NUL-terminated; `sd` receives a LocalAlloc'd descriptor.
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &raw mut sd,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: the child's handle is open with full access (we created the process) and
+        // `sd` is the valid descriptor from the call above.
+        let ok = unsafe {
+            SetKernelObjectSecurity(child.as_raw_handle(), DACL_SECURITY_INFORMATION, sd)
+        };
+        let set_error = std::io::Error::last_os_error();
+        // SAFETY: `sd` was allocated by the conversion and is freed once.
+        unsafe { LocalFree(sd.cast()) };
+        assert_ne!(ok, 0, "{set_error}");
+
+        let before = inspect(key, &[]).unwrap();
+        assert_eq!(
+            before.protected, None,
+            "a DACL is not protection: {before:?}"
+        );
+        // Another test of this process may have enabled the privilege already; without it
+        // the stop rights are refused.
+        if let Some(why) = &before.stop_refused {
+            assert!(!why.is_empty());
+            assert!(suspend(key).is_err(), "refused without the privilege");
+        }
+        match enable_debug_privilege() {
+            Ok(()) => {
+                let after = inspect(key, &[]).unwrap();
+                assert_eq!(
+                    (after.protected.clone(), after.stop_refused.clone()),
+                    (None, None),
+                    "with SeDebugPrivilege the DACL does not hold: {after:?}"
+                );
+                assert_eq!(suspend(key).unwrap(), Acted::Done);
+                assert_eq!(terminate(key).unwrap(), Acted::Done);
+            }
+            // Not elevated: the refusal stays, reported as refused.
+            Err(_) => {
+                assert!(inspect(key, &[]).unwrap().stop_refused.is_some());
+                // The handle we hold from the creation still has full access.
+                child.kill().unwrap();
+            }
+        }
+        let _ = child.wait();
     }
 }

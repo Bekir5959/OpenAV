@@ -4,6 +4,8 @@
 //! (Phase 6.5 WP B, D-107).
 //!
 //! Also runs the import-name extraction of the private DLL closure (D-113) on the sample.
+//! PE images are loaded only on Windows (D-107 (d)); this target runs on Linux, so the image
+//! path beyond the header checks (`image_start`, `import_names`) is not fuzzed (T-152).
 //!
 //! Byte 0 selects the sample kind (raw code or "image"), the architecture hint, the
 //! instruction budget and whether a start address follows (bit 7: the next two bytes, little
@@ -11,7 +13,7 @@
 //! into the code); the rest is the sample. Checks: no panic escapes `emulate` (libmwemu's
 //! own panics are contained and reported as `Failed`), the run ends within its budgets
 //! (instructions, trace entries, dumps and dump bytes, the protocol's event cap; the wall clock
-//! is bounded by libFuzzer's `-timeout`), every fact encodes as a valid protocol frame, the
+//! limit plus [`WALL_MARGIN_MS`]), every fact encodes as a valid protocol frame, the
 //! event cap marker comes last, and the whole outcome survives the worker's own frame writer
 //! and the protocol decoder unchanged.
 //!
@@ -24,6 +26,9 @@ use av_emu_proto::{
     Arch, Budget, Event, FromWorker, Limits, MAX_EVENTS, Message, SampleKind, split_frame,
 };
 use libfuzzer_sys::fuzz_target;
+
+/// Margin on top of `max_wall_ms` before a run counts as overrunning its wall clock.
+const WALL_MARGIN_MS: u64 = 8_000;
 
 fuzz_target!(
     init: {
@@ -77,7 +82,15 @@ fuzz_target!(
             assert!(!name.contains(['/', '\\', ':']) && !name.contains(".."));
         }
 
+        let started = std::time::Instant::now();
         let out = av_emu_worker::emulate_from(sample, kind, arch, &limits, start);
+        // The worker's own wall clock: the run ends within its limit plus a margin for loading
+        // and for the sanitizer (D-250).
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed <= std::time::Duration::from_millis(limits.max_wall_ms + WALL_MARGIN_MS),
+            "the emulation took {elapsed:?}"
+        );
 
         assert!(out.done.instructions <= limits.max_instructions, "{:?}", out.done);
         // A start RVA outside the image's sections is refused before anything runs.

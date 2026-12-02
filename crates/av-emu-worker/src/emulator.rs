@@ -16,9 +16,13 @@
 //!   architectures, the outcome is `Unsupported`.
 //! - **Facts** come from libmwemu's hooks: CPU writes (`on_memory_write`) and executed
 //!   addresses (`on_pre_instruction`) give write → execute and self-modification
-//!   ([`crate::tracker`]); a written-then-executed range is dumped when it is first executed;
+//!   ([`crate::tracker`]); a written-then-executed range is dumped when it is first executed,
+//!   across the maps it spans and whatever protection the sample gave its pages
+//!   ([`read_range`]);
 //!   exceptions (`on_exception`) and API calls (`on_winapi_call`) are recorded; unimplemented
-//!   APIs/instructions and missing DLLs come from libmwemu's diagnostics ([`crate::logcap`]).
+//!   APIs/instructions and missing DLLs come from libmwemu's diagnostics ([`crate::logcap`]);
+//!   the unimplemented API that stops a run is reported at the instruction that transferred to
+//!   it (D-254).
 //! - **Budgets**: libmwemu stops at the instruction limit; the worker checks the wall clock and
 //!   the emulated memory every [`CHECK_EVERY`] instructions and stops the emulation itself.
 //! - **Panics** (libmwemu has many `unwrap`s) are contained with `catch_unwind`: the outcome is
@@ -411,6 +415,8 @@ fn install_hooks(emu: &mut Emu, eff: &Effective, started: Instant, watch: &Watch
     let max_memory = eff.max_memory;
     let executed = Rc::clone(&watch.executed);
     emu.hooks.on_pre_instruction(move |emu, pc, _ins, _size| {
+        // An unimplemented API met while this instruction executes is reported at `pc`.
+        logcap::executing(pc);
         let region = collector.borrow_mut().on_execute(pc);
         if let Some((start, end)) = region {
             dump(emu, &collector, pc, start, end);
@@ -506,8 +512,9 @@ pub fn exception_code(kind: &str) -> u32 {
 
 /// Dumps the written range `[start, end)` that `pc` just started executing, within the dump
 /// budget: from its start, or — when the range is larger than the allowance and `pc` lies
-/// beyond it — a window centred on `pc`.
-fn dump(emu: &Emu, collector: &RefCell<Collector>, pc: u64, start: u64, end: u64) {
+/// beyond it — a window centred on `pc`. The range is read across adjacent maps
+/// ([`read_range`], D-253).
+pub(crate) fn dump(emu: &Emu, collector: &RefCell<Collector>, pc: u64, start: u64, end: u64) {
     let want = end.saturating_sub(start);
     let allowed = collector.borrow_mut().dump_allowance(want);
     if allowed == 0 {
@@ -518,16 +525,46 @@ fn dump(emu: &Emu, collector: &RefCell<Collector>, pc: u64, start: u64, end: u64
     } else {
         pc.saturating_sub(allowed / 2).max(start)
     };
-    let Some(mem) = emu.maps.get_mem_by_addr(from) else {
-        return;
-    };
-    let in_map = mem.get_bottom().saturating_sub(from);
-    let len = usize::try_from(allowed.min(in_map).min(end.saturating_sub(from))).unwrap_or(0);
-    if len == 0 {
+    let bytes = read_range(emu, from, allowed.min(end.saturating_sub(from)));
+    if bytes.is_empty() {
         return;
     }
-    let bytes = mem.read_bytes(from, len).into_owned();
     collector.borrow_mut().dump(from, bytes);
+}
+
+/// Reads up to `len` bytes of emulated memory at `from`, map after map: every section of an
+/// image is a map of its own, and an in-place unpacker (UPX) writes one range across them, so
+/// a read that ended with the first map left the rest of what was unpacked unscanned (D-253).
+///
+/// This is an analysis read of the maps' backing bytes, not a guest read: the protection the
+/// sample gave a page does not apply (D-254). libmwemu maps `PAGE_EXECUTE` to execute-only
+/// and `PAGE_NOACCESS` to nothing, so a guest read ended at the first such page and a sample
+/// could keep the tail of what it ran out of its dump. Ends early only at the first byte that
+/// is not mapped; the client then sees a dump shorter than the region that ran.
+fn read_range(emu: &Emu, from: u64, len: u64) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut at = from;
+    let mut left = len;
+    while left > 0 {
+        let Some(mem) = emu.maps.get_mem_by_addr(at) else {
+            break;
+        };
+        let in_map = mem.get_bottom().saturating_sub(at).min(left);
+        let take = usize::try_from(in_map).unwrap_or(0);
+        if take == 0 {
+            break;
+        }
+        let Some(chunk) = usize::try_from(at.saturating_sub(mem.get_base()))
+            .ok()
+            .and_then(|offset| mem.get_bytes_range(offset, take))
+        else {
+            break;
+        };
+        bytes.extend_from_slice(&chunk);
+        at = at.saturating_add(in_map);
+        left = left.saturating_sub(in_map);
+    }
+    bytes
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -316,8 +316,11 @@ content is unchanged unless noted:
 | superpowers `requesting-code-review` | `docs/archived-skills/requesting-code-review/` | dispatches a code-reviewer subagent |
 
 **Local modification:** `.claude/skills/executing-plans/SKILL.md` line 245 — the relative link to
-`requesting-code-review/code-reviewer.md` now points to its archived location (the only change to
-an imported file). The other mentions of the archived skills in imported text are left as they are.
+`requesting-code-review/code-reviewer.md` now points to its archived location.
+**Local modification:** `.claude/skills/brainstorming/SKILL.md` ("Builder check") and
+`.claude/skills/brainstorming/builder-check-prompt.md` (first paragraph) — the builder check is
+done by the main agent instead of a dispatched `general-purpose` sub-agent, which this repository
+denies in `.claude/settings.json`. The other mentions of the archived skills in imported text are left as they are.
 
 ## Updating
 

@@ -5,8 +5,10 @@
 //!
 //! ```text
 //! av-cli consent --config CFG grant <cape-lookup|cape-upload|llm> [--accept] | revoke <SCOPE> | status
-//! av-cli detonate --config CFG <FILE> [--lookup-only] [--consent-once] [--format human|jsonl]
-//! av-cli analyze --config CFG <FILE> [--detonate] [--lookup-only] [--consent-once] [--dry-run]
+//! av-cli detonate --config CFG <FILE> [--lookup-only] [--consent-once] [--consent-once-upload]
+//!                  [--format human|jsonl]
+//! av-cli analyze --config CFG <FILE> [--detonate] [--lookup-only] [--consent-once]
+//!                 [--consent-once-upload] [--consent-once-llm] [--dry-run]
 //!                [--rules DIR]... [--no-builtin-rules] [--hashdb FILE] [--format human|jsonl]
 //! av-cli analysis-log verify (--config CFG | --log FILE) [--format human|jsonl]
 //! ```
@@ -78,9 +80,13 @@ pub enum RemoteCommand {
         /// Only look up the hash; never upload the file.
         #[arg(long)]
         lookup_only: bool,
-        /// Record a consent for this run only (instead of a persistent `consent grant`).
+        /// Record a consent for this run only (instead of a persistent `consent grant`) for the
+        /// hash lookup.
         #[arg(long)]
         consent_once: bool,
+        /// Record a consent for this run only for uploading the file (separate from the lookup).
+        #[arg(long)]
+        consent_once_upload: bool,
         /// Output format.
         #[arg(long, value_enum, default_value_t = OutFormat::Human)]
         format: OutFormat,
@@ -98,9 +104,15 @@ pub enum RemoteCommand {
         /// With --detonate: only look up the hash; never upload the file.
         #[arg(long)]
         lookup_only: bool,
-        /// Record a consent for this run only.
+        /// Record a consent for this run only for the hash lookup.
         #[arg(long)]
         consent_once: bool,
+        /// Record a consent for this run only for uploading the file (with --detonate).
+        #[arg(long)]
+        consent_once_upload: bool,
+        /// Record a consent for this run only for sending the evidence summary to the LLM.
+        #[arg(long)]
+        consent_once_llm: bool,
         /// Show the evidence that would be sent to the LLM, send nothing.
         #[arg(long)]
         dry_run: bool,
@@ -449,6 +461,7 @@ pub fn run(out: &mut dyn Write, command: RemoteCommand) -> ExitCode {
             file,
             lookup_only,
             consent_once,
+            consent_once_upload,
             format,
         } => run_detonate(
             out,
@@ -456,6 +469,7 @@ pub fn run(out: &mut dyn Write, command: RemoteCommand) -> ExitCode {
             &file,
             ConsentMode {
                 once: consent_once,
+                once_upload: consent_once_upload,
                 allow_upload: !lookup_only,
             },
             format,
@@ -466,6 +480,8 @@ pub fn run(out: &mut dyn Write, command: RemoteCommand) -> ExitCode {
             detonate,
             lookup_only,
             consent_once,
+            consent_once_upload,
+            consent_once_llm,
             dry_run,
             rule_dirs,
             no_builtin_rules,
@@ -482,8 +498,10 @@ pub fn run(out: &mut dyn Write, command: RemoteCommand) -> ExitCode {
                 detonate,
                 mode: ConsentMode {
                     once: consent_once,
+                    once_upload: consent_once_upload,
                     allow_upload: !lookup_only,
                 },
+                once_llm: consent_once_llm,
                 dry_run,
                 format,
             };
@@ -786,6 +804,8 @@ pub struct AnalyzeOptions {
     pub detonate: bool,
     /// Consent mode and upload permission.
     pub mode: ConsentMode,
+    /// One-run consent for sending the evidence summary to the LLM (separate scope, D-258).
+    pub once_llm: bool,
     /// Show the evidence, send nothing.
     pub dry_run: bool,
     /// Output format.
@@ -947,20 +967,21 @@ fn run_analyze(
                 llm_error = Some(e);
                 failed = true;
             }
-            Ok(provider) => match analyst::analyze(&mut log, &*provider, &evidence, opts.mode.once)
-            {
-                Ok(Analysis { vote, signal }) => {
-                    llm = Some(LlmOut {
-                        model: provider.model().to_string(),
-                        vote,
-                        signal,
-                    })
+            Ok(provider) => {
+                match analyst::analyze(&mut log, &*provider, &evidence, opts.once_llm) {
+                    Ok(Analysis { vote, signal }) => {
+                        llm = Some(LlmOut {
+                            model: provider.model().to_string(),
+                            vote,
+                            signal,
+                        })
+                    }
+                    Err(e) => {
+                        llm_error = Some(e.to_string());
+                        failed = true;
+                    }
                 }
-                Err(e) => {
-                    llm_error = Some(e.to_string());
-                    failed = true;
-                }
-            },
+            }
         }
     }
 

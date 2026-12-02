@@ -529,6 +529,7 @@ mod imp {
     use std::path::PathBuf;
 
     use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS};
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WOW64_64KEY,
         RegCloseKey, RegDeleteValueW, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegSetValueExW,
@@ -536,27 +537,71 @@ mod imp {
     use windows_sys::Win32::System::Services::{
         CloseServiceHandle, DeleteService, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT,
     };
+    use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramData, SHGetKnownFolderPath};
 
     use super::{Category, Change, ChangeKind, Item, MAX_TEXT, Roots, Value};
 
     const DELETE: u32 = 0x0001_0000;
 
     pub(super) fn default_roots() -> Roots {
-        let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
-        let windir = env("SystemRoot").unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        // System locations come from the operating system, never from the environment: a
+        // per-user `HKCU\Environment` value can redirect `SystemRoot` / `windir` /
+        // `ProgramData` also for an elevated process (D-229). `APPDATA` is the calling user's
+        // own folder by definition.
+        let windir = crate::process::windows_dir();
         let mut startup = Vec::new();
-        if let Some(a) = env("APPDATA") {
+        if let Some(a) = std::env::var_os("APPDATA").map(PathBuf::from) {
             startup.push(a.join(r"Microsoft\Windows\Start Menu\Programs\Startup"));
         }
-        if let Some(p) = env("ProgramData") {
+        if let Some(p) = program_data() {
             startup.push(p.join(r"Microsoft\Windows\Start Menu\Programs\StartUp"));
         }
         Roots {
-            hosts: Some(windir.join(r"System32\drivers\etc\hosts")),
+            hosts: windir
+                .as_ref()
+                .map(|w| w.join(r"System32\drivers\etc\hosts")),
             startup,
-            tasks: vec![windir.join(r"System32\Tasks")],
+            tasks: windir.iter().map(|w| w.join(r"System32\Tasks")).collect(),
             registry: true,
         }
+    }
+
+    /// `<ProgramData>` from the known-folder API, never from the environment.
+    fn program_data() -> Option<PathBuf> {
+        let mut p: *mut u16 = std::ptr::null_mut();
+        // SAFETY: FOLDERID_ProgramData is a valid GUID; `p` is a valid out-pointer that
+        // receives a CoTaskMemAlloc'd, NUL-terminated string on success.
+        let hr = unsafe {
+            SHGetKnownFolderPath(&FOLDERID_ProgramData, 0, std::ptr::null_mut(), &raw mut p)
+        };
+        let mut units = Vec::new();
+        if hr >= 0 && !p.is_null() {
+            // A path is at most 32,767 units; the bound keeps the walk finite in any case.
+            for i in 0..32_768usize {
+                // SAFETY: on success `p` points to a NUL-terminated string; the loop stops at
+                // the terminator, so every read is inside the allocation.
+                let c = unsafe { *p.add(i) };
+                if c == 0 {
+                    break;
+                }
+                units.push(c);
+            }
+        }
+        if !p.is_null() {
+            // SAFETY: `p` was allocated by SHGetKnownFolderPath and is freed exactly once.
+            unsafe { CoTaskMemFree(p.cast()) };
+        }
+        let dir = PathBuf::from(String::from_utf16_lossy(&units));
+        (hr >= 0 && dir.is_absolute()).then_some(dir)
+    }
+
+    /// `<Windows directory>\System32\schtasks.exe`, with the directory from
+    /// `GetSystemWindowsDirectoryW` (never `%SystemRoot%`: the caller is elevated, and a
+    /// per-user environment value must not choose the program it runs, D-229).
+    pub(super) fn schtasks_program() -> Result<PathBuf, String> {
+        crate::process::windows_dir()
+            .map(|w| w.join(r"System32\schtasks.exe"))
+            .ok_or_else(|| "the Windows directory could not be determined".to_owned())
     }
 
     fn wide(s: &str) -> Vec<u16> {
@@ -1006,9 +1051,7 @@ mod imp {
             );
         }
         let task = format!(r"\{}", item.name);
-        let windir = std::env::var_os("SystemRoot")
-            .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
-        let out = std::process::Command::new(windir.join(r"System32\schtasks.exe"))
+        let out = std::process::Command::new(schtasks_program()?)
             .args(["/delete", "/tn", &task, "/f"])
             .output()
             .map_err(|e| e.to_string())?;
@@ -1038,6 +1081,39 @@ mod tests {
         #[cfg(not(unix))]
         std::fs::create_dir(&p).unwrap();
         p
+    }
+
+    /// The program an elevated restore runs and the system locations of the baseline come
+    /// from `GetSystemWindowsDirectoryW` and the known-folder API: they are the real system
+    /// directories whatever `%SystemRoot%` says (D-229).
+    #[cfg(windows)]
+    #[test]
+    fn system_locations_do_not_come_from_the_environment() {
+        let windir = crate::process::windows_dir().expect("Windows directory");
+        let program = imp::schtasks_program().unwrap();
+        assert_eq!(program, windir.join(r"System32\schtasks.exe"));
+        assert!(program.is_absolute() && program.is_file(), "{program:?}");
+        let roots = imp::default_roots();
+        assert_eq!(
+            roots.hosts,
+            Some(windir.join(r"System32\drivers\etc\hosts"))
+        );
+        assert_eq!(roots.tasks, vec![windir.join(r"System32\Tasks")]);
+        assert!(
+            roots.startup.iter().any(|p| p.is_absolute()
+                && p.ends_with(r"Microsoft\Windows\Start Menu\Programs\StartUp")),
+            "{:?}",
+            roots.startup
+        );
+        // No environment lookup of a system directory is left in this module.
+        let source = include_str!("persist.rs");
+        for name in ["SystemRoot", "windir", "ProgramData"] {
+            let lookup = format!("var_os(\"{name}\")");
+            assert!(
+                !source.contains(&lookup),
+                "{name} read from the environment"
+            );
+        }
     }
 
     #[test]

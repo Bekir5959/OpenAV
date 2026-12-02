@@ -13,7 +13,9 @@
 //!   and drops a ransom-like note; options: `--pace-ms`, `--slow-secs` (one file per interval),
 //!   `--base64` (armoured ciphertext), `--random-ext`, `--appdata` (files under
 //!   `<dir>/AppData/Roaming/avsim`), `--children N` (N child processes encrypt disjoint files),
-//!   `--wait-stdin` (print `ready pid=<pid>` and wait for a line first), `--limit N`;
+//!   `--wait-stdin` (print `ready pid=<pid>` and wait for a line first), `--limit N`,
+//!   `--memory-payload` (the XOR-encrypted EICAR string of `mem-decrypt` is decrypted into a heap
+//!   buffer for the run and wiped at its end: a memory finding for the service's memory feed);
 //! * `--verify` checks that every listed file is back, byte-identical, and that no encrypted file
 //!   or note is left;
 //! * `--undo` removes the generated, encrypted and note files (only marked or listed ones) and the
@@ -84,12 +86,15 @@ pub struct Options {
     pub wait_stdin: bool,
     /// `--limit N`: encrypt at most N files.
     pub limit: Option<usize>,
+    /// `--memory-payload`.
+    pub memory_payload: bool,
 }
 
 /// Usage of `ransom-sim`.
 pub const USAGE: &str = "usage: av-sim ransom-sim --i-am-in-a-vm --dir <TEST-DIR> \
 [--prepare [--files N] [--appdata] | --verify | --undo | [--pace-ms MS] [--slow-secs S] [--base64] \
-[--random-ext] [--appdata] [--no-note] [--children N] [--wait-stdin] [--limit N]]";
+[--random-ext] [--appdata] [--no-note] [--children N] [--wait-stdin] [--limit N] \
+[--memory-payload]]";
 
 fn num(it: &mut impl Iterator<Item = String>, name: &str) -> Result<u64, String> {
     it.next()
@@ -128,6 +133,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Options, St
             "--child" => o.child = Some(usize::try_from(num(&mut it, "--child")?).unwrap_or(0)),
             "--wait-stdin" => o.wait_stdin = true,
             "--limit" => o.limit = Some(usize::try_from(num(&mut it, "--limit")?).unwrap_or(0)),
+            "--memory-payload" => o.memory_payload = true,
             other => return Err(format!("unknown option {other}")),
         }
     }
@@ -480,7 +486,9 @@ pub fn verify(o: &Options) -> Result<String, String> {
     for (name, sha, _) in &entries {
         match fs::read(work.join(name)) {
             Ok(d) if sha_hex(&d) == *sha => {}
-            Ok(_) => problems.push(format!("{name}: content differs")),
+            // The size says what was left behind: 0 bytes is a file emptied and never
+            // written, anything else is foreign content.
+            Ok(d) => problems.push(format!("{name}: content differs ({} bytes)", d.len())),
             Err(e) => problems.push(format!("{name}: {e}")),
         }
     }
@@ -551,6 +559,15 @@ pub fn run(o: &Options) -> Result<String, String> {
         verify(o)
     } else if o.undo {
         undo(o)
+    } else if o.memory_payload {
+        // The test string exists in memory only while the run lasts; it is never executed.
+        let mut payload = vec![0u8; crate::mem::BUFFER_LEN];
+        crate::mem::decrypt_into(&mut payload);
+        let result = encrypt(o);
+        std::hint::black_box(&payload);
+        payload.fill(0);
+        std::hint::black_box(&payload);
+        result
     } else {
         encrypt(o)
     }
@@ -568,6 +585,13 @@ mod tests {
         let mut a = vec!["--i-am-in-a-vm", "--dir", dir.to_str().unwrap()];
         a.extend_from_slice(extra);
         parse_args(args(&a)).unwrap()
+    }
+
+    #[test]
+    fn memory_payload_option() {
+        let t = tempfile::tempdir().unwrap();
+        assert!(opts(t.path(), &["--memory-payload"]).memory_payload);
+        assert!(!opts(t.path(), &[]).memory_payload);
     }
 
     #[test]

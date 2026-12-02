@@ -1,0 +1,639 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
+// The OpenAV desktop app's front end (Phase 12 WP E, D-305). It only draws view models the
+// Rust side computed from the service's answers. Every node is built with createElement and
+// textContent: no HTML string ever reaches the document (tested by av-desktop-model).
+
+const tauri = window.__TAURI__;
+const invoke = tauri.core.invoke;
+const current = tauri.window.getCurrentWindow();
+const offset = -new Date().getTimezoneOffset() * 60;
+const params = new URLSearchParams(location.search);
+const SVG = "http://www.w3.org/2000/svg";
+
+let brand = { path: "", version: "" };
+
+// ---- DOM helpers -------------------------------------------------------------------------
+
+function el(tag, opts = {}, ...children) {
+  const n = document.createElement(tag);
+  if (opts.cls) n.className = opts.cls;
+  if (opts.text !== undefined) n.textContent = String(opts.text);
+  // CSSOM, not the style attribute: the CSP allows no inline style attributes.
+  if (opts.style) n.style.cssText = opts.style;
+  for (const [k, v] of Object.entries(opts.attrs || {})) n.setAttribute(k, String(v));
+  if (opts.on) for (const [k, v] of Object.entries(opts.on)) n.addEventListener(k, v);
+  for (const c of children) if (c) n.append(c);
+  return n;
+}
+
+function svgIcon(d, size = 16, stroke = true) {
+  const s = document.createElementNS(SVG, "svg");
+  s.setAttribute("viewBox", stroke ? "0 0 24 24" : "0 0 512 512");
+  s.setAttribute("width", String(size));
+  s.setAttribute("height", String(size));
+  s.setAttribute("aria-hidden", "true");
+  const p = document.createElementNS(SVG, "path");
+  p.setAttribute("d", d);
+  if (stroke) {
+    s.setAttribute("fill", "none");
+    s.setAttribute("stroke", "currentColor");
+    s.setAttribute("stroke-width", "1.5");
+    s.setAttribute("stroke-linecap", "round");
+    s.setAttribute("stroke-linejoin", "round");
+  } else {
+    p.setAttribute("fill", "currentColor");
+  }
+  s.append(p);
+  return s;
+}
+
+function mark(size = 16) {
+  const s = svgIcon(brand.path, size, false);
+  s.classList.add("mark");
+  return s;
+}
+
+function word(w) {
+  return el("span", { cls: `word tone-${w.tone}`, text: w.text });
+}
+
+function block(label, info, ...rows) {
+  const head = el("div", { cls: "head" }, el("h2", { text: label }));
+  if (info) head.append(el("span", { cls: "info", text: info }));
+  return el("section", {}, head, el("div", { cls: "block" }, ...rows));
+}
+
+function smallLine(line) {
+  const d = el("span", { cls: "dline", attrs: { role: "img", "aria-label": line.label } });
+  d.append(el("span", { cls: "track" }));
+  const fill = el("span", { cls: `fill bg-${line.tone}` });
+  fill.style.width = `${(line.fill * 100).toFixed(2)}%`;
+  d.append(fill);
+  for (const t of line.ticks) {
+    const tick = el("span", { cls: "tick" });
+    tick.style.left = `${(t * 100).toFixed(2)}%`;
+    d.append(tick);
+  }
+  return d;
+}
+
+// A button that names its pending action and shows the result for 1.5 s; errors appear as a
+// short line beside it.
+function actionButton(label, cls, pending, done, fail, run) {
+  const err = el("span", { cls: "err" });
+  const b = el("button", { cls: `btn ${cls}`, text: label, attrs: { type: "button" } });
+  b.addEventListener("click", async () => {
+    err.textContent = "";
+    b.disabled = true;
+    b.textContent = pending;
+    try {
+      await run();
+      b.textContent = done;
+      setTimeout(() => {
+        b.textContent = label;
+        b.disabled = false;
+      }, 1500);
+    } catch (e) {
+      b.textContent = label;
+      b.disabled = false;
+      if (!e || e.kind !== "cancelled") err.textContent = fail;
+    }
+  });
+  return [b, err];
+}
+
+function unreachable(retry, failure) {
+  const text =
+    failure && failure.kind === "untrusted"
+      ? "The service could not be verified"
+      : "Can't reach the service";
+  return el(
+    "section",
+    { cls: "moment" },
+    el("p", { cls: "copy", text }),
+    el("div", { cls: "actions", style: "margin-top: 16px" },
+      el("button", { cls: "btn", text: "Try again", attrs: { type: "button" }, on: { click: retry } })),
+  );
+}
+
+// ---- Main window -------------------------------------------------------------------------
+
+const ICONS = {
+  overview: "M4 4h7v7H4z M13 4h7v7h-7z M4 13h7v7H4z M13 13h7v7h-7z",
+  scan: "M10.5 4a6.5 6.5 0 1 0 0 13a6.5 6.5 0 1 0 0-13z M15.5 15.5L20 20",
+  findings: "M5 21V4 M5 4h12l-2.5 4l2.5 4H5",
+  vault: "M6 11h12v9H6z M8.5 11V8a3.5 3.5 0 0 1 7 0v3",
+  log: "M8 6h12 M8 12h12 M8 18h12 M4 6h.01 M4 12h.01 M4 18h.01",
+  settings: "M4 7h9 M17 7h3 M4 17h3 M11 17h9 M15 5v4 M9 15v4",
+  about: "M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18z M12 11v5 M12 7.5h.01",
+};
+const PAGES = [
+  ["overview", "Overview"],
+  ["scan", "Scan"],
+  ["findings", "Findings"],
+  ["vault", "Vault"],
+  ["log", "Event log"],
+  ["settings", "Settings"],
+];
+
+let canvas;
+let nav;
+let scanTimer = null;
+
+function setTitle(page) {
+  const t = `${page} \\ OpenAV`;
+  document.title = t;
+  current.setTitle(t).catch(() => {});
+}
+
+function titlebar() {
+  const bar = el("div", { cls: "titlebar" });
+  bar.append(mark(16), el("span", { cls: "name", text: "OpenAV" }));
+  const drag = el("div", { cls: "drag", attrs: { "data-tauri-drag-region": "" } });
+  bar.append(drag);
+  const btn = (label, d, run) =>
+    el("button", { cls: "winbtn", attrs: { type: "button", "aria-label": label }, on: { click: run } }, svgIcon(d, 14));
+  bar.append(
+    btn("Minimise", "M6 12h12", () => current.minimize()),
+    btn("Maximise", "M7 7h10v10H7z", () => current.toggleMaximize()),
+    btn("Close", "M6 6l12 12 M18 6L6 18", () => current.close()),
+  );
+  return bar;
+}
+
+function sidebar(active, attention) {
+  const n = el("nav", { cls: "sidebar", attrs: { "aria-label": "Main menu" } });
+  for (const [id, label] of PAGES) {
+    const a = el("a", { attrs: { href: `#/${id}` } }, svgIcon(ICONS[id]), el("span", { cls: "label", text: label }));
+    if (id === active) a.setAttribute("aria-current", "page");
+    if (id === "findings" && attention) a.append(el("span", { cls: "dot", attrs: { "aria-label": "Unreviewed findings" } }));
+    n.append(a);
+  }
+  n.append(el("div", { cls: "grow" }));
+  const about = el("a", { attrs: { href: "#/settings/about" } }, svgIcon(ICONS.about), el("span", { cls: "label", text: "About" }));
+  n.append(about);
+  return n;
+}
+
+function setNav(active, attention) {
+  const fresh = sidebar(active, attention);
+  nav.replaceWith(fresh);
+  nav = fresh;
+}
+
+function show(nodes) {
+  canvas.replaceChildren(...nodes.filter(Boolean));
+  canvas.scrollTop = 0;
+}
+
+function go(route) {
+  location.hash = `#/${route}`;
+}
+
+function findingRow(r, showState = false) {
+  const name = el("button", { cls: "namelink ellipsis", text: r.name, attrs: { type: "button" }, on: { click: () => go(`finding/${r.id}`) } });
+  const row = el("div", { cls: "row two" }, word(r.word), name, el("span", { cls: "mono ellipsis grow", text: r.folder }), smallLine(r.line),
+    el("span", { cls: "dline-score tnum", text: r.line.score }), el("span", { cls: "meta", text: r.when }));
+  if (showState && r.state) row.append(el("span", { cls: "meta", text: r.state }));
+  return row;
+}
+
+async function quickScan() {
+  await invoke("scan_start", { kind: "quick", path: null });
+  go("scan");
+}
+
+async function chooseFolder() {
+  const path = await invoke("choose_folder");
+  if (!path) return;
+  await invoke("scan_start", { kind: "folder", path });
+  go("scan");
+}
+
+async function renderOverview() {
+  setTitle("Overview");
+  const v = await invoke("overview", { offset });
+  setNav("overview", v.attention);
+  const figs = el("div", { cls: "figures" });
+  for (const f of v.figures) {
+    figs.append(el("div", { cls: "figure" }, el("span", { cls: `n tone-${f.tone}`, text: f.value }), el("span", { cls: "l", text: f.label })));
+  }
+  const [qs, qsErr] = actionButton("Quick scan", "primary", "Starting…", "Started", "Couldn't start. Try again.", quickScan);
+  const [cf, cfErr] = actionButton("Choose folder", "", "Choosing…", "Started", "Couldn't start. Try again.", chooseFolder);
+  const top = el("section", {}, el("div", { cls: "head", style: "align-items: flex-end; margin: 0" }, figs, el("div", { cls: "actions" }, cfErr, qsErr, cf, qs)));
+  const nodes = [top];
+  const first = v.scans.length === 0 && v.review.length === 0 && v.figures[0].value === "0";
+  if (first) {
+    nodes.push(el("section", { cls: "moment" }, el("p", { cls: "copy", text: "OpenAV is running. A quick scan checks your Downloads, Desktop and temporary files." })));
+  }
+  if (v.review.length > 0) {
+    nodes.push(block("To review", null, ...v.review.map((r) => findingRow(r))));
+  }
+  const prot = v.protection.rows.map((p) => {
+    const row = el("div", { cls: "row" }, el("span", { cls: "grow", text: p.name }), el("span", { cls: `hint tone-${p.tone}`, text: p.state }));
+    if (p.action) row.append(el("button", { cls: "btn ghost", text: p.action[0], attrs: { type: "button" }, on: { click: () => go(p.action[1]) } }));
+    return row;
+  });
+  nodes.push(block("Protection", v.protection.healthy, ...prot));
+  if (v.scans.length > 0) {
+    nodes.push(block("Recent scans", null, ...v.scans.map((s) =>
+      el("div", { cls: "row dense" }, el("span", { cls: "hint", text: s.when, style: "width: 120px" }), el("span", { cls: "grow ellipsis", text: s.scope }),
+        el("span", { cls: "hint", text: s.result }), el("span", { cls: "meta", text: s.duration, style: "width: 56px; text-align: right" })))));
+  }
+  show(nodes);
+}
+
+async function renderFindings(before = null, rows = []) {
+  setTitle("Findings");
+  const v = await invoke("findings", { offset, before });
+  setNav("findings", v.attention);
+  const all = rows.concat(v.rows);
+  if (all.length === 0) {
+    show([el("p", { cls: "empty", text: "No findings" })]);
+    return;
+  }
+  const nodes = [block("Findings", `${all.length} shown`, ...all.map((r) => findingRow(r, true)))];
+  if (v.next !== null) {
+    nodes.push(el("div", {}, el("button", { cls: "btn ghost", text: "Show older", attrs: { type: "button" }, on: { click: () => renderFindings(v.next, all).catch(fail(() => renderFindings())) } })));
+  }
+  show(nodes);
+}
+
+function largeLine(line) {
+  const bar = el("div", { cls: "bar", attrs: { role: "img", "aria-label": line.label } });
+  const stack = el("div", { cls: "stack" });
+  for (const s of line.segments) {
+    const seg = el("span", { cls: `seg step-${s.step}`, attrs: { title: `${s.source} ${s.points}` } });
+    seg.style.width = `${(s.width * 100).toFixed(2)}%`;
+    stack.append(seg);
+  }
+  bar.append(stack);
+  const total = el("span", { cls: `total bg-${line.tone}` });
+  total.style.left = `${(line.total_at * 100).toFixed(2)}%`;
+  bar.append(total);
+  for (const [at, label] of line.ticks) {
+    const t = el("span", { cls: "tick" });
+    t.style.left = `${(at * 100).toFixed(2)}%`;
+    const l = el("span", { cls: "ticklabel", text: label });
+    l.style.left = `${(at * 100).toFixed(2)}%`;
+    bar.append(t, l);
+  }
+  return el("div", { cls: "decision" },
+    el("div", { cls: "figure-key" }, el("span", { cls: "key", text: line.score }), el("span", { cls: "muted", text: "score" })), bar);
+}
+
+async function renderFinding(id) {
+  const p = await invoke("finding", { id: Number(id), offset });
+  setTitle(p.name);
+  setNav("findings", false);
+  const buttons = el("div", { cls: "actions" });
+  const [sf, sfErr] = actionButton("Show in folder", "ghost", "Opening…", "Opened", "Couldn't open. Try again.", () => invoke("show_in_folder", { id: p.id }));
+  buttons.append(sfErr, sf);
+  if (p.can_trust) {
+    const [tr, trErr] = actionButton("Trust", "", "Trusting…", "Trusted", "Couldn't trust. Try again.", async () => {
+      await invoke("trust", { id: p.id });
+      setTimeout(() => renderFinding(id).catch(() => {}), 1600);
+    });
+    buttons.append(trErr, tr);
+  }
+  if (p.can_vault) {
+    const [mv, mvErr] = actionButton("Move to vault", "primary", "Moving…", "Moved", "Couldn't move. Try again.", async () => {
+      await invoke("move_to_vault", { id: p.id });
+      setTimeout(() => renderFinding(id).catch(() => {}), 1600);
+    });
+    buttons.append(mvErr, mv);
+  }
+  const header = el("section", { cls: "head", style: "align-items: flex-start; margin: 0" },
+    el("div", { style: "display: flex; flex-direction: column; gap: 8px; min-width: 0" },
+      word(p.word), el("h1", { cls: "record", text: p.name }), el("span", { cls: "mono", text: p.path }), el("span", { cls: "hint", text: p.meta })),
+    buttons);
+  const nodes = [header];
+  const d = p.decision;
+  if (d.line) nodes.push(el("section", { cls: "moment" }, largeLine(d.line)));
+  const rows = d.reasons.map((r) => {
+    if (r.kind === "cap" || r.kind === "decisive") {
+      return el("div", { cls: "row dense" }, el("span", { style: "width: 64px; flex-shrink: 0" }),
+        el("span", { cls: "hint grow", text: r.text }), el("span", { cls: "hint tnum", text: r.points, style: "width: 40px" }));
+    }
+    const sq = el("span", { cls: `square${r.step ? ` step-${r.step}` : ""}` });
+    return el("div", { cls: "row two" }, sq, el("span", { cls: "hint", text: r.source, style: "width: 72px; flex-shrink: 0" }),
+      el("div", { cls: "stack grow" }, el("span", { text: r.text || r.id }), el("span", { cls: "mono", text: r.id })),
+      el("span", { cls: "mono", text: r.attack, style: "width: 88px" }),
+      el("span", { cls: "tnum", text: r.points, style: "width: 40px" }));
+  });
+  rows.push(el("div", { cls: "row" }, el("span", { cls: "grow", text: "Total", style: "font-weight: 500" }),
+    el("span", { cls: "hint", text: d.range }), word(d.word), el("span", { cls: "tnum", text: d.score, style: "width: 40px; font-weight: 500" })));
+  const reasons = block("Reasons", "No layer decides alone", ...rows);
+  const details = el("div", { cls: "details" });
+  for (const x of p.details) {
+    details.append(el("span", { cls: "k", text: x.label }), el("span", { cls: x.mono ? "v mono" : "v", text: x.value }));
+  }
+  const side = el("aside", { cls: "side" },
+    el("section", {}, el("div", { cls: "head" }, el("h2", { text: "What this means" })), el("p", { cls: "copy", text: p.means })),
+    el("section", {}, el("div", { cls: "head" }, el("h2", { text: "What OpenAV did" })), el("p", { cls: "copy", text: p.did })),
+    el("section", {}, el("div", { cls: "head" }, el("h2", { text: "Details" })), details));
+  nodes.push(el("div", { cls: "columns" }, reasons, side));
+  show(nodes);
+}
+
+const SCOPES = {
+  quick: "Your Downloads, Desktop and temporary files",
+  full: "Every fixed drive",
+  folder: "A folder you choose",
+};
+
+async function renderScan(choose = false) {
+  setTitle("Scan");
+  setNav("scan", false);
+  if (scanTimer) clearTimeout(scanTimer);
+  const s = await invoke("scan_status");
+  const running = s && (s.phase === "counting" || s.phase === "running" || s.phase === "paused");
+  let kind = s ? s.kind : "quick";
+  const strip = el("div", { cls: "segments", attrs: { role: "group", "aria-label": "Scan kind" } });
+  const target = el("span", { cls: "mono", text: s && running ? s.scope : SCOPES[kind] });
+  for (const [k, label] of [["quick", "Quick"], ["full", "Full"], ["folder", "Folder"]]) {
+    const b = el("button", { text: label, attrs: { type: "button", "aria-pressed": String(k === kind) } });
+    b.disabled = Boolean(running);
+    b.addEventListener("click", () => {
+      kind = k;
+      for (const x of strip.children) x.setAttribute("aria-pressed", String(x === b));
+      target.textContent = SCOPES[k];
+    });
+    strip.append(b);
+  }
+  const nodes = [el("section", { cls: "head", style: "align-items: center; margin: 0" }, strip, target)];
+  if (running || (s && s.phase !== undefined)) {
+    const moment = el("section", { cls: "moment" });
+    const controls = el("div", { cls: "actions" });
+    if (running) {
+      const pause = s.phase === "paused" ? ["Resume", "resume", "Resuming…"] : ["Pause", "pause", "Pausing…"];
+      const [pb, pbErr] = actionButton(pause[0], "ghost", pause[2], pause[0], "Couldn't change it. Try again.", async () => {
+        await invoke("scan_control", { action: pause[1] });
+        renderScan().catch(fail(renderScan));
+      });
+      const [sb, sbErr] = actionButton("Stop", "ghost", "Stopping…", "Stopped", "Couldn't stop. Try again.", async () => {
+        await invoke("scan_control", { action: "stop" });
+        renderScan().catch(fail(renderScan));
+      });
+      controls.append(pbErr, sbErr, pb, sb);
+    } else {
+      controls.append(el("span", { cls: "hint", text: s.phase === "stopped" ? "Stopped" : s.phase === "failed" ? "Couldn't finish" : "Done" }));
+    }
+    moment.append(el("div", { cls: "head", style: "align-items: flex-end; margin: 0" },
+      el("div", { style: "display: flex; align-items: baseline; gap: 10px" }, el("span", { cls: "key", text: s.done }), el("span", { cls: "muted", text: s.of })),
+      controls));
+    const prog = el("div", { cls: "progress", attrs: { role: "progressbar", "aria-label": "Scan", "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(Math.round(s.progress * 100)) } });
+    const bar = el("div");
+    bar.style.width = `${(s.progress * 100).toFixed(2)}%`;
+    prog.append(bar);
+    moment.append(prog, el("span", { cls: "mono", text: s.current }));
+    if (s.error) moment.append(el("p", { cls: "err", text: s.error }));
+    nodes.push(moment);
+    const counters = el("section", { cls: "figures" });
+    for (const f of s.counters) {
+      counters.append(el("div", { cls: "figure" }, el("span", { cls: `n small tone-${f.tone}`, text: f.value }), el("span", { cls: "l", text: f.label })));
+    }
+    counters.append(el("span", { cls: "meta", text: "Files that couldn't be scanned aren't counted as clean", style: "align-self: flex-end; margin-left: auto" }));
+    nodes.push(counters);
+    if (s.attention.length > 0) {
+      nodes.push(block("Needs attention", s.more || null, ...s.attention.map((a) => {
+        const name = a.finding !== null
+          ? el("button", { cls: "namelink", text: a.name, attrs: { type: "button" }, on: { click: () => go(`finding/${a.finding}`) } })
+          : el("span", { text: a.name, style: "font-weight: 500" });
+        return el("div", { cls: "row two" }, el("span", { style: "width: 88px; flex-shrink: 0" }, word(a.word)),
+          el("div", { cls: "stack", style: "width: 280px; flex-shrink: 0" }, name, el("span", { cls: "mono ellipsis", text: a.folder })),
+          el("span", { cls: "hint grow", text: a.reason }));
+      })));
+    }
+  }
+  if (!running) {
+    const [start, startErr] = actionButton("Start scan", "primary", "Starting…", "Started", "Couldn't start. Try again.", async () => {
+      if (kind === "folder") {
+        const path = await invoke("choose_folder");
+        if (!path) return;
+        await invoke("scan_start", { kind, path });
+      } else {
+        await invoke("scan_start", { kind, path: null });
+      }
+      renderScan().catch(fail(renderScan));
+    });
+    nodes.splice(1, 0, el("div", { cls: "actions" }, start, startErr));
+  } else {
+    scanTimer = setTimeout(() => {
+      if (location.hash.startsWith("#/scan")) renderScan().catch(fail(renderScan));
+    }, 1000);
+  }
+  show(nodes);
+  if (choose && !running) {
+    kind = "folder";
+    const path = await invoke("choose_folder");
+    if (path) {
+      await invoke("scan_start", { kind: "folder", path });
+      renderScan().catch(fail(renderScan));
+    }
+  }
+}
+
+async function renderVault() {
+  setTitle("Vault");
+  setNav("vault", false);
+  const v = await invoke("vault", { offset });
+  const nodes = [];
+  if (v.rows.length === 0) {
+    nodes.push(el("section", {}, el("div", { cls: "head" }, el("h2", { text: "Files in the vault" })), el("p", { cls: "empty", text: "The vault is empty" })));
+  } else {
+    const rows = v.rows.map((r) => {
+      const [rs, rsErr] = actionButton("Restore", "ghost", "Restoring…", "Restored", "Couldn't restore. Try again.", async () => {
+        await invoke("vault_restore", { id: r.id });
+        setTimeout(() => renderVault().catch(fail(renderVault)), 1600);
+      });
+      const [dl, dlErr] = actionButton("Delete", "danger", "Deleting…", "Deleted", "Couldn't delete. Try again.", async () => {
+        await invoke("vault_delete", { id: r.id });
+        setTimeout(() => renderVault().catch(fail(renderVault)), 1600);
+      });
+      return el("div", { cls: "row two" }, el("span", { style: "width: 80px; flex-shrink: 0" }, r.word ? word(r.word) : null),
+        el("div", { cls: "stack grow" }, el("span", { text: r.name, style: "font-weight: 500" }), el("span", { cls: "mono ellipsis", text: r.folder })),
+        el("span", { cls: "hint", text: r.when, style: "width: 120px" }), el("span", { cls: "meta", text: r.by, style: "width: 120px" }),
+        el("div", { cls: "actions" }, rsErr, dlErr, rs, dl));
+    });
+    const sec = block("Files in the vault", v.count, ...rows);
+    sec.append(el("p", { cls: "hint", text: "Files in the vault are encrypted; they can't be opened or run. A restored file returns to its old place unchanged.", style: "margin: 12px 0 0" }));
+    nodes.push(sec);
+  }
+  nodes.push(el("section", {}, el("div", { cls: "head" }, el("h2", { text: "Never touched" })),
+    el("p", { cls: "copy", text: "Windows components and Microsoft-signed system files are never moved to the vault. A false alarm can't break Windows." })));
+  show(nodes);
+}
+
+async function renderLog() {
+  setTitle("Event log");
+  setNav("log", false);
+  const v = await invoke("event_log", { offset });
+  if (v.rows.length === 0) {
+    show([el("p", { cls: "empty", text: "No warnings or alarms" })]);
+    return;
+  }
+  show([block("Warnings and alarms", `${v.rows.length} shown`, ...v.rows.map((r) =>
+    el("div", { cls: "row two" }, el("span", { cls: "hint", text: r.when, style: "width: 120px; flex-shrink: 0" }),
+      el("span", { style: "width: 72px; flex-shrink: 0" }, word(r.word)),
+      el("div", { cls: "stack grow" }, el("span", { text: r.detail }), el("span", { cls: "mono", text: [r.kind].concat(r.fields).join(" · ") })))))]);
+}
+
+async function renderSettings(anchor) {
+  setTitle("Settings");
+  setNav("settings", false);
+  const v = await invoke("settings");
+  const switches = v.switches.map((s) => {
+    const sw = el("button", { cls: "switch", attrs: { type: "button", role: "switch", "aria-checked": String(s.on), "aria-label": s.title } });
+    const err = el("span", { cls: "err" });
+    sw.addEventListener("click", async () => {
+      err.textContent = "";
+      sw.disabled = true;
+      try {
+        await invoke("set_switch", { key: s.key, on: !s.on });
+        renderSettings().catch(fail(renderSettings));
+      } catch (e) {
+        sw.disabled = false;
+        if (!e || e.kind !== "cancelled") err.textContent = "Couldn't change it. Try again.";
+      }
+    });
+    return el("div", { cls: "row setting" }, el("div", { cls: "stack grow" }, el("span", { text: s.title }), el("span", { cls: "hint", text: s.hint })), err, sw);
+  });
+  const remote = [
+    ["Sandbox detonation (CAPE)", "Your own CAPE server; the file is sent there"],
+    ["AI analyst", "Only an evidence summary is sent, never the file or its path. It can never declare a file clean"],
+  ].map(([t, h]) => el("div", { cls: "row setting" }, el("div", { cls: "stack grow" }, el("span", { text: t }), el("span", { cls: "hint", text: h })),
+    el("span", { cls: "meta", text: "Command line only" })));
+  const about = v.about.map((d) => {
+    const value = d.label === "Source code"
+      ? el("button", { cls: "link", text: d.value, attrs: { type: "button" }, on: { click: () => invoke("open_source") } })
+      : el("span", { text: d.value });
+    return el("div", { cls: "row dense" }, el("span", { cls: "hint", text: d.label, style: "width: 120px" }), value);
+  });
+  const aboutBlock = block("About", null, ...about);
+  aboutBlock.id = "about";
+  show([
+    block("Response", "While off, OpenAV only reports", ...switches),
+    block("Remote analysis", "Nothing leaves this computer without your consent", ...remote),
+    aboutBlock,
+  ]);
+  if (anchor === "about") aboutBlock.scrollIntoView();
+}
+
+function fail(retry) {
+  return (e) => {
+    setNav("", false);
+    show([unreachable(() => route(), e)]);
+    void retry;
+  };
+}
+
+async function route() {
+  const parts = location.hash.replace(/^#\//, "").split("/");
+  const page = parts[0] || "overview";
+  if (scanTimer && page !== "scan") {
+    clearTimeout(scanTimer);
+    scanTimer = null;
+  }
+  const r = {
+    overview: () => renderOverview(),
+    findings: () => renderFindings(),
+    finding: () => renderFinding(parts[1]),
+    scan: () => renderScan(parts[1] === "choose"),
+    vault: () => renderVault(),
+    log: () => renderLog(),
+    settings: () => renderSettings(parts[1]),
+  }[page] || (() => renderOverview());
+  try {
+    await r();
+  } catch (e) {
+    fail(route)(e);
+  }
+}
+
+function mainWindow() {
+  canvas = el("main", { cls: "canvas" });
+  nav = sidebar("overview", false);
+  const app = el("div", { cls: "app" }, titlebar(), el("div", { cls: "body" }, nav, canvas));
+  document.getElementById("root").replaceChildren(app);
+  window.addEventListener("hashchange", route);
+  tauri.event.listen("navigate", (e) => go(String(e.payload)));
+  // A start page (`--route`, checked against a closed list by the Rust side).
+  const start = params.get("route");
+  if (start && !location.hash) go(start);
+  else route();
+}
+
+// ---- Tray popup --------------------------------------------------------------------------
+
+async function trayPopup() {
+  document.body.classList.add("popup");
+  const root = document.getElementById("root");
+  const open = (r) => invoke("open_main", { route: r }).then(() => current.close());
+  // A click on the icon while the popup is open asks it to show fresh data.
+  tauri.event.listen("refresh", () => location.reload());
+  let v;
+  try {
+    v = await invoke("tray_view", { offset });
+  } catch (e) {
+    root.replaceChildren(el("div", { cls: "tray" },
+      el("div", { cls: "top" }, mark(16), el("span", { cls: "brand", text: "OpenAV" })),
+      el("div", { cls: "problem" }, el("span", { cls: "meta tone-warn", text: e && e.kind === "untrusted" ? "The service could not be verified" : "Can't reach the service" }),
+        el("button", { cls: "btn ghost", text: "Open", attrs: { type: "button" }, on: { click: () => open("overview") } }))));
+    await invoke("tray_ready", { height: root.scrollHeight });
+    return;
+  }
+  const t = el("div", { cls: "tray" }, el("div", { cls: "top" }, mark(16), el("span", { cls: "brand", text: "OpenAV" }), el("span", { cls: "meta when", text: v.last_scan })));
+  if (v.finding) {
+    t.append(el("button", { cls: "finding", attrs: { type: "button" }, on: { click: () => open(`finding/${v.finding.id}`) } },
+      word(v.finding.word), el("span", { text: v.finding.name, style: "font-weight: 500" }),
+      el("span", { cls: "meta", text: `${v.finding.folder} · ${v.finding.when}` })));
+  }
+  const ghost = (label, run) => el("button", { cls: "btn ghost", text: label, attrs: { type: "button" }, on: { click: run } });
+  t.append(el("div", { cls: "buttons" },
+    ghost("Quick scan", () => invoke("scan_start", { kind: "quick", path: null }).finally(() => open("scan"))),
+    ghost("Choose folder", () => open("scan/choose")),
+    ghost("Vault", () => open("vault"))));
+  if (v.problem) {
+    t.append(el("div", { cls: "problem" }, el("span", { cls: "meta tone-warn", text: `${v.problem.name}: ${v.problem.state}` }), ghost("Open", () => open("overview"))));
+  }
+  root.replaceChildren(t);
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") current.close(); });
+  await invoke("tray_ready", { height: root.scrollHeight });
+}
+
+// ---- Alert -------------------------------------------------------------------------------
+
+async function alertWindow() {
+  document.body.classList.add("popup");
+  const id = Number(params.get("id"));
+  const root = document.getElementById("root");
+  const a = await invoke("alert_view", { id });
+  const buttons = el("div", { cls: "actions", style: "justify-content: flex-end" });
+  buttons.append(el("button", { cls: "btn ghost", text: "Details", attrs: { type: "button" }, on: { click: () => invoke("open_main", { route: `finding/${a.id}` }).then(() => current.close()) } }));
+  if (a.can_vault) {
+    const [mv, mvErr] = actionButton("Move to vault", "", "Moving…", "Moved", "Couldn't move. Try again.", () => invoke("move_to_vault", { id: a.id }));
+    buttons.append(mvErr, mv);
+  }
+  buttons.append(el("button", { cls: "btn primary", text: "Got it", attrs: { type: "button" }, on: { click: () => current.close() } }));
+  const dialog = el("div", { cls: "alert", attrs: { role: "alertdialog", "aria-modal": "true", "aria-labelledby": "t" } },
+    el("div", { cls: "who" }, mark(16), el("span", { text: "OpenAV" })),
+    el("div", { style: "display: flex; flex-direction: column; gap: 8px" }, word(a.word), el("h1", { text: a.name, attrs: { id: "t" } }), el("span", { cls: "mono", text: a.path })),
+    el("p", { cls: "copy", text: a.text }),
+    buttons,
+    el("p", { cls: "trust", text: a.trust }));
+  root.replaceChildren(dialog);
+  setTitle(a.name);
+  await invoke("alert_ready", { height: root.scrollHeight });
+}
+
+// ---- Start -------------------------------------------------------------------------------
+
+(async () => {
+  brand = await invoke("brand");
+  const view = params.get("view");
+  if (view === "tray") await trayPopup();
+  else if (view === "alert") await alertWindow();
+  else mainWindow();
+})();

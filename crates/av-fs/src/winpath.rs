@@ -127,6 +127,19 @@ pub(crate) fn strip_verbatim(p: &str) -> String {
     }
 }
 
+/// The NT object name inside a `\\?\GLOBALROOT\…` path (`\\?\GLOBALROOT\Device\X\a` →
+/// `\Device\X\a`), or `None` for any other path. `GLOBALROOT` is the Win32 name of the root of
+/// the NT object namespace; a path through it reaches a volume by its device name instead of a
+/// drive letter (the form in which a kernel component names a file).
+pub(crate) fn global_root_nt(p: &[u16]) -> Option<&[u16]> {
+    const PREFIX: &str = r"\\?\GLOBALROOT\";
+    if !starts_with_ignore_case(p, PREFIX) {
+        return None;
+    }
+    // Keep the separator that starts the object name.
+    p.get(PREFIX.len().checked_sub(1)?..)
+}
+
 /// The parent directory and the final component of a verbatim path (`None` for a root or a
 /// path without a separator). Used to expand 8.3 names in the parent while keeping the final
 /// component exactly as requested.
@@ -183,6 +196,42 @@ mod tests {
 
     fn s(v: &[u16]) -> String {
         String::from_utf16_lossy(v)
+    }
+
+    #[test]
+    fn global_root_paths_give_their_nt_name() {
+        let nt = |p: &str| global_root_nt(&wide(p)).map(s);
+        assert_eq!(
+            nt(r"\\?\GLOBALROOT\Device\HarddiskVolume4\Windows\a.exe").as_deref(),
+            Some(r"\Device\HarddiskVolume4\Windows\a.exe")
+        );
+        assert_eq!(
+            nt(r"\\?\globalroot\Device\X").as_deref(),
+            Some(r"\Device\X")
+        );
+        for other in [
+            r"\\?\C:\a",
+            r"\\?\GLOBALROOT",
+            r"\\?\GLOBALROOTS\Device\X",
+            r"\\.\GLOBALROOT\Device\X",
+            r"C:\GLOBALROOT\Device\X",
+            r"\Device\X",
+            "",
+        ] {
+            assert_eq!(nt(other), None, "{other}");
+        }
+        // The NT name compares like any other path: case and a trailing separator do not count,
+        // another volume or directory does.
+        let a = wide(r"\Device\HarddiskVolume4\Windows\System32");
+        assert!(same_path(
+            &a,
+            &wide(r"\device\harddiskvolume4\WINDOWS\system32\")
+        ));
+        assert!(!same_path(
+            &a,
+            &wide(r"\Device\HarddiskVolume5\Windows\System32")
+        ));
+        assert!(!same_path(&a, &wide(r"\Device\HarddiskVolume4\Windows")));
     }
 
     #[test]

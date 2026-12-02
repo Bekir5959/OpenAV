@@ -7,8 +7,9 @@
 //! (IPv4 and IPv6) with the condition `FWPM_CONDITION_ALE_APP_ID` = the image's application id
 //! (`FwpmGetAppIdFromFileName0`). The session is opened with `FWPM_SESSION_FLAG_DYNAMIC`, so
 //! **every filter disappears when the session closes** — when the [`NetworkBlock`] is dropped or
-//! the process ends, even by a crash: no stale filter can outlive the guard (the Phase 9 service
-//! will hold the session for as long as a block is wanted). Needs an elevated administrator.
+//! the process ends, even by a crash: no stale filter can outlive the guard. The block therefore
+//! lasts only as long as the foreground `av-cli guard` run that made it; the service does not
+//! hold such a session yet (D-233). Needs an elevated administrator.
 //! Never used by tests on a development machine; exercised only by the Windows CI step.
 
 /// A set of WFP block filters that lives as long as this value.
@@ -71,6 +72,7 @@ mod imp {
         FWPM_SESSION_FLAG_DYNAMIC, FWPM_SESSION0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFreeMemory0,
         FwpmGetAppIdFromFileName0,
     };
+    use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
     use windows_sys::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
 
     use super::NetworkBlock;
@@ -109,12 +111,45 @@ mod imp {
         })
     }
 
-    pub(super) fn block(nb: &NetworkBlock, image: &Path) -> Result<(), String> {
-        let wpath: Vec<u16> = image
+    /// The long form of `path` (8.3 short components expanded, e.g. `C:\Users\RUNNER~1` →
+    /// `C:\Users\runneradmin`). The ALE layer matches the long-name image path, so an app id
+    /// taken from a short path would never match the process (D-408); a path that cannot be
+    /// expanded is an error, never a silent no-op block.
+    fn long_path(path: &Path) -> Result<Vec<u16>, String> {
+        let short: Vec<u16> = path
             .as_os_str()
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
+        let mut buf: Vec<u16> = vec![0; 512];
+        for _ in 0..3 {
+            let cap = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+            // SAFETY: `short` is NUL-terminated; `buf` is writable for `cap` UTF-16 units.
+            let n = unsafe { GetLongPathNameW(short.as_ptr(), buf.as_mut_ptr(), cap) };
+            let n = usize::try_from(n).unwrap_or(usize::MAX);
+            if n == 0 {
+                return Err(format!(
+                    "GetLongPathNameW failed for {}: {}",
+                    path.display(),
+                    std::io::Error::last_os_error()
+                ));
+            }
+            if n < buf.len() {
+                buf.truncate(n);
+                buf.push(0);
+                return Ok(buf);
+            }
+            // Too small: `n` is the size needed, terminator included.
+            buf = vec![0; n];
+        }
+        Err(format!(
+            "GetLongPathNameW: path of {} keeps growing",
+            path.display()
+        ))
+    }
+
+    pub(super) fn block(nb: &NetworkBlock, image: &Path) -> Result<(), String> {
+        let wpath = long_path(image)?;
         let mut app_id: *mut FWP_BYTE_BLOB = std::ptr::null_mut();
         // SAFETY: NUL-terminated path; the call allocates `app_id`, freed below.
         let rc = unsafe { FwpmGetAppIdFromFileName0(wpath.as_ptr(), &raw mut app_id) };

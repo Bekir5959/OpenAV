@@ -1,5 +1,70 @@
 # CLAUDE.md — operating manual for Claude Code in this repository
 
+## KESİN KURALLAR
+
+Mandatory working rules. They come before every other section of this file, the skills and the
+plans; where anything below or elsewhere disagrees, these rules win.
+
+### Autonomy
+- Work fully autonomously: do not ask questions and do not wait for approval. Where a decision is
+  needed, choose the most reasonable option, record it with its rationale in `docs/DECISIONS.md`
+  and continue.
+- The only exception is irreversible actions: deleting data, deleting branches, force-pushing to
+  `main`, deploying to production. Do not do them; skip them and note them in the report — still
+  without asking.
+- Fix MINOR audit findings too; if a fix is expensive, record the deferral in `docs/DECISIONS.md`
+  and move on.
+
+### Default: do it yourself
+Handing work to a sub-agent means writing a brief, waiting and reading the result; that has a
+cost. Do work you can do yourself in a few steps (reading files, grep, edits, running tests, short
+research) YOURSELF. Keep the context small: never read whole CI or test logs, only filter the
+error lines; read only the relevant part of a file; hand broad searches to `Explore`.
+
+### Sub-agents
+Only `Explore`, `researcher`, `fable-solver` and `fable-auditor` are used. At most two agents run
+at a time. Agents do not start agents. Two Fable agents never run at the same time. No review
+that runs several agents in parallel. `general-purpose` is denied (`.claude/settings.json`).
+`fable-solver` and `fable-auditor` run with effort medium and at most 20 turns.
+
+### Fixing failures (Fable workflow)
+- When CI or a test fails, the main agent tries to fix it once. If the same failure comes back,
+  do not try a second time: write `.claude/escalations/<date>-<topic>.md` (goal, error lines,
+  what was tried and why it did not work, relevant files) and let `fable-solver` fix it.
+- CRITICAL and IMPORTANT findings of an audit are not fixed by the main agent: all of them go in
+  one brief to `fable-solver`, which fixes them and verifies until CI is green.
+- Limits: at most two `fable-solver` calls per phase; audit fixes do not count against this and
+  get one call per audit. When the limit is reached, record the problem in the handoff note and in
+  `docs/DECISIONS.md` and move on to the next independent work; if none is left, write the status
+  in the report and stop. Do not ask.
+
+### Audit
+Only after every third completed phase, at the end of the work (remaining phases fewer than three
+go into the final audit) and for a phase the maintainer marks "audit now": call `fable-auditor`
+with the commit before the first audited phase and the phases to audit (D-95). There is no audit
+per phase. Record the last audited commit in the audit report under `docs/audits/` and in the
+audit line of §5. Do not move to the next phase before the CRITICAL/IMPORTANT fixes are done.
+
+### Task flow and handoff
+- For every non-trivial task write a plan: numbered phases, each with its acceptance criterion and
+  how it is tested. This repository's plans are `docs/PHASE*_PLAN.md` (`.claude/plan.md` only for
+  work outside the phase plans). Keep the task list in line with it.
+- A phase counts as done only when its acceptance criterion is met, the project's test/build/CI
+  steps pass (§4, full `ci.yml` on Windows) and no TODO/stub/fake data is left. Commit at the end
+  of every phase, following the commit rules (§7).
+- When a phase is done, write a handoff note at the end of that phase's plan file (section
+  "Handoff": work done, next work, open problems, last audited commit; no personal information,
+  chat content or session links) and commit it, so that work can resume after an automatic
+  context compaction. Then go on to the next phase without waiting. After a compaction, first read
+  the latest handoff note (the plan file named under "Next" in the status paragraph of §1).
+
+### Quality line
+- Apply the smallest correct solution. No unrequested features, new dependencies or unnecessary
+  layers. Do not touch unrelated code.
+- Leave no half-done work: no placeholders, fake implementations, swallowed errors, deleted or
+  skipped tests, or hard-coding to pass a test.
+- Write down the assumptions you make.
+
 Rust antivirus / EDR for Windows 10/11 x64 (hobby project, professional standards). Product name:
 **OpenAV** (D-96); the crate prefix stays `av-` ("Kalkan" was a placeholder and is **not** the name).
 Licence: **AGPL-3.0-or-later** with an AGPL v3 §7 additional permission (`LICENSE`,
@@ -33,7 +98,7 @@ Licence: **AGPL-3.0-or-later** with an AGPL v3 §7 additional permission (`LICEN
 | `docs/ML_REPORT.md`, `docs/ML_TRAINING.md` | Static ML: data, parameters and results of the committed models; how to retrain and test them on a local workstation |
 | `docs/CRYPTO_POLICY.md`, `docs/PRIVACY.md` | Approved algorithms and key management; privacy/transparency statement |
 
-**Status (2026-11-30):** Phase 1 (static CLI scanner) is implemented: `av-cli scan` with hash DB,
+**Status (2026-12-01):** Phase 1 (static CLI scanner) is implemented: `av-cli scan` with hash DB,
 YARA-X, file type, archives (zip/7z/tar/gz/rar), PE analysis, name tricks, Authenticode and a
 per-object JSON report; its System32 false-positive acceptance is met on the Windows CI runner
 (21,527 files, 0 Malicious, 0 Suspicious, D-45). CI runs on GitHub-hosted runners
@@ -82,10 +147,12 @@ streamed, de-duplicated EMBER2024 sampling, `perpetual` 2.5.0 main and monotone 
 agree) / `ML-MALWARE-MEDIUM` (15) with margin thresholds calibrated on the EMBER2024 test split by
 `av-train calibrate`, System32 ML distribution in the calibration step, D-130..D-133) are
 implemented; **Phase 7 is done** (Windows CI run 38: System32 0/0 with the models on, no object in
-either ML band).
-Phases 8 to 11 were developed in parallel lanes and are integrated on one tree (D-222); each lane
-was green on Windows CI on its own, and the integrated tree needs one full `ci.yml` run before any
-of them counts as done there.
+either ML band). Phases 6.5 and 7 were audited afterwards (report
+`docs/audits/2026-12-01-phase6_5-7.md`, D-246..D-254; Windows CI run 68 green).
+Phases 8 to 11 were developed in parallel lanes and are integrated on one tree (D-222). The
+independent audit after them (D-95, base 585f9aa, report `docs/audits/2026-11-30-phase8-11.md`)
+found 15 IMPORTANT issues, all fixed with the second reading's and Windows CI's follow-ups
+(D-224..D-245); **Phases 8, 9 and 11 are done** (Windows CI run 64: all 9 jobs green).
 Phase 8 (`docs/PHASE8_PLAN.md`, D-134..D-159, D-220, D-221) is implemented: behaviour rule pack 2
 (B-0007…B-0012), ransomware protection in `av-ransom` (detection with the signal source `Ransom`,
 backup cache, remediation journal, opt-in process response and WFP network block, rollback by
@@ -102,11 +169,26 @@ Phase 11 (`docs/PHASE11_PLAN.md`, D-180..D-189) is implemented: opt-in CAPE sand
 log (`av-remote`); `av-cli consent|detonate|analyze|analysis-log`.
 Phase 10 (`docs/PHASE10_PLAN.md`, D-200..D-214): the user-mode parts (`av-driver-proto`,
 `av-driver-client`, `av-cli driver`) and the build, lint, packaging and throw-away test signing of
-the minifilter driver (`driver/`, CI job `driver`) are implemented; the driver has **never been
-loaded** — the load and acceptance tests in the test-signing VM (`docs/VM_SETUP.md`,
-`docs/PHASE10_PLAN.md` §6) are pending at the maintainer, so Phase 10 is not done.
-Next: the full Windows CI run of the integrated tree, then the independent audit that follows
-Phase 8 (D-95). Maintainer protection goals are in
+the minifilter driver (`driver/`, CI job `driver`) are implemented. The CI job `driver-load`
+(D-223) loads the test-signed driver on a disposable runner (test altitude 324570.7, D-232) and
+passes §6 steps 1–4 and 7 (audit, enforce denial, fail-open, unload with a connected client,
+clean uninstall; run 64). Phase 10 is **done except Driver Verifier** (a maintainer item in the
+test-signing VM, D-268): §6 step 5 (handle protection with the installed service) and step 6 (one
+hour with the installed service in enforce mode, CI job `driver-soak`) pass in full CI run
+46780383452; the filter's service is `OpenAVFilter` (D-272).
+Phase 9.5 (service integration, `docs/PHASE9_5_PLAN.md`, D-259..D-277) is **done**: the service
+hosts the ransomware guard with the behaviour engine, the memory-scan feed and the driver
+dispatcher, supervises its components and takes configuration changes over IPC (full CI run
+46780383452, public repository; CI runs only there, D-271).
+Phase 12 (UI, `docs/PHASE12_PLAN.md`, D-300..D-312): the native tray `av-tray` with
+notifications and the elevated settings window, and the desktop app (`ui/`: Tauri 2 shell
+`av-desktop` and `av-desktop-model`, one dark ink theme) over new service verbs (findings,
+vault, on-demand scans, settings) is **done** (full CI run 46780726648).
+The network sub-phase (`docs/NETWORK_PLAN.md`, D-400..D-408) is **done** (full CI run
+46780978257): `av-net`, `av-cli net`, opt-in WFP containment, passive exposure checks.
+The three lanes are integrated on the branch `integration` (D-278).
+Next: the final audit over Phases 9.5, 10, 12 and the network sub-phase (D-95, base 41eaaae), its
+fixes, a green full CI of the integrated tree, then the merge to `main`. Maintainer protection goals are in
 `docs/PLAN_ADDENDUM_PROTECTION.md` (D-100, D-101).
 
 ## 2. Language map
@@ -119,6 +201,7 @@ Phase 8 (D-95). Maintainer protection goals are in
 | **Win32 C ABI** | `windows-sys` / `windows` crates | Raw FFI to OS APIs (Windows-only code paths) | Rust bindings, no C compiler |
 | **C ABI exports** | `av-amsi` (cdylib) | COM entry points for the AMSI provider (hand-written vtables, D-48) | Cargo `cdylib` |
 | **Rust (kernel mode)** | `driver/` (own Cargo workspace: `av-flt-sys`, `av-driver`, `av-driver-logic`) | Phase 10 minifilter: pre-execution decision at image-section creation, filter communication port, handle protection; test-signing VM only | `cd driver && cargo build --release` on a Windows host with the WDK + LLVM (`windows-2022` CI job); `wdk-build` + bindgen over `fltKernel.h` at build time |
+| **HTML / CSS / JavaScript** (first-party) | `ui/av-desktop/web/` (Phase 12 WP E) | The desktop app's front end: draws the view models the Rust side computes; DOM only through `createElement`/`textContent`, strict CSP, no npm or framework (D-305) | Served by Tauri 2 from `ui/av-desktop` (own workspace `ui/`, Windows only); rules and checks in the `web-ui-safety` skill |
 | YARA rule language | `rules/yara/` (Phase 1) | Detection rules compiled by yara-x | yara-x at run time |
 | TOML / YAML / Markdown | config, `.github/workflows/`, docs; `rules/capa/` (third-party capa-rules YAML, Phase 6.5 WP D) | Build config, CI, documentation; capability rules (compiled into `av-scan` by `build.rs`, matched by `av-scan::capa`, D-114) | — |
 
@@ -144,7 +227,7 @@ paths, never re-resolved paths.
 
 | Crate | Kind | Responsibility |
 |---|---|---|
-| `av-core` | lib | Signal, Verdict, `decide` (per-source caps, dedup by (source,id), decisive sources; sources `Ransom` cap 130, `Detonation` cap 60 and `Llm` cap 25 are never decisive), `Budget`/`BudgetReader`, `ScanStatus`, `Reputation`, `Entropy` (D-137), response policy `plan_response` (D-144) |
+| `av-core` | lib | Signal, Verdict, `decide` (per-source caps, dedup by (source,id), decisive sources; sources `Ransom` cap 130, `Detonation` cap 60 and `Llm` cap 25 are never decisive), `Budget`/`BudgetReader`, `ScanStatus`, `Reputation`, `Entropy` (D-137), response policy `plan_response` (D-144), the one interpreter list `INTERPRETERS` / `is_interpreter` (D-234) |
 | `av-scan` | lib | Hash DB (text + `AVHASHDB` v2), YARA-X, file type, bounded archive walk (zip/7z/tar/gz; rar through the `av-rar-worker` process, `EngineConfig::rar_worker`), PE analysis, overlay/slack/certificate carving and padding removal, identical objects scanned once, TLSH family list, icon pHash, cost-ordered stages with allow-only early exit, name tricks; `emu` client of the separate emulator worker (`emu::emulate`) and the emulation stage (`EngineConfig::emulation`, dumps as `<emu-dump:0x…>` children, D-110); `capa` capability rules (vendored capa-rules, `EngineConfig::capabilities`, `CAPA-*` Info signals, D-114); `pe::infector` file-infector candidates emulated from their address (`VIRUS-SELF-DECRYPT`, D-117..D-119); `ml` static ML stage (committed models compiled in, `EngineConfig::ml`, margins in `ObjectReport::ml`, `ML-MALWARE-HIGH`/`-MEDIUM`, D-130..D-132) |
 | `av-sig` | lib | Authenticode: WinVerifyTrust + catalog (Windows), pure-Rust digest check, signer thumbprints and signer lists (`rules/signers/`) |
 | `av-ml` / `av-train` | lib / bin | `features`: the single EMBER2024 v3 (thrember) extractor, pefile-semantics PE reader, bit-exact vectorizer (2,568 dims), golden parity tests (D-120..D-123); `model`: `.oavm` format + hostile-input loader, `eval`: iterative flat-array tree evaluator (D-124) / `av-train` (development tool, never shipped): stage-1 sampler, `perpetual` training of the main and monotone models, export, bit-exact cross-check, metrics (D-125..D-128), `calibrate` chooses the engine's margin thresholds on the test split (D-131) |
@@ -153,6 +236,7 @@ paths, never re-resolved paths.
 | `av-amsi` | cdylib + rlib | AMSI provider (COM) |
 | `av-ransom` | lib | Ransomware protection (Phase 8): `detect` (`RANSOM-*` indicators), content samples and note patterns, opt-in canaries, backup cache, remediation journal, process response, WFP network block, rollback by process tree, persistence baseline, the `guard` pipeline (D-137..D-149); `recovery`: shadow copies, bounded NTFS undelete, family identification (D-150..D-153) |
 | `av-boot` | lib | Boot-record protection (Phase 8 WP F): MBR/GPT/VBR parsers, read-only disk layer, bounded FAT reader for the ESP, HMAC-SHA256 baseline, check/diff, image-only restore, Secure Boot report (D-154..D-159) |
+| `av-net` | lib | Network telemetry (network sub-phase, `docs/NETWORK_PLAN.md`, D-400..D-408): bounded TLS ClientHello parser with JA3/JA4 client fingerprints, DNS, link/IP/TCP/UDP decoding, streaming pcap/pcapng, flow reassembly, indicator lists (CIDR, domains, fingerprints), the network monitor (ETW), NDIS capture, passive exposure checks; signal source `Network` (cap 60, never decisive); opt-in containment through the WFP block of `av-ransom::netblock` |
 | `av-quarantine` | lib | Encrypted, handle-based, junction-safe quarantine |
 | `av-device` | lib | Windows sensors: USN journal, `ReadDirectoryChangesW`, device arrival, MotW parser, USB tricks |
 | `av-rt` | lib | Real-time pipeline: debounce, bounded priority queue, verdict cache, rate limit, never-silent drops; inotify dev sensor |
@@ -165,8 +249,9 @@ paths, never re-resolved paths.
 | `av-rar-worker` | bin + lib (MIT OR Apache-2.0) | Separate RAR program: UnRAR (`unrar_sys`) + D-19/D-35 wrapper, own budget; no AGPL dependency (licence-boundary test); own fuzz workspace `crates/av-rar-worker/fuzz` |
 | `av-fs` | lib | Safe file primitives (`OBJ_DONT_REPARSE`, file IDs, POSIX delete) |
 | `av-ipc` | lib | ACL'd named-pipe IPC with client verification: bounded JSON frames, closed verb list, authorization table; Unix-socket development transport (D-168) |
-| `av-service` / `av-agent` | bin + lib | Windows service (`ServiceCore`, SCM host, watchdog, integrity monitor, default response, real-time protection; D-171..D-177) / per-session alarm relay (D-179) |
-| `av-cli` | bin + lib | Command-line scanner (`scan`, `watch`, `quarantine`, `behave`, `amsi`, `memscan`, `rules check`, `hashdb`, `icon-hash`, `guard`, `recover`, `boot`, `service`, `tlog verify`, `consent`, `detonate`, `analyze`, `analysis-log`, `driver`, `version`), JSON Lines report |
+| `av-service` / `av-agent` | bin + lib | Windows service (`ServiceCore`, SCM host, watchdog, integrity monitor, default response, real-time protection; D-171..D-177; IPC admission D-230, install-location check and program digest records D-231; since Phase 9.5 it hosts the ransomware guard with the behaviour engine, the memory-scan feed and the minifilter dispatcher under a component registry, and takes `set_config`, D-259..D-276) / per-session alarm relay (D-179); `av-tray` (Phase 12): native Win32 tray, notifications and the elevated settings window over `set_config` (D-301..D-303) |
+| `av-desktop` / `av-desktop-model` | bin / lib (own workspace `ui/`) | The desktop app (Phase 12 WP E, D-305..D-310): Tauri 2 shell with the main window, tray popup and detection alert, an unprivileged agent-role IPC client; the elevated `av-cli` for administrator actions / platform-independent view models, formats, the decision line and the AV mark with the icons drawn from it |
+| `av-cli` | bin + lib | Command-line scanner (`scan`, `watch`, `quarantine`, `behave`, `amsi`, `memscan`, `rules check`, `hashdb`, `icon-hash`, `guard`, `recover`, `boot`, `service`, `tlog verify`, `consent`, `detonate`, `analyze`, `analysis-log`, `driver`, `net`, `version`), JSON Lines report |
 | `av-remote` | lib | Remote-analysis plumbing (Phase 11 WP A): endpoint validation, bounded HTTP transports (first-party HTTP/1.1, WinHTTP on Windows), secrets, consent scopes, hash-chained analysis log (D-180..D-183) |
 | `av-detonate` | lib | CAPE REST client (Phase 11 WP B): hash lookup first, upload with consent, bounded report subset, `Detonation` signals; CAPE itself stays a separate service (D-184, D-185) |
 | `av-llm` | lib | Optional LLM analyst (Phase 11 WP C): minimised evidence, nonce-fenced prompt, strict vote parser — a single `Llm` vote that can only raise suspicion (D-186..D-188) |
@@ -202,6 +287,10 @@ cargo +nightly fuzz run <target> -- -max_total_time=60                  # target
 (cd driver && cargo test -p av-driver-logic)                            # driver decisions on the host; the kernel crates build only on Windows with the WDK (D-200)
 cargo deny --manifest-path driver/Cargo.toml --config driver/deny.toml check
 (cd driver && cargo audit --deny warnings)                              # exceptions in driver/.cargo/audit.toml
+cargo test --manifest-path ui/Cargo.toml -p av-desktop-model            # desktop app view models + web-source guard (Linux and Windows)
+cargo clippy --manifest-path ui/Cargo.toml --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings  # the Tauri shell (Windows only)
+cargo deny --manifest-path ui/Cargo.toml --config ui/deny.toml check
+(cd ui && cargo audit --deny warnings)                                  # exceptions in ui/.cargo/audit.toml
 ```
 
 `cargo test --workspace` builds the `av-rar-worker` program; the RAR tests of `av-scan` and
@@ -336,18 +425,13 @@ Phase 9).
   `docs/audits/`, and the last audited commit is recorded there. Every phase still meets its own
   acceptance criterion and Windows CI before it counts as done. The old six-agent parallel review
   is not used. The review model may also be used for research and planning. No phase is shortened
-  or skipped to save time. Phases since the last audit (Phase 1.5): Phase 6.5, 7, 8, 9, 11 and the
-  implemented parts of Phase 10 → the audit that follows Phase 8 is due on the integrated tree
-  (D-222) before the next phase starts.
-- **Agents:** do small things yourself (reading, grep, edits, running tests, short research);
-  delegate only broad code searches, long background research, escalations and audits. At most
-  two agents run at a time, agents never start agents, and never two Fable agents at once. The
-  scheduled review uses the `fable-auditor` agent (`.claude/agents/`, see the `audit` skill); the
-  project's agent definitions and `.claude/settings.json` (model, agent limits) are versioned.
-- **Escalation:** if the same error comes back twice, or two different approaches fail, do not try
-  a third time: write `.claude/escalations/<date>-<topic>.md` (goal, error output, what was tried
-  and why it failed, relevant files) and hand it to the `fable-solver` agent (or a Fable agent
-  with that brief).
+  or skipped to save time. Last audit: Phases 8–11 and the implemented parts of Phase 10 on the
+  integrated tree (`docs/audits/2026-11-30-phase8-11.md`, diff 585f9aa..b6415e3, last audited
+  commit 41eaaae), and Phases 6.5 and 7 (`docs/audits/2026-12-01-phase6_5-7.md`, diff
+  301cee4..585f9aa, last audited commit 183b58f). Phases since then: none.
+- **Agents and escalation:** see "KESİN KURALLAR" at the top of this file. The scheduled review uses the
+  `fable-auditor` agent (`.claude/agents/`, see the `audit` skill); the project's agent
+  definitions and `.claude/settings.json` (model, agent limits) are versioned.
 
 ## 6. Claude Code setup in this repo
 
@@ -368,16 +452,20 @@ Phase 9).
   in chat, or session links into any file, code comment, commit message or PR text. Describe
   decisions as project decisions. Never add files, images or screenshots shared in chat to the
   repository.
-- CI (`.github/workflows/ci.yml`) runs **only when triggered manually** (`workflow_dispatch`);
-  do not add push/PR triggers. Trigger it after meaningful code changes (new features, fixes that
-  need a Windows run, dependency or toolchain changes) or before a merge — not for documentation
-  or other trivial commits.
+- CI has two tiers (D-266). **Quick CI** (`.github/workflows/quick.yml`) runs on every push:
+  fmt, clippy, the workspace tests on Linux, a Windows build with clippy. **Full CI**
+  (`.github/workflows/ci.yml`: every job, long tests, acceptance steps, driver load) runs by
+  `workflow_dispatch` or a pushed `ci-full-*` tag — at phase closure and before every merge, in the public repository only (D-271). A
+  phase closes, and a branch merges, only on a green full run of that exact tree. Do not start
+  the full CI for documentation or other trivial commits; while it runs, work on something else.
 - `.github/workflows/focus.yml` (manual) re-runs only selected Windows builds, package tests and
   `#[ignored]` acceptance tests on a branch, to iterate on a CI failure without the full ~50-minute
   `ci.yml`. A focused run is **never** an acceptance result: before a phase counts as done or a
   branch is merged, a full `ci.yml` run on that exact tree must be green.
 
 - Work on feature branches; never push to a branch you were not asked to use.
-- Commit messages and PR descriptions in English. Do not commit secrets, datasets or samples.
+- Commit messages and PR descriptions in English. A phase commit's subject starts with the phase in
+  English, e.g. `Phase 9.5 (WP A): ...` or `Phase 8-11 (audit): ...` (earlier commits used the
+  Turkish word "faz"; they stay as they are). Do not commit secrets, datasets or samples.
 - Every commit message ends with the trailer
   `Co-Authored-By: Bekir <195922150+Bekir5959@users.noreply.github.com>`. Do **not** add `Claude-Session:` links to commit messages.

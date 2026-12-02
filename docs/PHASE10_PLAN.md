@@ -91,7 +91,7 @@ Phase 10 is run as two parallel lanes: **10a** (the driver itself, `driver/`) an
 | D-203 | **Port and client.** One server port `\OpenAvPort`, maximum one connection, security descriptor from `FltBuildDefaultSecurityDescriptor(FLT_PORT_ALL_ACCESS)` (SYSTEM and Administrators only). The connecting process (PID captured in the connect callback) becomes the client: its own section creations are passed through, it is protected automatically, and only it can change the mode or register protected PIDs. Disconnect resets the mode to `Audit` and clears the protected table: every entry belongs to the lifetime of the client that registered it. |
 | D-204 | **Handle protection.** `ObRegisterCallbacks` (process and thread types, pre-operation, create and duplicate): for handles opened to a protected process by another process from user mode, remove `PROCESS_TERMINATE`, `PROCESS_VM_WRITE`, `PROCESS_VM_OPERATION`, `PROCESS_CREATE_THREAD`, `PROCESS_SUSPEND_RESUME`, `PROCESS_SET_INFORMATION`, `PROCESS_DUP_HANDLE` (process) and `THREAD_TERMINATE`, `THREAD_SUSPEND_RESUME`, `THREAD_SET_CONTEXT`, `THREAD_SET_INFORMATION`, `THREAD_SET_LIMITED_INFORMATION`, `THREAD_IMPERSONATE`, `THREAD_DIRECT_IMPERSONATION` (thread). Kernel handles and the process's own handles are untouched. Protected set: a lock-free fixed table of 16 PIDs (CAS slots, any IRQL), entries removed in the process-exit notification before the PID can be reused. |
 | D-205 | **Wire protocol owned by 10b** (`crates/av-driver-proto`, agreed with 10b; its decisions D-210..D-219, `no_std`, no dependencies, fixed-size little-endian frames with explicit encode/decode and a fuzz target). The driver never casts a user buffer to a struct: every buffer from user mode is length-checked and decoded by the protocol crate. |
-| D-206 | **Altitude and load order.** Test altitude `328010` (FSFilter Anti-Virus range 320000–329999), not allocated by Microsoft; used only in the VM; a production altitude would be requested from Microsoft. Start type demand (`SERVICE_DEMAND_START`), never boot or system start, so a broken driver cannot prevent the VM from booting. |
+| D-206 | **Altitude and load order.** Test altitude `324570.7` (FSFilter Anti-Virus range 320000–329998; changed by D-232 from `328010`, which is Microsoft Defender's `WdFilter` altitude and made the load fail with an altitude collision), not allocated by Microsoft and not in its list of allocated altitudes; used only in the VM and on the disposable CI runner; **a production altitude must be requested from Microsoft before any release**. Start type demand (`SERVICE_DEMAND_START`), never boot or system start, so a broken driver cannot prevent the VM from booting. |
 | D-207 | **CI and signing.** The driver job runs on `windows-2022` (WDK present), builds the release driver, produces `openav.sys` + INF + catalog, signs them with a **throw-away self-signed test certificate generated in the job** (private key never leaves the runner, never stored), uploads the package and the public `.cer` as an artifact. It never runs `bcdedit`, `sc create`, `fltmc load` or any installer. |
 | D-208 | **VM procedure** (`driver/vm/*.ps1`): install (trust the test certificate in `LocalMachine\Root` + `TrustedPublisher`, install from INF, `fltmc load`), verify (`fltmc filters/instances`, smoke checks), uninstall (`fltmc unload`, INF uninstall, delete service key, remove files, remove the certificate by thumbprint), and a clean-state check that compares a snapshot of the relevant state taken before install with the state after uninstall and fails loudly on any difference. |
 | D-209 | Reserved for the ELAM/PPL/ETW-TI outcome (10b) or the registry-callback WP. |
@@ -128,7 +128,7 @@ A1 → (B1) → A2 → A3 → A4; 10b runs B1 first, then B2..B5. Each WP: commi
 
 ## 6. Acceptance (maintainer, in the VM)
 
-1. `driver/vm/install.ps1` installs and loads; `fltmc filters` lists `OpenAV` at 328010;
+1. `driver/vm/install.ps1` installs and loads; `fltmc filters` lists `OpenAVFilter` at 324570.7 (D-232);
    `fltmc instances` shows instances on the system volume.
 2. With the 10b client in `Audit`: starting `notepad.exe` and loading a DLL produce requests and
    are allowed; counters show no drops.
@@ -146,10 +146,11 @@ A1 → (B1) → A2 → A3 → A4; 10b runs B1 first, then B2..B5. Each WP: commi
 
 | Can | Cannot |
 |---|---|
-| Host tests of `av-driver-logic` (Linux, all CI) | Loading, unloading, any runtime behaviour in the kernel |
-| Build + clippy of `av-flt-sys`/`av-driver` for `x86_64-pc-windows-msvc` on `windows-2022` | Driver Verifier, stability, deadlocks |
-| INF validation with `infverif` from the runner's WDK, catalog creation (`inf2cat`), test signing | Interaction with Defender/other filters |
-| PowerShell parse check of the VM scripts | The VM scripts' effects |
+| Host tests of `av-driver-logic` (Linux, all CI) | Handle protection with the service (§6 step 5) |
+| Build + clippy of `av-flt-sys`/`av-driver` for `x86_64-pc-windows-msvc` on `windows-2022` | Driver Verifier, long-run stability, deadlocks (§6 step 6) |
+| INF validation with `infverif` from the runner's WDK, catalog creation (`inf2cat`), test signing | Interaction with third-party filters beyond the runner's Defender |
+| PowerShell parse check of the VM scripts | Any machine other than a disposable one |
+| Job `driver-load` (D-223): install, load, `verify.ps1`, §6 steps 2–4 with `av-cli driver` (`acceptance.ps1`), unload, uninstall, clean check — on the disposable runner, which ships with test signing on | |
 
 On the Linux development container none of the Windows-only crates can build (no WDK headers,
 no MSVC linker); this is stated in every commit report.
@@ -190,3 +191,21 @@ output over `fltKernel.h` (`driver/av-flt-sys`, generated into `OUT_DIR`, never 
 the "Planned: kernel driver …" sentence with that. CLAUDE.md §4: add the driver checks (§7 above).
 `docs/ARCHITECTURE.md`: replace "Planned, not yet in the tree: a Rust kernel driver …" with the
 same description and add `av-driver-proto` to the crate table (10b).
+
+## Handoff (2026-12-02, Phase 10 done except Driver Verifier)
+
+- **Done:**
+  - §6 steps 1–4 and 7 (run 64).
+  - §6 step 5: handle protection with the installed service. `service-acceptance.ps1`: enforce
+    denial, `taskkill /f` refused, audit and fail-open after the authorised stop, with no PID
+    left protected.
+  - §6 step 6: one hour of ordinary use with the installed service in enforce mode. `soak.ps1`,
+    CI job `driver-soak`.
+  - All of it is green in full `ci.yml` run 46780383452 (public repository, tree of `dev`
+    11155c7). The minifilter's service is named `OpenAVFilter` (D-272).
+- **Remaining:** Driver Verifier (`verifier /standard /driver openav.sys`, §6). It needs a
+  reboot of a VM that CI does not provide (D-268), so it stays a maintainer item in the
+  test-signing VM.
+- **Next:** the integration and the final audit (see `docs/PHASE9_5_PLAN.md`, Handoff).
+- **Open problems:** M-26 deferred (kernel change).
+- **Last audited commit:** unchanged; the Phase 10 work after the 8–11 audit is not audited yet.

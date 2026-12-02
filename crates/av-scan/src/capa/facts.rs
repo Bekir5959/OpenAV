@@ -24,6 +24,8 @@ use super::matcher::{FeatureSet, Key, Loc, Predicate};
 
 /// Minimum string length (capa `extract_*_strings(n=4)`).
 pub const MIN_STRING: usize = 4;
+/// A string of at least this many characters has the deadline asked before it is matched.
+pub const LONG_STRING: usize = 64 * 1024;
 
 /// The static file facts of a PE image (strings are streamed separately, see `scan_strings`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -47,7 +49,17 @@ pub enum PeFacts {
     DotNet,
     /// Not parseable as a PE image.
     NotPe(String),
+    /// A PE image whose import or export table is over the parsing bounds
+    /// ([`crate::pe::bounds`], D-248): not parsed, and the object is incomplete.
+    OverBound(String),
 }
+
+/// Most import facts (names with their variants) and most export facts taken from one image.
+/// The table bounds of [`crate::pe::bounds`] keep real tables far below both; the caps make
+/// the bound hold whatever the parser returns.
+pub const MAX_IMPORT_FACTS: usize = 4 * crate::pe::bounds::MAX_IMPORT_THUNKS;
+/// See [`MAX_IMPORT_FACTS`].
+pub const MAX_EXPORT_FACTS: usize = crate::pe::bounds::MAX_EXPORT_NAMES;
 
 fn ascii(s: &str) -> Option<&str> {
     s.is_ascii().then_some(s)
@@ -96,6 +108,11 @@ pub fn pe_facts(data: &[u8]) -> PeFacts {
 }
 
 fn pe_facts_inner(data: &[u8]) -> PeFacts {
+    // goblin's import and export walks are unbounded: checked first (D-248).
+    let table_bounds = crate::pe::bounds::check(data, true);
+    if let Some(why) = table_bounds.exports.or(table_bounds.imports) {
+        return PeFacts::OverBound(why);
+    }
     let mut opts = ParseOptions::default();
     opts.parse_attribute_certificates = false;
     opts.parse_resources = false;
@@ -134,7 +151,7 @@ fn pe_facts_inner(data: &[u8]) -> PeFacts {
                 .push((name.to_owned(), va(u64::from(s.virtual_address))));
         }
     }
-    for e in &pe.exports {
+    for e in pe.exports.iter().take(MAX_EXPORT_FACTS) {
         let Some(name) = e.name.and_then(ascii).filter(|n| !n.is_empty()) else {
             continue;
         };
@@ -182,6 +199,11 @@ fn pe_facts_inner(data: &[u8]) -> PeFacts {
                     }
                 };
                 let at = va(iat.wrapping_add((i as u64).wrapping_mul(entry_size)));
+                if facts.imports.len() >= MAX_IMPORT_FACTS {
+                    return PeFacts::OverBound(format!(
+                        "the import table gives more than {MAX_IMPORT_FACTS} import names"
+                    ));
+                }
                 for name in import_symbols(&module, &symbol) {
                     facts.imports.push((name, at));
                 }
@@ -351,8 +373,10 @@ fn strings_inner(
     {
         return Ok(());
     }
-    let mut check = |c: &Collector<'_>| {
-        if c.strings.is_multiple_of(4096) && !keep_going() {
+    // The deadline is asked every 4,096 strings and before every long string (one string is
+    // one pass of the combined regex set, whatever its length).
+    let mut check = |c: &Collector<'_>, next_len: usize| {
+        if (c.strings.is_multiple_of(4096) || next_len >= LONG_STRING) && !keep_going() {
             Err(StringsStopped::Deadline)
         } else {
             Ok(())
@@ -367,8 +391,8 @@ fn strings_inner(
         if len >= MIN_STRING {
             let run = data.get(i..i.saturating_add(len)).unwrap_or(&[]);
             let s = std::str::from_utf8(run).unwrap_or("");
+            check(c, s.len())?;
             c.visit(s, i)?;
-            check(c)?;
         }
         i = i.saturating_add(len.max(1));
     }
@@ -387,8 +411,8 @@ fn strings_inner(
         }
         let pairs = text.len();
         if pairs >= MIN_STRING {
+            check(c, text.len())?;
             c.visit(&text, i)?;
-            check(c)?;
             i = j;
         } else {
             i = i.saturating_add(1);

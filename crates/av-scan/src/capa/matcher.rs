@@ -12,6 +12,7 @@
 //! direction). Every evaluation step is counted against a work limit.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::OnceLock;
 
 /// Where a feature was found (capa `Address`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -91,6 +92,9 @@ pub enum Predicate {
     Substring(String),
     /// `re.search` with `DOTALL` (and `IGNORECASE` for `/i`).
     Regex(regex::Regex),
+    /// The same, compiled when it is first tested (the rules compiled into the program, whose
+    /// patterns the combined set has already compiled; D-241).
+    Deferred(DeferredRegex),
 }
 
 impl Predicate {
@@ -100,7 +104,36 @@ impl Predicate {
         match self {
             Self::Substring(needle) => s.contains(needle.as_str()),
             Self::Regex(re) => re.is_match(s),
+            Self::Deferred(re) => re.regex().is_some_and(|re| re.is_match(s)),
         }
+    }
+}
+
+/// A regex predicate that is compiled on first use, with the builder every regex predicate is
+/// compiled with ([`super::ruleset::compile_regex`]).
+#[derive(Debug)]
+pub struct DeferredRegex {
+    pattern: String,
+    compiled: OnceLock<Option<regex::Regex>>,
+}
+
+impl DeferredRegex {
+    /// A predicate for the Rust pattern `pattern`.
+    #[must_use]
+    pub const fn new(pattern: String) -> Self {
+        Self {
+            pattern,
+            compiled: OnceLock::new(),
+        }
+    }
+
+    /// The compiled regex; `None` when the pattern does not compile within the size limit (it
+    /// then matches nothing; a test compiles every pattern of the bundled rules).
+    #[must_use]
+    pub fn regex(&self) -> Option<&regex::Regex> {
+        self.compiled
+            .get_or_init(|| super::ruleset::compile_regex(&self.pattern).ok())
+            .as_ref()
     }
 }
 

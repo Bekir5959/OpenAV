@@ -131,21 +131,27 @@ pub unsafe extern "system" fn driver_entry(
 /// Undoes everything `driver_entry` set up, in reverse order; each step is idempotent, so it is
 /// used both for a failed load and for unload.
 fn teardown() {
-    // The port first: closing it disconnects the client, so no new request is sent; requests
-    // already waiting end with STATUS_PORT_DISCONNECTED and allow.
+    // The port first. Closing the server port only stops new connections; a client that is
+    // connected stays connected, so its port is closed explicitly (D-232): no new request is
+    // sent, requests already waiting end with STATUS_PORT_DISCONNECTED and allow, and no client
+    // port is left to keep the filter from unregistering.
     port::close();
+    port::disconnect_client();
     protect::unregister();
     unregister();
 }
 
 /// Unregisters the filter if it is registered. `FltUnregisterFilter` waits for outstanding
 /// operations and closes every instance, so after it returns no callback of ours runs any more.
+/// The handle stays in the driver state until then: callbacks the Filter Manager still runs
+/// during the unregistration (the port's disconnect callback) can use it.
 fn unregister() {
-    let filter = state::take_filter();
+    let filter = state::claim_unregister();
     if !filter.is_null() {
         // SAFETY: `filter` came from FltRegisterFilter and is unregistered exactly once (the
-        // handle was swapped out of the static atomically).
+        // unregistration was claimed atomically, and only the claimant gets the handle).
         unsafe { FltUnregisterFilter(filter) };
+        state::clear_filter();
     }
 }
 

@@ -12,7 +12,11 @@ This directory is its own Cargo workspace (D-200):
 | `av-driver-logic` | lib, `no_std`, no FFI | Every decision (volumes, decision points, policy and fail-open rule, in-flight bound, client cell, protected PIDs, handle rights, counters); tested on the host |
 
 `openav.inf` installs the driver as a demand-start file-system minifilter at the test altitude
-328010 (D-206).
+324570.7 (D-206, D-232). The altitude is **not allocated by Microsoft**: it was chosen so that it
+does not collide with an allocated one (the first choice, 328010, is Microsoft Defender's
+`WdFilter`, and the driver did not load next to it). A release needs an altitude requested from
+Microsoft. The text is defined in `av-driver-logic/src/altitude.rs`, `openav.inf` and
+`vm/common.ps1`; a test keeps the three in step.
 
 ## Build
 

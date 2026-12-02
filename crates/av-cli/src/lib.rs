@@ -29,6 +29,7 @@ pub mod driver;
 pub mod fuzzy;
 pub mod hashdb;
 pub mod memscan;
+pub mod net;
 pub mod quarantine;
 pub mod ransom;
 pub mod recover;
@@ -64,6 +65,10 @@ pub struct EngineOptions {
     pub icon_references: Option<PathBuf>,
     /// Scan limits.
     pub limits: ScanLimits,
+    /// The fast execute-time profile of the driver dispatcher (Phase 9.5 WP C): hashes,
+    /// signers, YARA and ML; no emulation, capability rules, fuzzy families or icon matching
+    /// (the deep scan follows as a late result).
+    pub exec_profile: bool,
 }
 
 impl Default for EngineOptions {
@@ -77,6 +82,7 @@ impl Default for EngineOptions {
             fuzzy_families: None,
             icon_references: None,
             limits: ScanLimits::default(),
+            exec_profile: false,
         }
     }
 }
@@ -163,7 +169,7 @@ pub fn build_engine_with_ml(opts: &EngineOptions, ml: Option<MlModels>) -> Resul
         None => HashDb::new(),
         Some(p) => load_hashdb(p, DbKind::Clean, "clean-hash list")?,
     };
-    let config = EngineConfig {
+    let mut config = EngineConfig {
         limits: opts.limits.clone(),
         signers: load_signers(opts.signers.as_deref())?,
         // RAR containers go to `av-rar-worker` next to this executable, never one found on PATH
@@ -188,6 +194,12 @@ pub fn build_engine_with_ml(opts: &EngineOptions, ml: Option<MlModels>) -> Resul
         }),
         ..EngineConfig::default()
     };
+    if opts.exec_profile {
+        config.emulation = None;
+        config.capabilities = EngineConfig::default().capabilities;
+        config.fuzzy_families = EngineConfig::default().fuzzy_families;
+        config.icon_references = EngineConfig::default().icon_references;
+    }
     // The OS trust provider is never replaced here (D-64, decision §6.7).
     Engine::new(config, rules, hashdb)
         .map(|engine| engine.with_clean_hashdb(clean))
@@ -270,7 +282,7 @@ pub fn check_rules(dir: &Path) -> Result<Vec<String>, String> {
 }
 
 /// The load report of a capa rule set (D-114): counts, every skipped rule with its first
-/// reason, and the number of skipped rules per reason.
+/// reason, the number of skipped rules per reason, and the notes about the set as a whole.
 #[must_use]
 pub fn capa_report_lines(set: &CapaRules, dir: &Path) -> Vec<String> {
     let r = set.report();
@@ -295,6 +307,9 @@ pub fn capa_report_lines(set: &CapaRules, dir: &Path) -> Vec<String> {
     }
     for (category, n) in r.skipped_by_category() {
         lines.push(format!("SKIPPED {n:>4} {category}"));
+    }
+    for note in &r.notes {
+        lines.push(format!("NOTE {note}"));
     }
     lines
 }
@@ -562,16 +577,29 @@ fn error_record(path: String, error: String) -> FileRecord {
 /// path may be a symlink, junction or other reparse point. The real-time watcher uses this
 /// because its paths come from change events that an attacker can race; the on-demand scan
 /// already refuses links while walking.
-fn open_for_scan(path: &Path, no_follow: bool) -> std::io::Result<File> {
-    if no_follow {
-        av_fs::open_file_no_follow(path, false)
-            .map_err(|e| std::io::Error::other(e.to_string()))?
-            .file()
-            .try_clone()
+///
+/// With `expect` (which implies `no_follow`), the opened object must also have this identity:
+/// the caller was told which file is meant, not only where it was.
+fn open_for_scan(
+    path: &Path,
+    no_follow: bool,
+    expect: Option<av_fs::FileId>,
+) -> std::io::Result<File> {
+    if no_follow || expect.is_some() {
+        let opened = av_fs::open_file_no_follow(path, false)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        if expect.is_some_and(|id| id != opened.id()) {
+            return Err(std::io::Error::other(IDENTITY_MISMATCH));
+        }
+        opened.file().try_clone()
     } else {
         File::open(path)
     }
 }
+
+/// The error of a scan whose file is not the one the requester identified.
+pub(crate) const IDENTITY_MISMATCH: &str =
+    "the file at the path is not the file that was requested (file id mismatch)";
 
 fn scan_path(
     engine: &Engine,
@@ -580,6 +608,7 @@ fn scan_path(
     display: String,
     is_stream: bool,
     no_follow: bool,
+    expect: Option<av_fs::FileId>,
 ) -> FileRecord {
     let started = Instant::now();
     let name = if is_stream {
@@ -590,7 +619,7 @@ fn scan_path(
             .unwrap_or_default()
     };
     let parent = path.parent().map(|p| p.to_string_lossy().into_owned());
-    let scanned = open_for_scan(path, no_follow && !is_stream)
+    let scanned = open_for_scan(path, no_follow && !is_stream, expect)
         .and_then(|file| engine.scan_file(scanner, &name, &file, Some(path), parent.as_deref()));
     let record = match scanned {
         Err(e) => error_record(display, e.to_string()),
@@ -624,6 +653,7 @@ pub(crate) fn scan_target(
         display.clone(),
         false,
         no_follow,
+        None,
     ));
     // The main stream was opened without following links; streams are listed and opened by
     // path. In watch mode refuse a path that is (now) a link, which narrows the swap window
@@ -668,6 +698,7 @@ pub(crate) fn scan_target(
                     stream_display,
                     true,
                     no_follow,
+                    None,
                 ));
             }
         }

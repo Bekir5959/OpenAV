@@ -6,8 +6,10 @@
 ;;; Layout follows Microsoft's minifilter sample INFs (Windows-driver-samples, avscan.inf) in the
 ;;; form for Windows 10 (files in %windir%\system32\drivers, Instances under the service key).
 ;;; Demand start only (D-206): a broken driver can never stop the VM from booting.
-;;; The altitude 328010 lies in the FSFilter Anti-Virus range but is NOT allocated by Microsoft;
-;;; it is used only in the test VM.
+;;; The altitude 324570.7 lies in the FSFilter Anti-Virus range but is NOT allocated by Microsoft;
+;;; it was chosen not to collide with an allocated altitude (the first test altitude was Microsoft
+;;; Defender's WdFilter) and is used only in the test VM and on the disposable CI runner (D-232).
+;;; A release needs an altitude allocated by Microsoft.
 
 [Version]
 Signature   = "$Windows NT$"
@@ -72,10 +74,10 @@ openav.sys = 1,,
 [Strings]
 ProviderString     = "OpenAV project (test build)"
 ServiceDescription = "OpenAV minifilter (test-signing VM only)"
-ServiceName        = "OpenAV"
+ServiceName        = "OpenAVFilter"
 DriverName         = "openav"
 DiskId1            = "OpenAV driver package"
 DefaultInstance    = "OpenAV Instance"
 Instance1.Name     = "OpenAV Instance"
-Instance1.Altitude = "328010"
+Instance1.Altitude = "324570.7"
 Instance1.Flags    = 0x0               ; automatic attachment; InstanceSetup declines unwanted volumes

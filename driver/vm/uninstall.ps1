@@ -15,7 +15,12 @@ if ($thumbprint -notmatch '^[0-9A-F]{40}$') { throw "Bad thumbprint file: '$thum
 
 # 1. Unload (also detaches every instance).
 if (Test-FilterLoaded) {
-    $r = Invoke-Checked 'fltmc.exe' @('unload', $ServiceName)
+    # With a time limit: an unload that waits for a client port that is never closed would
+    # otherwise block this script (and a CI job) for as long as it is allowed to run.
+    $log = Join-Path ([IO.Path]::GetTempPath()) "openav-uninstall-unload-$PID"
+    $r = Invoke-WithTimeout 'fltmc.exe' @('unload', $ServiceName) 300 $log
+    Remove-Item -Force "$log.out", "$log.err" -ErrorAction SilentlyContinue
+    if ($r.TimedOut) { throw 'fltmc unload did not finish within 300 s; the filter is still loaded (is a client still connected?). Nothing was removed.' }
     if ($r.Code -ne 0) { throw "fltmc unload failed ($($r.Code)): $($r.Output)" }
     Write-Output 'Filter unloaded.'
 } else {

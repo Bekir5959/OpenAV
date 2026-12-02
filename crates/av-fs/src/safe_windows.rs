@@ -47,7 +47,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::{OVERLAPPED, OVERLAPPED_0, OVERLAPPED_0_0};
 use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 
-use crate::handle::final_path;
+use crate::handle::{final_nt_path, final_path};
 use crate::safe::{FileId, OpenError};
 use crate::winpath;
 
@@ -233,10 +233,10 @@ pub(crate) fn file_id(file: &File) -> io::Result<FileId> {
         )
     };
     if ok != 0 {
-        return Ok(FileId {
-            volume: info.VolumeSerialNumber,
-            index: u128::from_le_bytes(info.FileId.Identifier),
-        });
+        return Ok(FileId::from_file_id_info(
+            info.VolumeSerialNumber,
+            info.FileId.Identifier,
+        ));
     }
     let mut basic = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: the handle is live for the duration of the call; `basic` is a writable
@@ -258,12 +258,33 @@ pub(crate) fn file_id(file: &File) -> io::Result<FileId> {
 /// with `GetLongPathNameW` and compared again. That call only translates names component by
 /// component; it does not resolve junctions or symbolic links, so a link anywhere in the path
 /// still produces a different final path and is refused.
+///
+/// A path through `GLOBALROOT` (`\\?\GLOBALROOT\Device\HarddiskVolume4\…`, how the minifilter's
+/// NT names are opened) is compared with the handle's NT device name instead. The rule is the
+/// same: only a path that already is the final name passes, so a junction, a symbolic link or an
+/// object-manager link (`\??\C:`, `\Device\BootDevice`) anywhere in it is refused. The returned
+/// path is the drive-letter form in both cases.
 fn check_final(file: &File, expected: &[u16]) -> Result<PathBuf, OpenError> {
     let actual = final_path(file)?;
-    let actual_w = to_wide(actual.as_os_str());
-    if winpath::same_path(&actual_w, expected)
-        || long_path(expected).is_some_and(|long| winpath::same_path(&actual_w, &long))
-        || long_parent(expected).is_some_and(|long| winpath::same_path(&actual_w, &long))
+    // The handle's name in the form of the requested path: with a drive letter, or — for a path
+    // through `GLOBALROOT` — as an NT device name, which the drive-letter form never equals.
+    let by_device = winpath::global_root_nt(expected).is_some();
+    let actual_w = if by_device {
+        to_wide(final_nt_path(file)?.as_os_str())
+    } else {
+        to_wide(actual.as_os_str())
+    };
+    let same = |candidate: &[u16]| {
+        let candidate = if by_device {
+            winpath::global_root_nt(candidate)
+        } else {
+            Some(candidate)
+        };
+        candidate.is_some_and(|c| winpath::same_path(&actual_w, c))
+    };
+    if same(expected)
+        || long_path(expected).is_some_and(|long| same(&long))
+        || long_parent(expected).is_some_and(|long| same(&long))
     {
         Ok(actual)
     } else {

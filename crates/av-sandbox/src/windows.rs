@@ -229,8 +229,9 @@ fn acl_equal(a: *const ACL, b: *const ACL) -> bool {
     sa == sb
 }
 
-/// Quotes one argument by the MSVC `argv` rules.
-fn quote(arg: &OsStr, out: &mut Vec<u16>) {
+/// Quotes one argument by the MSVC `argv` rules (quotes inside are escaped, backslashes before
+/// a quote and at the end of a quoted argument are doubled) and appends it to `out`.
+pub fn quote(arg: &OsStr, out: &mut Vec<u16>) {
     let units: Vec<u16> = arg.encode_wide().collect();
     let needs = units.is_empty()
         || units
@@ -486,14 +487,36 @@ impl Drop for AttributeList {
     }
 }
 
+/// Names the step of a start that failed: the text of an OS error ("The system cannot find the
+/// file specified") does not say which of the objects a start touches was meant.
+fn step(what: impl FnOnce() -> String) -> impl FnOnce(io::Error) -> io::Error {
+    move |e| io::Error::new(e.kind(), format!("{}: {e}", what()))
+}
+
+/// One start at a time per process. The first start of a profile creates it
+/// (`CreateAppContainerProfile`) and the first process of a container creates the container's
+/// named-object directory. Windows does not document what a second thread sees that derives
+/// the same profile's SID and creates a process while that is still going on; when three
+/// threads started the first process of a new profile at once, one start failed with "file
+/// not found". Starts are rare (a worker lives for many scans), so they simply queue.
+static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub(crate) fn spawn(cmd: &SandboxCommand, policy: &SandboxPolicy) -> io::Result<SandboxedChild> {
+    // A poisoned lock only means another start panicked; the lock guards no data.
+    let _starting = STARTING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let sid = profile_sid(&policy.profile)?;
     let rx = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
     for dir in &policy.read_dirs {
-        grant(dir, sid.0, rx)?;
+        grant(dir, sid.0, rx).map_err(step(|| {
+            format!("granting read access to {}", dir.display())
+        }))?;
     }
     for dir in &policy.write_dirs {
-        grant(dir, sid.0, rx | FILE_GENERIC_WRITE | DELETE)?;
+        grant(dir, sid.0, rx | FILE_GENERIC_WRITE | DELETE).map_err(step(|| {
+            format!("granting write access to {}", dir.display())
+        }))?;
     }
     let (child_in, parent_in) = pipe()?;
     let (parent_out, child_out) = pipe()?;
@@ -568,7 +591,14 @@ pub(crate) fn spawn(cmd: &SandboxCommand, policy: &SandboxPolicy) -> io::Result<
         )
     };
     if ok == 0 {
-        return Err(io::Error::last_os_error());
+        return Err(step(|| {
+            format!(
+                "CreateProcessW for {} in AppContainer {} (current directory {})",
+                cmd.program.display(),
+                policy.profile,
+                cmd.current_dir.display()
+            )
+        })(io::Error::last_os_error()));
     }
     let process = owned(pi.hProcess)?;
     let thread = owned(pi.hThread)?;

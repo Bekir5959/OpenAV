@@ -73,6 +73,45 @@ fn pool_scans_with_compiled_in_definitions() {
     assert_ne!(pool.fingerprint(), [0; 32]);
 }
 
+/// D-258: a worker that saw a non-clean file is not reused; clean files keep their worker.
+#[test]
+fn a_worker_is_not_reused_after_a_detection() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let tmp = tempfile::tempdir().unwrap();
+    let pool = WorkerPool::new(spec(worker(tmp.path()), vec!["serve".into()], tmp.path())).unwrap();
+    assert_eq!(
+        pool.scan("a.txt", b"hello").unwrap().verdict,
+        Verdict::Clean
+    );
+    let started0 = pool.started.load(Relaxed);
+    assert_eq!(
+        pool.scan("b.txt", b"world").unwrap().verdict,
+        Verdict::Clean
+    );
+    assert_eq!(
+        pool.started.load(Relaxed),
+        started0,
+        "clean files reuse the worker"
+    );
+    assert_eq!(pool.discarded.load(Relaxed), 0);
+    let r = pool.scan("eicar.com", &av_testkit::eicar()).unwrap();
+    assert_eq!(r.verdict, Verdict::Malicious);
+    assert_eq!(
+        pool.discarded.load(Relaxed),
+        1,
+        "the worker that saw the detection is retired"
+    );
+    assert_eq!(
+        pool.scan("c.txt", b"again").unwrap().verdict,
+        Verdict::Clean
+    );
+    assert_eq!(
+        pool.started.load(Relaxed),
+        started0 + 1,
+        "a fresh worker scans the next file"
+    );
+}
+
 #[test]
 fn worker_loads_a_definition_set() {
     let tmp = tempfile::tempdir().unwrap();
@@ -144,7 +183,12 @@ fn a_worker_that_cannot_build_its_engine_fails_to_start() {
         tmp.path(),
     ))
     .unwrap_err();
-    assert!(matches!(e, WorkerError::Start(_)), "{e}");
+    // The refusal is the worker's own (it ran, in its sandbox, and names the manifest it could
+    // not read): a launcher that failed to start the program at all is a different error.
+    assert!(
+        matches!(&e, WorkerError::Start(m) if m.contains("no-such-set") && m.contains("manifest.bin")),
+        "{e}"
+    );
 }
 
 /// A fake worker that reports ready and then never answers: the scan deadline kills it.
@@ -187,4 +231,112 @@ fn a_lying_worker_is_a_protocol_error() {
     let pool = WorkerPool::new(s).unwrap();
     let e = pool.scan("x", b"data").unwrap_err();
     assert!(matches!(e, WorkerError::Protocol(_)), "{e}");
+}
+
+/// Phase 9.5 WP 0: the rules alone over a memory chunk; a worker is reused only after a
+/// complete chunk without a match.
+#[test]
+fn match_runs_the_rules_and_follows_the_reuse_rule() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let tmp = tempfile::tempdir().unwrap();
+    let pool = WorkerPool::new(spec(worker(tmp.path()), vec!["serve".into()], tmp.path())).unwrap();
+    let quiet = pool
+        .match_bytes(
+            "pid 1 region 0x1000",
+            b"nothing here",
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    assert!(quiet.complete);
+    assert!(quiet.signals.is_empty());
+    assert_eq!(
+        pool.discarded.load(Relaxed),
+        0,
+        "a quiet chunk keeps the worker"
+    );
+    let hit = pool
+        .match_bytes(
+            "pid 1 region 0x2000",
+            &av_testkit::eicar(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    let (signals, status) = hit.to_signals();
+    assert_eq!(status, av_core::ScanStatus::Complete);
+    assert!(
+        signals
+            .iter()
+            .any(|s| s.direction == av_core::Direction::Malicious
+                && s.source == av_core::SignalSource::Yara),
+        "{signals:?}"
+    );
+    assert_eq!(
+        pool.discarded.load(Relaxed),
+        1,
+        "a match retires the worker"
+    );
+}
+
+/// A `Match` has its own deadline, independent of the scan deadline: a hung worker is killed
+/// when it passes.
+#[cfg(unix)]
+#[test]
+fn a_hung_match_is_killed_at_its_own_deadline() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = "printf '\\041\\000\\000\\000\\001'; head -c 32 /dev/zero; sleep 30";
+    let mut s = spec(
+        PathBuf::from("/bin/sh"),
+        vec!["-c".into(), script.into()],
+        tmp.path(),
+    );
+    s.command.env.push(("PATH".into(), "/usr/bin:/bin".into()));
+    // The scan deadline is long; the match deadline alone must end the call.
+    s.scan_timeout = Duration::from_secs(60);
+    let pool = WorkerPool::new(s).unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(
+        pool.match_bytes("pid 1 region 0x1000", b"data", Duration::from_millis(300))
+            .unwrap_err(),
+        WorkerError::Timeout
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(pool.discarded.load(std::sync::atomic::Ordering::Relaxed), 1);
+}
+
+/// Phase 9.5 WP C: a pre-warmed pool knows its workers' pids, serves `scan_idle` only from
+/// idle workers and fails at once when none is idle.
+#[test]
+fn a_warm_pool_knows_its_workers_and_never_starts_one_for_scan_idle() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let tmp = tempfile::tempdir().unwrap();
+    let pool = WorkerPool::new(spec(worker(tmp.path()), vec!["serve".into()], tmp.path())).unwrap();
+    pool.warm(2).unwrap();
+    assert_eq!(pool.idle_count(), 2);
+    assert_eq!(pool.started.load(Relaxed), 2);
+    assert!(!pool.owns(std::process::id()));
+    let pids = pool.pids();
+    assert_eq!(pids.len(), 2);
+    assert!(pids.iter().all(|p| pool.owns(*p)));
+    // A detection retires its worker; the other one serves, then none is idle.
+    let r = pool.scan_idle("eicar.com", &av_testkit::eicar()).unwrap();
+    assert_eq!(r.verdict, Verdict::Malicious);
+    assert_eq!(pool.idle_count(), 1);
+    let r = pool.scan_idle("eicar.com", &av_testkit::eicar()).unwrap();
+    assert_eq!(r.verdict, Verdict::Malicious);
+    assert_eq!(pool.idle_count(), 0);
+    assert!(pool.pids().is_empty(), "retired workers leave the set");
+    assert!(matches!(
+        pool.scan_idle("a.txt", b"hello"),
+        Err(WorkerError::Failed(_))
+    ));
+    assert_eq!(
+        pool.started.load(Relaxed),
+        2,
+        "no worker was started for scan_idle"
+    );
+    pool.warm(1).unwrap();
+    assert_eq!(
+        pool.scan_idle("a.txt", b"hello").unwrap().verdict,
+        Verdict::Clean
+    );
 }

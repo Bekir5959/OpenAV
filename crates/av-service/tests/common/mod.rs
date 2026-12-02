@@ -23,19 +23,11 @@ use av_update::release::{describe_artefact, generate_signing_key, sign_manifest}
 use av_update::{ArtefactKind, Keyset, Manifest};
 use ed25519_dalek::SigningKey;
 
-/// The `av-worker` program Cargo built next to the test binaries (`cargo test --workspace`
-/// builds it; with `-p av-service` build it first: `cargo build -p av-worker`).
+/// The `av-worker` program Cargo built for this profile (`cargo test --workspace` builds it;
+/// with `-p av-service` build it first: `cargo build -p av-worker`). A missing program fails
+/// the test.
 pub fn worker_built() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let profile_dir = exe.parent().and_then(Path::parent).unwrap();
-    let path = profile_dir.join(format!("av-worker{}", std::env::consts::EXE_SUFFIX));
-    assert!(
-        path.is_file(),
-        "the worker program {} is missing: build it with `cargo build -p av-worker` \
-         (`cargo test --workspace` does)",
-        path.display()
-    );
-    path
+    av_testkit::built_program("av-worker")
 }
 
 /// A unique IPC endpoint for one test (the production pipe name is fixed on Windows). Unique
@@ -62,6 +54,10 @@ pub struct Install {
     pub endpoint: Endpoint,
     pub signer: SigningKey,
     pub keyset: Keyset,
+    /// The guard's event source (Phase 9.5 WP A tests); `None`: the platform sensor.
+    pub guard_sensor: Option<av_service::guard::SensorFactory>,
+    /// The driver's port (Phase 9.5 WP C tests); `None`: the platform port.
+    pub driver_port: Option<av_service::driver::PortFactory>,
 }
 
 impl Install {
@@ -83,6 +79,8 @@ impl Install {
             endpoint,
             signer,
             keyset,
+            guard_sensor: None,
+            driver_port: None,
         }
     }
 
@@ -106,6 +104,8 @@ impl Install {
             root_keyset: Some(self.keyset.clone()),
             worker_program: Some(self.worker.clone()),
             scm_names: None,
+            guard_sensor: self.guard_sensor.clone(),
+            driver_port: self.driver_port.clone(),
         }
     }
 

@@ -5,6 +5,11 @@
 //! * DACL [`PIPE_SDDL`]: protected (no inheritance), SYSTEM and Administrators full access,
 //!   interactive users read/write (the session agent and an unelevated CLI can read status);
 //!   everyone else, including network logons, is denied. `PIPE_REJECT_REMOTE_CLIENTS` as well.
+//!   Interactive users get an **explicit** mask without `FILE_CREATE_PIPE_INSTANCE`:
+//!   the generic write right (`GW`) would include it — it has the
+//!   value of `FILE_APPEND_DATA` — and let any interactive user create further server
+//!   instances of the service's pipe and answer its clients (D-230). Clients therefore open
+//!   the pipe with [`CLIENT_ACCESS`], never with `GENERIC_WRITE`.
 //! * The first instance is created with `FILE_FLAG_FIRST_PIPE_INSTANCE`: if any process created
 //!   the name first, the bind fails (squatting) instead of silently becoming a second instance.
 //! * Clients open the pipe with `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`, so the server
@@ -24,8 +29,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE,
-    HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+    ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, HANDLE,
+    INVALID_HANDLE_VALUE, LocalFree,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -35,7 +40,7 @@ use windows_sys::Win32::Security::{
     TOKEN_USER, TokenGroups, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FlushFileBuffers, OPEN_EXISTING,
+    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_WRITE_DATA, FlushFileBuffers, OPEN_EXISTING,
     PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
 };
 use windows_sys::Win32::System::Pipes::{
@@ -51,8 +56,14 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::{BindError, Endpoint, PeerInfo};
 
-/// The pipe's security descriptor.
-pub const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)";
+/// The pipe's security descriptor. The interactive-user mask `0x12019b` is
+/// `FILE_GENERIC_READ | FILE_GENERIC_WRITE` without `FILE_CREATE_PIPE_INSTANCE` (`0x4`):
+/// read/write data, attributes and extended attributes, `READ_CONTROL`, `SYNCHRONIZE`.
+pub const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12019b;;;IU)";
+/// The access a client asks for: read (`GENERIC_READ`) and `FILE_WRITE_DATA`. Not
+/// `GENERIC_WRITE`, which asks for `FILE_CREATE_PIPE_INSTANCE` too and is refused to
+/// interactive users.
+pub const CLIENT_ACCESS: u32 = GENERIC_READ | FILE_WRITE_DATA;
 const BUFFER: u32 = 64 * 1024;
 
 fn wide(s: &str) -> Vec<u16> {
@@ -211,7 +222,7 @@ pub(crate) fn connect(endpoint: &Endpoint, timeout: Duration) -> io::Result<Conn
         let h = unsafe {
             CreateFileW(
                 name.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
+                CLIENT_ACCESS,
                 0,
                 std::ptr::null(),
                 OPEN_EXISTING,
@@ -467,6 +478,108 @@ mod tests {
         let me = process_identity(std::process::id()).unwrap();
         assert_eq!(me.image, std::env::current_exe().unwrap());
         assert!(me.user.starts_with("S-1-"));
+    }
+
+    /// The allow entries (trustee SID, access mask) in the DACL of the pipe instance `h`, as
+    /// the system stored them.
+    fn dacl_of(h: HANDLE) -> Vec<(String, u32)> {
+        use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
+        use windows_sys::Win32::Security::{
+            ACCESS_ALLOWED_ACE, ACL, DACL_SECURITY_INFORMATION, GetAce,
+        };
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut sd: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `h` is an open pipe handle with READ_CONTROL; owner, group and SACL are not
+        // requested (null); `dacl` and `sd` are valid out-pointers. `dacl` points into `sd`.
+        let status = unsafe {
+            GetSecurityInfo(
+                h,
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        assert_eq!(status, 0, "GetSecurityInfo");
+        assert!(!dacl.is_null(), "the pipe has a DACL");
+        // SAFETY: `dacl` is a valid ACL inside the descriptor `sd`, which is alive.
+        let count = u32::from(unsafe { (*dacl).AceCount });
+        let mut out = Vec::new();
+        for i in 0..count {
+            let mut ace: *mut c_void = std::ptr::null_mut();
+            // SAFETY: `dacl` is valid and `i` is below its entry count.
+            assert_ne!(unsafe { GetAce(dacl, i, &mut ace) }, 0);
+            let ace = ace.cast::<ACCESS_ALLOWED_ACE>();
+            // SAFETY: GetAce returned a pointer to an entry inside the ACL; every entry
+            // starts with an ACE_HEADER, and an access-allowed entry (type 0) has the
+            // ACCESS_ALLOWED_ACE layout with the SID starting at `SidStart`.
+            let (kind, mask, sid) = unsafe {
+                (
+                    (*ace).Header.AceType,
+                    (*ace).Mask,
+                    (&raw mut (*ace).SidStart).cast::<c_void>(),
+                )
+            };
+            assert_eq!(kind, 0, "only access-allowed entries");
+            out.push((sid_string(sid).unwrap(), mask));
+        }
+        // SAFETY: `sd` was allocated by GetSecurityInfo with LocalAlloc and is freed once.
+        unsafe { LocalFree(sd) };
+        out
+    }
+
+    /// D-230: nobody but SYSTEM and Administrators may create a further server instance of
+    /// the service's pipe. The DACL the system stored on a real instance gives interactive
+    /// users read and write of data without `FILE_CREATE_PIPE_INSTANCE`, and what a client
+    /// asks for fits into that mask (a client asking for `GENERIC_WRITE` would be refused).
+    #[test]
+    fn interactive_users_cannot_create_pipe_instances() {
+        /// The right to create a further server instance of a pipe.
+        const FILE_CREATE_PIPE_INSTANCE: u32 = 0x0004;
+        /// What interactive users get.
+        const INTERACTIVE_ACCESS: u32 = 0x0012_019b;
+        const FILE_ALL_ACCESS: u32 = 0x001f_01ff;
+        const GENERIC_ALL: u32 = 0x1000_0000;
+        const FILE_GENERIC_READ: u32 = 0x0012_0089;
+        const FILE_GENERIC_WRITE: u32 = 0x0012_0116;
+        let name = Endpoint(format!(r"\\.\pipe\OpenAV.Test.Acl.{}", std::process::id()));
+        let server = Server::bind(&name).unwrap();
+        let pending = server.pending.lock().unwrap();
+        let entries = dacl_of(pending.as_ref().unwrap().as_raw_handle());
+        assert_eq!(entries.len(), 3, "{entries:?}");
+        for (sid, mask) in &entries {
+            match sid.as_str() {
+                // SYSTEM and BUILTIN\Administrators: everything.
+                "S-1-5-18" | "S-1-5-32-544" => {
+                    assert!(
+                        *mask == FILE_ALL_ACCESS || *mask == GENERIC_ALL,
+                        "{sid}: {mask:#x}"
+                    );
+                }
+                // INTERACTIVE: read and write, never a new instance.
+                "S-1-5-4" => assert_eq!(*mask, INTERACTIVE_ACCESS, "{sid}: {mask:#x}"),
+                other => panic!("unexpected trustee {other} ({mask:#x})"),
+            }
+        }
+        assert_eq!(INTERACTIVE_ACCESS & FILE_CREATE_PIPE_INSTANCE, 0);
+        assert_eq!(
+            INTERACTIVE_ACCESS,
+            (FILE_GENERIC_READ | FILE_GENERIC_WRITE) & !FILE_CREATE_PIPE_INSTANCE
+        );
+        // The generic write right is exactly what must not be granted or asked for.
+        assert_ne!(FILE_GENERIC_WRITE & FILE_CREATE_PIPE_INSTANCE, 0);
+        let asked = FILE_GENERIC_READ | FILE_WRITE_DATA;
+        assert_eq!(CLIENT_ACCESS, GENERIC_READ | FILE_WRITE_DATA);
+        assert_eq!(
+            asked & !INTERACTIVE_ACCESS,
+            0,
+            "a client's request is granted"
+        );
+        assert!(PIPE_SDDL.contains(&format!("(A;;{INTERACTIVE_ACCESS:#x};;;IU)")));
+        assert!(!PIPE_SDDL.contains("GW"));
     }
 
     #[test]
