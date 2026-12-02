@@ -131,6 +131,7 @@ Resolve-DnsName openav-test.example                  # NXDOMAIN is fine: the que
 
 ## J. Known limits of this build
 
+- **Local sandbox analysis:** Windows Sandbox (`av-cli detonate --sandbox windows`) and the local CAPE VM (`tools/windows/cape-vm/`) are tested by the procedure in `docs/WSB_PLAN.md` §6 and the CAPE VM README, not in this list.
 - **Remote analysis:** CAPE detonation and the AI analyst are configured from the command line (`av-cli consent`, `detonate`, `analyze`): they need an endpoint configuration with your own server (D-317).
 - **Command line only (D-317):** restoring or undeleting files and identifying a ransomware family (`av-cli recover`), live network watch and containment (`av-cli net watch`, `contain`), and a memory scan of one process (`av-cli memscan`). The app's Boot records check reads disk 0 only.
 - **Shared computers:** findings are visible to every user of the app on the same PC (T-412). From the integration branch on, another user's scan cannot be paused or stopped (audit A-3).

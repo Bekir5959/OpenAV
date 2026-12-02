@@ -1,9 +1,18 @@
-# Session D status — local detonation in Windows Sandbox
+# Session D status — local dynamic analysis (Windows Sandbox, local CAPE VM)
 
-Plan: `docs/WSB_PLAN.md`. Branch: `wsb` (from `integration`). Decisions D-420..D-426, threats
-T-460..T-466 (`docs/THREAT_MODEL.md` §3.45).
+Plan: `docs/WSB_PLAN.md` (WP1–WP4). Branch: `wsb` (from `integration`). Decisions D-420..D-428,
+threats T-460..T-470 (`docs/THREAT_MODEL.md` §3.45), research `docs/RESEARCH.md` §8.
 
 ## Work done
+
+- WP1 — `av_detonate::backend`: `BackendKind` (`cape` | `windows-sandbox`), `PreflightReport`,
+  `DetonationRequest`, `DetonationSummary` (D-427); `[detonation] backend`; `av-cli detonate
+  --preflight`; memory/disk checks for Windows Sandbox.
+- WP3 — `tools/windows/cape-vm/`: resumable PowerShell setup of a Hyper-V Ubuntu 24.04 VM with
+  nested KVM and CAPEv2 on an internal switch, guest checklist, isolation check (D-428); CI step
+  `PowerShell tools parse` (`tools/windows/check-scripts.ps1`) in `quick.yml` and `ci.yml`.
+
+The Windows Sandbox backend (now WP2) was built first as sub-packages A–C:
 
 - WP A — `av_detonate::wsb::{config, job, result, signals}`: `.wsb` generation (network off by
   default, read-only input, writable output, vGPU/clipboard/audio/video/printer off,
@@ -18,7 +27,8 @@ T-460..T-466 (`docs/THREAT_MODEL.md` §3.45).
   terminate), runner (consent `local-sandbox`, run directory, wait with timeout and output cap,
   always close, no-follow read, analysis-log records); `av-cli detonate --sandbox windows`,
   `[wsb]` configuration section, `consent grant|revoke local-sandbox [--networking]`.
-- WP D — DECISIONS, THREAT_MODEL, COVERAGE, PRIVACY, ARCHITECTURE, TESTING §31.
+- WP4 — DECISIONS, THREAT_MODEL, RESEARCH §8, COVERAGE, PRIVACY, ARCHITECTURE, TESTING §31,
+  INSTALL §5b, END_USER_TESTS.
 
 ## Checks run locally (Linux)
 
@@ -30,7 +40,7 @@ dependencies of `av-detonate` are `av-behavior`, `av-fs` and `windows-sys`, all 
 
 ## CI request
 
-Tip: `89b06ee` on `wsb` (code); later commits on `wsb` only touch this file. Please run quick CI and the full `ci.yml` on the public
+Tip: the latest commit on `wsb` (named in the message to the coordinator). Please run quick CI and the full `ci.yml` on the public
 repository. Windows Sandbox itself cannot run on hosted runners; the end-to-end check is the
 manual acceptance in `docs/WSB_PLAN.md` §6 on a Windows 11 Pro PC.
 
@@ -40,3 +50,7 @@ manual acceptance in `docs/WSB_PLAN.md` §6 on a Windows 11 Pro PC.
   `WDAGUtilityAccount`; the sandbox process names used for the one-instance check and for
   closing; that terminating them closes the sandbox on Windows 11 24H2+.
 - `analyze --detonate` still uses CAPE only.
+- The CAPE VM scripts could not be run here (no PowerShell in this container); CI only parses
+  them. Every step needs the manual run; upstream details to confirm: `uv` for `manage.py`, the
+  `<WOOT>` placeholder, the CAPE service names.
+- No service/IPC verb yet for the desktop app (the request/summary/preflight types exist).

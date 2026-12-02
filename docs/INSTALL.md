@@ -97,6 +97,23 @@ security: use a test computer only.
 3. Driver Verifier (`verifier /standard /driver openav.sys`, then a reboot) is the one Phase 10
    check that is still open (D-268).
 
+## 5b. Optional: local sandbox analysis
+
+Two opt-in ways to run a suspicious file in isolation on this PC (`docs/WSB_PLAN.md`); both
+need Windows 10/11 Pro, Enterprise or Education and a consent you grant first
+(`av-cli consent --config <cfg> grant <scope> --accept`):
+
+- **Windows Sandbox** (quick): enable it once with
+  `Enable-WindowsOptionalFeature -Online -FeatureName Containers-DisposableClientVM -All` and
+  restart; then `av-cli detonate --sandbox windows --config <cfg> <file>` (scope
+  `local-sandbox`). The manual test is `docs/WSB_PLAN.md` §6.
+- **Local CAPE VM** (thorough, 1.5–3 hours of setup): follow
+  `tools\windows\cape-vm\README.md`; it ends with a configuration for
+  `av-cli detonate --config <cfg> <file>` (scope `cape-upload`).
+
+`av-cli detonate --config <cfg> --preflight [--sandbox windows]` says whether a backend can run
+and why not.
+
 ## 6. Uninstall
 
 Elevated PowerShell:

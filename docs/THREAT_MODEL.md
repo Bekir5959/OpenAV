@@ -854,8 +854,9 @@ Numbered from T-450 so that they cannot collide with the parallel phases. Four q
 ### 3.45 Local detonation in Windows Sandbox (2026-12-02)
 
 Modules: `av_detonate::wsb` (`.wsb` generation, job and result formats, recorder accumulator,
-host preflight, runner), `av-cli detonate --sandbox windows` and the hidden `av-cli wsb-record`;
-D-420..D-426, `docs/WSB_PLAN.md`. Numbered from T-460 so that they cannot collide with other
+host preflight, runner), `av_detonate::backend`, `av-cli detonate --sandbox windows|--preflight`,
+the hidden `av-cli wsb-record` and the local CAPE VM setup `tools/windows/cape-vm/`;
+D-420..D-428, `docs/WSB_PLAN.md`. Numbered from T-460 so that they cannot collide with other
 lanes. Four questions: **E**vasion · **W**eaponization · **F**ailure · **B**lind spot.
 
 | ID | Threat | Kind | Mitigation |
@@ -867,6 +868,10 @@ lanes. Four questions: **E**vasion · **W**eaponization · **F**ailure · **B**l
 | T-464 | **Failures that leave the user unsure**: Home edition, the feature not enabled, virtualization off, no hypervisor, a sandbox already running, the recorder killed by the sample (no result), the sandbox not closing. | F | Each preflight condition is its own refusal with a remedy and a `detonation_failure` record (outcome `refused`); a missing result is a `timeout` record; the sandbox is closed on every path (also on panics) and the result says whether every sandbox process ended; the CLI warns when it did not. |
 | T-465 | **Blind spots of the recorder**: kernel-mode behaviour; activity before the sensor runs or after N seconds; processes outside the sample's tree (their alerts are recorded but not scored: an injected process looks like background activity); failed connections without an ETW event; DLLs and file types without a reliable entry point (refused). | B | Documented; the counts of everything recorded are in the report; alerts outside the tree appear as `DETONATE-WSB-OTHER-ALERTS` for the analyst. |
 | T-466 | **The recorder started on a real PC by mistake** would execute the sample on the host and shut it down. | W | `wsb-record` is hidden and refuses to run without `--inside-windows-sandbox`, the sandbox account `WDAGUtilityAccount` and the fixed sandbox paths (D-423). A guard against mistakes, not against someone who sets those deliberately. |
+| T-467 | **Escape from the local CAPE VM** (D-428): a sample breaks out of the KVM guest into the Ubuntu VM, or out of the Ubuntu VM into Hyper-V. | W | Two virtualization layers; the Ubuntu VM has no shared folders and no file-copy integration service, its only adapter is on an internal switch; the consent notice for `cape-upload` says the file is executed. Accepted residual: a hypervisor escape is a vulnerability of KVM/QEMU or Hyper-V. |
+| T-468 | **The CAPE API or the VM reachable from the LAN or from the analysis guest**: a NAT or external adapter left in place, a forgotten setup adapter, the guest calling the API to tamper with its own report. | W | Internal switch only, the setup adapter removed by `06-finish.ps1` and verified by `00-preflight.ps1 -Final` (switch type, adapters, no NAT); inside the VM the API port and SSH accept only the host's address (`openav-api-guard`); token-only API user. Plain HTTP on this host-only link is flagged `attention` by `detonate --preflight` (D-427, D-181 (e)). |
+| T-469 | **Setup scripts as an attack path**: a tampered ISO, a changed upstream installer (CAPE is a rolling release), a pinned wrong host key. | W/F | The Ubuntu ISO is checked against the official SHA256SUMS the user downloads; the installed CAPE commit is recorded; the SSH host key is pinned only after the installed system answers; scripts stop on the first error and resume idempotently. Residual: CAPE's installers are run as published upstream (no review of each commit). |
+| T-470 | **CAPE VM reports as hostile input** and **evasion** of the CAPE guest. | W/E | Unchanged from Phase 11: the bounded CAPE report subset (T-236, D-184) and the `Detonation` rules (cap 60, never decisive, never benign; T-237); the guest checklist follows CAPE's anti-detection guidance, which reduces but does not remove evasion. |
 
 ## 4. Cross-cutting design decisions (derived from this model)
 

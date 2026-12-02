@@ -158,40 +158,31 @@ the sandbox is closed on every path; CLI tests for argument handling and refusal
 
 ### WP3 — local CAPE VM ("CAPE in a Hyper-V VM", D-428)
 
-PowerShell under `tools/windows/cape-vm/`, every step idempotent and resumable (a state file
-records finished steps; re-running skips them; each step checks its own result):
+PowerShell under `tools/windows/cape-vm/` (Windows PowerShell 5.1 and 7), every step idempotent
+and resumable (`%LOCALAPPDATA%\OpenAV\cape-vm\state.json` records finished steps; re-running
+skips them), `-DryRun` prints the actions without changing anything, stop on the first error.
+User guide: `tools/windows/cape-vm/README.md`.
 
-1. `00-preflight.ps1` — edition (Pro or higher), CPU virtualization with SLAT, nested support
-   (Intel VT-x/EPT on Windows 10+, AMD only on Windows 11), AVX (MongoDB 8), ≥ 16 GB RAM
-   (8 GB static for the VM), ≥ 120 GB free disk; prints what is missing.
-2. `01-enable-hyperv.ps1` — enables Hyper-V and its management tools; asks for a restart.
-3. `02-create-vm.ps1` — internal switch `OpenAV-CAPE` with a host address on a private /24
-   (no NAT, no external adapter), Gen2 VM (8 GB static, 4 vCPU, 120 GB dynamic VHDX, Secure Boot
-   with the Microsoft UEFI CA template for Ubuntu), `ExposeVirtualizationExtensions`, no
-   Enhanced Session, no integration services that share files.
-4. `03-ubuntu-autoinstall.ps1` — the user downloads the Ubuntu 24.04 server ISO; the script
-   prints the official URL and the official `SHA256SUMS` location, checks the hash before use,
-   and builds a cloud-init seed (NoCloud) with a static address on the internal switch and an
-   SSH key generated on the host. Never bundles or downloads images itself.
-5. `04-install-cape.ps1` — over SSH: system update, `kvm-qemu.sh all <user>` (after replacing the
-   `<WOOT>` placeholders), reboot, `cape2.sh base cape`, reboot; checks that `kvm-ok` and the CAPE
-   services are up; binds the web/API service to the internal address only.
-6. `05-api-token.ps1` — creates the API user and token (`/apiv2/api-token-auth/`), stores the
-   token in a file readable only by the user, and writes OpenAV's `[cape]` section:
-   `endpoint = "http://<internal-ip>:8000/apiv2"`, `allow_insecure_http = true` (documented:
-   the internal switch is host-only), `token_file`.
-7. `06-guest-checklist.md` + helpers — the Windows guest: ISO and licence from the user,
-   Python, 7-Zip, `agent.py`, anti-detection settings, one running-state snapshot; a helper
-   that checks the guest answers the agent port before the snapshot.
+| Script | Does |
+|---|---|
+| `CapeVm.psm1` | settings, state, dry run, SSH to the VM (key from the host, no password), reboot-and-wait |
+| `00-preflight.ps1` | edition, nested support (AMD needs Windows 11), firmware virtualization/SLAT, AVX, memory, disk, SSH client; `-Final`: internal switch, no other adapter, no NAT, API answers |
+| `01-enable-hyperv.ps1` | enables Hyper-V (restart by the user) |
+| `02-create-vm.ps1` | internal switch `OpenAV-CAPE-Internal` (host 192.168.250.1/24), Gen2 VM (8 GB static, 4 vCPU nested, 120 GB, Secure Boot for Ubuntu, file-copy service off, no checkpoints), fixed MACs, a temporary setup adapter on the Default Switch |
+| `03-ubuntu-autoinstall.ps1` | checks the user's Ubuntu 24.04 ISO against the official `SHA256SUMS`, SSH key, cloud-init NoCloud seed disk (CIDATA, static internal address, DHCP on the setup adapter, user `openav`, key only), installs, pins the installed system's host key, ejects the media |
+| `04-install-cape.ps1` | `apt full-upgrade`, CAPE installers from upstream (commit recorded), `kvm-qemu.sh all` with the `<WOOT>` tag replaced, `/dev/kvm` check, `cape2.sh base cape`, service check, `openav-api-guard` (API port and SSH only from the host) |
+| `05-api-token.ps1` | token-only CAPE user `openav`, `drf_create_token`, token file readable only by the user, OpenAV configuration `cape-local.toml` (`[detonation] backend = 'cape'`, internal endpoint, `allow_insecure_http`) — an existing file is never overwritten |
+| `07-guest-check.ps1` | read-only check of the Windows guest: libvirt domain, exactly one snapshot, `kvm.conf` entry, agent answering |
+| `06-finish.ps1` | removes the setup adapter, runs `00-preflight.ps1 -Final` |
+| `../check-scripts.ps1` | parses every script under `tools/windows` (CI, Windows jobs of `quick.yml` and `ci.yml`) |
 
-Rules: no script runs a sample on the host; no script exposes the API to the LAN (checked by
-`00-preflight` again at the end: the switch is internal and the service listens only on the
-internal address); every downloaded or user-supplied file is hash-checked; the scripts stop on
-the first error (`$ErrorActionPreference = 'Stop'`) and say how to resume.
+Rules: no script runs a sample on the host; no script exposes the API to the LAN; no image is
+downloaded or bundled; the Windows guest ISO and licence come from the user.
 
-Acceptance: `PSScriptAnalyzer` clean (where available), a dry-run mode (`-WhatIf`) that prints
-every action without changing anything, and the manual setup on the maintainer's PC ending with
-`av-cli detonate --preflight` → ready and one EICAR / harmless batch-file submission.
+Acceptance: the scripts parse on the Windows CI runner; the manual setup on the maintainer's PC
+following the README ends with `00-preflight.ps1 -Final` passing, `av-cli detonate --preflight`
+ready (with `transport: attention`) and one harmless batch file analysed through the `cape`
+backend, the analysis log holding the consent, submission and report records.
 
 ### WP4 — documents
 
@@ -287,14 +278,19 @@ otherwise. Every test file below is harmless; no real malware is used.
 
 ## 7. Handoff
 
-- **Done:** WP A (formats, parser, signals, fuzz target `wsb_result_parse`), WP B (recorder
-  accumulator and `av-cli wsb-record`), WP C (preflight, Windows host, runner,
-  `detonate --sandbox windows`, `[wsb]`, consent scope `local-sandbox`), WP D (DECISIONS
-  D-420..D-426, THREAT_MODEL §3.45 T-460..T-466, COVERAGE, PRIVACY, ARCHITECTURE, TESTING §31).
-  Linux tests, clippy (Linux and `x86_64-pc-windows-msvc`) and fmt pass.
+- **Done:** WP1 (shared interface `av_detonate::backend`, `[detonation] backend`,
+  `detonate --preflight`), WP2 (Windows Sandbox: formats, parser, signals, fuzz target
+  `wsb_result_parse`, recorder, host, runner, CLI, consent scope `local-sandbox`), WP3 (local
+  CAPE VM scripts `tools/windows/cape-vm/`, parse check in CI), WP4 (DECISIONS D-420..D-428,
+  THREAT_MODEL §3.45 T-460..T-470, RESEARCH §8, COVERAGE, PRIVACY, ARCHITECTURE, TESTING §31,
+  INSTALL §5b, END_USER_TESTS). Linux tests, clippy (Linux and `x86_64-pc-windows-msvc`) and
+  fmt pass.
 - **Next:** quick and full CI on the public repository (dispatched by the coordinator); the
-  manual acceptance in §6 on the maintainer's Windows 11 Pro PC.
-- **Open:** assumptions to confirm in §6 — the logon command runs elevated as
+  manual acceptance in §6 (Windows Sandbox) and of WP3 (CAPE VM README) on the maintainer's
+  Windows 11 Pro PC; a service/IPC verb for the desktop app if session B asks for one.
+- **Open:** the CAPE VM scripts are syntax-checked only (CI parse step); every step needs the
+  real run. Uncertain upstream details to confirm there: how CAPE runs `manage.py` (`uv`), the
+  `<WOOT>` placeholder, the CAPE service names. Assumptions to confirm in §6 — the logon command runs elevated as
   `WDAGUtilityAccount` (the ETW kernel session needs it); the sandbox process names used for the
   "one instance" check and for closing (step 10); that terminating those processes closes the
   sandbox on Windows 11 24H2 and later (the recorder normally shuts it down itself).
