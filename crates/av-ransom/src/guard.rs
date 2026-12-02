@@ -1967,10 +1967,15 @@ fn unfinished_retry(
     if holders.is_empty() {
         return None;
     }
+    let state = if undone == 0 {
+        "every step completed".to_owned()
+    } else {
+        format!("{undone} step(s) not completed")
+    };
     let message = format!(
-        "rollback of {}:{}: {undone} step(s) not completed while process(es) {} of the stopped \
-         tree still exist (a suspended process keeps its files open and may finish an operation \
-         it was inside); the rollback is run again once they have exited, or run `{}` then",
+        "rollback of {}:{}: {state} while process(es) {} of the stopped tree still exist (a \
+         suspended process keeps its files open and may finish an operation it was inside); the \
+         rollback is run again once they have exited, or run `{}` then",
         p.subject.pid,
         p.subject.start_time,
         keys_text(&holders),
@@ -2455,8 +2460,13 @@ mod tests {
         };
         // D-276: even a complete first run is run again while a member lives, because an
         // operation the suspended member was inside completes after the plan.
-        let (complete, _) = unfinished_retry(&done, &[step(true)], &g.ancestors, &g.opts)
-            .expect("a live member: one more run after its exit");
+        let (complete, complete_message) =
+            unfinished_retry(&done, &[step(true)], &g.ancestors, &g.opts)
+                .expect("a live member: one more run after its exit");
+        assert!(
+            complete_message.contains("every step completed"),
+            "{complete_message}"
+        );
         assert_eq!(complete.blockers, vec![h], "only the live member blocks");
         let gone = Pending {
             members: vec![subject],

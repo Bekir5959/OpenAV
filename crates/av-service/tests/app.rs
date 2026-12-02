@@ -465,3 +465,36 @@ fn switches_are_read_by_anyone_and_changed_by_an_administrator() {
     assert!(recs.iter().any(|r| r.kind == "config.changed"));
     assert!(!recs.iter().any(|r| r.kind == "tamper.config"));
 }
+
+/// Audit B-5 (D-279): two switch changes at the same time both take effect; neither overwrites
+/// the other with the configuration it read before the other was written.
+#[test]
+fn concurrent_switch_changes_are_not_lost() {
+    use av_ipc::app::Switch;
+    let inst = Install::new();
+    let core = passive(&inst);
+    for round in 0..5 {
+        let on = round % 2 == 0;
+        std::thread::scope(|s| {
+            for switch in [Switch::Terminate, Switch::BlockNetwork, Switch::Respond] {
+                let core = &core;
+                s.spawn(move || {
+                    assert!(matches!(
+                        ask(core, &admin_cli(), Request::SetSwitch { switch, on }),
+                        Response::Settings(_)
+                    ));
+                });
+            }
+        });
+        match ask(&core, &agent(), Request::Settings) {
+            Response::Settings(s) => {
+                assert_eq!(
+                    (s.terminate, s.block_network, s.respond),
+                    (on, on, on),
+                    "round {round}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}

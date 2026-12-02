@@ -32,8 +32,7 @@ the numbering).
 
 ## In progress
 
-- Waiting for the coordinator's full CI result on the final tree (this session dispatches,
-  cancels and re-runs no workflows).
+- Nothing. The sub-phase is done.
 
 ## CI
 
@@ -58,7 +57,10 @@ the numbering).
   acceptance (coordinator's test, fixed by D-273).
 - Public full CI 46750797512 on `40acd6f`: "Network telemetry acceptance" passed again; every
   finished job and step green (cancelled by the next dispatch).
-- Public full CI 46766026543 on `f8f8ae9`: running (result relayed by the coordinator).
+- Public full CI 46766026543 on `f8f8ae9`: superseded by the next dispatch.
+- **Acceptance: public full CI 46780978257 on `845161b` — green.** Every job passed, including
+  "Network telemetry acceptance (ETW, NDIS capture, WFP containment, exposure)"; the driver soak
+  is skipped by design.
 
 ## CI requested
 
@@ -93,3 +95,11 @@ the numbering).
 - Not changed, for the coordinator: `CLAUDE.md` §3 crate table needs an `av-net` row and §1 a
   status sentence for the network sub-phase.
 - `docs/DECISIONS.md` — new section "Network telemetry sub-phase" (D-400..).
+
+## Notes for the integration
+
+- The threat-model entries T-400..T-407 of this sub-phase are renumbered T-450..T-457 on the
+  integration branch (D-278), because Phase 12 had already used T-400..T-413.
+- The `av-net` rows in `CLAUDE.md` are added by the coordinator.
+
+HAZIR

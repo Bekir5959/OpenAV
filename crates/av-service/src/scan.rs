@@ -103,6 +103,21 @@ mod platform {
         }
     }
 
+    /// Drops the calling thread's impersonation if `f` did not return normally.
+    struct Revert {
+        armed: bool,
+    }
+
+    impl Drop for Revert {
+        fn drop(&mut self) {
+            if self.armed {
+                // SAFETY: removes this thread's impersonation token (unwinding path; the
+                // job is lost either way, so the result is not needed).
+                unsafe { SetThreadToken(std::ptr::null(), std::ptr::null_mut()) };
+            }
+        }
+    }
+
     impl UserContext {
         /// The user of the verified client process `pid`.
         pub(crate) fn of_client(pid: u32) -> Result<Self, String> {
@@ -145,9 +160,15 @@ mod platform {
             if unsafe { SetThreadToken(std::ptr::null(), self.0) } == 0 {
                 return Err("impersonating the user failed".into());
             }
+            // Reverts on every way out of `f`, an unwinding panic included (audit B-2).
+            let mut back = Revert { armed: true };
             let out = f();
+            back.armed = false;
             // SAFETY: removes this thread's impersonation token.
-            unsafe { SetThreadToken(std::ptr::null(), std::ptr::null_mut()) };
+            if unsafe { SetThreadToken(std::ptr::null(), std::ptr::null_mut()) } == 0 {
+                // The thread would go on as the user: the job ends here.
+                return Err("ending the impersonation failed".into());
+            }
             Ok(out)
         }
 
@@ -235,6 +256,28 @@ mod platform {
     }
 }
 
+/// Whether `path` is `dir` or below it. On Windows the comparison ignores case and the `\\?\`
+/// prefix, as the file system does.
+fn is_inside(path: &Path, dir: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let norm = |p: &Path| -> Vec<String> {
+            let text = p.to_string_lossy();
+            let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+            text.split(['\\', '/'])
+                .filter(|c| !c.is_empty())
+                .map(str::to_lowercase)
+                .collect()
+        };
+        let (p, d) = (norm(path), norm(dir));
+        !d.is_empty() && p.len() >= d.len() && p.iter().zip(&d).all(|(a, b)| a == b)
+    }
+    #[cfg(not(windows))]
+    {
+        path.starts_with(dir)
+    }
+}
+
 /// Walks `roots` depth-first without following links, skipping `skip`, calling `file` for each
 /// regular file; stops when `file` returns `false`. Directory listings run as `user`;
 /// unreadable directories are reported through `unreadable`.
@@ -245,9 +288,13 @@ fn walk(
     file: &mut dyn FnMut(&Path) -> bool,
     unreadable: &mut dyn FnMut(&Path, &str),
 ) {
+    // The data directory is recognised however a path to it is spelled: case, `\\?\`, short
+    // (8.3) names (audit B-3).
+    let skip = std::fs::canonicalize(skip).unwrap_or_else(|_| skip.to_path_buf());
     let mut stack: Vec<(PathBuf, usize)> = roots.iter().rev().map(|r| (r.clone(), 0)).collect();
     while let Some((dir, depth)) = stack.pop() {
-        if dir.starts_with(skip) {
+        let real = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if is_inside(&dir, &skip) || is_inside(&real, &skip) {
             continue;
         }
         let listed = user.run(|| -> std::io::Result<Vec<(PathBuf, std::fs::FileType)>> {
@@ -613,6 +660,39 @@ impl ServiceCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit B-3: the data directory is skipped when a root names it by another spelling.
+    #[test]
+    fn the_data_directory_is_skipped_under_another_spelling() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("data/x")).unwrap();
+        std::fs::write(d.path().join("data/x/own"), b"3").unwrap();
+        let user = UserContext::of_client(std::process::id()).unwrap();
+        let mut seen = 0;
+        // The root reaches the data directory through `..`.
+        walk(
+            &[d.path().join("data").join("x").join("..")],
+            &d.path().join("data"),
+            &user,
+            &mut |_| {
+                seen += 1;
+                true
+            },
+            &mut |_, _| {},
+        );
+        assert_eq!(seen, 0);
+        #[cfg(windows)]
+        {
+            assert!(is_inside(
+                Path::new(r"\\?\C:\ProgramData\OpenAV\vault"),
+                Path::new(r"c:\programdata\openav")
+            ));
+            assert!(!is_inside(
+                Path::new(r"C:\ProgramData\OpenAVx"),
+                Path::new(r"C:\ProgramData\OpenAV")
+            ));
+        }
+    }
 
     #[test]
     fn walks_skip_links_and_the_data_directory() {

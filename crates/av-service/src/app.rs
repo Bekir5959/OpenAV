@@ -15,6 +15,9 @@ use av_worker::report::WorkerReport;
 
 use crate::core::{Responded, ServiceCore, now_unix};
 
+/// Serialises `set_switch` (read-modify-write of the configuration).
+static SWITCH_CHANGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The reason recorded with a file a user moved into the vault (the app's "You moved it").
 pub const USER_REQUEST: &str = "user request";
 
@@ -350,6 +353,11 @@ impl ServiceCore {
         client: &ClientIdentity,
     ) -> Response {
         use av_ipc::app::Switch;
+        // One switch change at a time: each reads the current configuration, changes one value
+        // and writes it back; two at once would lose one of them (audit B-5, D-279).
+        let _one = SWITCH_CHANGE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut c = (*self.config()).clone();
         match switch {
             Switch::Respond => {

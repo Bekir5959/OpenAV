@@ -3,10 +3,14 @@
 //! The network monitor (WP B, D-403): matches attributed observations against the indicator
 //! lists and keeps a bounded per-process `Network` decision.
 //!
-//! Each (process, indicator id) pair is reported once. State is bounded: at most
-//! [`MonitorLimits::max_processes`] processes (the oldest is evicted, counted) and at most
-//! [`MonitorLimits::max_findings_per_process`] findings per process (further hits are counted as
-//! suppressed, never silently dropped). Passive: the monitor only reports.
+//! Each (process, indicator id) pair is reported once while it is in the process's window. State
+//! is bounded: at most [`MonitorLimits::max_processes`] processes (the oldest is evicted,
+//! counted) and a window of [`MonitorLimits::max_findings_per_process`] findings per process.
+//! A new indicator is always reported: when the window is full its oldest finding leaves the
+//! decision and the dedup memory (counted as suppressed), so no number of earlier hits can
+//! silence a later one (audit A-4, D-287). Observations without a process (an offline capture,
+//! traffic nobody could attribute) form one subject with the same window: it ages out like
+//! any other, so it cannot be filled once and stay silent. Passive: the monitor only reports.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
@@ -79,7 +83,7 @@ pub struct NetFinding {
 pub struct MonitorLimits {
     /// Processes with state.
     pub max_processes: usize,
-    /// Findings kept per process.
+    /// Findings in a process's window (decision and dedup memory; at least one).
     pub max_findings_per_process: usize,
 }
 
@@ -99,7 +103,8 @@ pub struct MonitorStats {
     pub observations: u64,
     /// Findings reported.
     pub findings: u64,
-    /// Hits not reported because a process had reached its finding limit.
+    /// Earlier findings dropped from a process's full window to make room for a new one
+    /// (they were reported; they no longer count in the decision and may be reported again).
     pub suppressed: u64,
     /// Process states evicted to stay within the limit (their dedup memory is lost).
     pub evicted_processes: u64,
@@ -108,6 +113,8 @@ pub struct MonitorStats {
 #[derive(Debug, Default)]
 struct ProcState {
     seen: HashSet<String>,
+    /// The window's indicator ids, oldest first (parallel to `signals`).
+    ids: VecDeque<String>,
     signals: Vec<Signal>,
 }
 
@@ -208,6 +215,7 @@ impl NetMonitor {
             return Vec::new();
         }
         self.touch(process);
+        let window = self.limits.max_findings_per_process.max(1);
         let mut out = Vec::new();
         for (matched, value, indicator) in hits {
             let Some(state) = self.procs.get_mut(&process) else {
@@ -216,11 +224,16 @@ impl NetMonitor {
             if state.seen.contains(&indicator.id) {
                 continue;
             }
-            if state.signals.len() >= self.limits.max_findings_per_process {
+            // A full window gives up its oldest finding; the new one is always reported.
+            while state.signals.len() >= window {
+                state.signals.remove(0);
+                if let Some(old) = state.ids.pop_front() {
+                    state.seen.remove(&old);
+                }
                 self.stats.suppressed = self.stats.suppressed.saturating_add(1);
-                continue;
             }
             state.seen.insert(indicator.id.clone());
+            state.ids.push_back(indicator.id.clone());
             let signal = make_signal(matched, &value, &indicator);
             state.signals.push(signal.clone());
             let decision = decide(&state.signals, &self.policy);
@@ -389,11 +402,14 @@ mod tests {
         });
         let p = |pid| Some(ProcessRef { pid, start_time: 1 });
         assert_eq!(m.observe(p(1), &connect("192.0.2.1")).len(), 1);
-        // Second indicator for the same process: suppressed, counted.
+        // Second indicator for the same process: reported; the first leaves the window of one
+        // and is counted (audit A-4, D-287: a full window never silences a new indicator).
         let q = Observation::DnsQuery {
             name: "c2.example".into(),
         };
-        assert!(m.observe(p(1), &q).is_empty());
+        let second = m.observe(p(1), &q);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].indicator.id, "NET-DOM");
         assert_eq!(m.stats().suppressed, 1);
         m.observe(p(2), &q);
         m.observe(p(3), &q);
@@ -407,5 +423,52 @@ mod tests {
         });
         assert_eq!(m.stats().evicted_processes, 2);
         assert_eq!(m.observe(p(1), &connect("192.0.2.1")).len(), 1);
+    }
+
+    fn many_domains(n: usize) -> NetMonitor {
+        let mut set = IndicatorSet::new();
+        let text: String = (0..n)
+            .map(|i| format!("domain h{i}.example NET-H{i} 10\n"))
+            .collect();
+        set.load_str("many.txt", &text).unwrap();
+        NetMonitor::new(set, MonitorLimits::default())
+    }
+
+    fn query(i: usize) -> Observation {
+        Observation::DnsQuery {
+            name: format!("h{i}.example"),
+        }
+    }
+
+    #[test]
+    fn the_sixty_fifth_distinct_indicator_is_still_reported() {
+        let mut m = many_domains(70);
+        for i in 0..70 {
+            let found = m.observe(P, &query(i));
+            assert_eq!(found.len(), 1, "indicator {i}");
+            assert_eq!(found[0].indicator.id, format!("NET-H{i}"));
+        }
+        assert_eq!(m.stats().findings, 70);
+        assert_eq!(m.stats().suppressed, 6);
+        // Inside the window a pair is still reported once.
+        assert!(m.observe(P, &query(69)).is_empty());
+        let state = &m.procs[&P];
+        assert_eq!(
+            (state.signals.len(), state.ids.len(), state.seen.len()),
+            (64, 64, 64)
+        );
+    }
+
+    #[test]
+    fn the_unattributed_subject_never_goes_quiet() {
+        let mut m = many_domains(70);
+        for i in 0..70 {
+            assert_eq!(m.observe(None, &query(i)).len(), 1, "indicator {i}");
+        }
+        // A recent indicator is reported once; one that left the window is a finding again.
+        assert!(m.observe(None, &query(69)).is_empty());
+        assert_eq!(m.observe(None, &query(0)).len(), 1);
+        assert_eq!(m.procs[&None].signals.len(), 64);
+        assert_eq!(m.stats().suppressed, 7);
     }
 }

@@ -6,8 +6,9 @@
 //! TCP: only the client-to-server direction that starts a flow is reassembled, and only until a
 //! ClientHello is complete or the flow is known not to carry one. Segments are placed by
 //! sequence number (wrapping arithmetic); overlaps and retransmissions are trimmed, segments
-//! ahead of the next expected byte wait in a bounded list. Per flow at most
-//! [`FlowLimits::max_flow_bytes`] are buffered; at most [`FlowLimits::max_flows`] flows have
+//! ahead of the next expected byte wait in a bounded list, clipped to the window. Per flow at
+//! most [`FlowLimits::max_flow_bytes`] are held, reassembled and waiting bytes together (audit
+//! A-5, D-288; [`FlowTracker::buffered_bytes`]); at most [`FlowLimits::max_flows`] flows have
 //! state (the oldest is evicted, counted). A finished flow keeps a small tombstone so that its
 //! later segments are not mistaken for the start of a new flow. No payload is kept after a flow
 //! is decided.
@@ -27,7 +28,7 @@ use crate::tls::{ClientHello, TlsError, looks_like_tls, parse_client_hello};
 pub struct FlowLimits {
     /// Flows with state (open or tombstoned).
     pub max_flows: usize,
-    /// Bytes buffered per flow while waiting for a ClientHello.
+    /// Bytes held per flow while waiting for a ClientHello (reassembled plus out of order).
     pub max_flow_bytes: usize,
     /// Out-of-order segments held per flow.
     pub max_pending_segments: usize,
@@ -325,6 +326,21 @@ impl FlowTracker {
         self.order.push_back(key);
     }
 
+    /// Payload bytes held right now, reassembled and out of order, over all flows: never more
+    /// than `max_flows * max_flow_bytes` between frames.
+    #[must_use]
+    pub fn buffered_bytes(&self) -> usize {
+        self.flows
+            .values()
+            .map(|s| match s {
+                State::Open { buf, pending, .. } => pending
+                    .iter()
+                    .fold(buf.len(), |n, (_, d)| n.saturating_add(d.len())),
+                State::Done => 0,
+            })
+            .fold(0usize, usize::saturating_add)
+    }
+
     /// Flows still waiting for more bytes (an analysis that ends now is incomplete for them).
     #[must_use]
     pub fn open_flows(&self) -> usize {
@@ -347,13 +363,23 @@ fn place(
 ) -> bool {
     // Signed distance of the segment start from the next expected byte.
     let ahead = i64::from(seq.wrapping_sub(expected).cast_signed());
+    let held = |pending: &[(u32, Vec<u8>)]| {
+        pending
+            .iter()
+            .fold(0usize, |n, (_, d)| n.saturating_add(d.len()))
+    };
     if ahead > 0 {
+        let ahead = usize::try_from(ahead).unwrap_or(usize::MAX);
+        // What the flow may still take; bytes past it can never be used.
+        let room = limits.max_flow_bytes.saturating_sub(buf.len());
+        let keep = payload.len().min(room.saturating_sub(ahead));
         if pending.len() >= limits.max_pending_segments
-            || usize::try_from(ahead).unwrap_or(usize::MAX) > limits.max_flow_bytes
+            || ahead >= room
+            || held(pending).saturating_add(keep) > room
         {
             return false;
         }
-        pending.push((seq, payload.to_vec()));
+        pending.push((seq, payload.get(..keep).unwrap_or(payload).to_vec()));
         return true;
     }
     append(seq, payload, buf, next);
@@ -366,7 +392,10 @@ fn place(
             .iter()
             .position(|(s, _)| s.wrapping_sub(at).cast_signed() <= 0)
         else {
-            return true;
+            // What still waits must fit next to what was reassembled (a flow that is over
+            // the limit with nothing waiting is decided by the caller).
+            return pending.is_empty()
+                || buf.len().saturating_add(held(pending)) <= limits.max_flow_bytes;
         };
         let (s, data) = pending.swap_remove(i);
         append(s, &data, buf, next);
@@ -520,6 +549,44 @@ mod tests {
         );
         assert!(t.stats().flows_evicted >= 1);
         assert!(t.flows() <= 2);
+    }
+
+    /// Audit A-5 (D-288): segments ahead of the expected byte are bounded in bytes, not only
+    /// in number.
+    #[test]
+    fn out_of_order_bytes_are_bounded_per_flow() {
+        let limits = FlowLimits {
+            max_flows: 8,
+            max_flow_bytes: 4096,
+            max_pending_segments: 16,
+        };
+        let mut t = FlowTracker::new(limits);
+        let mut out = Vec::new();
+        t.frame(228, &seg(1000, TCP_SYN, &[]), &mut out);
+        let filler = [0x16u8; 1400];
+        let mut most = 0;
+        // Sixteen segments, each a few bytes ahead of the expected one (1001), never contiguous.
+        for i in 0..16u32 {
+            t.frame(228, &seg(1002 + i, TCP_ACK, &filler), &mut out);
+            most = most.max(t.buffered_bytes());
+            assert!(
+                t.buffered_bytes() <= limits.max_flow_bytes,
+                "{} bytes held after segment {i}",
+                t.buffered_bytes()
+            );
+        }
+        assert!(most > 0, "segments in the window do wait");
+        assert_eq!(t.stats().tls_gave_up, 1);
+        assert_eq!(
+            t.buffered_bytes(),
+            0,
+            "a flow that was given up holds nothing"
+        );
+        // A segment reaching past the window is clipped to it.
+        let mut t = FlowTracker::new(limits);
+        t.frame(228, &seg(1000, TCP_SYN, &[]), &mut out);
+        t.frame(228, &seg(1001 + 4000, TCP_ACK, &filler), &mut out);
+        assert_eq!(t.buffered_bytes(), 96);
     }
 
     #[test]

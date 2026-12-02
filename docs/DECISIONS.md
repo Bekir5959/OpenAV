@@ -4,6 +4,21 @@
 >
 > Numbering note: D-67, D-68 and D-69 were never assigned (no entry, no reference); the numbers are not reused.
 
+## 2026-12-02 (audit-imp) — Final audit: IMPORTANT findings
+
+| # | Decision | Rationale |
+|---|---|---|
+| D-289 | **State of the final audit's findings after its one `fable-solver` call (CLAUDE.md limits).**
+- *Fixed:* A-1 and A-2 (D-285, D-286), A-4 (D-287), A-5 (D-288), the MINORs of D-279, B-4 (closed by A-1: a cached harmful answer writes `driver.detection`) and B-12 (the driver runtime is marked active only after both helper threads run).
+- *Not applicable:* B-11. The exec pool is warmed only while the dispatcher is not connected; `rt.connected` is set after the warm-up, and the self-termination needs `connected`.
+- *Open:* **A-3** (scan jobs and findings are global; the stop/pause control of another user's job, the pause holding the single slot, the false claim in the `scan.rs` doc) and **A-6** (protected PIDs are registered once per connection; a watchdog started later stays unprotected until a reconnect; confirmed by reading).
+
+The audit-fix call of this audit is used up. Per the rules both stay open, recorded here and in the audit report, and the merge to `main` waits for them: CLAUDE.md requires the CRITICAL/IMPORTANT fixes before moving on. | Limits are kept; the open items are named precisely so a later call can fix them without a new review. |
+| D-287 | **The network monitor never goes quiet (audit A-4, amends D-403).** (1) The per-process limit (64) is a window, not a cap: a new indicator is always reported; when the window is full its oldest finding leaves the decision and the dedup memory and `MonitorStats::suppressed` counts it (the counter keeps its name; `av-cli net` prints it and exits non-zero on it as before). (2) Observations without a process stay one subject (an offline capture is judged as a whole: `pcap_and_pcapng_give_the_expected_records_and_findings` asserts its combined decision and one finding per indicator, and stays unchanged), but with the same window, so it ages out instead of filling up once. A first attempt that kept no state for them was withdrawn because it broke that contract. Residual: in a live run the unattributed subject still combines unrelated hosts in its decision; nothing acts on it (containment needs a process, `Network` is capped at 60 and never decisive). Test expectation changed on purpose: `state_is_bounded_and_counted` used to assert that the second indicator of a full process was not reported; it now asserts that it is reported, with its id, and that the displaced one is counted. New tests `the_sixty_fifth_distinct_indicator_is_still_reported`, `the_unattributed_subject_never_goes_quiet`. | After 64 distinct indicators a process was silent for good, and the shared unattributed bucket mixed unrelated hosts and was never forgotten: noise first, then the real C2 contact produced nothing. |
+| D-288 | **Flow reassembly is bounded in bytes (audit A-5).** Per flow, reassembled plus out-of-order bytes never exceed `FlowLimits::max_flow_bytes` between frames: a segment ahead of the expected byte is clipped to the window, a flow whose waiting bytes do not fit is given up (`tls_gave_up`), and the same check runs after every in-order segment. `FlowTracker::buffered_bytes` reports what is held; the unit test `out_of_order_bytes_are_bounded_per_flow` and the fuzz target `net_packet_decode` assert the bound (`max_flows * max_flow_bytes`). | Sixteen pending segments of up to 64 KiB each were about 1 MiB per flow, times 4096 flows, at the choice of any remote host. |
+| D-286 | **The execution path follows the trust list (audit A-2).** `DriverScan::decide` answers `Allow` for content whose SHA-256 an administrator trusted (`trust_finding`), from the cache and after the exec worker alike, and writes a `driver.trusted` record (Info) with the pid, the hash and the verdict that was set aside. The deep-scan thread does not hand a trusted image's signals to the guard. No cached verdict is dropped when a hash is trusted: the list is read at every decision, so there is nothing stale. Trust is by whole-file hash only; a file larger than the worker limit is never matched. Test `trusted_content_is_allowed_on_the_execution_path`. | A trusted false positive got no file response but was still blocked by the driver in enforce mode, so the administrator's decision did not hold where it matters most. |
+| D-285 | **The shared verdict cache is keyed on content (audit A-1, amends D-265).** The key is the SHA-256 of the scanned bytes plus the definitions fingerprint; file id, size and write time are no longer part of it. The dispatcher reads the file once and hashes, looks up and scans exactly those bytes; real-time scans fill the cache with the hash `read_for_scan` already computes. A file larger than the worker limit is not cached. A cached Malicious/Suspicious answer now writes its `driver.detection` record too (audit B-4). Cost: a cache hit reads and hashes the file (bounded by the worker limit) instead of one metadata call. Considered and rejected: the NTFS change time (settable through `FileBasicInformation`), the USN (absent without a journal and on FAT/exFAT, new Windows-only FFI), invalidation by real-time events (they can be off, late or dropped). Test `changed_content_with_the_same_size_and_write_time_is_not_answered_from_the_cache`. | Every value of the old key is in the file owner's hands: an in-place overwrite with equal size and a restored write time was answered `Allow` from the cache in enforce mode. Only the content identifies the content. |
+
 ## 2026-12-01 (p12-b) — Phase 12 WP E: the OpenAV desktop app
 
 | # | Decision | Rationale |
@@ -31,6 +46,29 @@
 
 | # | Decision | Rationale |
 |---|---|---|
+| D-279 | **MINOR findings of the final audit (`docs/audits/2026-12-02-phase9_5-10-12-net.md`): fixed and deferred.**
+
+*Fixed:*
+- **B-2:** the scan's impersonation is reverted on every way out, an unwinding panic included. A failed revert ends the job.
+- **B-3:** the data directory is skipped however a path to it is spelled (case, `\\?\`, 8.3, `..`); test `the_data_directory_is_skipped_under_another_spelling`.
+- **B-5:** `set_switch` changes run one at a time; test `concurrent_switch_changes_are_not_lost`.
+- **B-7:** the retry warning says "every step completed" after a complete first run; asserted in the D-276 unit test.
+- **B-18:** an argument for the elevated `av-cli` may not start with `-`; cases added to `elevated_arguments_are_words_numbers_and_ids_only`.
+- **B-20:** the settings window writes the configuration on its own thread while the child's output is drained.
+
+*Accepted:*
+- **B-6:** `Switch::Rollback` maps to `guard.enabled` on purpose. Rollback needs the guard's backups; it runs only when the response policy allows it (`guard::allowed`); the app's Overview already names the guard "Ransomware and behaviour protection".
+
+*Deferred, each with its reason:*
+- **B-1:** taking the impersonation token from the pipe at connect time changes `av-ipc`'s server loop. Today the PID-reuse window is between verification and `OpenProcess` on the same request, and the scan is read-only.
+- **B-8:** keep the exact path server-side. A long-path finding can still be moved with `av-cli quarantine`, and the SHA-256 check keeps the app path safe.
+- **B-9:** bound the incident map and give ids a start stamp; ids are unique within one guard run.
+- **B-10:** run the root-only test in CI; it needs a privileged step design.
+- **B-13…B-16:** network flow and capture refinements (SYN on a finished flow, inbound endpoint choice, per-adapter reassembly, byte-bounded capture queue). Next network work package; the monitor is passive.
+- **B-17:** RDP policy keys and an absent `UserAuthentication` (the OS default is NLA); the check is passive and documented.
+- **B-19:** install-location check before elevating, like D-231; recorded under T-408.
+
+The driver-side MINORs B-4, B-11 and B-12 are taken up after the IMPORTANT fixes in the same file. | Every MINOR finding is either fixed with a test or recorded with the reason it waits (CLAUDE.md: fix MINOR findings, record expensive deferrals). |
 | D-278 | **Integration of Phase 9.5/10 (`dev`), Phase 12 (`phase12`) and the network sub-phase (`net`) on the branch `integration`.** The two parallel sessions both numbered their threats from T-400. Phase 12 keeps T-400…T-413 (§3.41, §3.42). The network sub-phase's T-400…T-407 become **T-450…T-457** (§3.43) in `docs/THREAT_MODEL.md`, `docs/NETWORK_PLAN.md`, `docs/COVERAGE.md` and its status file. No code refers to them. Decision numbers did not collide (Phase 12 D-300…, network D-400…). Conflicts: the `av-service` crate row in CLAUDE.md (both texts kept) and `fuzz/Cargo.lock` (union of both dependency lists, then re-resolved). | One threat ID must name one threat. The later-starting lane is renumbered, and every reference was renamed in the same commit. |
 | D-277 | **CI times after D-266/D-271, and phase closure.** Green full run 46780383452 (public repository, tree of `dev` 11155c7, soak on, warm caches) took:
 - Windows 59 min (54 in run 68 before D-266; since then Phase 9.5 added the service self-protection, service guard and service-driver acceptance steps);

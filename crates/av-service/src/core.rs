@@ -1594,7 +1594,6 @@ impl ServiceCore {
         found_by: av_ipc::app::FoundBy,
     ) -> Result<(WorkerReport, Option<u64>), String> {
         let ReadForScan {
-            file,
             data,
             full_sha256,
             truncated,
@@ -1615,12 +1614,12 @@ impl ServiceCore {
         };
         report.sha256 = full_sha256;
         // Real-time results answer later execute requests for the same file (Phase 9.5 WP C).
-        if report.complete
-            && !truncated
-            && let Some(file) = &file
-            && let Some(key) = crate::driver::CacheKey::of(file.file(), self.fingerprint())
-        {
-            self.inner.verdicts.put(key, report.verdict);
+        // The key is the hash of exactly the scanned bytes (audit A-1, D-285).
+        if report.complete && !truncated {
+            self.inner.verdicts.put(
+                crate::driver::CacheKey::new(&report.sha256, self.fingerprint()),
+                report.verdict,
+            );
         }
         if truncated {
             report.complete = false;
@@ -1909,8 +1908,6 @@ impl ServiceCore {
 /// and the handle it was read through.
 #[derive(Debug)]
 pub(crate) struct ReadForScan {
-    /// The handle (identity for the driver's verdict cache).
-    pub(crate) file: Option<av_fs::SafeFile>,
     /// The bytes sent to the worker.
     pub(crate) data: Vec<u8>,
     /// SHA-256 of the whole file (hex), over the bytes read through the same handle — never
@@ -1950,7 +1947,6 @@ pub(crate) fn read_for_scan(path: &Path) -> Result<ReadForScan, String> {
     };
     data.truncate(limit);
     Ok(ReadForScan {
-        file: Some(file),
         data,
         full_sha256,
         truncated,

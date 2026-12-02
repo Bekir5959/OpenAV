@@ -160,6 +160,7 @@ pub fn source_label(s: SignalSource) -> &'static str {
         SignalSource::Ransom => "Ransomware",
         SignalSource::Detonation => "Sandbox",
         SignalSource::Llm => "AI analyst",
+        SignalSource::Network => "Network",
     }
 }
 

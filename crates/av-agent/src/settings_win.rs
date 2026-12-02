@@ -374,13 +374,20 @@ fn apply(text: &str, cli: &Path) -> Outcome {
         Ok(c) => c,
         Err(e) => return Outcome::Failed(format!("{}: {e}", cli.display())),
     };
-    let written = child.stdin.take().map(|mut i| i.write_all(text.as_bytes()));
+    // The configuration is written on its own thread while stdout and stderr are drained, so a
+    // child that answers before reading all of its input cannot block both sides (audit B-20).
+    let input = child.stdin.take().map(|mut i| {
+        let text = text.to_owned();
+        std::thread::spawn(move || i.write_all(text.as_bytes()))
+    });
     let out = match child.wait_with_output() {
         Ok(o) => o,
         Err(e) => return Outcome::Failed(format!("{}: {e}", cli.display())),
     };
-    if let Some(Err(e)) = written {
-        return Outcome::Failed(format!("{}: {e}", cli.display()));
+    match input.map(std::thread::JoinHandle::join) {
+        None | Some(Ok(Ok(()))) => {}
+        Some(Ok(Err(e))) => return Outcome::Failed(format!("{}: {e}", cli.display())),
+        Some(Err(_)) => return Outcome::Failed(format!("{}: input thread failed", cli.display())),
     }
     if out.status.success() {
         Outcome::Applied

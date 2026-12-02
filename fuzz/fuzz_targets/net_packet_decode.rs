@@ -3,7 +3,7 @@
 //! Fuzz target: `av_net::packet::decode` for every supported link type over one arbitrary
 //! frame, and the flow tracker over a sequence of frames cut from the input (first byte picks
 //! the link type, then 2-byte length-prefixed frames). Payload slices always lie inside the
-//! frame; the tracker never exceeds its flow limit; decoding is deterministic.
+//! frame; the tracker never exceeds its flow limit or its byte bound; decoding is deterministic.
 #![no_main]
 
 use av_net::flow::{FlowLimits, FlowTracker};
@@ -39,6 +39,7 @@ fuzz_target!(|data: &[u8]| {
         let (frame, next) = tail.split_at(n);
         tracker.frame(link, frame, &mut out);
         assert!(tracker.flows() <= limits.max_flows);
+        assert!(tracker.buffered_bytes() <= limits.max_flows * limits.max_flow_bytes);
         out.clear();
         rest = next;
     }

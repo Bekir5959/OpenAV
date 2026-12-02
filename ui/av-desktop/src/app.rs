@@ -286,6 +286,14 @@ fn vault(app: AppHandle, offset: i64) -> Answer<Vault> {
     }
 }
 
+/// An argument the elevated command line may receive: non-empty, `[A-Za-z0-9-]` only and not
+/// starting with `-` (so a value can never be taken as an option).
+fn safe_argument(a: &str) -> bool {
+    !a.is_empty()
+        && !a.starts_with('-')
+        && a.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 /// Runs `av-cli` next to this program elevated (a UAC prompt) with `args` and waits for it.
 fn elevated(s: &Service, args: &[&str]) -> Answer<()> {
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, GetLastError};
@@ -296,12 +304,10 @@ fn elevated(s: &Service, args: &[&str]) -> Answer<()> {
         SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
-    // Arguments are fixed words, numbers and vault ids ([A-Za-z0-9-]): no quoting needed and
-    // nothing the web view could inject.
-    if !args
-        .iter()
-        .all(|a| !a.is_empty() && a.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
-    {
+    // Arguments are fixed words, numbers and vault ids ([A-Za-z0-9-], never starting with `-`):
+    // no quoting needed, nothing the web view could inject, and no value can reach the elevated
+    // command line as an option (audit B-18, D-279).
+    if !args.iter().all(|a| safe_argument(a)) {
         return Err(failure("failed", "bad argument"));
     }
     let wide = |t: &str| -> Vec<u16> { t.encode_utf16().chain(std::iter::once(0)).collect() };
@@ -959,6 +965,8 @@ mod tests {
             vec!["service", "vault-restore", "..\\x"],
             vec!["service", "set-switch", "respond", "on\""],
             vec!["service", ""],
+            vec!["service", "vault-restore", "--help"],
+            vec!["service", "vault-delete", "-x"],
         ] {
             let e = elevated(&s, &bad).unwrap_err();
             assert_eq!(
