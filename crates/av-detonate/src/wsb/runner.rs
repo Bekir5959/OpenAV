@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! One Windows Sandbox detonation from the host's side (D-426).
 //!
-//! Order: job validation → preflight → consent (`local-sandbox`, D-421) → run directory (`in/`
+//! Order: job validation → preflight (including memory and disk) → consent (`local-sandbox`, D-421) → run directory (`in/`
 //! with the sample as `sample.<ext>`, the recorder program and `job.json`; `out/`; the `.wsb`
 //! file next to them) → `detonation_submission` record → start → wait for `out/result.json`
 //! (present and unchanged for two polls) or the timeout, watching the output folder's size →
@@ -29,7 +29,7 @@ use crate::client::{Clock, sha256_hex};
 use crate::wsb::config::{
     self, ConfigError, DEFAULT_MEMORY_MB, JOB_FILE, RECORDER_EXE, RESULT_FILE, WsbSpec,
 };
-use crate::wsb::host::{PreflightError, SandboxHost, preflight};
+use crate::wsb::host::{PreflightError, SandboxHost, check_resources, preflight};
 use crate::wsb::job::{DEFAULT_RUN_SECS, Job, JobError};
 use crate::wsb::result::{DEFAULT_MAX_RESULT_BYTES, ResultError, WsbResult, parse_result};
 use crate::wsb::signals;
@@ -424,7 +424,25 @@ pub fn run(
             ));
         }
     };
-    if let Err(e) = host.facts().and_then(|f| preflight(&f)) {
+    let work = match std::path::absolute(&opts.work_dir) {
+        Ok(w) => w,
+        Err(e) => {
+            return Err(failure(
+                log,
+                &sha256,
+                ep,
+                Outcome::Refused,
+                io("work directory", e),
+                None,
+            ));
+        }
+    };
+    let resources = host.resources(&work);
+    if let Err(e) = host
+        .facts()
+        .and_then(|f| preflight(&f))
+        .and_then(|()| check_resources(&resources))
+    {
         return Err(failure(
             log,
             &sha256,
@@ -442,7 +460,6 @@ pub fn run(
         Some(&sha256),
     )
     .map_err(WsbError::Consent)?;
-    let work = std::path::absolute(&opts.work_dir).map_err(|e| io("work directory", e))?;
     let prepared = match prepare(opts, &job, data, &work) {
         Ok(p) => p,
         Err(e) => return Err(failure(log, &sha256, ep, Outcome::Failed, e, None)),

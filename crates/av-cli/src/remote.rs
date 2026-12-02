@@ -30,6 +30,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use av_core::{Decision, Policy, Signal, Verdict, decide};
+use av_detonate::backend::{self, BackendKind, CheckState, DetonationRequest, PreflightReport};
 use av_detonate::client::{CapeClient, CapeConfig, ConsentMode, Detonation, Sample, SystemClock};
 use av_llm::analyst::{self, Analysis};
 use av_llm::evidence::{EvidenceSummary, ObjectInfo};
@@ -89,11 +90,17 @@ pub enum RemoteCommand {
         /// Phase 11 configuration file (TOML).
         #[arg(long)]
         config: PathBuf,
-        /// The file.
-        file: PathBuf,
-        /// Which sandbox: a CAPE server or a local Windows Sandbox.
-        #[arg(long, value_enum, default_value_t = SandboxKind::Cape)]
-        sandbox: SandboxKind,
+        /// The file (not needed with --preflight).
+        #[arg(required_unless_present = "preflight")]
+        file: Option<PathBuf>,
+        /// Which sandbox: a CAPE server or a local Windows Sandbox (default: `[detonation]
+        /// backend` in the configuration, else cape).
+        #[arg(long, value_enum)]
+        sandbox: Option<SandboxKind>,
+        /// Only check whether the backend can run here and print the checks (sends nothing,
+        /// starts nothing).
+        #[arg(long)]
+        preflight: bool,
         /// Windows Sandbox: recording time in seconds (10..=600; default `[wsb] run_secs` or 60).
         #[arg(long)]
         run_secs: Option<u32>,
@@ -212,6 +219,9 @@ pub enum AnalysisLogCommand {
 pub struct RemoteConfig {
     /// The analysis log.
     pub log: LogSection,
+    /// Which detonation backend is the default (optional; cape when absent).
+    #[serde(default)]
+    pub detonation: Option<DetonationSection>,
     /// The CAPE sandbox (optional).
     #[serde(default)]
     pub cape: Option<CapeSection>,
@@ -221,6 +231,14 @@ pub struct RemoteConfig {
     /// Local detonation in Windows Sandbox (optional; defaults apply without it).
     #[serde(default)]
     pub wsb: Option<crate::wsb::WsbSection>,
+}
+
+/// `[detonation]`.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DetonationSection {
+    /// `cape` or `windows-sandbox`.
+    pub backend: BackendKind,
 }
 
 /// `[log]`.
@@ -385,6 +403,97 @@ fn cape_config(section: &CapeSection) -> Result<CapeConfig, String> {
     Ok(c)
 }
 
+/// The backend: the command line's `--sandbox`, else `[detonation] backend`, else cape.
+fn resolve_backend(config_path: &Path, cli: Option<SandboxKind>) -> Result<BackendKind, String> {
+    if let Some(k) = cli {
+        return Ok(match k {
+            SandboxKind::Cape => BackendKind::Cape,
+            SandboxKind::Windows => BackendKind::WindowsSandbox,
+        });
+    }
+    let (config, _) = load_config(config_path)?;
+    Ok(config.detonation.map(|d| d.backend).unwrap_or_default())
+}
+
+/// `detonate --preflight`: the backend's checks; exit 0 ready, 3 not ready.
+fn run_preflight(
+    out: &mut dyn Write,
+    config_path: &Path,
+    backend: BackendKind,
+    networking: bool,
+    format: OutFormat,
+) -> ExitCode {
+    let (config, log_path) = match load_config(config_path) {
+        Ok(c) => c,
+        Err(e) => return err(out, &e),
+    };
+    let report: PreflightReport = match backend {
+        BackendKind::Cape => {
+            let c = config.cape.as_ref();
+            backend::cape_report(
+                c.map(|c| c.endpoint.as_str()),
+                c.is_some_and(|c| c.allow_insecure_http),
+                c.is_some_and(|c| c.token_env.is_some() || c.token_file.is_some()),
+            )
+        }
+        BackendKind::WindowsSandbox => {
+            let section = config.wsb.clone().unwrap_or_default();
+            let base = config_path.parent().unwrap_or_else(|| Path::new("."));
+            let opts = match crate::wsb::options(
+                &section,
+                base,
+                &log_path,
+                crate::wsb::WsbCli {
+                    networking,
+                    ..crate::wsb::WsbCli::default()
+                },
+                PathBuf::new(),
+            ) {
+                Ok(o) => o,
+                Err(e) => return err(out, &e),
+            };
+            let mut host = av_detonate::wsb::host::system_host();
+            let facts = host.facts();
+            let resources = host.resources(&opts.work_dir);
+            backend::windows_sandbox_report(facts.as_ref(), &resources, opts.memory_mb)
+        }
+    };
+    match format {
+        OutFormat::Jsonl => {
+            if let Ok(line) = serde_json::to_string(&report) {
+                let _ = writeln!(out, "{line}");
+            }
+        }
+        OutFormat::Human => {
+            let _ = writeln!(
+                out,
+                "{} backend: {}",
+                report.backend,
+                if report.ready { "ready" } else { "NOT ready" }
+            );
+            for c in &report.checks {
+                let state = match c.state {
+                    CheckState::Ok => "ok",
+                    CheckState::Attention => "attention",
+                    CheckState::Blocking => "BLOCKING",
+                    CheckState::Unknown => "unknown",
+                };
+                let _ = writeln!(
+                    out,
+                    "  {:<15} {state:<10} {}",
+                    c.id,
+                    display_safe(&c.detail)
+                );
+            }
+        }
+    }
+    if report.ready {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(3)
+    }
+}
+
 fn endpoint_for(config: &RemoteConfig, scope: Scope, networking: bool) -> Result<String, String> {
     if networking && scope != Scope::LocalSandbox {
         return Err("--networking applies only to the local-sandbox scope".to_string());
@@ -495,7 +604,8 @@ pub fn run(out: &mut dyn Write, command: RemoteCommand) -> ExitCode {
         RemoteCommand::Detonate {
             config,
             file,
-            sandbox: SandboxKind::Windows,
+            sandbox,
+            preflight,
             run_secs,
             networking,
             lookup_only,
@@ -503,52 +613,60 @@ pub fn run(out: &mut dyn Write, command: RemoteCommand) -> ExitCode {
             consent_once_upload,
             format,
         } => {
-            if lookup_only || consent_once_upload {
+            let backend = match resolve_backend(&config, sandbox) {
+                Ok(b) => b,
+                Err(e) => return err(out, &e),
+            };
+            let request = DetonationRequest {
+                backend: Some(backend),
+                file: file
+                    .as_ref()
+                    .map(|f| f.display().to_string())
+                    .unwrap_or_else(|| "-".to_string()),
+                consent_once,
+                networking,
+                run_secs,
+                lookup_only,
+            };
+            if let Err(e) = request.validate(backend) {
+                return err(out, &e);
+            }
+            if consent_once_upload && backend != BackendKind::Cape {
                 return err(
                     out,
-                    "--lookup-only and --consent-once-upload apply only to --sandbox cape",
+                    "--consent-once-upload applies only to the cape backend",
                 );
             }
-            crate::wsb::run_detonate(
-                out,
-                &config,
-                &file,
-                crate::wsb::WsbCli {
-                    run_secs,
-                    networking,
-                    consent_once,
-                },
-                format,
-            )
-        }
-        RemoteCommand::Detonate {
-            config,
-            file,
-            sandbox: SandboxKind::Cape,
-            run_secs,
-            networking,
-            lookup_only,
-            consent_once,
-            consent_once_upload,
-            format,
-        } => {
-            if run_secs.is_some() || networking {
-                return err(
+            if preflight {
+                return run_preflight(out, &config, backend, networking, format);
+            }
+            let Some(file) = file else {
+                return err(out, "no file given");
+            };
+            match backend {
+                BackendKind::WindowsSandbox => crate::wsb::run_detonate(
                     out,
-                    "--run-secs and --networking apply only to --sandbox windows",
-                );
+                    &config,
+                    &file,
+                    crate::wsb::WsbCli {
+                        run_secs,
+                        networking,
+                        consent_once,
+                    },
+                    format,
+                ),
+                BackendKind::Cape => run_detonate(
+                    out,
+                    &config,
+                    &file,
+                    ConsentMode {
+                        once: consent_once,
+                        once_upload: consent_once_upload,
+                        allow_upload: !lookup_only,
+                    },
+                    format,
+                ),
             }
-            run_detonate(
-                out,
-                &config,
-                &file,
-                ConsentMode {
-                    once: consent_once,
-                    once_upload: consent_once_upload,
-                    allow_upload: !lookup_only,
-                },
-                format,
-            )
         }
         RemoteCommand::Analyze {
             config,

@@ -1,4 +1,4 @@
-# Local detonation in Windows Sandbox — plan
+# Local dynamic analysis: Windows Sandbox and a local CAPE VM — plan
 
 Status: implemented, awaiting CI and the manual acceptance (branch `wsb`, from `integration`). Decisions are numbered from D-420,
 threats from T-460. Related decisions: D-180..D-188 (remote analysis, consent, CAPE client,
@@ -6,20 +6,37 @@ analysis log, `Detonation` signals).
 
 ## 1. Goal
 
-An opt-in, local, CAPE-like dynamic analysis on the user's own Windows 10/11 Pro, Enterprise or
-Education PC: the file is executed inside **Windows Sandbox** (a disposable Hyper-V container that
-ships with Windows), our own ETW sensor and behaviour engine (`av-behavior`) record what it does,
-and the host turns the bounded result into `SignalSource::Detonation` signals — the same source,
-cap (60) and "never decisive, never benign" rule as the CAPE report (D-185).
+"Submit to sandbox" on the user's own Windows 10/11 Pro, Enterprise or Education PC, opt-in,
+behind **one** `av-detonate` interface with two backends that the user picks in Settings
+(D-427, research in `docs/RESEARCH.md` §8):
+
+| Backend | What runs | Isolation | Effort for the user |
+|---|---|---|---|
+| `windows-sandbox` | the file inside **Windows Sandbox** (a disposable Hyper-V VM that ships with Windows); our ETW sensor and behaviour engine record what it does | fresh VM per run, no network by default, read-only input | enable one Windows feature |
+| `cape` | the file inside a **CAPE** analysis VM: either a remote CAPE server (Phase 11, D-184) or the **local CAPE VM** of WP3 — an Ubuntu Hyper-V VM with nested KVM on the same PC, reached over an internal (host-only) switch | CAPE's guest VM inside a Linux VM inside Hyper-V; no LAN route | about 1.5–3 h of guided setup; the user supplies the Windows guest ISO and licence |
+
+Both produce `SignalSource::Detonation` signals (cap 60, never decisive, never benign: D-185,
+D-425), both need a logged consent and both write the analysis log (D-182, D-183).
 
 ```text
-av-cli detonate --sandbox windows --config CFG <FILE> [--consent-once] [--run-secs N]
-                [--networking] [--format human|jsonl]
+av-cli detonate --config CFG <FILE> [--sandbox cape|windows] [--consent-once] …
+av-cli detonate --config CFG --preflight [--sandbox cape|windows]
 ```
 
 Nothing of this runs in `scan`/`watch`/the service: it is a separate, explicit command (D-180 (f)).
 
-## 2. Design overview
+### Options considered for "CAPE on a Windows PC"
+
+| Option | Verdict |
+|---|---|
+| Hyper-V Gen2 Ubuntu 24.04 VM, nested KVM, internal switch | **chosen** for WP3 |
+| WSL2 with nested KVM | rejected: no evidence CAPE works there, weaker isolation, idle shutdowns |
+| VirtualBox / VMware on the host | rejected: they need VBS/HVCI/Hyper-V turned off on the host (weakens the host) |
+| DRAKVUF | rejected: Xen only |
+| CAPE natively on Windows | does not exist |
+| Windows Home | neither Hyper-V nor Windows Sandbox: both backends unavailable (preflight says so) |
+
+## 2. Design overview (Windows Sandbox backend)
 
 ```text
 host (av-cli detonate --sandbox windows)                    Windows Sandbox (disposable VM)
@@ -50,7 +67,27 @@ host (av-cli detonate --sandbox windows)                    Windows Sandbox (dis
 
 ## 3. Work packages
 
-### WP A — formats, parser and signals (platform-independent)
+Order: WP1 (shared) → WP2 (Windows Sandbox, the first usable deliverable) → WP3 (local CAPE VM) →
+WP4 (documents). WP2 was built first, as sub-packages A–C below; commits before the renumbering
+are titled `WSB (WP A)`, `(WP B, WP C)`, `(WP C, WP D)`.
+
+### WP1 — the shared interface (`av_detonate::backend`, D-427)
+
+- `BackendKind` (`cape` | `windows-sandbox`), default from `[detonation] backend`, overridden by
+  `--sandbox`.
+- `PreflightReport` with backend-generic checks (`ok`/`attention`/`blocking`/`unknown`):
+  Windows Sandbox — platform, edition, feature, virtualization, another instance, memory, disk;
+  CAPE — endpoint, transport, token. `av-cli detonate --preflight` prints it and starts nothing.
+- `DetonationRequest` / `DetonationSummary`: the JSON shapes a client (the desktop app over IPC)
+  sends and receives, the same for both backends.
+- Shared consent, analysis log and `Detonation` mapping (no new rules).
+
+Acceptance: unit tests for names, the report (ready exactly when the runner's gate passes),
+request validation and the summary; CLI tests for `--preflight` and the configured default.
+
+### WP2 — Windows Sandbox backend
+
+#### WP2-A — formats, parser and signals (platform-independent)
 
 `av_detonate::wsb::{config, job, result, signals}`.
 
@@ -75,7 +112,7 @@ output, vGPU and clipboard off, escaping, path refusals), the parser (round trip
 refusal, hostile strings) and the mapping (alone at most `Suspicious` 60, never `Benign` or
 `Malicious`, ATT&CK ids carried); `cargo +nightly fuzz build` builds the target.
 
-### WP B — the in-sandbox recorder (`av-cli wsb-record`, hidden)
+#### WP2-B — the in-sandbox recorder (`av-cli wsb-record`, hidden)
 
 `av_detonate::wsb::record::Recorder` (platform-independent accumulator: events and alerts in,
 bounded result out) and `av-cli wsb-record --job FILE --out DIR` (Windows: ETW sensor via
@@ -97,7 +134,7 @@ Acceptance: the accumulator's unit tests on Linux with synthetic event streams (
 truncation counters, recorder excluded, alerts mapped); the Windows code type-checks with
 `--target x86_64-pc-windows-msvc`; manual acceptance (§6).
 
-### WP C — host side and CLI
+#### WP2-C — host side and CLI
 
 `av_detonate::wsb::{host, runner}` and `av-cli detonate --sandbox windows`.
 
@@ -119,10 +156,48 @@ Acceptance: runner tests with the scripted host for success, timeout, oversized 
 malformed result, missing consent (refusal logged, nothing started), preflight failures, and that
 the sandbox is closed on every path; CLI tests for argument handling and refusals on Linux.
 
-### WP D — documents
+### WP3 — local CAPE VM ("CAPE in a Hyper-V VM", D-428)
 
-`docs/DECISIONS.md` (D-420..), `docs/THREAT_MODEL.md` (§3.45, T-460..), `docs/COVERAGE.md`
-(T1497 row note), `docs/PRIVACY.md`, `docs/ARCHITECTURE.md`, `docs/TESTING.md`, `README`/CLI help,
+PowerShell under `tools/windows/cape-vm/`, every step idempotent and resumable (a state file
+records finished steps; re-running skips them; each step checks its own result):
+
+1. `00-preflight.ps1` — edition (Pro or higher), CPU virtualization with SLAT, nested support
+   (Intel VT-x/EPT on Windows 10+, AMD only on Windows 11), AVX (MongoDB 8), ≥ 16 GB RAM
+   (8 GB static for the VM), ≥ 120 GB free disk; prints what is missing.
+2. `01-enable-hyperv.ps1` — enables Hyper-V and its management tools; asks for a restart.
+3. `02-create-vm.ps1` — internal switch `OpenAV-CAPE` with a host address on a private /24
+   (no NAT, no external adapter), Gen2 VM (8 GB static, 4 vCPU, 120 GB dynamic VHDX, Secure Boot
+   with the Microsoft UEFI CA template for Ubuntu), `ExposeVirtualizationExtensions`, no
+   Enhanced Session, no integration services that share files.
+4. `03-ubuntu-autoinstall.ps1` — the user downloads the Ubuntu 24.04 server ISO; the script
+   prints the official URL and the official `SHA256SUMS` location, checks the hash before use,
+   and builds a cloud-init seed (NoCloud) with a static address on the internal switch and an
+   SSH key generated on the host. Never bundles or downloads images itself.
+5. `04-install-cape.ps1` — over SSH: system update, `kvm-qemu.sh all <user>` (after replacing the
+   `<WOOT>` placeholders), reboot, `cape2.sh base cape`, reboot; checks that `kvm-ok` and the CAPE
+   services are up; binds the web/API service to the internal address only.
+6. `05-api-token.ps1` — creates the API user and token (`/apiv2/api-token-auth/`), stores the
+   token in a file readable only by the user, and writes OpenAV's `[cape]` section:
+   `endpoint = "http://<internal-ip>:8000/apiv2"`, `allow_insecure_http = true` (documented:
+   the internal switch is host-only), `token_file`.
+7. `06-guest-checklist.md` + helpers — the Windows guest: ISO and licence from the user,
+   Python, 7-Zip, `agent.py`, anti-detection settings, one running-state snapshot; a helper
+   that checks the guest answers the agent port before the snapshot.
+
+Rules: no script runs a sample on the host; no script exposes the API to the LAN (checked by
+`00-preflight` again at the end: the switch is internal and the service listens only on the
+internal address); every downloaded or user-supplied file is hash-checked; the scripts stop on
+the first error (`$ErrorActionPreference = 'Stop'`) and say how to resume.
+
+Acceptance: `PSScriptAnalyzer` clean (where available), a dry-run mode (`-WhatIf`) that prints
+every action without changing anything, and the manual setup on the maintainer's PC ending with
+`av-cli detonate --preflight` → ready and one EICAR / harmless batch-file submission.
+
+### WP4 — documents
+
+`docs/DECISIONS.md` (D-420..), `docs/THREAT_MODEL.md` (§3.45, T-460..), `docs/COVERAGE.md`,
+`docs/PRIVACY.md`, `docs/ARCHITECTURE.md`, `docs/TESTING.md`, `docs/RESEARCH.md` §8, an
+optional section in `docs/INSTALL.md` and a row in `docs/END_USER_TESTS.md`,
 `docs/sessions/D-status.md`.
 
 ## 4. Threat model (four questions)
@@ -148,7 +223,7 @@ See `docs/THREAT_MODEL.md` §3.45 for the numbered entries; summary:
 
 ## 5. Decisions taken in this plan
 
-D-420..D-426 in `docs/DECISIONS.md`.
+D-420..D-428 in `docs/DECISIONS.md`.
 
 ## 6. Manual acceptance on a Windows 11 Pro PC
 

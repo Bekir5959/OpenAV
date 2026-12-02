@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use av_detonate::client::{Clock, sha256_hex};
-use av_detonate::wsb::host::{HostFacts, PreflightError, SandboxHost};
+use av_detonate::wsb::host::{HostFacts, PreflightError, Resources, SandboxHost};
 use av_detonate::wsb::result::{AlertRecord, AlertVerdict, ProcessRecord, WsbResult};
 use av_detonate::wsb::runner::{
     ENDPOINT_NETWORKED, ENDPOINT_OFFLINE, WSB_FILE, WsbError, WsbOptions, run,
@@ -59,6 +59,7 @@ struct ScriptedHost {
     stuck: bool,
     running: bool,
     wsb: Option<PathBuf>,
+    resources: Resources,
 }
 
 impl ScriptedHost {
@@ -77,6 +78,7 @@ impl ScriptedHost {
             stuck: false,
             running: false,
             wsb: None,
+            resources: Resources::default(),
         }
     }
 }
@@ -106,6 +108,10 @@ impl SandboxHost for ScriptedHost {
         }
         self.running = true;
         Ok(())
+    }
+
+    fn resources(&mut self, _dir: &Path) -> Resources {
+        self.resources
     }
 
     fn stop_all(&mut self) -> Result<usize, String> {
@@ -298,6 +304,16 @@ fn preflight_and_file_type_refusals_are_logged() {
         WsbError::Preflight(PreflightError::HomeEdition(_))
     ));
     host.facts.edition = None;
+    host.resources.free_disk_mb = Some(100);
+    let err = run(&mut host, &e.clock, &mut e.log, &eicar(), "exe", &e.opts).unwrap_err();
+    assert_eq!(err, WsbError::Preflight(PreflightError::LowDisk(100)));
+    host.resources = Resources {
+        total_ram_mb: Some(2048),
+        ..Resources::default()
+    };
+    let err = run(&mut host, &e.clock, &mut e.log, &eicar(), "exe", &e.opts).unwrap_err();
+    assert_eq!(err, WsbError::Preflight(PreflightError::LowMemory(2048)));
+    host.resources = Resources::default();
     let err = run(&mut host, &e.clock, &mut e.log, &eicar(), "dll", &e.opts).unwrap_err();
     assert!(matches!(err, WsbError::Job(_)));
     assert_eq!(

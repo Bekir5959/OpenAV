@@ -232,3 +232,80 @@ fn wsb_record_refuses_outside_the_sandbox() {
     let o = cli(&["--help"]);
     assert!(!String::from_utf8_lossy(&o.stdout).contains("wsb-record"));
 }
+
+#[test]
+fn preflight_reports_without_running() {
+    let e =
+        env("[cape]\nendpoint = \"http://192.168.250.2:8000/apiv2\"\nallow_insecure_http = true\n");
+    let c = s(&e.config);
+    let o = cli(&[
+        "detonate",
+        "--config",
+        c,
+        "--preflight",
+        "--format",
+        "jsonl",
+    ]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["backend"], "cape");
+    assert_eq!(v["ready"], true);
+    let states: Vec<(String, String)> = v["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            (
+                c["id"].as_str().unwrap().to_string(),
+                c["state"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert!(states.contains(&("transport".into(), "attention".into())));
+    let o = cli(&[
+        "detonate",
+        "--sandbox",
+        "windows",
+        "--config",
+        c,
+        "--preflight",
+        "--format",
+        "jsonl",
+    ]);
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["backend"], "windows-sandbox");
+    #[cfg(not(windows))]
+    {
+        assert_eq!(o.status.code(), Some(3));
+        assert_eq!(v["ready"], false);
+        assert_eq!(v["checks"][0]["id"], "platform");
+        assert_eq!(v["checks"][0]["state"], "blocking");
+    }
+    assert!(records(&e).is_empty(), "a preflight writes nothing");
+    assert!(!e.dir.path().join("wsb").exists());
+}
+
+#[cfg(not(windows))]
+#[test]
+fn configured_default_backend_is_used() {
+    let e = env("[detonation]\nbackend = \"windows-sandbox\"\n");
+    let o = cli(&[
+        "detonate",
+        "--config",
+        s(&e.config),
+        s(&e.sample),
+        "--consent-once",
+        "--format",
+        "jsonl",
+    ]);
+    assert_eq!(o.status.code(), Some(3));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["backend"], "windows-sandbox");
+    let bad = env("[detonation]\nbackend = \"vmware\"\n");
+    let o = cli(&["detonate", "--config", s(&bad.config), s(&bad.sample)]);
+    assert_eq!(o.status.code(), Some(3));
+    assert!(stderr(&o).contains("invalid configuration"));
+    // A missing file argument is a usage error unless --preflight is given.
+    let o = cli(&["detonate", "--config", s(&e.config)]);
+    assert_ne!(o.status.code(), Some(0));
+}

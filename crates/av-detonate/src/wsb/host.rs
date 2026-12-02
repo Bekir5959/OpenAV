@@ -55,6 +55,22 @@ pub struct HostFacts {
     pub running_sandbox_processes: usize,
 }
 
+/// Memory and disk of the host (`None` = unknown).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Resources {
+    /// Installed memory in MiB.
+    pub total_ram_mb: Option<u64>,
+    /// Memory available now in MiB.
+    pub available_ram_mb: Option<u64>,
+    /// Free space in MiB on the volume of the work directory.
+    pub free_disk_mb: Option<u64>,
+}
+
+/// Least installed memory Windows Sandbox needs (MiB; Microsoft lists 4 GB, 8 GB recommended).
+pub const MIN_TOTAL_RAM_MB: u64 = 4096;
+/// Least free disk space on the work directory's volume (MiB; the sandbox needs about 1 GB).
+pub const MIN_FREE_DISK_MB: u64 = 1024;
+
 /// Why a run cannot start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreflightError {
@@ -70,6 +86,10 @@ pub enum PreflightError {
     HypervisorNotRunning,
     /// Another Windows Sandbox is running (only one instance is allowed).
     AlreadyRunning(usize),
+    /// Less installed memory than [`MIN_TOTAL_RAM_MB`] (MiB found).
+    LowMemory(u64),
+    /// Less free disk space than [`MIN_FREE_DISK_MB`] on the work directory's volume (MiB found).
+    LowDisk(u64),
 }
 
 impl fmt::Display for PreflightError {
@@ -92,6 +112,14 @@ impl fmt::Display for PreflightError {
             Self::AlreadyRunning(n) => write!(
                 f,
                 "another Windows Sandbox is running ({n} sandbox processes); only one instance is allowed — close it and retry"
+            ),
+            Self::LowMemory(m) => write!(
+                f,
+                "this PC has {m} MiB of memory; Windows Sandbox needs at least {MIN_TOTAL_RAM_MB} MiB"
+            ),
+            Self::LowDisk(m) => write!(
+                f,
+                "only {m} MiB free on the work directory's drive; at least {MIN_FREE_DISK_MB} MiB are needed"
             ),
         }
     }
@@ -125,6 +153,21 @@ pub fn preflight(f: &HostFacts) -> Result<(), PreflightError> {
     Ok(())
 }
 
+/// Checks memory and disk: refused below [`MIN_TOTAL_RAM_MB`] installed memory or
+/// [`MIN_FREE_DISK_MB`] free disk space; unknown values are not refused.
+///
+/// # Errors
+/// [`PreflightError::LowMemory`] or [`PreflightError::LowDisk`].
+pub fn check_resources(r: &Resources) -> Result<(), PreflightError> {
+    if let Some(m) = r.total_ram_mb.filter(|m| *m < MIN_TOTAL_RAM_MB) {
+        return Err(PreflightError::LowMemory(m));
+    }
+    if let Some(d) = r.free_disk_mb.filter(|d| *d < MIN_FREE_DISK_MB) {
+        return Err(PreflightError::LowDisk(d));
+    }
+    Ok(())
+}
+
 /// Starting, finding and stopping a sandbox (scripted in tests).
 pub trait SandboxHost {
     /// The current facts.
@@ -142,6 +185,11 @@ pub trait SandboxHost {
     /// # Errors
     /// A message when the processes could not be listed.
     fn stop_all(&mut self) -> Result<usize, String>;
+    /// Memory and the free space on the volume of `dir` (unknown by default).
+    fn resources(&mut self, dir: &Path) -> Resources {
+        let _ = dir;
+        Resources::default()
+    }
 }
 
 /// The host of this machine: [`WindowsHost`] on Windows; elsewhere a host whose
@@ -214,6 +262,15 @@ impl SandboxHost for WindowsHost {
             .map_err(|e| format!("cannot start WindowsSandbox.exe: {e}"))
     }
 
+    fn resources(&mut self, dir: &Path) -> Resources {
+        let (total, avail) = win::memory_mb();
+        Resources {
+            total_ram_mb: total,
+            available_ram_mb: avail,
+            free_disk_mb: win::free_disk_mb(dir),
+        }
+    }
+
     fn stop_all(&mut self) -> Result<usize, String> {
         let procs = win::processes()?;
         let mut stopped = 0usize;
@@ -228,15 +285,19 @@ impl SandboxHost for WindowsHost {
 
 #[cfg(windows)]
 mod win {
+    use std::os::windows::ffi::OsStrExt;
     use std::path::PathBuf;
 
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
-    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    use windows_sys::Win32::System::SystemInformation::{
+        GetSystemDirectoryW, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+    };
     use windows_sys::Win32::System::Threading::{
         IsProcessorFeaturePresent, OpenProcess, PF_VIRT_FIRMWARE_ENABLED, PROCESS_TERMINATE,
         TerminateProcess,
@@ -294,6 +355,37 @@ mod win {
         let text = buf.get(..units)?;
         let end = text.iter().position(|c| *c == 0).unwrap_or(text.len());
         Some(String::from_utf16_lossy(text.get(..end)?))
+    }
+
+    /// Installed and available memory in MiB.
+    pub(super) fn memory_mb() -> (Option<u64>, Option<u64>) {
+        let mut m = MEMORYSTATUSEX {
+            dwLength: u32::try_from(std::mem::size_of::<MEMORYSTATUSEX>()).unwrap_or(0),
+            ..MEMORYSTATUSEX::default()
+        };
+        // SAFETY: `m` is a valid MEMORYSTATUSEX with dwLength set.
+        if unsafe { GlobalMemoryStatusEx(&raw mut m) } == 0 {
+            return (None, None);
+        }
+        (Some(m.ullTotalPhys >> 20), Some(m.ullAvailPhys >> 20))
+    }
+
+    /// Free MiB available to the caller on the volume of `dir` (the nearest existing ancestor).
+    pub(super) fn free_disk_mb(dir: &std::path::Path) -> Option<u64> {
+        let existing = dir.ancestors().find(|a| a.is_dir())?;
+        let mut path: Vec<u16> = existing.as_os_str().encode_wide().collect();
+        path.push(0);
+        let mut free = 0u64;
+        // SAFETY: NUL-terminated path; one valid out pointer, the others may be null.
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                path.as_ptr(),
+                &raw mut free,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        (ok != 0).then_some(free >> 20)
     }
 
     pub(super) fn hypervisor_present() -> bool {
@@ -420,6 +512,31 @@ mod tests {
                 ..ok()
             }),
             Ok(())
+        );
+    }
+
+    #[test]
+    fn resource_checks() {
+        assert_eq!(check_resources(&Resources::default()), Ok(()));
+        let ok = Resources {
+            total_ram_mb: Some(16_384),
+            available_ram_mb: Some(100),
+            free_disk_mb: Some(MIN_FREE_DISK_MB),
+        };
+        assert_eq!(check_resources(&ok), Ok(()));
+        let e = check_resources(&Resources {
+            total_ram_mb: Some(3000),
+            ..ok
+        })
+        .unwrap_err();
+        assert_eq!(e, PreflightError::LowMemory(3000));
+        assert!(e.to_string().contains("4096"));
+        assert_eq!(
+            check_resources(&Resources {
+                free_disk_mb: Some(10),
+                ..ok
+            }),
+            Err(PreflightError::LowDisk(10))
         );
     }
 

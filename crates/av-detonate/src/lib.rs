@@ -11,6 +11,8 @@
 //! - [`api`]: parsers for the small API answers (task creation, search, status).
 //! - [`report`]: the bounded subset of the JSON report kept as [`report::DetonationFacts`].
 //! - [`signals`]: facts → signals of source `Detonation` (cap 60, never decisive, never benign).
+//! - [`backend`]: what every backend shares — backend kind, preflight report, request and
+//!   summary shapes for clients (D-427).
 //! - [`bounded`]: capped, lenient deserialization helpers.
 //! - [`wsb`]: local detonation in Windows Sandbox (`docs/WSB_PLAN.md`): `.wsb` generation, the
 //!   recorder's job and result formats, the strict result parser and its signals.
@@ -20,6 +22,7 @@
 #![deny(clippy::indexing_slicing)]
 
 pub mod api;
+pub mod backend;
 pub mod bounded;
 pub mod client;
 pub mod report;

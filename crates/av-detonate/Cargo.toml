@@ -22,6 +22,7 @@ sha2 = "0.10"
 # Windows Sandbox host (D-426): edition, system directory, virtualization, sandbox processes.
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
+    "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
