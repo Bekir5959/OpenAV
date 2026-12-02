@@ -83,16 +83,17 @@ function Set-CapeVmRunChecks($Checks) { if ($script:Run) { $script:Run.checks = 
 function Complete-CapeVmRun([string]$State, [string]$Message = '') {
     $r = $script:Run
     if ($r -and $r.json) {
-        $obj = [ordered]@{
-            v       = 1
-            script  = $r.script
-            state   = $State
-            message = $Message
-            steps   = @($r.steps)
-            warnings = @($r.warnings)
-            sizing  = $r.sizing
-            checks  = $r.checks
-        }
+        # Built key by key: the ordered-hashtable literal with list values failed to bind in
+        # PowerShell 7 ("Argument types do not match").
+        $obj = New-Object System.Collections.Specialized.OrderedDictionary
+        $obj['v'] = 1
+        $obj['script'] = [string]$r['script']
+        $obj['state'] = $State
+        $obj['message'] = $Message
+        $obj['warnings'] = [object[]]$r['warnings'].ToArray()
+        $obj['steps'] = [object[]]$r['steps'].ToArray()
+        $obj['sizing'] = $r['sizing']
+        if ($null -eq $r['checks']) { $obj['checks'] = $null } else { $obj['checks'] = [object[]]@($r['checks']) }
         Write-Output ($obj | ConvertTo-Json -Depth 6 -Compress)
     } elseif ($Message) {
         Write-Output $Message
