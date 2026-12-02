@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use av_core::Verdict;
-use av_desktop_model::{machine, mark, tools, view};
+use av_desktop_model::{machine, mark, remote, tools, view};
 use av_ipc::app::{ScanAction, ScanKind};
 use av_ipc::{CallError, Endpoint, Request, Response};
 use serde::Serialize;
@@ -794,6 +794,239 @@ fn undelete_extract(
     )
 }
 
+/// The user's own remote-analysis folder: `%LOCALAPPDATA%\OpenAV\remote` (D-322).
+fn remote_dir() -> Answer<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(|d| PathBuf::from(d).join("OpenAV").join("remote"))
+        .ok_or_else(|| failure("failed", "no local application data folder"))
+}
+
+fn remote_files(dir: &Path) -> remote::RemoteFiles {
+    let f = |n: &str| dir.join(n).to_string_lossy().into_owned();
+    remote::RemoteFiles {
+        log: f("analysis.log"),
+        cape_token: f("cape.token"),
+        llm_key: f("llm.key"),
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct RemoteSettings {
+    form: remote::RemoteForm,
+    has_cape_token: bool,
+    has_llm_key: bool,
+    consent: Vec<remote::ConsentRow>,
+    problem: Option<String>,
+}
+
+/// The remote-analysis set-up and the consent state `av-cli consent status` reports.
+#[tauri::command(async)]
+fn remote_settings(app: AppHandle) -> Answer<RemoteSettings> {
+    let dir = remote_dir()?;
+    let form: remote::RemoteForm = std::fs::read(dir.join("form.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let config = dir.join("remote.toml");
+    let (consent, problem) = if config.is_file() {
+        let (code, text) = run_tool(
+            &state(&app).service,
+            &[
+                "consent".as_ref(),
+                "--config".as_ref(),
+                config.as_os_str(),
+                "status".as_ref(),
+            ],
+        )?;
+        if code == 0 {
+            (remote::consent_rows(&text), None)
+        } else {
+            (Vec::new(), Some(tail(&text)))
+        }
+    } else {
+        (Vec::new(), None)
+    };
+    Ok(RemoteSettings {
+        form,
+        has_cape_token: dir.join("cape.token").is_file(),
+        has_llm_key: dir.join("llm.key").is_file(),
+        consent,
+        problem,
+    })
+}
+
+/// The last lines of a tool's output (its error message).
+fn tail(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    lines
+        .iter()
+        .skip(lines.len().saturating_sub(3))
+        .copied()
+        .collect::<Vec<&str>>()
+        .join(" ")
+        .chars()
+        .take(1000)
+        .collect()
+}
+
+/// A key as the user pasted it: one line, printable, bounded.
+fn key_text(k: &str) -> Option<&str> {
+    let k = k.trim();
+    (!k.is_empty() && k.len() <= 4096 && k.chars().all(|c| c.is_ascii_graphic())).then_some(k)
+}
+
+/// Saves the user's endpoints (and keys, when given) into their own remote-analysis folder;
+/// the command line reads them from there (D-322).
+#[tauri::command(async)]
+fn save_remote(
+    app: AppHandle,
+    form: remote::RemoteForm,
+    cape_token: Option<String>,
+    llm_key: Option<String>,
+) -> Answer<RemoteSettings> {
+    let dir = remote_dir()?;
+    let text =
+        remote::config_text(&form, &remote_files(&dir)).map_err(|e| failure("invalid", e))?;
+    let io = |e: std::io::Error| failure("failed", e.to_string());
+    std::fs::create_dir_all(&dir).map_err(io)?;
+    for (value, name) in [(&cape_token, "cape.token"), (&llm_key, "llm.key")] {
+        if let Some(v) = value.as_deref().filter(|v| !v.trim().is_empty()) {
+            let k = key_text(v).ok_or_else(|| {
+                failure("invalid", "a key must be one line of printable characters")
+            })?;
+            std::fs::write(dir.join(name), k).map_err(io)?;
+        }
+    }
+    std::fs::write(dir.join("remote.toml"), text).map_err(io)?;
+    std::fs::write(
+        dir.join("form.json"),
+        serde_json::to_vec(&form).map_err(|e| failure("failed", e.to_string()))?,
+    )
+    .map_err(io)?;
+    remote_settings(app)
+}
+
+fn scope_ok(scope: &str) -> Answer<&str> {
+    matches!(scope, "cape-lookup" | "cape-upload" | "llm")
+        .then_some(scope)
+        .ok_or_else(|| failure("failed", "unknown consent scope"))
+}
+
+/// The consent notice for `scope` as the command line shows it (nothing is recorded).
+#[tauri::command(async)]
+fn consent_notice(app: AppHandle, scope: String) -> Answer<String> {
+    let scope = scope_ok(&scope)?;
+    let config = remote_dir()?.join("remote.toml");
+    let (_, text) = run_tool(
+        &state(&app).service,
+        &[
+            "consent".as_ref(),
+            "--config".as_ref(),
+            config.as_os_str(),
+            "grant".as_ref(),
+            scope.as_ref(),
+        ],
+    )?;
+    // The notice without the command-line hint about --accept.
+    Ok(text
+        .lines()
+        .filter(|l| !l.contains("--accept"))
+        .collect::<Vec<&str>>()
+        .join("\n")
+        .trim()
+        .to_owned())
+}
+
+/// Grants (after the user agreed to the notice) or revokes the consent for `scope` (D-322).
+#[tauri::command(async)]
+fn consent_set(app: AppHandle, scope: String, grant: bool) -> Answer<RemoteSettings> {
+    let scope = scope_ok(&scope)?;
+    let config = remote_dir()?.join("remote.toml");
+    let mut args: Vec<&std::ffi::OsStr> = vec![
+        "consent".as_ref(),
+        "--config".as_ref(),
+        config.as_os_str(),
+        if grant { "grant" } else { "revoke" }.as_ref(),
+        scope.as_ref(),
+    ];
+    if grant {
+        args.push("--accept".as_ref());
+    }
+    let (code, text) = run_tool(&state(&app).service, &args)?;
+    if code != 0 {
+        return Err(failure("failed", tail(&text)));
+    }
+    remote_settings(app)
+}
+
+/// Tests the sandbox connection with a hash lookup of OpenAV's own command-line program
+/// (`detonate --lookup-only --consent-once`): only that hash is sent, the consent for this
+/// one lookup is recorded in the analysis log, and no file is uploaded (D-322).
+#[tauri::command(async)]
+fn test_sandbox(app: AppHandle) -> Answer<RemoteResult> {
+    let s = &state(&app).service;
+    let config = remote_dir()?.join("remote.toml");
+    let probe = s.install.join("av-cli.exe");
+    let (code, text) = run_tool(
+        s,
+        &[
+            "detonate".as_ref(),
+            "--config".as_ref(),
+            config.as_os_str(),
+            "--lookup-only".as_ref(),
+            "--consent-once".as_ref(),
+            "--".as_ref(),
+            probe.as_os_str(),
+        ],
+    )?;
+    Ok(RemoteResult {
+        ok: code != 3,
+        lines: tools::capture(code, &text).lines,
+    })
+}
+
+#[derive(Debug, Serialize)]
+struct RemoteResult {
+    ok: bool,
+    lines: Vec<String>,
+}
+
+/// Sends a finding's file to the user's sandbox, or its evidence summary to the AI analyst,
+/// through the command line, which checks the recorded consent again (D-322).
+#[tauri::command(async)]
+fn ask_remote(app: AppHandle, id: u64, kind: String) -> Answer<RemoteResult> {
+    let verb = match kind.as_str() {
+        "sandbox" => "detonate",
+        "analyst" => "analyze",
+        _ => return Err(failure("failed", "unknown analysis")),
+    };
+    let st = state(&app);
+    let f = record(&st.service, id)?;
+    let path = view::display_path(&f.summary.path);
+    if !picked_path(&path) || !Path::new(&path).is_file() {
+        return Err(failure(
+            "failed",
+            "the file is no longer at its place (moved to the vault or deleted)",
+        ));
+    }
+    let config = remote_dir()?.join("remote.toml");
+    let (code, text) = run_tool(
+        &st.service,
+        &[
+            verb.as_ref(),
+            "--config".as_ref(),
+            config.as_os_str(),
+            "--".as_ref(),
+            path.as_ref(),
+        ],
+    )?;
+    let v = tools::capture(code, &text);
+    Ok(RemoteResult {
+        ok: code == 0 || code == 1 || code == 2,
+        lines: v.lines,
+    })
+}
+
 #[derive(Debug, Serialize)]
 struct ProcessRow {
     pid: u32,
@@ -1375,6 +1608,12 @@ pub fn main() -> ExitCode {
             restore_from_shadow,
             undelete_list,
             undelete_extract,
+            remote_settings,
+            save_remote,
+            consent_notice,
+            consent_set,
+            ask_remote,
+            test_sandbox,
             open_source,
             tray_view,
             alert_view,
@@ -1476,6 +1715,21 @@ mod tests {
                 ("failed", "bad argument"),
                 "{bad:?}"
             );
+        }
+    }
+
+    #[test]
+    fn keys_and_scopes_are_checked() {
+        assert_eq!(key_text("  sk-ant-abc123 \n"), Some("sk-ant-abc123"));
+        assert_eq!(key_text("a b"), None);
+        assert_eq!(key_text("a\nb"), None);
+        assert_eq!(key_text(""), None);
+        assert_eq!(key_text(&"k".repeat(4097)), None);
+        for ok in ["cape-lookup", "cape-upload", "llm"] {
+            assert_eq!(scope_ok(ok).ok(), Some(ok));
+        }
+        for bad in ["", "--accept", "all", "llm "] {
+            assert!(scope_ok(bad).is_err(), "{bad}");
         }
     }
 

@@ -337,6 +337,22 @@ async function renderFinding(id) {
     el("section", {}, el("div", { cls: "head" }, el("h2", { text: "Details" })), details));
   nodes.push(el("div", { cls: "columns" }, reasons, side));
   show(nodes);
+  // Remote analysis only with a recorded consent; the command line checks it again (D-322).
+  invoke("remote_settings").then((r) => {
+    const granted = (scope) => r.consent.some((c) => c.scope === scope && c.granted);
+    const out = el("div", { cls: "stack" });
+    const ask = (label, kind) => {
+      const [b, err] = actionButton(label, "", "Asking…", "Done", "Couldn't ask. Try again.", async () => {
+        const v = await invoke("ask_remote", { id: p.id, kind });
+        out.replaceChildren(...v.lines.map((l) => el("div", { cls: "row dense" }, el("span", { cls: "mono", text: l }))));
+      });
+      return [err, b];
+    };
+    const row = el("div", { cls: "row" }, el("span", { cls: "hint grow", text: "Sent only with the consent you gave in Settings" }));
+    if (granted("cape-lookup") || granted("cape-upload")) row.append(...ask("Submit to sandbox", "sandbox"));
+    if (granted("llm")) row.append(...ask("Ask AI analyst", "analyst"));
+    if (row.childNodes.length > 1) canvas.append(block("Remote analysis", null, row, out));
+  }).catch(() => {});
 }
 
 const SCOPES = {
@@ -468,6 +484,19 @@ async function renderVault() {
   show(nodes);
 }
 
+// A record as a title and its sentence; the technical fields behind "Details".
+function logBody(r) {
+  const body = el("div", { cls: "stack grow" }, el("span", { text: r.title, style: "font-weight: 500" }), el("span", { cls: "hint", text: r.detail }));
+  if (r.fields.length > 0) {
+    const d = el("details", { cls: "fields" }, el("summary", { cls: "meta", text: `Details · ${r.kind}` }));
+    for (const f of r.fields) d.append(el("div", { cls: "mono faint", text: `${f.key}: ${f.value}` }));
+    body.append(d);
+  } else {
+    body.append(el("span", { cls: "meta", text: r.kind }));
+  }
+  return body;
+}
+
 // "Verify log": the service checks its tamper-evident log now (D-314).
 function verifyLogRow() {
   const result = el("span", { cls: "hint grow", text: "Checks that no record was changed, removed or added behind OpenAV's back" });
@@ -491,7 +520,7 @@ async function renderLog() {
   show([integrity, block("Warnings and alarms", `${v.rows.length} shown`, ...v.rows.map((r) =>
     el("div", { cls: "row two" }, el("span", { cls: "hint", text: r.when, style: "width: 120px; flex-shrink: 0" }),
       el("span", { style: "width: 72px; flex-shrink: 0" }, word(r.word)),
-      el("div", { cls: "stack grow" }, el("span", { text: r.detail }), el("span", { cls: "mono", text: [r.kind].concat(r.fields).join(" · ") })))))]);
+      logBody(r))))]);
 }
 
 // ---- Protection (Phase 12 WP F, D-313..D-317) ----------------------------------------------
@@ -671,11 +700,7 @@ async function renderSettings(anchor) {
     });
     return el("div", { cls: "row setting" }, el("div", { cls: "stack grow" }, el("span", { text: s.title }), el("span", { cls: "hint", text: s.hint })), err, sw);
   });
-  const remote = [
-    ["Sandbox detonation (CAPE)", "Your own CAPE server; the file is sent there"],
-    ["AI analyst", "Only an evidence summary is sent, never the file or its path. It can never declare a file clean"],
-  ].map(([t, h]) => el("div", { cls: "row setting" }, el("div", { cls: "stack grow" }, el("span", { text: t }), el("span", { cls: "hint", text: h })),
-    el("span", { cls: "meta", text: "Command line only" })));
+  const remote = await remoteRows();
   const about = v.about.map((d) => {
     const value = d.label === "Source code"
       ? el("button", { cls: "link", text: d.value, attrs: { type: "button" }, on: { click: () => invoke("open_source") } })
@@ -690,6 +715,98 @@ async function renderSettings(anchor) {
     aboutBlock,
   ]);
   if (anchor === "about") aboutBlock.scrollIntoView();
+}
+
+// Remote analysis set-up (D-322): your own endpoints and keys, then a consent per scope after
+// its notice. Keys are written to files in your own profile and never shown again.
+async function remoteRows() {
+  let r;
+  try {
+    r = await invoke("remote_settings");
+  } catch {
+    return [el("div", { cls: "row" }, el("span", { cls: "hint tone-warn", text: "Couldn't read the remote analysis set-up" }))];
+  }
+  const input = (value, placeholder, label, secret) => el("input", { cls: "field grow", attrs: { type: secret ? "password" : "text", value, placeholder, "aria-label": label, spellcheck: "false", autocomplete: "off" } });
+  const sandbox = el("select", { cls: "field", attrs: { "aria-label": "Sandbox" } });
+  for (const [v, t] of [["", "No sandbox"], ["cape", "CAPE (your server)"]]) {
+    const o = el("option", { text: t, attrs: { value: v } });
+    if (v === r.form.sandbox) o.setAttribute("selected", "");
+    sandbox.append(o);
+  }
+  const cape = input(r.form.cape_endpoint, "Your CAPE server's apiv2 address", "Sandbox address", false);
+  const token = input("", r.has_cape_token ? "Token saved (leave empty to keep it)" : "API token", "Sandbox token", true);
+  const http = el("input", { attrs: { type: "checkbox", "aria-label": "Allow unencrypted HTTP on my local network" } });
+  http.checked = !!r.form.cape_allow_http;
+  const testOut = el("div", { cls: "stack" });
+  const [test, testErr] = actionButton("Test connection", "ghost", "Testing…", "Done", "Couldn't test it. Save first.", async () => {
+    const v = await invoke("test_sandbox");
+    testOut.replaceChildren(...v.lines.map((l) => el("div", { cls: "row dense" }, el("span", { cls: v.ok ? "mono" : "mono tone-warn", text: l }))));
+  });
+  const provider = el("select", { cls: "field", attrs: { "aria-label": "Analyst provider" } });
+  for (const [v, t] of [["", "No AI analyst"], ["anthropic", "Anthropic (Claude)"], ["openai-compatible", "OpenAI-compatible server"]]) {
+    const o = el("option", { text: t, attrs: { value: v } });
+    if (v === r.form.llm_provider) o.setAttribute("selected", "");
+    provider.append(o);
+  }
+  const llm = input(r.form.llm_endpoint, "The API address", "Analyst address", false);
+  const model = input(r.form.llm_model, "Model (optional for Anthropic)", "Model", false);
+  const key = input("", r.has_llm_key ? "Key saved (leave empty to keep it)" : "API key", "Analyst key", true);
+  const note = el("span", { cls: "err" });
+  const [save, saveErr] = actionButton("Save", "", "Saving…", "Saved", "Couldn't save it.", async () => {
+    note.textContent = "";
+    try {
+      await invoke("save_remote", {
+        form: { sandbox: sandbox.value, cape_endpoint: cape.value.trim(), cape_allow_http: http.checked, llm_provider: provider.value, llm_endpoint: llm.value.trim(), llm_model: model.value.trim() },
+        capeToken: token.value || null,
+        llmKey: key.value || null,
+      });
+      setTimeout(() => renderSettings().catch(fail(renderSettings)), 1600);
+    } catch (e) {
+      if (e && e.message) note.textContent = e.message;
+      throw e;
+    }
+  });
+  const rows = [
+    el("div", { cls: "row setting" }, el("span", { text: "Sandbox", style: "width: 160px" }), sandbox, cape, token),
+    el("div", { cls: "row setting" }, el("span", { style: "width: 160px" }), el("label", { cls: "hint grow" }, http, el("span", { text: " Allow unencrypted HTTP to a CAPE server on my local or internal network (private addresses only)" })), testErr, test),
+    testOut,
+    el("div", { cls: "row setting" }, el("span", { text: "AI analyst", style: "width: 160px" }), provider, llm, model, key),
+    el("div", { cls: "row" }, el("span", { cls: "hint grow", text: "Your own servers. Nothing is sent until you grant a consent below" }), note, saveErr, save),
+  ];
+  if (r.problem) rows.push(el("div", { cls: "row" }, el("span", { cls: "hint tone-warn", text: r.problem })));
+  for (const c of r.consent) {
+    const row = el("div", { cls: "row two" }, el("span", { style: "width: 128px; flex-shrink: 0" }, word(c.word)),
+      el("div", { cls: "stack grow" }, el("span", { text: c.title }), el("span", { cls: "mono ellipsis", text: c.endpoint })));
+    if (c.configured && c.granted) {
+      const [rv, rvErr] = actionButton("Revoke", "ghost", "Revoking…", "Revoked", "Couldn't revoke it.", async () => {
+        await invoke("consent_set", { scope: c.scope, grant: false });
+        setTimeout(() => renderSettings().catch(fail(renderSettings)), 1600);
+      });
+      row.append(rvErr, rv);
+    } else if (c.configured) {
+      const grant = el("button", { cls: "btn", text: "Grant…", attrs: { type: "button" } });
+      grant.addEventListener("click", async () => {
+        grant.disabled = true;
+        try {
+          const notice = await invoke("consent_notice", { scope: c.scope });
+          const [ok, okErr] = actionButton("I agree", "primary", "Recording…", "Granted", "Couldn't record it.", async () => {
+            await invoke("consent_set", { scope: c.scope, grant: true });
+            setTimeout(() => renderSettings().catch(fail(renderSettings)), 1600);
+          });
+          const cancel = el("button", { cls: "btn ghost", text: "Cancel", attrs: { type: "button" } });
+          const panel = el("div", { cls: "stack" }, ...notice.split("\n").map((l) => el("span", { cls: "hint", text: l })),
+            el("div", { cls: "actions" }, okErr, cancel, ok));
+          cancel.addEventListener("click", () => { panel.remove(); grant.disabled = false; });
+          row.after(el("div", { cls: "row" }, panel));
+        } catch {
+          grant.disabled = false;
+        }
+      });
+      row.append(grant);
+    }
+    rows.push(row);
+  }
+  return rows;
 }
 
 function fail(retry) {

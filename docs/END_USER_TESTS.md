@@ -41,6 +41,7 @@ protected and watched folders).
 | B7 | A program you trust that was flagged → Finding → Trust | UAC; afterwards it is no longer flagged or blocked. |
 | B8 | *(isolated machine only)* Real samples | Record verdict, score and reasons for each; note misses and false positives. |
 | B9 | An installer or tool you use daily | No alert. A *Suspicious* verdict on a clean program is a false positive: note the reasons shown. |
+| B10 | *(only with your own CAPE server or AI analyst key)* Settings → Remote analysis: fill in the address and key, Save; "Grant…" on a scope shows the notice, "I agree" records it. Then open a finding whose file is still in place → "Submit to sandbox" / "Ask AI analyst" | The notice names the endpoint; the consent row says Granted; the finding page shows the tool's answer. Revoke removes the buttons. Without a granted consent nothing is sent. |
 
 ## C. Ransomware
 
@@ -133,7 +134,7 @@ Resolve-DnsName openav-test.example                  # NXDOMAIN is fine: the que
 
 ## J. Known limits of this build
 
-- **Remote analysis:** CAPE detonation and the AI analyst are configured from the command line (`av-cli consent`, `detonate`, `analyze`): they need an endpoint configuration with your own server (D-317).
+- **Remote analysis:** set up in Settings → Remote analysis with your own CAPE server and/or AI analyst key (D-322); nothing is sent before you grant a consent there. "Submit to sandbox" / "Ask AI analyst" appear on a finding while the consent is granted and the file is still at its place.
 - **Command line only (D-317, D-321):** TLS fingerprints from the packet capture (`av-cli net watch --tls`) and containment of one process by hand (`av-cli net contain`); the app's network monitor watches connections and DNS only and responds through the guard's "Cut a suspicious process's network access" switch. The app's Boot records check reads disk 0 only. Network findings are in the Event log, not in Findings (which lists files).
 - **Shared computers:** findings are visible to every user of the app on the same PC (T-412). From the integration branch on, another user's scan cannot be paused or stopped (audit A-3).
 - **The minifilter:** optional and test-signed; Driver Verifier is still open (D-268).

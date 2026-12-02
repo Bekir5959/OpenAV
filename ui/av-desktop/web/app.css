@@ -130,6 +130,8 @@ p.copy { margin: 0; font-size: 14px; line-height: 22px; max-width: 620px; }
 .btn.danger { background: transparent; padding: 0 8px; color: var(--danger); }
 .btn.danger:hover { background: var(--surface-2); }
 .btn[disabled] { cursor: default; color: var(--text-2); }
+.fields summary { cursor: pointer; }
+.faint { color: var(--text-3); font-size: 12px; overflow-wrap: anywhere; }
 .field {
   height: 32px; padding: 0 10px; border-radius: 6px; border: 0; font: inherit; font-size: 14px;
   background: var(--surface-2); color: var(--text); max-width: 360px;

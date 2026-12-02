@@ -1177,6 +1177,15 @@ pub fn scan_page(s: &ScanState) -> ScanPage {
     }
 }
 
+/// One technical field of a log record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LogField {
+    /// Field name.
+    pub key: String,
+    /// Value (paths in their DOS form).
+    pub value: String,
+}
+
 /// An event-log row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LogRow {
@@ -1184,12 +1193,71 @@ pub struct LogRow {
     pub when: String,
     /// `Alarm` or `Warning`.
     pub word: Word,
-    /// Record kind.
+    /// Record kind (small meta).
     pub kind: String,
-    /// Text.
+    /// A readable title (`A file was detected`).
+    pub title: String,
+    /// The record's sentence, paths in their DOS form.
     pub detail: String,
-    /// Fields as `key: value` lines.
-    pub fields: Vec<String>,
+    /// The technical fields, for a "Details" disclosure.
+    pub fields: Vec<LogField>,
+}
+
+/// Text with every NT path prefix (`\\?\`, `\\?\UNC\`) in its DOS form.
+#[must_use]
+pub fn display_text(s: &str) -> String {
+    s.replace("\\\\?\\UNC\\", "\\\\").replace("\\\\?\\", "")
+}
+
+/// A readable title for a record kind; unknown kinds read as their words.
+#[must_use]
+pub fn log_title(kind: &str) -> String {
+    let known = match kind {
+        "detection.file" => "A file was detected",
+        "detection.volume" => "A drive was checked",
+        "detection.trusted" => "A trusted file was seen again",
+        "behavior.alert" => "Suspicious behaviour",
+        "guard.indicator" => "Ransomware-like activity",
+        "guard.response" => "Ransomware protection responded",
+        "guard.rollback" | "guard.rollback_step" => "Changes were rolled back",
+        "memscan.finding" => "Something was found in memory",
+        "memscan.incomplete" => "A memory scan was incomplete",
+        "net.finding" => "A connection matched an indicator",
+        "driver.detection" => "A program was checked before it ran",
+        "service.restarted" => "The service was restarted",
+        "service.restart_failed" => "The service could not be restarted",
+        "service.thread_failed" => "A part of the service failed",
+        "component.stalled" => "A protection component stalled",
+        "component.restarted" => "A protection component was restarted",
+        "tamper.log" => "The event log was changed",
+        "tamper.config" => "The configuration was changed outside OpenAV",
+        "tamper.binary" | "tamper.definitions" | "tamper.key" | "tamper.data_dir" => {
+            "OpenAV's files were changed"
+        }
+        "tamper.stop_attempt" => "Someone tried to stop OpenAV",
+        "tamper.watchdog" => "The watchdog was stopped",
+        "tamper.pipe_squat" | "tamper.ipc_server" | "tamper.ipc_client" => {
+            "Someone imitated OpenAV's connection"
+        }
+        "update.rejected" => "An update was refused",
+        "update.stale" => "Definitions are out of date",
+        "definitions.load_failed" | "definitions.fallback" => "Definitions could not be loaded",
+        "realtime.unavailable" | "realtime.not_armed" => "Real-time protection is not running",
+        "realtime.unscanned" => "A file could not be scanned",
+        "worker.unavailable" => "The scanning worker is not available",
+        "vault.deleted" => "A file was deleted from the vault",
+        "vault.restored" => "A file was restored from the vault",
+        "scan.control_refused" => "A scan could not be changed",
+        _ => "",
+    };
+    if !known.is_empty() {
+        return known.to_owned();
+    }
+    let words = kind.replace(['.', '_'], " ");
+    let mut c = words.chars();
+    c.next().map_or_else(String::new, |f| {
+        f.to_uppercase().collect::<String>() + c.as_str()
+    })
 }
 
 /// An event-log row from a record.
@@ -1210,8 +1278,16 @@ pub fn log_row(r: &av_tlog::Record, now: i64, offset: i64) -> LogRow {
         when: parse_rfc3339(&r.ts).map_or_else(|| r.ts.clone(), |t| format::stamp(t, now, offset)),
         word,
         kind: r.kind.clone(),
-        detail: r.detail.clone(),
-        fields: r.fields.iter().map(|(k, v)| format!("{k}: {v}")).collect(),
+        title: log_title(&r.kind),
+        detail: display_text(&r.detail),
+        fields: r
+            .fields
+            .iter()
+            .map(|(k, v)| LogField {
+                key: k.clone(),
+                value: display_text(v),
+            })
+            .collect(),
     }
 }
 
@@ -1561,6 +1637,34 @@ mod tests {
         let a = alert(&f);
         assert_eq!(a.trust, TRUST_LINE);
         assert!(a.text.ends_with("OpenAV didn't touch the file."));
+    }
+
+    #[test]
+    fn log_rows_read_like_the_app() {
+        let mut fields = std::collections::BTreeMap::new();
+        fields.insert("path".to_owned(), "\\\\?\\D:\\a\\eicar.txt".to_owned());
+        fields.insert("sha256".to_owned(), "ab".repeat(32));
+        let r = av_tlog::Record {
+            seq: 7,
+            ts: "2026-12-01T12:00:00Z".into(),
+            severity: av_tlog::Severity::Alarm,
+            kind: "detection.file".into(),
+            source: "realtime".into(),
+            detail: "\\\\?\\D:\\a\\eicar.txt is malicious".into(),
+            fields,
+            lost: 0,
+            prev: String::new(),
+            mac: String::new(),
+        };
+        let row = log_row(&r, NOW, 0);
+        assert_eq!(row.title, "A file was detected");
+        assert_eq!(row.detail, "D:\\a\\eicar.txt is malicious");
+        assert_eq!(row.kind, "detection.file");
+        assert_eq!(row.fields[0].key, "path");
+        assert_eq!(row.fields[0].value, "D:\\a\\eicar.txt");
+        assert_eq!(log_title("config.changed"), "Config changed");
+        assert_eq!(log_title("x"), "X");
+        assert_eq!(display_text("a \\\\?\\UNC\\s\\h b"), "a \\\\s\\h b");
     }
 
     #[test]
