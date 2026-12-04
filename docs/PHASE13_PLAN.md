@@ -31,7 +31,7 @@ The audit schedule (D-95) applies: an audit after three phases and at the end.
 
 ## Handoff
 
-- **Done:** plan written. WP 8 is done: RESEARCH §9; its findings are folded into WP 2, 6, 7 and 9.
-- **Next:** phase 1 (CI on the `rules-import` tree).
+- **Done (code, Linux tests and quick CI):** WP 8 (RESEARCH §9). WP 1: rules import with the System32 false positives dropped (D-433), `engine_carve` on first-party rules (D-437), the built-in rule text masked in the programs (D-438: unmasked, it made the engine judge `av-cli.exe` malicious and the driver refuse it). WP 9: the service loads the filter, installer upgrade/log/squatting check, installer acceptance step (D-434). WP 2: block list of convicted images (D-435). WP 3: elevated-unknown rule in the driver path and the guard (D-436). WP 4: canaries on by default, the first canary write convicts (D-439). Branches stack: `rules-import` → `phase13-wp9` → `phase13-wp2` → `phase13-wp3` → `phase13-wp4`.
+- **Next:** full CI green on `rules-import` (then `integration` and `main`); merge the latest `rules-import` into the stack and run one full CI on `phase13-wp4`; the overdue audit (D-95) over WP 1, 9, 2, 3, 4 from base 3f46e4f; then WP 5 (driver callbacks), WP 6 (disk filter), WP 7 (ELAM/PPL).
 - **Open:** EV certificate and MVI membership are maintainer decisions (D-100/D-101). Without them, phases 5–7 run with test signing only.
 - **Last audited commit:** 3f46e4f (`docs/audits/2026-12-02-end-of-work.md`).

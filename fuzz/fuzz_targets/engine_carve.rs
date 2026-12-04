@@ -75,7 +75,7 @@ use av_scan::engine::{
     EngineConfig, ObjectReport, Origin, Stage,
 };
 use av_scan::hashdb::{HashDb, parse_sha256_hex};
-use av_scan::yara::RuleSet;
+use av_scan::yara::{RuleSet, builtin_sources};
 use libfuzzer_sys::fuzz_target;
 
 const MAX_OBJECTS: u32 = 8;
@@ -89,10 +89,26 @@ const OVERLAY_AT: usize = 0x400;
 /// reason quoting the same bounded path (≤ ~1.7 KiB).
 const DUPLICATE_REFERENCE_MAX_JSON: usize = 4096;
 
+/// The first-party built-in rules only (`eicar.yar`): this target exercises carving, padding,
+/// deduplication, emulation and capabilities, not rule content. The imported third-party rules
+/// (over 9,000, D-284) would push the instrumented process past the 512 MiB smoke-run limit.
+fn rules() -> RuleSet {
+    static RULES: OnceLock<RuleSet> = OnceLock::new();
+    RULES
+        .get_or_init(|| {
+            let first_party: Vec<_> = builtin_sources()
+                .into_iter()
+                .filter(|s| !s.origin.contains("thirdparty"))
+                .collect();
+            assert!(!first_party.is_empty());
+            RuleSet::compile(&first_party).unwrap()
+        })
+        .clone()
+}
+
 fn engine() -> &'static Engine {
     static ENGINE: OnceLock<Engine> = OnceLock::new();
-    ENGINE
-        .get_or_init(|| Engine::new(config(), RuleSet::builtin().unwrap(), HashDb::new()).unwrap())
+    ENGINE.get_or_init(|| Engine::new(config(), rules(), HashDb::new()).unwrap())
 }
 
 /// The same engine without the duplicate cache (D-62 differential check).
@@ -106,7 +122,7 @@ fn engine_without_cache() -> &'static Engine {
             },
             ..config()
         };
-        Engine::new(config, RuleSet::builtin().unwrap(), HashDb::new()).unwrap()
+        Engine::new(config, rules(), HashDb::new()).unwrap()
     })
 }
 
@@ -353,8 +369,8 @@ fn mentions(report: &ObjectReport, text: &str) -> bool {
     found
 }
 
-// The built-in rules (over 9,000 imported YARA rules, D-284) compile once, before the first
-// input: under coverage instrumentation that takes longer than libFuzzer's per-input timeout.
+// The engines (rules, capability rules) are built once, before the first input, not inside
+// libFuzzer's per-input timeout.
 fuzz_target!(init: {
     engine();
     engine_without_cache();
