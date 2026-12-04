@@ -445,7 +445,9 @@ Phase 9).
   audited commit 7f38e3c; A-3 and A-6 fixed afterwards, D-290, D-291), and the end-of-work audit
   of the release preparation, Phase 12 WP F–F3, the WSB sub-phase and the deferred MINORs
   (`docs/audits/2026-12-02-end-of-work.md`, diff 7f38e3c..3f46e4f, last audited commit 3f46e4f;
-  fixes D-282, D-283, D-328). Phases since then: none.
+  fixes D-282, D-283, D-328), and Phase 13 WP 1, 9, 2, 3 and 4
+  (`docs/audits/2026-12-04-phase13-wp1-4.md`, diff 3f46e4f..970ea28, last audited commit 970ea28;
+  fixes D-442, D-443, D-445). Phases since then: Phase 13 WP 5 and WP 6 (final audit after WP 7).
 - **Agents and escalation:** see "KESİN KURALLAR" at the top of this file. The scheduled review uses the
   `fable-auditor` agent (`.claude/agents/`, see the `audit` skill); the project's agent
   definitions and `.claude/settings.json` (model, agent limits) are versioned.

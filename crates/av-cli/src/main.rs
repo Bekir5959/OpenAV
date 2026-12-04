@@ -1613,7 +1613,21 @@ fn run_driver_command(out: &mut impl Write, command: DriverCommand) -> ExitCode 
             exec_profile: false,
         };
         match build_engine(&opts) {
-            Ok(e) => Some(Arc::new(e)),
+            Ok(e) => {
+                // Warm-up: the first rule scanner of a process (and the first scan) set up state
+                // that later ones reuse. Each request creates its scanner before its measured
+                // scan, so on a cold engine the first request after the connection missed the
+                // driver's reply timeout although its scan took 0.2 s (CI, after the reload).
+                let mut scanner = e.scanner();
+                let _ = e.scan_bytes(
+                    &mut scanner,
+                    "warm-up",
+                    b"OpenAV warm-up",
+                    av_scan::engine::Origin::default(),
+                );
+                drop(scanner);
+                Some(Arc::new(e))
+            }
             Err(e) => return fail(&e),
         }
     } else {

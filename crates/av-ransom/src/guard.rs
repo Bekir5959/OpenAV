@@ -1056,7 +1056,10 @@ impl Guard {
             }
             for alert in self.ransom.observe(&activity) {
                 self.summary.indicators = self.summary.indicators.saturating_add(1);
+                // Only the writer's own indicator: a family indicator names the family head,
+                // which need not have written the canary (audit M-7); it stays at its score.
                 if alert.signal.id == crate::detect::CANARY_ID
+                    && !alert.family
                     && self.canary_writer_convicted(alert.subject, &mut out)
                 {
                     actors.push((
@@ -3701,6 +3704,97 @@ mod tests {
         assert_eq!(untrusted[0].0, writer);
         assert!(untrusted[0].1.iter().any(|r| r == CANARY_WRITER_ID));
         assert!(trusted.is_empty(), "{trusted:?}");
+    }
+
+    /// Audit M-7 (WP 1-4): a canary change counted for a family convicts nobody at once. Only
+    /// the process that wrote the canary is judged; its family head (here an untrusted launcher
+    /// whose trusted child wrote the canary) is left to the score.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_family_canary_alert_does_not_convict_the_family_head() {
+        let mut head_proc = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let mut writer_proc = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let head = process::key_of(head_proc.id()).unwrap();
+        let writer = process::key_of(writer_proc.id()).unwrap();
+        let sibling = ProcessKey {
+            pid: 4710,
+            start_time: 5,
+        };
+        let t = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(t.path()).unwrap();
+        let docs = base.join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        let plain = docs.join("plain.txt");
+        std::fs::write(&plain, b"text").unwrap();
+        let opts = GuardOptions {
+            protect: vec![docs],
+            state_dir: base.join("state"),
+            drain: Duration::ZERO,
+            canaries: true,
+            freeze_elevated_unknown: false,
+            ..GuardOptions::default()
+        };
+        let rules = av_behavior::builtin::builtin_rules().unwrap();
+        let mut g = Guard::start(opts, rules, DeviceMap::new(), Box::new(TrustNamed("cat")))
+            .unwrap()
+            .0;
+        let medium = av_behavior::Integrity::Medium;
+        let mut out = g.on_event(&started(
+            head,
+            ProcessKey::NONE,
+            "/opt/x/launcher",
+            "launcher",
+            medium,
+        ));
+        out.extend(g.on_event(&started(sibling, head, "/opt/x/helper", "helper", medium)));
+        out.extend(g.on_event(&started(writer, head, "/usr/bin/cat", "cat", medium)));
+        let write = |key: ProcessKey, path: &Path| Event {
+            time: filetime_now(),
+            process: key,
+            thread_id: None,
+            kind: EventKind::FileWrite {
+                path: path.to_string_lossy().into_owned(),
+            },
+            source: av_behavior::EventSource::Synthetic,
+        };
+        // The sibling makes the family eligible (two contributors), then the trusted child
+        // changes a canary.
+        out.extend(g.on_event(&write(sibling, &plain)));
+        let canary = g.canaries.canaries()[0].path.clone();
+        std::fs::write(&canary, b"encrypted").unwrap();
+        out.extend(g.on_event(&write(writer, &canary)));
+        let _ = head_proc.kill();
+        let _ = head_proc.wait();
+        let _ = writer_proc.kill();
+        let _ = writer_proc.wait();
+        let family_canary = out.iter().any(|r| {
+            matches!(r, GuardRecord::Indicator { id, subject, .. }
+                if id == crate::detect::CANARY_ID && *subject == head)
+        });
+        assert!(
+            family_canary,
+            "the family indicator is still raised: {out:#?}"
+        );
+        assert!(responses(&out).is_empty(), "{:?}", responses(&out));
+    }
+
+    /// Trusts exactly the images with this file name.
+    #[cfg(target_os = "linux")]
+    struct TrustNamed(&'static str);
+    #[cfg(target_os = "linux")]
+    impl ImageJudge for TrustNamed {
+        fn judge(&self, image: &Path) -> Option<ImageFacts> {
+            Some(ImageFacts {
+                trusted: image.file_name().is_some_and(|n| n == self.0),
+                ..ImageFacts::default()
+            })
+        }
     }
 
     /// Trusts every image (to see the softening).

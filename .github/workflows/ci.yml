@@ -379,9 +379,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # The client, the two worker programs the engine starts from beside av-cli.exe, and the
       # service with its parsing worker (service acceptance below).
-      # av-tray: the program the installer's Run value names (installer acceptance below).
+      # av-tray (a program of the av-agent package): the program the installer's Run value names
+      # (installer acceptance below).
       # av-sim: the raw-disk simulator of the disk filter acceptance below.
-      - run: cargo build --release --locked -p av-cli -p av-emu-worker -p av-rar-worker -p av-service -p av-worker -p av-tray -p av-sim
+      - run: cargo build --release --locked -p av-cli -p av-emu-worker -p av-rar-worker -p av-service -p av-worker -p av-agent -p av-sim
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: openav-driver-test-signed

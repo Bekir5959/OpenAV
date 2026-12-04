@@ -252,19 +252,19 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `cpubits` | 0.1.1 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/utils |
 | `cpufeatures` | 0.2.17 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/utils |
 | `cpufeatures` | 0.3.1 | MIT OR Apache-2.0 | product / build | https://github.com/RustCrypto/utils |
-| `cranelift-assembler-x64` | 0.135.10 | Apache-2.0 WITH LLVM-exception | product / build |  |
-| `cranelift-assembler-x64-meta` | 0.135.10 | Apache-2.0 WITH LLVM-exception | product / build |  |
-| `cranelift-bforest` | 0.135.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
-| `cranelift-bitset` | 0.135.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
-| `cranelift-codegen` | 0.135.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
-| `cranelift-codegen-meta` | 0.135.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
-| `cranelift-codegen-shared` | 0.135.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
-| `cranelift-control` | 0.135.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
-| `cranelift-entity` | 0.135.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
-| `cranelift-frontend` | 0.135.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
-| `cranelift-isle` | 0.135.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime/tree/main/cranelift/isle |
-| `cranelift-native` | 0.135.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
-| `cranelift-srcgen` | 0.135.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
+| `cranelift-assembler-x64` | 0.135.11 | Apache-2.0 WITH LLVM-exception | product / build |  |
+| `cranelift-assembler-x64-meta` | 0.135.11 | Apache-2.0 WITH LLVM-exception | product / build |  |
+| `cranelift-bforest` | 0.135.11 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
+| `cranelift-bitset` | 0.135.11 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
+| `cranelift-codegen` | 0.135.11 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
+| `cranelift-codegen-meta` | 0.135.11 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
+| `cranelift-codegen-shared` | 0.135.11 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
+| `cranelift-control` | 0.135.11 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
+| `cranelift-entity` | 0.135.11 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
+| `cranelift-frontend` | 0.135.11 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
+| `cranelift-isle` | 0.135.11 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime/tree/main/cranelift/isle |
+| `cranelift-native` | 0.135.11 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
+| `cranelift-srcgen` | 0.135.11 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
 | `crc32fast` | 1.5.6 | MIT OR Apache-2.0 | product / build | https://github.com/srijs/rust-crc32fast |
 | `crossbeam` | 0.8.5 | MIT OR Apache-2.0 | product / build | https://github.com/crossbeam-rs/crossbeam |
 | `crossbeam-channel` | 0.5.17 | MIT OR Apache-2.0 | product / build | https://github.com/crossbeam-rs/crossbeam |
@@ -469,8 +469,8 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `protobuf-support` | 3.7.2 | MIT | product / build | https://github.com/stepancheg/rust-protobuf/ |
 | `psl` | 2.1.266 | MIT/Apache-2.0 | product / build | https://github.com/addr-rs/psl |
 | `psl-types` | 2.0.11 | MIT/Apache-2.0 | product / build | https://github.com/addr-rs/psl-types |
-| `pulley-interpreter` | 48.0.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime/tree/main/pulley |
-| `pulley-macros` | 48.0.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime/tree/main/pulley/macros |
+| `pulley-interpreter` | 48.0.11 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime/tree/main/pulley |
+| `pulley-macros` | 48.0.11 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime/tree/main/pulley/macros |
 | `quote` | 1.0.47 | MIT OR Apache-2.0 | product / build | https://github.com/dtolnay/quote |
 | `r-efi` | 5.3.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | product / build | https://github.com/r-efi/r-efi |
 | `r-efi` | 6.0.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | product / build | https://github.com/r-efi/r-efi |
@@ -613,16 +613,16 @@ platform; *tests only* = dev-dependencies. Regenerate with `cargo metadata --for
 | `wasmparser` | 0.245.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | product / build | https://github.com/bytecodealliance/wasm-tools/tree/main/crates/wasmparser |
 | `wasmparser` | 0.254.2 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | product / build | https://github.com/bytecodealliance/wasm-tools/tree/main/crates/wasmparser |
 | `wasmprinter` | 0.254.2 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | product / build | https://github.com/bytecodealliance/wasm-tools/tree/main/crates/wasmprinter |
-| `wasmtime` | 48.0.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
-| `wasmtime-environ` | 48.0.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
-| `wasmtime-internal-component-util` | 48.0.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
-| `wasmtime-internal-core` | 48.0.10 | Apache-2.0 WITH LLVM-exception | product / build |  |
-| `wasmtime-internal-cranelift` | 48.0.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
-| `wasmtime-internal-fiber` | 48.0.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
-| `wasmtime-internal-jit-debug` | 48.0.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
-| `wasmtime-internal-jit-icache-coherence` | 48.0.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
-| `wasmtime-internal-unwinder` | 48.0.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
-| `wasmtime-internal-versioned-export-macros` | 48.0.10 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
+| `wasmtime` | 48.0.11 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
+| `wasmtime-environ` | 48.0.11 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
+| `wasmtime-internal-component-util` | 48.0.11 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
+| `wasmtime-internal-core` | 48.0.11 | Apache-2.0 WITH LLVM-exception | product / build |  |
+| `wasmtime-internal-cranelift` | 48.0.11 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
+| `wasmtime-internal-fiber` | 48.0.11 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
+| `wasmtime-internal-jit-debug` | 48.0.11 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
+| `wasmtime-internal-jit-icache-coherence` | 48.0.11 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
+| `wasmtime-internal-unwinder` | 48.0.11 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
+| `wasmtime-internal-versioned-export-macros` | 48.0.11 | Apache-2.0 WITH LLVM-exception | product / build | https://github.com/bytecodealliance/wasmtime |
 | `webpki-roots` | 0.26.11 | CDLA-Permissive-2.0 | product / build | https://github.com/rustls/webpki-roots — data; only through libmwemu's unused download path (D-106) |
 | `webpki-roots` | 1.0.12 | CDLA-Permissive-2.0 | product / build | https://github.com/rustls/webpki-roots — data; only through libmwemu's unused download path (D-106) |
 | `which` | 4.4.2 | MIT | product / build | https://github.com/harryfei/which-rs.git |
