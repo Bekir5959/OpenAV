@@ -19,6 +19,8 @@
 //! - [`control`]: control messages from the client (D-203).
 //! - [`exchange`]: validation of the client's verdict replies (D-202).
 //! - [`stats`]: counters that make every fail-open event visible (D-202).
+//! - [`frozen`] and [`registry`]: what is denied to frozen processes and which registry keys are
+//!   protected or audited (Phase 13 WP 5, D-441).
 #![no_std]
 
 pub mod access;
@@ -26,9 +28,11 @@ pub mod altitude;
 pub mod client;
 pub mod control;
 pub mod exchange;
+pub mod frozen;
 pub mod inflight;
 pub mod policy;
 pub mod protected;
+pub mod registry;
 pub mod section;
 pub mod stats;
 pub mod userbuf;

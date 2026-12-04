@@ -33,8 +33,13 @@ fn stats() -> Stats {
         busy: 5,
         failures: 6,
         not_sent: u64::MAX,
+        process_denied: 7,
+        frozen_denied: 8,
+        registry_denied: 9,
+        registry_audited: u64::MAX - 1,
         mode: Mode::Enforce,
         protected_pids: 2,
+        frozen_pids: 3,
     }
 }
 
@@ -63,7 +68,7 @@ fn exec_request_layout_is_fixed() {
     buf.truncate(n);
     assert_eq!(n, HEADER_LEN + EXEC_REQUEST_FIXED_LEN + 2 * path.len());
     assert_eq!(&buf[0..4], b"OAVD");
-    assert_eq!(&buf[4..6], &1u16.to_le_bytes());
+    assert_eq!(&buf[4..6], &2u16.to_le_bytes());
     assert_eq!(&buf[6..8], &0x0101u16.to_le_bytes());
     let body_len = u32::try_from(EXEC_REQUEST_FIXED_LEN + 2 * path.len()).unwrap();
     assert_eq!(&buf[8..12], &body_len.to_le_bytes());
@@ -98,7 +103,7 @@ fn exec_request_layout_is_fixed() {
 #[test]
 fn fixed_lengths() {
     assert_eq!(EXEC_VERDICT_LEN, 32);
-    assert_eq!(STATS_LEN, 104);
+    assert_eq!(STATS_LEN, 136);
     assert_eq!(MAX_CONTROL_LEN, 24);
     assert_eq!(MAX_EXEC_REQUEST_LEN, 2120);
     assert_eq!(EXEC_REQUEST_FIXED_LEN, 56);
@@ -121,8 +126,10 @@ fn fixed_lengths() {
     assert_eq!(encode_stats(&mut buf, &stats()), Ok(STATS_LEN));
     assert_eq!(&buf[16..24], &10u64.to_le_bytes());
     assert_eq!(&buf[88..96], &u64::MAX.to_le_bytes());
-    assert_eq!(&buf[96..98], &[2, 2]);
-    assert_eq!(&buf[98..104], &[0; 6]);
+    assert_eq!(&buf[96..104], &7u64.to_le_bytes());
+    assert_eq!(&buf[120..128], &(u64::MAX - 1).to_le_bytes());
+    assert_eq!(&buf[128..131], &[2, 2, 3]);
+    assert_eq!(&buf[131..136], &[0; 5]);
     assert_eq!(Message::decode(&buf), Ok(Message::Stats(stats())));
 
     for (control, len) in [
@@ -130,6 +137,8 @@ fn fixed_lengths() {
         (Control::ProtectPid(1), 24),
         (Control::UnprotectPid(u64::MAX), 24),
         (Control::QueryStats, 16),
+        (Control::FreezePid(1), 24),
+        (Control::UnfreezePid(u64::MAX), 24),
     ] {
         let mut buf = [0u8; MAX_CONTROL_LEN];
         assert_eq!(encode_control(&mut buf, &control), Ok(len));
@@ -185,8 +194,8 @@ fn header_errors() {
     bad[0] = b'X';
     assert_eq!(Message::decode(&bad), Err(Error::BadMagic));
     let mut bad = good.clone();
-    bad[4] = 2;
-    assert_eq!(Message::decode(&bad), Err(Error::UnsupportedVersion(2)));
+    bad[4] = 1;
+    assert_eq!(Message::decode(&bad), Err(Error::UnsupportedVersion(1)));
     let mut bad = good.clone();
     bad[6] = 0x99;
     assert_eq!(Message::decode(&bad), Err(Error::UnknownKind(0x0399)));
@@ -259,6 +268,26 @@ fn exec_request_field_errors() {
 }
 
 #[test]
+fn a_process_creation_is_always_an_image() {
+    let path: Vec<u16> = "\\Device\\HarddiskVolume3\\a.exe".encode_utf16().collect();
+    let mut r = request(&path);
+    r.flags = ExecFlags::IMAGE.union(ExecFlags::PROCESS);
+    let mut buf = vec![0u8; MAX_EXEC_REQUEST_LEN];
+    let n = encode_exec_request(&mut buf, &r).unwrap();
+    assert_eq!(Message::decode(&buf[..n]), Ok(Message::ExecRequest(r)));
+    r.flags = ExecFlags::DATA.union(ExecFlags::PROCESS);
+    assert_eq!(encode_exec_request(&mut buf, &r), Err(Error::BadFlags));
+    // The same bits written by hand are refused by the decoder too.
+    r.flags = ExecFlags::DATA;
+    let n = encode_exec_request(&mut buf, &r).unwrap();
+    let at = HEADER_LEN + 48;
+    let bits = ExecFlags::DATA.union(ExecFlags::PROCESS).bits();
+    buf[at..at + 2].copy_from_slice(&bits.to_le_bytes());
+    assert_eq!(Message::decode(&buf[..n]), Err(Error::BadFlags));
+    assert_eq!(ExecFlags::from_bits(0x20), Err(Error::BadFlags));
+}
+
+#[test]
 fn path_limits() {
     let longest = vec![u16::from(b'a'); MAX_PATH_UNITS];
     let mut r = request(&longest);
@@ -326,14 +355,21 @@ fn code_and_reserved_errors() {
     encode_control(&mut buf, &Control::UnprotectPid(9)).unwrap();
     buf[16..24].fill(0);
     assert_eq!(decode_control(&buf), Err(Error::OutOfRange));
+    for control in [Control::FreezePid(0), Control::UnfreezePid(0)] {
+        assert_eq!(encode_control(&mut buf, &control), Err(Error::OutOfRange));
+    }
+    encode_control(&mut buf, &Control::FreezePid(9)).unwrap();
+    assert_eq!(decode_control(&buf), Ok(Control::FreezePid(9)));
+    buf[16..24].fill(0);
+    assert_eq!(decode_control(&buf), Err(Error::OutOfRange));
 
     let mut s = [0u8; STATS_LEN];
     encode_stats(&mut s, &stats()).unwrap();
     let mut bad = s;
-    bad[96] = 3;
+    bad[128] = 3;
     assert_eq!(Message::decode(&bad), Err(Error::UnknownCode));
     let mut bad = s;
-    bad[103] = 1;
+    bad[135] = 1;
     assert_eq!(Message::decode(&bad), Err(Error::ReservedNotZero));
 }
 
@@ -401,7 +437,7 @@ impl Rng {
 
 fn random_message<'a>(rng: &mut Rng, path: &'a mut Vec<u16>) -> Message<'a> {
     let pid = rng.next() | 1;
-    match rng.below(7) {
+    match rng.below(9) {
         0 => {
             let len = match rng.below(4) {
                 0 => 0,
@@ -417,6 +453,9 @@ fn random_message<'a>(rng: &mut Rng, path: &'a mut Vec<u16>) -> Message<'a> {
             }
             if len == MAX_PATH_UNITS && rng.below(2) == 0 {
                 flags = flags.union(ExecFlags::PATH_TRUNCATED);
+            }
+            if flags.contains(ExecFlags::IMAGE) && rng.below(2) == 0 {
+                flags = flags.union(ExecFlags::PROCESS);
             }
             Message::ExecRequest(ExecRequest {
                 request_id: rng.next(),
@@ -444,8 +483,13 @@ fn random_message<'a>(rng: &mut Rng, path: &'a mut Vec<u16>) -> Message<'a> {
             busy: rng.next(),
             failures: rng.next(),
             not_sent: rng.next(),
+            process_denied: rng.next(),
+            frozen_denied: rng.next(),
+            registry_denied: rng.next(),
+            registry_audited: rng.next(),
             mode: rng.pick(Mode::ALL),
             protected_pids: u8::try_from(rng.below(256)).unwrap(),
+            frozen_pids: u8::try_from(rng.below(256)).unwrap(),
         }),
         2 => Message::ExecVerdict(ExecVerdict {
             request_id: rng.next(),
@@ -454,6 +498,8 @@ fn random_message<'a>(rng: &mut Rng, path: &'a mut Vec<u16>) -> Message<'a> {
         3 => Message::Control(Control::SetMode(rng.pick(Mode::ALL))),
         4 => Message::Control(Control::ProtectPid(pid)),
         5 => Message::Control(Control::UnprotectPid(pid)),
+        6 => Message::Control(Control::FreezePid(pid)),
+        7 => Message::Control(Control::UnfreezePid(pid)),
         _ => Message::Control(Control::QueryStats),
     }
 }

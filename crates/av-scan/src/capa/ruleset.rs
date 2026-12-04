@@ -35,6 +35,8 @@ pub const MAX_RULES: usize = 65_536;
 /// Compiled-size limit of one regex (the `regex` crate's `size_limit`).
 pub const REGEX_SIZE_LIMIT: usize = 1 << 20;
 /// Compiled-size limit of the combined string-predicate set.
+/// Rule dependencies (edges of the dependency graph) the whole set keeps at most (D-258).
+pub const MAX_DEPENDENCY_EDGES: usize = 1_000_000;
 const REGEX_SET_SIZE_LIMIT: usize = 64 << 20;
 /// capa `SPAN_SIZE`: a span of calls is the 20 calls up to each call.
 pub const SPAN_SIZE: usize = 20;
@@ -353,6 +355,7 @@ fn build_with(mut sources: Vec<(String, String)>, check: RegexCheck) -> Inner {
     let mut pred_ids: HashMap<(bool, String), usize> = HashMap::new();
     let mut set_patterns: Vec<String> = Vec::new();
     let mut own_issue: Vec<Option<SkipReason>> = Vec::with_capacity(rules.len());
+    let mut dependency_edges: usize = 0;
     for (idx, root) in roots.iter().enumerate() {
         let mut features = Vec::new();
         collect_features(root, &mut features);
@@ -374,6 +377,17 @@ fn build_with(mut sources: Vec<(String, String)>, check: RegexCheck) -> Inner {
         }
         deps.sort_unstable();
         deps.dedup();
+        // Namespace matches can multiply into rules × rules edges; the whole set keeps at most
+        // MAX_DEPENDENCY_EDGES, a rule beyond that is skipped as invalid (D-258).
+        if dependency_edges.saturating_add(deps.len()) > MAX_DEPENDENCY_EDGES {
+            if issue.is_none() {
+                issue = Some(SkipReason::Invalid(format!(
+                    "the rule set exceeds {MAX_DEPENDENCY_EDGES} rule dependencies"
+                )));
+            }
+            deps.clear();
+        }
+        dependency_edges = dependency_edges.saturating_add(deps.len());
         let mut expr = None;
         if issue.is_none() {
             let mut compiler = Compiler {
