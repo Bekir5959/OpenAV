@@ -292,18 +292,28 @@ fn windows_service_guard_acceptance() {
     // up: it is suspended while it would still run `vssadmin delete shadows` nine more times.
     let responses_before = inst.of("guard.response").len();
     let mut shadow = Command::new(built("av-sim"))
-        .args(["shadow-delete-dryrun", "--i-am-in-a-vm", "--repeat", "10", "--dir"])
+        .args([
+            "shadow-delete-dryrun",
+            "--i-am-in-a-vm",
+            "--repeat",
+            "10",
+            "--dir",
+        ])
         .arg(&test)
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
     let shadow_prefix = format!("{}:", shadow.id());
-    wait_until(Duration::from_secs(120), "the shadow-delete response", || {
-        inst.of("guard.response")
-            .iter()
-            .skip(responses_before)
-            .any(|r| r.fields["subject"].starts_with(&shadow_prefix))
-    });
+    wait_until(
+        Duration::from_secs(120),
+        "the shadow-delete response",
+        || {
+            inst.of("guard.response")
+                .iter()
+                .skip(responses_before)
+                .any(|r| r.fields["subject"].starts_with(&shadow_prefix))
+        },
+    );
     let response = inst
         .of("guard.response")
         .into_iter()
