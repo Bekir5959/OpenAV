@@ -35286,31 +35286,6 @@ rule SUSP_PiratedOffice_2007 {
       uint16(0) == 0xcfd0 and filesize < 300KB and all of them
 }
 
-rule SUSP_Scheduled_Task_BigSize {
-   meta:
-      description = "Detects suspiciously big scheduled task XML file as seen in combination with embedded base64 encoded PowerShell code"
-      author = "Florian Roth (Nextron Systems)"
-      reference = "Internal Research"
-      date = "2018-12-06"
-      id = "61b07b30-1058-5a53-99e7-2c48ec9d23b5"
-        id = "SB-SUSP_Scheduled_Task_BigSize"
-        verdict = "suspicious"
-        confidence = 60
-        score = 70
-        attack = ""
-        description = "Detects suspiciously big scheduled task XML file as seen in combination with embedded base64 encoded PowerShell code (rule SUSP_Scheduled_Task_BigSize by Florian Roth (Nextron Systems), Neo23x0 signature-base, Detection Rule License 1.1, yara/generic_anomalies.yar)"
-
-    strings:
-      $a0 = "<Task version=" ascii wide
-      $a1 = "xmlns=\"http://schemas.microsoft.com/windows/" ascii wide
-
-      $fp1 = "</Counter><Counter>" wide
-      $fp2 = "Office Feature Updates Logon" wide
-      $fp3 = "Microsoft Shared" fullword wide
-   condition:
-      uint16(0) == 0xfeff and filesize > 20KB and all of ($a*) and not 1 of ($fp*)
-}
-
 rule SUSP_Putty_Unnormal_Size {
    meta:
       description = "Detects a putty version with a size different than the one provided by Simon Tatham (could be caused by an additional signature or malware)"
@@ -37468,39 +37443,6 @@ rule MAL_RANSOM_LNX_macOS_LockBit_Apr23_1 {
       ) 
       or 2 of ($x*)
       or 5 of them
-}
-
-rule MAL_RANSOM_LockBit_Apr23_1 {
-   meta:
-      description = "Detects indicators found in LockBit ransomware"
-      author = "Florian Roth"
-      reference = "https://objective-see.org/blog/blog_0x75.html"
-      date = "2023-04-17"
-      score = 75
-      id = "75dc8b95-16f0-5170-a7d6-fc10bb778348"
-        id = "SB-MAL_RANSOM_LockBit_Apr23_1"
-        verdict = "malicious"
-        confidence = 80
-        score = 75
-        attack = ""
-        description = "Detects indicators found in LockBit ransomware (rule MAL_RANSOM_LockBit_Apr23_1 by Florian Roth, Neo23x0 signature-base, Detection Rule License 1.1, yara/mal_lockbit_lnx_macos_apr23.yar)"
-
-    strings:
-      $xe1 = "-i '/path/to/crypt'" xor
-      $xe2 = "http://lockbit" xor
-      
-      $s1 = "idelayinmin" ascii
-      $s2 = "bVMDKmode" ascii
-      $s3 = "bSelfRemove" ascii
-      $s4 = "iSpotMaximum" ascii
-
-      $fp1 = "<html"
-   condition:
-      (
-         1 of ($x*)
-         or 4 of them
-      )
-      and not 1 of ($fp*)
 }
 
 rule MAL_RANSOM_LockBit_Locker_LOG_Apr23_1 {
@@ -71266,6 +71208,36 @@ rule PUA_VULN_Driver_Windowsrserverddkprovider_Gdrvsys_Windowsrserverddkdriver_8
 		$ = { 00500072006f0064007500630074004e0061006d0065[1-8]00570069006e0064006f007700730020002800520029002000530065007200760065007200200032003000300033002000440044004b0020006400720069007600650072 } 
 		$ = { 004f0072006900670069006e0061006c00460069006c0065006e0061006d0065[1-8]0067006400720076002e007300790073 } 
 		$ = { 004c006500670061006c0043006f0070007900720069006700680074[1-8]00a90020004d006900630072006f0073006f0066007400200043006f00720070006f0072006100740069006f006e002e00200041006c006c0020007200690067006800740073002000720065007300650072007600650064002e } 
+	condition:
+		uint16(0) == 0x5a4d and filesize < 100KB and all of them
+}
+
+rule PUA_VULN_Driver_Filseclabcorporation_Fildds_Filseclabdynamicdefensesystem_F8C0 {
+	meta:
+		description = "Detects vulnerable driver mentioned in LOLDrivers project using VersionInfo values from the PE header - fildds.sys. Investigate matches in context: expected filenames or standard vendor/system driver locations can be lower priority, while unexpected filenames or paths are more suspicious."
+		author = "Florian Roth"
+		reference = "https://github.com/magicsword-io/LOLDrivers"
+		hash = "f8c07b6e2066a5a22a92d9f521ecdeb8c68698c400e4b83e0501b9f340957c22"
+		date = "2025-09-18"
+		modified = "2026-11-30"
+		score = 40
+		id = "6a9cf1b0-8d2c-522b-8fca-7f81f2aead8d"
+        id = "SB-PUA_VULN_Driver_Filseclabcorporation_Fildds_Filseclabdynamicdefensesystem_F8C0"
+        verdict = "suspicious"
+        confidence = 60
+        score = 40
+        attack = ""
+        description = "Detects vulnerable driver mentioned in LOLDrivers project using VersionInfo values from the PE header - fildds.sys. Investigate matches in context: expected filenames or standard vendor/system driver locations can be lower priority, while unexpected filenames or paths are more suspicious. (rule PUA_VULN_Driver_Filseclabcorporation_Fildds_Filseclabdynamicdefensesystem_F8C0 by Florian Roth, Neo23x0 signature-base, Detection Rule License 1.1, yara/yara-rules_vuln_drivers_strict.yar)"
+
+    strings:
+		$ = { 46 00 69 00 6c 00 65 00 44 00 65 00 73 00 63 00 72 00 69 00 70 00 74 00 69 00 6f 00 6e 00 [1-8] 46 00 69 00 6c 00 73 00 65 00 63 00 6c 00 61 00 62 00 20 00 44 00 79 00 6e 00 61 00 6d 00 69 00 63 00 20 00 44 00 65 00 66 00 65 00 6e 00 73 00 65 00 20 00 53 00 79 00 73 00 74 00 65 00 6d 00 20 00 44 00 72 00 76 00 }  
+		$ = { 43 00 6f 00 6d 00 70 00 61 00 6e 00 79 00 4e 00 61 00 6d 00 65 00 [1-8] 46 00 69 00 6c 00 73 00 65 00 63 00 6c 00 61 00 62 00 20 00 43 00 6f 00 72 00 70 00 6f 00 72 00 61 00 74 00 69 00 6f 00 6e 00 }  
+		$ = { 46 00 69 00 6c 00 65 00 56 00 65 00 72 00 73 00 69 00 6f 00 6e 00 [1-8] 32 00 2c 00 20 00 30 00 2c 00 20 00 30 00 2c 00 20 00 38 00 35 00 35 00 33 00 }  
+		$ = { 50 00 72 00 6f 00 64 00 75 00 63 00 74 00 56 00 65 00 72 00 73 00 69 00 6f 00 6e 00 [1-8] 32 00 2c 00 20 00 30 00 2c 00 20 00 30 00 2c 00 20 00 38 00 35 00 35 00 33 00 }  
+		$ = { 49 00 6e 00 74 00 65 00 72 00 6e 00 61 00 6c 00 4e 00 61 00 6d 00 65 00 [1-8] 66 00 69 00 6c 00 64 00 64 00 73 00 }  
+		$ = { 50 00 72 00 6f 00 64 00 75 00 63 00 74 00 4e 00 61 00 6d 00 65 00 [1-8] 46 00 69 00 6c 00 73 00 65 00 63 00 6c 00 61 00 62 00 20 00 44 00 79 00 6e 00 61 00 6d 00 69 00 63 00 20 00 44 00 65 00 66 00 65 00 6e 00 73 00 65 00 20 00 53 00 79 00 73 00 74 00 65 00 6d 00 }  
+		$ = { 4f 00 72 00 69 00 67 00 69 00 6e 00 61 00 6c 00 46 00 69 00 6c 00 65 00 6e 00 61 00 6d 00 65 00 [1-8] 66 00 69 00 6c 00 64 00 64 00 73 00 2e 00 73 00 79 00 73 00 }  
+		$ = { 4c 00 65 00 67 00 61 00 6c 00 43 00 6f 00 70 00 79 00 72 00 69 00 67 00 68 00 74 00 [1-8] 43 00 6f 00 70 00 79 00 72 00 69 00 67 00 68 00 74 00 20 00 28 00 43 00 29 00 20 00 32 00 30 00 30 00 32 00 2d 00 32 00 30 00 31 00 31 00 20 00 46 00 69 00 6c 00 73 00 65 00 63 00 6c 00 61 00 62 00 20 00 43 00 6f 00 72 00 70 00 6f 00 72 00 61 00 74 00 69 00 6f 00 6e 00 }  
 	condition:
 		uint16(0) == 0x5a4d and filesize < 100KB and all of them
 }

@@ -189,3 +189,23 @@ Sources checked on 2026-12-02.
 | Rejected options | WSL2 with nested KVM (no evidence that CAPE works there, weaker isolation, idle shutdowns); VirtualBox or VMware nested on the host (need VBS/HVCI/Hyper-V turned off); DRAKVUF (Xen only); CAPE natively on Windows (does not exist); Windows Home (neither Hyper-V nor Windows Sandbox). | research summary |
 | Effort and breakage | Setup about 1.5–3 h. Most frequent breakage: rolling-release drift, snapshot/agent state, nested virtualization not exposed, libvirt networking, a CPU without AVX. The user must supply the Windows guest ISO and licence. | research summary |
 | Windows Sandbox | Pro/Enterprise/Education only; one instance at a time; networking **on** by default (disabled in the `.wsb`); a fresh instance on every launch; no snapshot API. `.wsb` options: `vGPU`, `Networking`, `MappedFolders` (`HostFolder`, `SandboxFolder`, `ReadOnly`), `LogonCommand`, `AudioInput`, `VideoInput`, `ProtectedClient`, `PrinterRedirection`, `ClipboardRedirection`, `MemoryInMB`. | https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-configure-using-wsb-file |
+
+## 9. HydraDragon Antivirus review (Phase 13 WP 8; 2026-12-04)
+
+Source: `HydraDragonAntivirus/HydraDragonAntivirus` README and LICENSE (master, fetched 2026-12-04).
+The licence is **GPL-2.0**. OpenAV takes **ideas only, no code**, because its dependencies stay
+free of GPL (D-04). Several of the projects HydraDragon builds on carry their own licences
+(Cisco Talos MBRFilter, Owlyshield, OpenEDR, Sanctum); each must be checked before anything more
+than an idea is used.
+
+| HydraDragon approach | What it means for OpenAV (Phase 13 plan) |
+|---|---|
+| **MBRFilter** as a `SERVICE_BOOT_START` upper filter of the disk stack, active from the first moment the disk stack starts | Confirms WP 6: an upper filter on the disk class, boot-start, denying sector-0/GPT writes. A misconfigured boot filter gives "Inaccessible Boot Device", so WP 6 needs fail-open, VM tests first and a documented recovery (`bcdedit`/WinRE to remove the filter value). |
+| **ELAM and test signing:** the README says WDK test signing is not sufficient for ELAM drivers, that ELAM cannot auto-start in test-signing mode, and that they use a delayed antivirus start instead | Conflicts with §7b (Microsoft's HLK prerequisites: in test mode the signature and EKUs are checked, the chain is not). WP 7 therefore starts with the VM experiment and keeps both outcomes open. If ELAM does not load in test mode, PPL-AM is out of reach without Microsoft signing (D-100/D-101). |
+| **Protected launcher:** the driver checks the origin of termination requests (`ObRegisterCallbacks`) | OpenAV already does this (handle protection, D-206). |
+| **"Zero-disk rule architecture":** kernel drivers do not read rules or exclusions from disk paths, so pre-created folders and poisoned files cannot steer them | OpenAV's driver gets its decisions over the filter port and reads no rule files. The block list of WP 2 must follow the same idea: the service sends it over the port, and the driver never reads it from disk. |
+| **Directory squatting:** malware pre-creates the install folder with its own ACLs before installation | WP 9: the installer refuses an existing `%ProgramFiles%\OpenAV` that it did not create, unless its owner and ACL match what the service accepts (D-231), instead of copying into it. |
+| **Owlyshield** ransomware filter (minifilter I/O features with a model), no automatic file restore | OpenAV's rollback (backup cache, remediation journal) is an advantage to keep. A pre-write freeze (WP 5) narrows the window before rollback is needed. |
+| **ClamAV databases** shipped in the installer | A large signature source to consider after WP 1. Its database licence and redistribution terms must be checked first (to verify). |
+| **Near-zero false positives first:** a lower detection rate rather than false positives | The same rule as OpenAV's (the System32 calibration step blocks CI). |
+| **Safe Mode guard** and **QUIC blocking** (UDP 443) so that TLS stays inspectable | Ideas for later network and self-protection work; not in Phase 13. |

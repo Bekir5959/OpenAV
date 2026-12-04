@@ -100,7 +100,20 @@ try {
         if ($status -match 'driver: connected, enforce') { break }
         Start-Sleep -Seconds 2
     }
-    if ($status -notmatch 'driver: connected, enforce') { throw "The service did not connect to the driver: $status" }
+    if ($status -notmatch 'driver: connected, enforce') {
+        # Diagnostics for this failure: the service's state, its last log records and the
+        # Service Control Manager's events about it.
+        Write-Output "last status (exit code $($s.Code)): $status"
+        Write-Output "sc queryex: $((Invoke-Checked 'sc.exe' @('queryex', 'OpenAV')).Output)"
+        foreach ($f in @(Get-ChildItem -Recurse -File (Join-Path $data 'log') -ErrorAction SilentlyContinue)) {
+            Write-Output "--- $($f.FullName) (last 40 lines)"
+            Get-Content -Tail 40 $f.FullName | ForEach-Object { Write-Output $_ }
+        }
+        Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Service Control Manager' } -MaxEvents 30 -ErrorAction SilentlyContinue |
+            Where-Object { $_.Message -match 'OpenAV' } |
+            ForEach-Object { Write-Output "SCM $($_.TimeCreated.ToString('o')) $($_.Id): $($_.Message)" }
+        throw "The service did not connect to the driver: $status"
+    }
     Write-Output 'OK: the installed service connected to the driver in enforce mode.'
 
     # 2. Enforce: the suspicious copy is denied, the unchanged copy runs. The first start of a

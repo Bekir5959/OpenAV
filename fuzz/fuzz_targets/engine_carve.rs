@@ -353,7 +353,12 @@ fn mentions(report: &ObjectReport, text: &str) -> bool {
     found
 }
 
-fuzz_target!(|data: &[u8]| {
+// The built-in rules (over 9,000 imported YARA rules, D-284) compile once, before the first
+// input: under coverage instrumentation that takes longer than libFuzzer's per-input timeout.
+fuzz_target!(init: {
+    engine();
+    engine_without_cache();
+}, |data: &[u8]| {
     let Some((&mode, rest)) = data.split_first() else {
         return;
     };

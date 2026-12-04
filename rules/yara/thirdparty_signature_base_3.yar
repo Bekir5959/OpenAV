@@ -8,36 +8,6 @@ import "hash"
 import "math"
 import "pe"
 
-rule PUA_VULN_Driver_Filseclabcorporation_Fildds_Filseclabdynamicdefensesystem_F8C0 {
-	meta:
-		description = "Detects vulnerable driver mentioned in LOLDrivers project using VersionInfo values from the PE header - fildds.sys. Investigate matches in context: expected filenames or standard vendor/system driver locations can be lower priority, while unexpected filenames or paths are more suspicious."
-		author = "Florian Roth"
-		reference = "https://github.com/magicsword-io/LOLDrivers"
-		hash = "f8c07b6e2066a5a22a92d9f521ecdeb8c68698c400e4b83e0501b9f340957c22"
-		date = "2025-09-18"
-		modified = "2026-11-30"
-		score = 40
-		id = "6a9cf1b0-8d2c-522b-8fca-7f81f2aead8d"
-        id = "SB-PUA_VULN_Driver_Filseclabcorporation_Fildds_Filseclabdynamicdefensesystem_F8C0"
-        verdict = "suspicious"
-        confidence = 60
-        score = 40
-        attack = ""
-        description = "Detects vulnerable driver mentioned in LOLDrivers project using VersionInfo values from the PE header - fildds.sys. Investigate matches in context: expected filenames or standard vendor/system driver locations can be lower priority, while unexpected filenames or paths are more suspicious. (rule PUA_VULN_Driver_Filseclabcorporation_Fildds_Filseclabdynamicdefensesystem_F8C0 by Florian Roth, Neo23x0 signature-base, Detection Rule License 1.1, yara/yara-rules_vuln_drivers_strict.yar)"
-
-    strings:
-		$ = { 46 00 69 00 6c 00 65 00 44 00 65 00 73 00 63 00 72 00 69 00 70 00 74 00 69 00 6f 00 6e 00 [1-8] 46 00 69 00 6c 00 73 00 65 00 63 00 6c 00 61 00 62 00 20 00 44 00 79 00 6e 00 61 00 6d 00 69 00 63 00 20 00 44 00 65 00 66 00 65 00 6e 00 73 00 65 00 20 00 53 00 79 00 73 00 74 00 65 00 6d 00 20 00 44 00 72 00 76 00 }  
-		$ = { 43 00 6f 00 6d 00 70 00 61 00 6e 00 79 00 4e 00 61 00 6d 00 65 00 [1-8] 46 00 69 00 6c 00 73 00 65 00 63 00 6c 00 61 00 62 00 20 00 43 00 6f 00 72 00 70 00 6f 00 72 00 61 00 74 00 69 00 6f 00 6e 00 }  
-		$ = { 46 00 69 00 6c 00 65 00 56 00 65 00 72 00 73 00 69 00 6f 00 6e 00 [1-8] 32 00 2c 00 20 00 30 00 2c 00 20 00 30 00 2c 00 20 00 38 00 35 00 35 00 33 00 }  
-		$ = { 50 00 72 00 6f 00 64 00 75 00 63 00 74 00 56 00 65 00 72 00 73 00 69 00 6f 00 6e 00 [1-8] 32 00 2c 00 20 00 30 00 2c 00 20 00 30 00 2c 00 20 00 38 00 35 00 35 00 33 00 }  
-		$ = { 49 00 6e 00 74 00 65 00 72 00 6e 00 61 00 6c 00 4e 00 61 00 6d 00 65 00 [1-8] 66 00 69 00 6c 00 64 00 64 00 73 00 }  
-		$ = { 50 00 72 00 6f 00 64 00 75 00 63 00 74 00 4e 00 61 00 6d 00 65 00 [1-8] 46 00 69 00 6c 00 73 00 65 00 63 00 6c 00 61 00 62 00 20 00 44 00 79 00 6e 00 61 00 6d 00 69 00 63 00 20 00 44 00 65 00 66 00 65 00 6e 00 73 00 65 00 20 00 53 00 79 00 73 00 74 00 65 00 6d 00 }  
-		$ = { 4f 00 72 00 69 00 67 00 69 00 6e 00 61 00 6c 00 46 00 69 00 6c 00 65 00 6e 00 61 00 6d 00 65 00 [1-8] 66 00 69 00 6c 00 64 00 64 00 73 00 2e 00 73 00 79 00 73 00 }  
-		$ = { 4c 00 65 00 67 00 61 00 6c 00 43 00 6f 00 70 00 79 00 72 00 69 00 67 00 68 00 74 00 [1-8] 43 00 6f 00 70 00 79 00 72 00 69 00 67 00 68 00 74 00 20 00 28 00 43 00 29 00 20 00 32 00 30 00 30 00 32 00 2d 00 32 00 30 00 31 00 31 00 20 00 46 00 69 00 6c 00 73 00 65 00 63 00 6c 00 61 00 62 00 20 00 43 00 6f 00 72 00 70 00 6f 00 72 00 61 00 74 00 69 00 6f 00 6e 00 }  
-	condition:
-		uint16(0) == 0x5a4d and filesize < 100KB and all of them
-}
-
 rule PUA_VULN_Driver_Avastsoftware_Aswarpotsys_Avastantivirus_BE8D {
 	meta:
 		description = "Detects vulnerable driver mentioned in LOLDrivers project using VersionInfo values from the PE header - aswArPot.sys, avgArPot.sys. Investigate matches in context: expected filenames or standard vendor/system driver locations can be lower priority, while unexpected filenames or paths are more suspicious."

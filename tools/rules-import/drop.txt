@@ -598,3 +598,8 @@ winlogon_ANOMALY
 # add a second signal on the test file.
 HKTL_Unlicensed_CobaltStrike_EICAR_Jul18_5
 SUSP_Just_EICAR
+# False positives in the System32 calibration (full CI on the Windows runner): MRT.exe (the
+# Microsoft Malicious Software Removal Tool carries LockBit strings) and the PLA RTEvents
+# scheduled-task file.
+MAL_RANSOM_LockBit_Apr23_1
+SUSP_Scheduled_Task_BigSize
