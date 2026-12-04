@@ -94,6 +94,10 @@ pub enum UndeleteCommand {
         /// Emit JSON Lines.
         #[arg(long)]
         jsonl: bool,
+        /// Write the list to this new file instead of standard output (never overwritten; the
+        /// desktop app reads it after the elevated run, D-320).
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Extract one deleted file into a new file on another volume.
     Extract {
@@ -254,7 +258,20 @@ fn undelete(out: &mut dyn Write, cmd: UndeleteCommand) -> Result<(), String> {
             extensions,
             min_size,
             jsonl,
+            out: out_file,
         } => {
+            let mut file;
+            let out: &mut dyn Write = match &out_file {
+                Some(p) => {
+                    file = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(p)
+                        .map_err(|e| format!("{}: {e}", p.display()))?;
+                    &mut file
+                }
+                None => out,
+            };
             let mut vol = NtfsVolume::open(open_volume(&volume)?).map_err(|e| e.to_string())?;
             let filter = Filter {
                 name_contains: name,

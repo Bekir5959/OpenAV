@@ -89,6 +89,10 @@ pub enum ScanOutcome {
     Suspicious,
     /// Malicious.
     Malicious,
+    /// Suspicious, and the service's policy refuses it whatever
+    /// [`DispatcherConfig::block_suspicious`] says (an unknown image started by an elevated
+    /// process, Phase 13 WP 3). Answered `Block`; the driver still applies its mode.
+    Refused,
     /// The scan did not complete (file unreadable, budget, engine error).
     Failed,
 }
@@ -342,7 +346,7 @@ impl Shared {
     fn answer_for(&self, outcome: ScanOutcome) -> Answer {
         let (verdict, fallback) = match outcome {
             ScanOutcome::Clean => (Verdict::Allow, None),
-            ScanOutcome::Malicious => (Verdict::Block, None),
+            ScanOutcome::Malicious | ScanOutcome::Refused => (Verdict::Block, None),
             ScanOutcome::Suspicious if self.config.block_suspicious => (Verdict::Block, None),
             ScanOutcome::Suspicious => (Verdict::Allow, None),
             ScanOutcome::Failed => (Verdict::Allow, Some(Fallback::Error)),
