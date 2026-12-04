@@ -516,7 +516,7 @@ jobs:
       # toolchain (rust-toolchain.toml names a toolchain the container lacks), so every workspace is
       # checked with the installed cargo-deny on the runner.
       - name: cargo-deny (root workspace)
-        run: cargo deny check --all-features
+        run: cargo deny --all-features check
       # The separate fuzz/ workspace has its own config: the root policy plus an NCSA exception for
       # libfuzzer-sys only (fuzz/deny.toml, docs/DECISIONS.md D-70).
       - name: cargo-deny (fuzz workspace)
