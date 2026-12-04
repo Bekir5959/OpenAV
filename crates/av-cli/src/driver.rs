@@ -570,13 +570,15 @@ mod tests {
         std::fs::write(&good, b"hello world\n").unwrap();
         let missing = dir.path().join("gone.exe");
 
+        // The engine exists before the driver sends requests, as in the service: the mock
+        // driver's reply timeout starts when a request is queued.
+        let engine = Arc::new(build_engine(&EngineOptions::default()).unwrap());
         let port = Arc::new(MockPort::new());
         port.set_stats(stats());
         request(&port, 1, &evil);
         request(&port, 2, &good);
         request(&port, 3, &missing);
 
-        let engine = Arc::new(build_engine(&EngineOptions::default()).unwrap());
         let opts = ListenOptions {
             mode: Mode::Enforce,
             block_suspicious: false,
@@ -650,6 +652,9 @@ mod tests {
         assert_ne!(identity_of(&evil), identity_of(&good));
         assert_ne!(identity_of(&evil), (0, [0; 16]));
 
+        // The engine exists before the driver sends requests, as in the service: the mock
+        // driver's reply timeout starts when a request is queued.
+        let engine = Arc::new(build_engine(&EngineOptions::default()).unwrap());
         let port = Arc::new(MockPort::new());
         port.set_stats(stats());
         // 1: the malicious file was mapped, its name now holds the clean file.
@@ -664,7 +669,6 @@ mod tests {
         // 5: the genuine identity.
         request(&port, 5, &good);
 
-        let engine = Arc::new(build_engine(&EngineOptions::default()).unwrap());
         let opts = ListenOptions {
             mode: Mode::Enforce,
             block_suspicious: false,

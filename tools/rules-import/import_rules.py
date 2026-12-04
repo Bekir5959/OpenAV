@@ -13,7 +13,7 @@ Sources (each checked out or downloaded by the caller; nothing is fetched here):
 Outputs (in --out, normally the repository root):
 
   rules/yara/thirdparty_reversinglabs.yar      YARA rules with OpenAV meta added
-  rules/yara/thirdparty_signature_base.yar     YARA rules with OpenAV meta added
+  rules/yara/thirdparty_signature_base_N.yar   YARA rules with OpenAV meta added (parts < 4 MiB)
   rules/yara/thirdparty_signature_base_hashes.yar  hash IOCs as YARA hash-module rules
   rules/net/thirdparty_signature_base.txt      C2 domains and addresses
   rules/net/thirdparty_abusech.txt             Feodo C2 addresses and SSLBL JA3 fingerprints
@@ -402,14 +402,28 @@ def main():
     print(f"reversinglabs: {len(rules)} rules", file=sys.stderr)
 
     imports, rules = import_signature_base(a.signature_base, drop)
-    with open(os.path.join(y, "thirdparty_signature_base.yar"), "w", encoding="utf-8") as f:
+    # Parts below the 4 MiB rule-file limit of `av-cli rules check` and rule directories; the
+    # parts are compiled in order into one namespace, so private rules stay visible.
+    parts, cur, size = [], [], 0
+    for r in rules:
+        if cur and size + len(r) > 3_500_000:
+            parts.append(cur)
+            cur, size = [], 0
+        cur.append(r)
+        size += len(r) + 2
+    parts.append(cur)
+    for old in os.listdir(y):
+        if old.startswith("thirdparty_signature_base") and not old.endswith("_hashes.yar"):
+            os.remove(os.path.join(y, old))
+    for idx, part in enumerate(parts, 1):
+      with open(os.path.join(y, f"thirdparty_signature_base_{idx}.yar"), "w", encoding="utf-8") as f:
         f.write(bundle(HEADER_YARA.format(
             spdx="LicenseRef-DRL-1.1 AND MIT AND CC-BY-4.0 AND OGL-UK-3.0",
             copyright="SPDX-FileCopyrightText: Florian Roth and the rule authors named in each rule",
             source="https://github.com/Neo23x0/signature-base",
             commit=commit_of(a.signature_base),
             terms="Licence: Detection Rule License 1.1 (LICENSES/LicenseRef-DRL-1.1.txt); a few rules carry their own licence in their meta (MIT, CC BY 4.0, Open Government Licence v3; texts in LICENSES/)."),
-            imports, rules))
+            imports, part))
     write_triage(a.triage, "thirdparty_signature_base", imports, rules)
     print(f"signature-base: {len(rules)} rules", file=sys.stderr)
 

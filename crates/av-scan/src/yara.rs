@@ -37,8 +37,16 @@ pub const BUILTIN_RULES: &[(&str, &str)] = &[
         include_str!("../../../rules/yara/thirdparty_reversinglabs.yar"),
     ),
     (
-        "builtin/thirdparty_signature_base.yar",
-        include_str!("../../../rules/yara/thirdparty_signature_base.yar"),
+        "builtin/thirdparty_signature_base_1.yar",
+        include_str!("../../../rules/yara/thirdparty_signature_base_1.yar"),
+    ),
+    (
+        "builtin/thirdparty_signature_base_2.yar",
+        include_str!("../../../rules/yara/thirdparty_signature_base_2.yar"),
+    ),
+    (
+        "builtin/thirdparty_signature_base_3.yar",
+        include_str!("../../../rules/yara/thirdparty_signature_base_3.yar"),
     ),
     (
         "builtin/thirdparty_signature_base_hashes.yar",

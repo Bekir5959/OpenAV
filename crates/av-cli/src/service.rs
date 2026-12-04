@@ -216,9 +216,21 @@ impl ServiceTarget {
     /// # Errors
     /// Connection, server verification, transport or protocol errors (as text).
     pub fn call(&self, request: &Request) -> Result<Response, String> {
-        av_ipc::call(&self.endpoint, Some(&self.server), request).map_err(|e| e.to_string())
+        // Applying an update starts a worker on the new set first (the service's validation),
+        // and that worker compiles the whole rule set, about 9,600 rules with the imported ones
+        // (D-284): seconds in release builds, longer in debug test builds. The service's own
+        // worker start limit is 120 s; the answer is awaited a little longer than that.
+        let timeout = match request {
+            Request::ApplyUpdate { .. } => UPDATE_TIMEOUT,
+            _ => av_ipc::IO_TIMEOUT,
+        };
+        av_ipc::call_with_timeout(&self.endpoint, Some(&self.server), request, timeout)
+            .map_err(|e| e.to_string())
     }
 }
+
+/// How long `update-apply` waits for the service's answer (see [`ServiceTarget::call`]).
+pub const UPDATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(150);
 
 /// Whether a service status shows the ransomware guard running (any state but disabled).
 #[must_use]
