@@ -1,0 +1,132 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
+# Phase 13 WP 7 experiment (not an acceptance result): does a test-signed ELAM driver let a
+# test-signed av-service.exe run as an anti-malware PPL on a disposable runner (test signing on,
+# Secure Boot off, no reboot)? Runs only on pushes to the experiment branch.
+name: ELAM experiment
+on:
+  push:
+    branches: ['golden/elam-exp']
+permissions:
+  contents: read
+jobs:
+  elam:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    env:
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+    steps:
+      - name: Keep the committed line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            . -> target
+            driver -> target
+      - run: cargo build --release --locked -p av-service -p av-worker -p av-cli
+      - name: Certificate, hashes, ELAM build, signatures
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cert = New-SelfSignedCertificate -Type Custom -Subject 'CN=OpenAV ELAM experiment (throw-away)' `
+            -KeyUsage DigitalSignature -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 `
+            -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3,1.3.6.1.4.1.311.61.4.1') `
+            -CertStoreLocation Cert:\CurrentUser\My -NotAfter (Get-Date).AddDays(7)
+          $raw = $cert.RawData
+          $der = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($raw))
+          # TBSCertificate: the first element of the outer SEQUENCE.
+          function Get-Len([byte[]]$b, [int]$at) {
+            $first = $b[$at]
+            if ($first -lt 0x80) { return @($first, 1) }
+            $n = $first -band 0x7F; $len = 0
+            for ($i = 1; $i -le $n; $i++) { $len = ($len -shl 8) -bor $b[$at + $i] }
+            return @($len, (1 + $n))
+          }
+          $outer = Get-Len $raw 1
+          $tbsAt = 1 + $outer[1]
+          $inner = Get-Len $raw ($tbsAt + 1)
+          $tbsLen = 1 + $inner[1] + $inner[0]
+          $tbs = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($raw[$tbsAt..($tbsAt + $tbsLen - 1)]))
+          Write-Output "certificate SHA-256 (DER): $der"
+          Write-Output "certificate SHA-256 (TBS): $tbs"
+          $env:OPENAV_ELAM_CERT_HASHES = "$der,$tbs"
+          Push-Location driver
+          cargo build -p av-elam --release --locked
+          if ($LASTEXITCODE -ne 0) { throw 'av-elam build failed' }
+          Pop-Location
+          $root = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots').KitsRoot10
+          $signtool = Get-ChildItem -Recurse -Filter signtool.exe (Join-Path $root 'bin') | Where-Object { $_.FullName -match '\\x64\\' } | Sort-Object FullName -Descending | Select-Object -First 1
+          $exp = Join-Path $env:RUNNER_TEMP 'exp'
+          New-Item -ItemType Directory -Force $exp | Out-Null
+          Copy-Item driver\target\release\av_elam.dll (Join-Path $exp 'openavelam.sys')
+          foreach ($n in 'av-service', 'av-worker', 'av-cli') { Copy-Item "target\release\$n.exe" $exp }
+          & $signtool.FullName sign /fd SHA256 /sha1 $cert.Thumbprint /s My (Join-Path $exp 'openavelam.sys')
+          if ($LASTEXITCODE -ne 0) { throw 'sign elam' }
+          & $signtool.FullName sign /fd SHA256 /ph /sha1 $cert.Thumbprint /s My (Join-Path $exp 'av-service.exe')
+          if ($LASTEXITCODE -ne 0) { throw 'sign service' }
+          Export-Certificate -Cert $cert -FilePath (Join-Path $exp 'exp.cer') | Out-Null
+          foreach ($store in 'Root', 'TrustedPublisher') {
+            Import-Certificate -FilePath (Join-Path $exp 'exp.cer') -CertStoreLocation "Cert:\LocalMachine\$store" | Out-Null
+          }
+          certutil -v (Join-Path $exp 'av-service.exe') | Select-String -Pattern 'Cert Hash|Hash\(sha256\)|To-Be-Signed' -Context 0,1
+      - name: Install ELAM certificate info, protected service, taskkill
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exp = Join-Path $env:RUNNER_TEMP 'exp'
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class Elam {
+            [DllImport("kernel32.dll", SetLastError = true)] public static extern bool InstallELAMCertificateInfo(IntPtr file);
+            [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] public static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);
+            [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
+            [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] public static extern IntPtr OpenSCManagerW(string machine, string db, uint access);
+            [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] public static extern IntPtr OpenServiceW(IntPtr scm, string name, uint access);
+            [DllImport("advapi32.dll", SetLastError = true)] public static extern bool ChangeServiceConfig2W(IntPtr svc, uint level, ref uint info);
+            [DllImport("advapi32.dll")] public static extern bool CloseServiceHandle(IntPtr h);
+            [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+            [DllImport("ntdll.dll")] public static extern int NtQueryInformationProcess(IntPtr p, int cls, ref byte info, int len, out int ret);
+          }
+          '@
+          $drivers = Join-Path $env:windir 'System32\drivers\openavelam.sys'
+          Copy-Item (Join-Path $exp 'openavelam.sys') $drivers -Force
+          $h = [Elam]::CreateFileW($drivers, 1, 1, [IntPtr]::Zero, 3, 0x80, [IntPtr]::Zero)
+          $ok = [Elam]::InstallELAMCertificateInfo($h); $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+          [Elam]::CloseHandle($h) | Out-Null
+          Write-Output "InstallELAMCertificateInfo: $ok (error $err)"
+          $install = Join-Path $env:ProgramFiles 'OpenAV-Exp'
+          New-Item -ItemType Directory -Force $install | Out-Null
+          foreach ($n in 'av-service', 'av-worker', 'av-cli') { Copy-Item (Join-Path $exp "$n.exe") $install }
+          $data = Join-Path $env:RUNNER_TEMP 'exp-data'
+          & (Join-Path $install 'av-service.exe') install --data-dir $data 2>&1 | Write-Output
+          Start-Sleep -Seconds 5
+          Stop-Service OpenAV -Force -ErrorAction SilentlyContinue
+          (Get-Service OpenAV).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(60))
+          $scm = [Elam]::OpenSCManagerW($null, $null, 0xF003F)
+          $svc = [Elam]::OpenServiceW($scm, 'OpenAV', 0xF01FF)
+          $level = [uint32]3
+          $set = [Elam]::ChangeServiceConfig2W($svc, 12, [ref]$level); $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+          Write-Output "ChangeServiceConfig2(LAUNCH_PROTECTED_ANTIMALWARE_LIGHT): $set (error $err)"
+          $result = 'FAIL'
+          try {
+            Start-Service OpenAV
+            Start-Sleep -Seconds 5
+            $pid2 = (Get-CimInstance Win32_Service -Filter "Name='OpenAV'").ProcessId
+            $p = [Elam]::OpenProcess(0x1000, $false, $pid2)
+            $prot = [byte]0; $ret = 0
+            $st = [Elam]::NtQueryInformationProcess($p, 61, [ref]$prot, 1, [ref]$ret)
+            Write-Output ("service pid {0}: protection 0x{1:X2} (status 0x{2:X8}; 0x31 = antimalware light)" -f $pid2, $prot, $st)
+            $kill = & taskkill.exe /f /pid $pid2 2>&1 | Out-String
+            Write-Output "taskkill /f: exit $LASTEXITCODE $kill"
+            if ($prot -eq 0x31 -and $LASTEXITCODE -ne 0) { $result = 'PASS' }
+          } catch { Write-Output "start failed: $($_.Exception.Message)" }
+          Get-WinEvent -LogName 'Microsoft-Windows-CodeIntegrity/Operational' -MaxEvents 15 -ErrorAction SilentlyContinue | Format-List TimeCreated, Id, Message | Out-String -Width 300 | Write-Output
+          Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Service Control Manager'; StartTime = (Get-Date).AddMinutes(-10) } -ErrorAction SilentlyContinue | Select-Object -First 10 | Format-List TimeCreated, Id, Message | Out-String -Width 300 | Write-Output
+          Write-Output "EXPERIMENT RESULT: $result"
+          if ($result -ne 'PASS') { exit 1 }

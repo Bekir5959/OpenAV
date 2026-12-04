@@ -137,6 +137,7 @@ fn kinds(s: &Setup) -> Vec<(RecordKind, Outcome)> {
 
 const UPLOAD: ConsentMode = ConsentMode {
     once: false,
+    once_upload: false,
     allow_upload: true,
 };
 
@@ -301,6 +302,7 @@ fn an_existing_report_is_reused_without_upload() {
             },
             ConsentMode {
                 once: false,
+                once_upload: false,
                 allow_upload: false,
             },
         )
@@ -337,6 +339,7 @@ fn lookup_only_miss_and_missing_upload_consent_are_logged() {
             },
             ConsentMode {
                 once: false,
+                once_upload: false,
                 allow_upload: false,
             },
         )
@@ -386,6 +389,7 @@ fn consent_once_is_recorded_for_both_scopes() {
             },
             ConsentMode {
                 once: true,
+                once_upload: true,
                 allow_upload: true,
             },
         )

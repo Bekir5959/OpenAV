@@ -4,6 +4,10 @@
 //! `$OUT_DIR/capa_bundle.rs` with one `include_str!` per rule file, sorted by path, so that the
 //! rules are compiled into `av-scan` unmodified and an upstream update is just a new set of
 //! files.
+//!
+//! Also writes the built-in YARA rule files (`rules/yara/*.yar`) to `$OUT_DIR/yara/<name>.bin`
+//! masked with the position-dependent key of `src/yara.rs` (`rule_mask`, D-438): the rule text
+//! must not be in our programs in the clear, or the rules match the programs that carry them.
 
 use std::error::Error;
 use std::fmt::Write as _;
@@ -33,8 +37,37 @@ fn collect(
     Ok(())
 }
 
+/// The mask of `src/yara.rs` (`rule_mask`); the test `builtin_sources_are_the_rule_files` there
+/// fails if the two differ.
+fn rule_mask(index: usize) -> u8 {
+    let x = (index as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (x >> 56) as u8 ^ 0xA5
+}
+
+/// The built-in YARA rule files, masked (see the module comment).
+fn mask_yara_rules(manifest: &Path, out_dir: &Path) -> Result<(), Box<dyn Error>> {
+    let root = manifest.join("../../rules/yara");
+    println!("cargo:rerun-if-changed={}", root.display());
+    let out = out_dir.join("yara");
+    std::fs::create_dir_all(&out)?;
+    for entry in std::fs::read_dir(&root)? {
+        let path = entry?.path();
+        if !path.extension().is_some_and(|x| x == "yar") {
+            continue;
+        }
+        let name = path.file_stem().ok_or("rule file without a name")?;
+        let mut data = std::fs::read(&path)?;
+        for (i, b) in data.iter_mut().enumerate() {
+            *b ^= rule_mask(i);
+        }
+        std::fs::write(out.join(name).with_extension("bin"), data)?;
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR")?);
+    mask_yara_rules(&manifest, &PathBuf::from(std::env::var("OUT_DIR")?))?;
     let root = manifest.join("../../rules/capa");
     println!("cargo:rerun-if-changed={}", root.display());
     let mut files = Vec::new();

@@ -100,8 +100,11 @@ impl CapeConfig {
 /// How consent is obtained for this run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ConsentMode {
-    /// Record a one-run consent instead of requiring a persistent one.
+    /// Record a one-run consent for the hash lookup instead of requiring a persistent one.
     pub once: bool,
+    /// Record a one-run consent for the upload; a one-run lookup consent never covers an upload
+    /// (D-258).
+    pub once_upload: bool,
     /// Uploads are allowed when the lookup finds nothing (otherwise lookup only).
     pub allow_upload: bool,
 }
@@ -367,8 +370,14 @@ impl<'a> CapeClient<'a> {
             if !mode.allow_upload {
                 return Err(self.fail(log, &sha256, None, DetonateError::NotFound));
             }
-            consent::require(log, Scope::CapeUpload, &endpoint, mode.once, Some(&sha256))
-                .map_err(DetonateError::Consent)?;
+            consent::require(
+                log,
+                Scope::CapeUpload,
+                &endpoint,
+                mode.once_upload,
+                Some(&sha256),
+            )
+            .map_err(DetonateError::Consent)?;
             let id = match self.submit(sample) {
                 Ok(id) => id,
                 Err(e) => return Err(self.fail(log, &sha256, None, e)),

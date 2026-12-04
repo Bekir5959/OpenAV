@@ -307,6 +307,8 @@ impl Sensor for InotifySensor {
             mut state,
             startup_incomplete,
         } = *self;
+        // The watches were set when the sensor was created.
+        tx.armed();
         let mut emit = |event: ChangeEvent| tx.send(event).is_ok();
         if startup_incomplete {
             for root in state.roots.clone() {

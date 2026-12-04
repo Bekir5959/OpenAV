@@ -8,6 +8,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Verdicts and decision explanations travel in the app's messages (Phase 12 WP E).
+av-core = { path = "../av-core" }
 # Alarm records travel as event-log records.
 av-tlog = { path = "../av-tlog" }
 serde.workspace = true
