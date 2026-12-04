@@ -66,6 +66,33 @@ opt-level = 3
 [profile.dev.package.sha2]
 opt-level = 3
 
+# The built-in YARA rule set includes the imported third-party rules (about 9,600, D-284). Compiling
+# them with an unoptimised yara-x and cranelift takes minutes in every test that builds an
+# engine and in every debug worker start; optimised, about five seconds.
+[profile.dev.package.yara-x]
+opt-level = 3
+
+[profile.dev.package.yara-x-parser]
+opt-level = 3
+
+[profile.dev.package.cranelift-codegen]
+opt-level = 3
+
+[profile.dev.package.cranelift-frontend]
+opt-level = 3
+
+[profile.dev.package.regalloc2]
+opt-level = 3
+
+[profile.dev.package.wasmtime]
+opt-level = 3
+
+[profile.dev.package.aho-corasick]
+opt-level = 3
+
+[profile.dev.package.memchr]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

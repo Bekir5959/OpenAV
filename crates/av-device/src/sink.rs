@@ -19,6 +19,11 @@ pub trait EventSink {
     /// Delivers one event. Returns `false` when the consumer is gone; the sensor then stops and
     /// returns normally.
     fn emit(&mut self, event: ChangeEvent) -> bool;
+
+    /// The sensor is armed: it reports every change it can see from now on (Phase 9.5 WP 1:
+    /// the service reports real-time protection as running only then). Called once per sensor
+    /// run; the default ignores it.
+    fn armed(&mut self) {}
 }
 
 impl EventSink for Sender<ChangeEvent> {

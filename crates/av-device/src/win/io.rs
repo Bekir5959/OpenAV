@@ -125,6 +125,7 @@ impl OverlappedIo {
         stop: &AtomicBool,
         poll: Duration,
         start: impl FnOnce(*mut OVERLAPPED) -> i32,
+        started: &mut dyn FnMut(),
     ) -> io::Result<Completion> {
         self.overlapped = OVERLAPPED::default();
         self.overlapped.hEvent = self.event.as_raw_handle();
@@ -137,6 +138,7 @@ impl OverlappedIo {
                 return Err(e);
             }
         }
+        started();
         // From here on an operation is (or was) in flight; every path below ends in `finish`,
         // which only returns once the kernel is done with `overlapped` and the buffers.
         let poll_ms = u32::try_from(poll.as_millis()).unwrap_or(u32::MAX).max(1);
@@ -213,30 +215,38 @@ impl OverlappedIo {
         let out_len = byte_len_u32(output);
         let out_cap = size_of_val(output);
         let out_ptr = output.as_mut_ptr().cast::<c_void>();
-        let done = self.run(file, stop, poll, |overlapped| {
-            // SAFETY: `file` is a live handle. `in_ptr`/`in_len` describe the caller's `&I`
-            // (or null/0); `out_ptr`/`out_len` describe the caller's exclusively borrowed,
-            // 8-byte aligned `output` slice. Both borrows outlive `run`, which does not return
-            // before the operation has terminated. lpBytesReturned must be null for overlapped
-            // calls; `overlapped` is the live block owned by `self`.
-            unsafe {
-                DeviceIoControl(
-                    file.as_raw_handle(),
-                    code,
-                    in_ptr,
-                    in_len,
-                    out_ptr,
-                    out_len,
-                    std::ptr::null_mut(),
-                    overlapped,
-                )
-            }
-        })?;
+        let done = self.run(
+            file,
+            stop,
+            poll,
+            |overlapped| {
+                // SAFETY: `file` is a live handle. `in_ptr`/`in_len` describe the caller's `&I`
+                // (or null/0); `out_ptr`/`out_len` describe the caller's exclusively borrowed,
+                // 8-byte aligned `output` slice. Both borrows outlive `run`, which does not return
+                // before the operation has terminated. lpBytesReturned must be null for overlapped
+                // calls; `overlapped` is the live block owned by `self`.
+                unsafe {
+                    DeviceIoControl(
+                        file.as_raw_handle(),
+                        code,
+                        in_ptr,
+                        in_len,
+                        out_ptr,
+                        out_len,
+                        std::ptr::null_mut(),
+                        overlapped,
+                    )
+                }
+            },
+            &mut || {},
+        )?;
         Ok(clamp(done, out_cap))
     }
 
     /// `ReadDirectoryChangesW` on a directory handle opened with `FILE_FLAG_OVERLAPPED`.
-    /// `Done(0)` means the kernel's buffer overflowed and the changes were lost.
+    /// `Done(0)` means the kernel's buffer overflowed and the changes were lost. `started` runs
+    /// once the request is in flight (the kernel queues changes on the handle from then on).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn read_dir_changes(
         &mut self,
         dir: &File,
@@ -245,28 +255,35 @@ impl OverlappedIo {
         filter: u32,
         stop: &AtomicBool,
         poll: Duration,
+        started: &mut dyn FnMut(),
     ) -> io::Result<Completion> {
         let out_len = byte_len_u32(output);
         let out_cap = size_of_val(output);
         let out_ptr = output.as_mut_ptr().cast::<c_void>();
-        let done = self.run(dir, stop, poll, |overlapped| {
-            // SAFETY: `dir` is a live directory handle. `out_ptr`/`out_len` describe the
-            // caller's exclusively borrowed, DWORD-aligned `output` slice, which outlives `run`
-            // (and `run` does not return before the operation has terminated). lpBytesReturned
-            // is unused for overlapped calls; no completion routine is installed.
-            unsafe {
-                ReadDirectoryChangesW(
-                    dir.as_raw_handle(),
-                    out_ptr,
-                    out_len,
-                    i32::from(subtree),
-                    filter,
-                    std::ptr::null_mut(),
-                    overlapped,
-                    None,
-                )
-            }
-        })?;
+        let done = self.run(
+            dir,
+            stop,
+            poll,
+            |overlapped| {
+                // SAFETY: `dir` is a live directory handle. `out_ptr`/`out_len` describe the
+                // caller's exclusively borrowed, DWORD-aligned `output` slice, which outlives `run`
+                // (and `run` does not return before the operation has terminated). lpBytesReturned
+                // is unused for overlapped calls; no completion routine is installed.
+                unsafe {
+                    ReadDirectoryChangesW(
+                        dir.as_raw_handle(),
+                        out_ptr,
+                        out_len,
+                        i32::from(subtree),
+                        filter,
+                        std::ptr::null_mut(),
+                        overlapped,
+                        None,
+                    )
+                }
+            },
+            started,
+        )?;
         Ok(clamp(done, out_cap))
     }
 }

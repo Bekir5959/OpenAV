@@ -7,6 +7,8 @@
 //! and the error says so (never a silent clean result). A worker that crashed, timed out or
 //! broke the protocol is discarded; the pool starts a fresh one for the next file.
 
+use av_core::Verdict;
+use std::collections::BTreeSet;
 use std::fmt;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,8 +19,8 @@ use std::time::Duration;
 
 use av_sandbox::{Control, SandboxCommand, SandboxPolicy};
 
-use crate::proto::{self, MAX_RESPONSE, Request, Response};
-use crate::report::WorkerReport;
+use crate::proto::{self, MAX_MATCH_TIMEOUT_MS, MAX_RESPONSE, Request, Response};
+use crate::report::{MatchReport, WorkerReport};
 
 /// How to start a worker.
 #[derive(Debug, Clone)]
@@ -80,6 +82,8 @@ pub struct WorkerClient {
     next_id: u64,
     scan_timeout: Duration,
     healthy: bool,
+    /// The pool's set of live worker pids (this one is removed on drop).
+    registry: Option<Arc<Mutex<BTreeSet<u32>>>>,
 }
 
 impl fmt::Debug for WorkerClient {
@@ -129,6 +133,7 @@ impl WorkerClient {
             next_id: 1,
             scan_timeout: spec.scan_timeout,
             healthy: false,
+            registry: None,
         };
         match client.rx.recv_timeout(spec.ready_timeout) {
             Ok(Ok(Response::Ready(fp))) => {
@@ -152,6 +157,12 @@ impl WorkerClient {
         self.fingerprint
     }
 
+    /// The worker's process id.
+    #[must_use]
+    pub fn pid(&self) -> u32 {
+        self.control.lock().map_or(0, |c| c.pid())
+    }
+
     /// Whether the worker can take another request.
     #[must_use]
     pub fn healthy(&self) -> bool {
@@ -172,18 +183,61 @@ impl WorkerClient {
     /// See [`WorkerError`]; every error except [`WorkerError::Failed`] leaves the client
     /// unhealthy (discard it).
     pub fn scan(&mut self, name: &str, data: &[u8]) -> Result<WorkerReport, WorkerError> {
+        let id = self.take_id()?;
+        let body =
+            proto::encode_scan(id, name, data).map_err(|e| WorkerError::Failed(e.to_string()))?;
+        match self.call(id, &body, self.scan_timeout)? {
+            Response::Result { report, .. } => Ok(report),
+            other => Err(self.broken(format!("unexpected answer {other:?}"))),
+        }
+    }
+
+    /// Runs the YARA rules alone over `data` (a memory region, labelled `label`) with its own
+    /// deadline (at most [`MAX_MATCH_TIMEOUT_MS`]); the worker is killed when it passes.
+    ///
+    /// # Errors
+    /// See [`WorkerError`]; every error except [`WorkerError::Failed`] leaves the client
+    /// unhealthy (discard it).
+    pub fn match_bytes(
+        &mut self,
+        label: &str,
+        data: &[u8],
+        timeout: Duration,
+    ) -> Result<MatchReport, WorkerError> {
+        let id = self.take_id()?;
+        let ms = u32::try_from(timeout.as_millis())
+            .unwrap_or(MAX_MATCH_TIMEOUT_MS)
+            .clamp(1, MAX_MATCH_TIMEOUT_MS);
+        let body = proto::encode_match(id, label, ms, data)
+            .map_err(|e| WorkerError::Failed(e.to_string()))?;
+        match self.call(id, &body, Duration::from_millis(u64::from(ms)))? {
+            Response::Matched { report, .. } => Ok(report),
+            other => Err(self.broken(format!("unexpected answer {other:?}"))),
+        }
+    }
+
+    fn take_id(&mut self) -> Result<u64, WorkerError> {
         if !self.healthy {
             return Err(WorkerError::Crashed("worker already discarded".into()));
         }
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
-        let body =
-            proto::encode_scan(id, name, data).map_err(|e| WorkerError::Failed(e.to_string()))?;
-        // One deadline for write + scan + answer: a watchdog kills the job when it passes.
+        Ok(id)
+    }
+
+    /// Marks the worker broken, kills it and returns the protocol error.
+    fn broken(&mut self, message: String) -> WorkerError {
+        self.healthy = false;
+        kill(&self.control);
+        WorkerError::Protocol(message)
+    }
+
+    /// Sends one request body and waits for the answer with id `id`. One deadline covers write
+    /// + work + answer: a watchdog kills the job when it passes.
+    fn call(&mut self, id: u64, body: &[u8], timeout: Duration) -> Result<Response, WorkerError> {
         let (cancel_tx, cancel_rx) = mpsc::channel::<()>();
         let watchdog = {
             let control = Arc::clone(&self.control);
-            let timeout = self.scan_timeout;
             std::thread::Builder::new()
                 .name("av-worker-deadline".into())
                 .spawn(move || {
@@ -195,26 +249,29 @@ impl WorkerClient {
                 })
                 .map_err(|e| WorkerError::Failed(e.to_string()))?
         };
-        let written = proto::write_frame(&mut self.stdin, &body);
+        let written = proto::write_frame(&mut self.stdin, body);
         let answer = match written {
             Ok(()) => self.rx.recv(),
             Err(_) => Err(mpsc::RecvError),
         };
         let _ = cancel_tx.send(());
         let timed_out = watchdog.join().unwrap_or(false);
-        let result = match answer {
-            _ if timed_out => Err(WorkerError::Timeout),
-            Ok(Ok(Response::Result { id: got, report })) if got == id => Ok(report),
-            Ok(Ok(Response::Failed { id: got, message })) if got == id => {
-                return Err(WorkerError::Failed(message));
-            }
-            Ok(Ok(other)) => Err(WorkerError::Protocol(format!(
-                "unexpected answer {other:?}"
-            ))),
-            Ok(Err(e)) if e == "end of stream" => Err(WorkerError::Crashed(self.exit_text())),
-            Ok(Err(e)) => Err(WorkerError::Protocol(e)),
-            Err(_) => Err(WorkerError::Crashed(self.exit_text())),
-        };
+        let result =
+            match answer {
+                _ if timed_out => Err(WorkerError::Timeout),
+                Ok(Ok(Response::Failed { id: got, message })) if got == id => {
+                    return Err(WorkerError::Failed(message));
+                }
+                Ok(Ok(
+                    r @ (Response::Result { id: got, .. } | Response::Matched { id: got, .. }),
+                )) if got == id => Ok(r),
+                Ok(Ok(other)) => Err(WorkerError::Protocol(format!(
+                    "unexpected answer {other:?}"
+                ))),
+                Ok(Err(e)) if e == "end of stream" => Err(WorkerError::Crashed(self.exit_text())),
+                Ok(Err(e)) => Err(WorkerError::Protocol(e)),
+                Err(_) => Err(WorkerError::Crashed(self.exit_text())),
+            };
         if result.is_err() {
             self.healthy = false;
             kill(&self.control);
@@ -225,6 +282,11 @@ impl WorkerClient {
 
 impl Drop for WorkerClient {
     fn drop(&mut self) {
+        if let Some(r) = &self.registry
+            && let Ok(mut pids) = r.lock()
+        {
+            pids.remove(&self.pid());
+        }
         if self.healthy
             && let Ok(body) = proto::encode_request(&Request::Shutdown)
         {
@@ -268,6 +330,8 @@ pub struct WorkerPool {
     pub started: AtomicU64,
     /// Workers discarded after a crash, timeout or protocol error.
     pub discarded: AtomicU64,
+    /// Process ids of the pool's live workers.
+    pids: Arc<Mutex<BTreeSet<u32>>>,
 }
 
 impl WorkerPool {
@@ -276,14 +340,87 @@ impl WorkerPool {
     /// # Errors
     /// The first worker does not start.
     pub fn new(spec: WorkerSpec) -> Result<Self, WorkerError> {
-        let first = WorkerClient::start(&spec)?;
+        let mut first = WorkerClient::start(&spec)?;
+        let pids = Arc::new(Mutex::new(BTreeSet::new()));
+        Self::register(&pids, &mut first);
         Ok(Self {
             fingerprint: first.fingerprint(),
             spec,
             idle: Mutex::new(vec![first]),
             started: AtomicU64::new(1),
             discarded: AtomicU64::new(0),
+            pids,
         })
+    }
+
+    fn register(pids: &Arc<Mutex<BTreeSet<u32>>>, client: &mut WorkerClient) {
+        if let Ok(mut set) = pids.lock() {
+            set.insert(client.pid());
+        }
+        client.registry = Some(Arc::clone(pids));
+    }
+
+    /// Whether `pid` is one of the pool's live workers (the driver dispatcher answers the
+    /// service's own workers at once, Phase 9.5 WP C).
+    #[must_use]
+    pub fn owns(&self, pid: u32) -> bool {
+        self.pids.lock().is_ok_and(|s| s.contains(&pid))
+    }
+
+    /// Process ids of the pool's live workers.
+    #[must_use]
+    pub fn pids(&self) -> Vec<u32> {
+        self.pids
+            .lock()
+            .map_or_else(|_| Vec::new(), |s| s.iter().copied().collect())
+    }
+
+    /// Workers waiting for a request.
+    #[must_use]
+    pub fn idle_count(&self) -> usize {
+        self.idle.lock().map_or(0, |v| v.len())
+    }
+
+    /// Starts workers until `n` are idle (a pre-warmed pool for requests that must never wait
+    /// for a worker start).
+    ///
+    /// # Errors
+    /// A worker that does not start, or reports other definitions.
+    pub fn warm(&self, n: usize) -> Result<(), WorkerError> {
+        while self.idle_count() < n {
+            let c = self.start_one()?;
+            if let Ok(mut v) = self.idle.lock() {
+                v.push(c);
+            }
+        }
+        Ok(())
+    }
+
+    /// Scans with an idle worker only: when none is idle the request fails at once (a caller
+    /// with a short deadline never waits for a worker start; [`WorkerPool::warm`] refills).
+    ///
+    /// # Errors
+    /// [`WorkerError::Failed`] when no worker is idle, else see [`WorkerError`].
+    pub fn scan_idle(&self, name: &str, data: &[u8]) -> Result<WorkerReport, WorkerError> {
+        let Some(mut client) = self.idle.lock().ok().and_then(|mut v| v.pop()) else {
+            return Err(WorkerError::Failed("no idle worker".into()));
+        };
+        let result = client.scan(name, data);
+        let reusable = matches!(&result, Ok(r) if r.verdict == Verdict::Clean && r.complete);
+        self.give_back(client, reusable);
+        result
+    }
+
+    fn start_one(&self) -> Result<WorkerClient, WorkerError> {
+        let mut c = WorkerClient::start(&self.spec)?;
+        Self::register(&self.pids, &mut c);
+        self.started.fetch_add(1, Ordering::Relaxed);
+        if c.fingerprint() != self.fingerprint {
+            return Err(WorkerError::Protocol(
+                "a new worker reports other definitions".into(),
+            ));
+        }
+        Ok(c)
     }
 
     /// The definitions fingerprint (the same for every worker of the pool).
@@ -297,28 +434,49 @@ impl WorkerPool {
     /// # Errors
     /// See [`WorkerError`].
     pub fn scan(&self, name: &str, data: &[u8]) -> Result<WorkerReport, WorkerError> {
-        let idle = self.idle.lock().ok().and_then(|mut v| v.pop());
-        let mut client = match idle {
-            Some(c) => c,
-            None => {
-                let c = WorkerClient::start(&self.spec)?;
-                self.started.fetch_add(1, Ordering::Relaxed);
-                if c.fingerprint() != self.fingerprint {
-                    return Err(WorkerError::Protocol(
-                        "a new worker reports other definitions".into(),
-                    ));
-                }
-                c
-            }
-        };
+        let mut client = self.take()?;
         let result = client.scan(name, data);
-        if client.healthy() {
+        // A worker that saw anything but a clean, complete file is not reused (D-258): if that
+        // input compromised it, it must not decide about the next files. Clean results keep
+        // the worker, so the normal case costs no extra start.
+        let reusable = matches!(&result, Ok(r) if r.verdict == Verdict::Clean && r.complete);
+        self.give_back(client, reusable);
+        result
+    }
+
+    /// Runs the YARA rules alone over `data` with an idle worker (or a new one); see
+    /// [`WorkerClient::match_bytes`]. A worker is reused only after a complete scan without a
+    /// match (the D-258 rule).
+    ///
+    /// # Errors
+    /// See [`WorkerError`].
+    pub fn match_bytes(
+        &self,
+        label: &str,
+        data: &[u8],
+        timeout: Duration,
+    ) -> Result<MatchReport, WorkerError> {
+        let mut client = self.take()?;
+        let result = client.match_bytes(label, data, timeout);
+        let reusable = matches!(&result, Ok(r) if r.complete && r.signals.is_empty());
+        self.give_back(client, reusable);
+        result
+    }
+
+    fn take(&self) -> Result<WorkerClient, WorkerError> {
+        if let Some(c) = self.idle.lock().ok().and_then(|mut v| v.pop()) {
+            return Ok(c);
+        }
+        self.start_one()
+    }
+
+    fn give_back(&self, client: WorkerClient, reusable: bool) {
+        if client.healthy() && reusable {
             if let Ok(mut v) = self.idle.lock() {
                 v.push(client);
             }
         } else {
             self.discarded.fetch_add(1, Ordering::Relaxed);
         }
-        result
     }
 }
