@@ -6,9 +6,12 @@
 //! frame    = len u32 LE (≤ MAX_BODY) ‖ body
 //! request  = 1 Scan ‖ id u64 ‖ name_len u16 (≤ 1024) ‖ name UTF-8 ‖ data (rest, ≤ MAX_DATA)
 //!          | 2 Shutdown
+//!          | 3 Match ‖ id u64 ‖ timeout_ms u32 (1..=MAX_MATCH_TIMEOUT_MS) ‖ label_len u16
+//!              (≤ 1024) ‖ label UTF-8 ‖ data (rest, ≤ MAX_DATA)
 //! response = 1 Ready ‖ definitions fingerprint [32]
 //!          | 2 Result ‖ id u64 ‖ WorkerReport as JSON (rest, ≤ MAX_REPORT)
 //!          | 3 Failed ‖ id u64 ‖ message UTF-8 (rest, ≤ MAX_MESSAGE)
+//!          | 4 Matched ‖ id u64 ‖ MatchReport as JSON (rest, ≤ MAX_REPORT)
 //! ```
 //!
 //! The worker never receives a path: only bytes and a display name. Responses are untrusted
@@ -18,7 +21,7 @@
 use std::fmt;
 use std::io::{self, Read, Write};
 
-use crate::report::WorkerReport;
+use crate::report::{MatchReport, WorkerReport};
 
 /// Largest file content per request (the engine's default `max_file_size`).
 pub const MAX_DATA: usize = 256 * 1024 * 1024;
@@ -28,6 +31,8 @@ pub const MAX_NAME: usize = 1024;
 pub const MAX_REPORT: usize = 1024 * 1024;
 /// Longest failure message.
 pub const MAX_MESSAGE: usize = 4096;
+/// Longest deadline of one `Match` request.
+pub const MAX_MATCH_TIMEOUT_MS: u32 = 60_000;
 /// Largest frame body.
 pub const MAX_BODY: usize = MAX_DATA + MAX_NAME + 16;
 /// Largest response frame body (what the service reads from a possibly compromised worker).
@@ -47,6 +52,17 @@ pub enum Request {
     },
     /// End the session.
     Shutdown,
+    /// Run the YARA rules alone over these bytes (a memory region; Phase 9.5 WP 0).
+    Match {
+        /// Correlation id.
+        id: u64,
+        /// Display label (e.g. process and region; never a path the worker would open).
+        label: String,
+        /// The scan's own deadline in milliseconds (1..=[`MAX_MATCH_TIMEOUT_MS`]).
+        timeout_ms: u32,
+        /// The bytes.
+        data: Vec<u8>,
+    },
 }
 
 /// A response from the worker.
@@ -60,6 +76,13 @@ pub enum Response {
         id: u64,
         /// The summary.
         report: WorkerReport,
+    },
+    /// The result of a `Match` request.
+    Matched {
+        /// Correlation id.
+        id: u64,
+        /// The matched rules.
+        report: MatchReport,
     },
     /// The request could not be served.
     Failed {
@@ -100,7 +123,58 @@ pub fn encode_request(r: &Request) -> Result<Vec<u8>, ProtoError> {
     match r {
         Request::Scan { id, name, data } => encode_scan(*id, name, data),
         Request::Shutdown => Ok(vec![2]),
+        Request::Match {
+            id,
+            label,
+            timeout_ms,
+            data,
+        } => encode_match(*id, label, *timeout_ms, data),
     }
+}
+
+/// Encodes a `Match` request body from borrowed parts.
+///
+/// # Errors
+/// A label or data above the limits, or a deadline outside 1..=[`MAX_MATCH_TIMEOUT_MS`].
+pub fn encode_match(
+    id: u64,
+    label: &str,
+    timeout_ms: u32,
+    data: &[u8],
+) -> Result<Vec<u8>, ProtoError> {
+    if label.len() > MAX_NAME || data.len() > MAX_DATA {
+        return Err(err("request too large"));
+    }
+    if !(1..=MAX_MATCH_TIMEOUT_MS).contains(&timeout_ms) {
+        return Err(err("bad match deadline"));
+    }
+    let label_len = u16::try_from(label.len()).map_err(|_| err("label too long"))?;
+    let mut b = Vec::new();
+    b.try_reserve_exact(data.len().saturating_add(label.len()).saturating_add(15))
+        .map_err(|_| err("request buffer"))?;
+    b.push(3);
+    b.extend_from_slice(&id.to_le_bytes());
+    b.extend_from_slice(&timeout_ms.to_le_bytes());
+    b.extend_from_slice(&label_len.to_le_bytes());
+    b.extend_from_slice(label.as_bytes());
+    b.extend_from_slice(data);
+    Ok(b)
+}
+
+/// Splits `len u16 ‖ text UTF-8 (≤ MAX_NAME) ‖ rest`.
+fn split_text(b: &[u8]) -> Result<(&str, &[u8]), ProtoError> {
+    let (len, rest) = b.split_at_checked(2).ok_or_else(|| err("truncated name"))?;
+    let len = usize::from(u16::from_le_bytes(
+        len.try_into().map_err(|_| err("truncated name"))?,
+    ));
+    if len > MAX_NAME {
+        return Err(err("name too long"));
+    }
+    let (text, rest) = rest
+        .split_at_checked(len)
+        .ok_or_else(|| err("truncated name"))?;
+    let text = std::str::from_utf8(text).map_err(|_| err("name not UTF-8"))?;
+    Ok((text, rest))
 }
 
 /// Encodes a `Scan` request body from borrowed parts (no copy of the content beforehand).
@@ -131,19 +205,7 @@ pub fn decode_request(body: &[u8]) -> Result<Request, ProtoError> {
     match body.split_first() {
         Some((1, rest)) => {
             let (id, rest) = split_u64(rest)?;
-            let (len, rest) = rest
-                .split_at_checked(2)
-                .ok_or_else(|| err("truncated name"))?;
-            let len = usize::from(u16::from_le_bytes(
-                len.try_into().map_err(|_| err("truncated name"))?,
-            ));
-            if len > MAX_NAME {
-                return Err(err("name too long"));
-            }
-            let (name, data) = rest
-                .split_at_checked(len)
-                .ok_or_else(|| err("truncated name"))?;
-            let name = std::str::from_utf8(name).map_err(|_| err("name not UTF-8"))?;
+            let (name, data) = split_text(rest)?;
             if data.len() > MAX_DATA {
                 return Err(err("data too large"));
             }
@@ -154,6 +216,27 @@ pub fn decode_request(body: &[u8]) -> Result<Request, ProtoError> {
             })
         }
         Some((2, [])) => Ok(Request::Shutdown),
+        Some((3, rest)) => {
+            let (id, rest) = split_u64(rest)?;
+            let (t, rest) = rest
+                .split_at_checked(4)
+                .ok_or_else(|| err("truncated deadline"))?;
+            let timeout_ms =
+                u32::from_le_bytes(t.try_into().map_err(|_| err("truncated deadline"))?);
+            if !(1..=MAX_MATCH_TIMEOUT_MS).contains(&timeout_ms) {
+                return Err(err("bad match deadline"));
+            }
+            let (label, data) = split_text(rest)?;
+            if data.len() > MAX_DATA {
+                return Err(err("data too large"));
+            }
+            Ok(Request::Match {
+                id,
+                label: label.to_string(),
+                timeout_ms,
+                data: data.to_vec(),
+            })
+        }
         _ => Err(err("unknown request")),
     }
 }
@@ -175,6 +258,16 @@ pub fn encode_response(r: &Response) -> Result<Vec<u8>, ProtoError> {
                 return Err(err("report too large"));
             }
             let mut b = vec![2];
+            b.extend_from_slice(&id.to_le_bytes());
+            b.extend_from_slice(&json);
+            Ok(b)
+        }
+        Response::Matched { id, report } => {
+            let json = serde_json::to_vec(report).map_err(|e| ProtoError(e.to_string()))?;
+            if json.len() > MAX_REPORT {
+                return Err(err("report too large"));
+            }
+            let mut b = vec![4];
             b.extend_from_slice(&id.to_le_bytes());
             b.extend_from_slice(&json);
             Ok(b)
@@ -219,6 +312,16 @@ pub fn decode_response(body: &[u8]) -> Result<Response, ProtoError> {
                 id,
                 message: message.to_string(),
             })
+        }
+        Some((4, rest)) => {
+            let (id, json) = split_u64(rest)?;
+            if json.len() > MAX_REPORT {
+                return Err(err("report too large"));
+            }
+            let report: MatchReport =
+                serde_json::from_slice(json).map_err(|e| ProtoError(format!("match: {e}")))?;
+            report.validate().map_err(ProtoError)?;
+            Ok(Response::Matched { id, report })
         }
         _ => Err(err("unknown response")),
     }
@@ -302,6 +405,20 @@ mod tests {
         long.extend_from_slice(&0u64.to_le_bytes());
         long.extend_from_slice(&2000u16.to_le_bytes());
         assert!(decode_request(&long).is_err());
+        let m = Request::Match {
+            id: 9,
+            label: "pid 4 region 0x1000".into(),
+            timeout_ms: 250,
+            data: vec![0x90; 64],
+        };
+        assert_eq!(decode_request(&encode_request(&m).unwrap()).unwrap(), m);
+        // The deadline is bounded on both sides.
+        assert!(encode_match(1, "x", 0, b"").is_err());
+        assert!(encode_match(1, "x", MAX_MATCH_TIMEOUT_MS + 1, b"").is_err());
+        let mut zero = encode_match(1, "x", 5, b"").unwrap();
+        zero[9..13].copy_from_slice(&0u32.to_le_bytes());
+        assert!(decode_request(&zero).is_err());
+        assert!(decode_request(&[3, 0, 0]).is_err());
     }
 
     #[test]
@@ -327,6 +444,21 @@ mod tests {
             decode_response(&encode_response(&result).unwrap()).unwrap(),
             result
         );
+        let matched = Response::Matched {
+            id: 5,
+            report: MatchReport::example(),
+        };
+        assert_eq!(
+            decode_response(&encode_response(&matched).unwrap()).unwrap(),
+            matched
+        );
+        // A match report that fails its bounds is a protocol error.
+        let mut lying = MatchReport::example();
+        lying.signals[0].confidence = 200;
+        let mut body = vec![4u8];
+        body.extend_from_slice(&1u64.to_le_bytes());
+        body.extend_from_slice(&serde_json::to_vec(&lying).unwrap());
+        assert!(decode_response(&body).is_err());
         assert!(decode_response(&[1, 0]).is_err());
         assert!(decode_response(&[9]).is_err());
         // A failure message must be UTF-8 (strict: it re-encodes to the same bytes).
