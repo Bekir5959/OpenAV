@@ -904,3 +904,26 @@ The driver is **never loaded** on a development machine or a CI runner; what can
 - **Test-signing VM** (maintainer only, `docs/PHASE10_PLAN.md` §6): load/unload, audit and
   enforce runs with the 10b client, handle protection, one hour of use, Driver Verifier, and the
   clean-state check after uninstall.
+
+## 31. Local detonation in Windows Sandbox (D-420..D-426, `docs/WSB_PLAN.md`)
+
+CI runners have no nested virtualisation, so Windows Sandbox never runs in CI.
+
+- `av-detonate` unit tests: the `.wsb` text (networking off by default and on only when asked,
+  input read-only, output writable, vGPU/clipboard/audio/video/printer off, `ProtectedClient`
+  on, fixed logon command, escaping and path refusals), the job (launch kinds, refusals), the
+  result parser (round trip, every list cap enforced while reading, every field check, hostile
+  strings neutralised, size cap), the signal mapping (alone `Suspicious` 60 at most, never
+  `Benign`/`Malicious`, one signal per rule, ATT&CK ids merged, alerts outside the tree not
+  scored), the recorder accumulator (tree, caps, recorder excluded) and the preflight order.
+- `crates/av-detonate/tests/wsb_runner.rs`: the whole host flow with a scripted sandbox and a
+  fake clock — success with signals and log records, missing consent (nothing started), the
+  networked endpoint's own consent, preflight and file-type refusals, timeout, start failure,
+  flooded output folder, malformed/foreign/oversized results, a planted symlink, a sandbox that
+  does not close; the sandbox is closed on every path.
+- `av-cli` unit tests (`wsb.rs`): the recorder guard, options, and `record_with` with a scripted
+  sensor whose events make the built-in Run-key rule fire; the result it writes is accepted by
+  the host parser. Integration test `crates/av-cli/tests/wsb.rs`: consent endpoints, argument
+  checks, the logged refusal off Windows, `wsb-record` refusing outside the sandbox.
+- Fuzz target `wsb_result_parse` (result and job parsers).
+- End to end: the manual acceptance in `docs/WSB_PLAN.md` §6 on a Windows 11 Pro PC.

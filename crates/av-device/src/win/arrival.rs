@@ -341,6 +341,8 @@ pub fn run_device_arrival(
 ) -> Result<ArrivalStats, SensorError> {
     let (queue, arrivals) = mpsc::sync_channel::<Vec<u16>>(QUEUE_DEPTH);
     let registration = Registration::new(queue)?;
+    // Arrivals are queued from here on.
+    sink.armed();
     let mut stats = ArrivalStats::default();
     let event = |path: PathBuf, reason: ChangeReason, volume: VolumeKind| ChangeEvent {
         path,

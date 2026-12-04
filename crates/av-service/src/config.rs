@@ -23,6 +23,26 @@ roots = []
 devices = false
 workers = 2
 initial_scan = false
+
+[guard]
+enabled = false
+protect = []
+canaries = true
+baseline = true
+baseline_max_files = 200000
+backup_quota_mb = 1024
+terminate = false
+quarantine_image = false
+block_network = false
+memory_scan = true
+memory_scans_per_minute = 6
+
+[driver]
+enabled = false
+enforce = false
+block_suspicious = false
+block_elevated_unknown = true
+workers = 2
 ";
 
 /// How the service responds to detections (D-173).
@@ -65,6 +85,133 @@ impl Default for RealtimeConfig {
     }
 }
 
+/// Ransomware guard and behaviour engine settings (Phase 9.5 WP A, D-262). With the response
+/// mode `policy` the guard may suspend a convicted process tree and roll its changes back
+/// (both reversible); terminating, quarantining the image and blocking the network are
+/// separate opt-ins. With `passive` it only detects and reports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct GuardConfig {
+    /// On or off.
+    pub enabled: bool,
+    /// Protected folders (baseline backup, rollback scope); empty: behaviour rules only.
+    pub protect: Vec<PathBuf>,
+    /// Plant canary files in the protected folders (on by default since Phase 13 WP 4, D-438;
+    /// without a protected folder there is nowhere to plant them).
+    pub canaries: bool,
+    /// Copy the protected folders into the backup cache at start.
+    pub baseline: bool,
+    /// Files the baseline walks at most.
+    pub baseline_max_files: usize,
+    /// Backup cache quota in MiB.
+    pub backup_quota_mb: u64,
+    /// Allow terminating a convicted process tree (opt-in).
+    pub terminate: bool,
+    /// Allow quarantining the image of a convicted process (opt-in).
+    pub quarantine_image: bool,
+    /// Block the network of a convicted image (opt-in, Windows).
+    pub block_network: bool,
+    /// Scan the memory of a process the guard finds suspicious (Phase 9.5 WP B).
+    pub memory_scan: bool,
+    /// Memory scans per minute at most; further requests are skipped and counted.
+    pub memory_scans_per_minute: u32,
+}
+
+impl Default for GuardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            protect: Vec::new(),
+            canaries: true,
+            baseline: true,
+            baseline_max_files: 200_000,
+            backup_quota_mb: 1024,
+            terminate: false,
+            quarantine_image: false,
+            block_network: false,
+            memory_scan: true,
+            memory_scans_per_minute: 6,
+        }
+    }
+}
+
+/// Minifilter driver dispatcher settings (Phase 9.5 WP C, D-265). Off by default; the driver
+/// stays in audit mode unless `enforce` is set, and suspicious images are blocked only with
+/// `block_suspicious`, or with `block_elevated_unknown` when an elevated process starts them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct DriverConfig {
+    /// Connect to the driver's port.
+    pub enabled: bool,
+    /// Enforce mode (the driver denies what the service answers `Block`).
+    pub enforce: bool,
+    /// Answer `Block` for suspicious images too.
+    pub block_suspicious: bool,
+    /// Answer `Block` for a suspicious image that nothing vouches for (no clean hash, no
+    /// OS-verified signature) when an elevated process (high or system integrity) maps it:
+    /// such a program would run with administrator rights (Phase 13 WP 3, D-436). On by
+    /// default; it matters only in enforce mode.
+    pub block_elevated_unknown: bool,
+    /// Pre-warmed exec-profile workers (= concurrent scans).
+    pub workers: usize,
+}
+
+impl Default for DriverConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            enforce: false,
+            block_suspicious: false,
+            block_elevated_unknown: true,
+            workers: 2,
+        }
+    }
+}
+
+/// The network monitor (Phase 12 WP F2, D-321): connections and DNS per process from ETW,
+/// matched against the indicator lists in `<data>/net-lists/`. Passive; off by default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct NetworkConfig {
+    /// Run the monitor.
+    pub enabled: bool,
+}
+
+/// What the installer writes into the first configuration (`av-service install`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InstallChoices {
+    /// Real-time roots.
+    pub watch: Vec<PathBuf>,
+    /// Folders the ransomware guard protects (turns the guard on).
+    pub protect: Vec<PathBuf>,
+    /// Connect to the minifilter driver.
+    pub driver: bool,
+    /// Enforce mode for the driver.
+    pub enforce: bool,
+    /// Block suspicious images too.
+    pub block_suspicious: bool,
+    /// Passive response mode.
+    pub passive: bool,
+}
+
+impl InstallChoices {
+    /// The configuration these choices give.
+    #[must_use]
+    pub fn config(&self) -> Config {
+        let mut c = Config::default();
+        c.realtime.roots.clone_from(&self.watch);
+        c.guard.enabled = !self.protect.is_empty();
+        c.guard.protect.clone_from(&self.protect);
+        c.driver.enabled = self.driver;
+        c.driver.enforce = self.driver && self.enforce;
+        c.driver.block_suspicious = self.driver && self.block_suspicious;
+        if self.passive {
+            c.response = ResponseMode::Passive;
+        }
+        c
+    }
+}
+
 /// The service configuration (`config/service.toml`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -77,6 +224,12 @@ pub struct Config {
     pub monitor_interval_secs: u64,
     /// Real-time protection.
     pub realtime: RealtimeConfig,
+    /// Ransomware guard and behaviour engine.
+    pub guard: GuardConfig,
+    /// Minifilter driver dispatcher.
+    pub driver: DriverConfig,
+    /// Network monitor (D-321).
+    pub network: NetworkConfig,
 }
 
 impl Default for Config {
@@ -86,6 +239,9 @@ impl Default for Config {
             channel: "stable".to_string(),
             monitor_interval_secs: 30,
             realtime: RealtimeConfig::default(),
+            guard: GuardConfig::default(),
+            driver: DriverConfig::default(),
+            network: NetworkConfig::default(),
         }
     }
 }
@@ -108,6 +264,21 @@ impl Config {
         }
         if c.realtime.roots.len() > 64 {
             return Err("at most 64 real-time roots".into());
+        }
+        if c.guard.protect.len() > 64 {
+            return Err("at most 64 protected folders".into());
+        }
+        if !(1..=5_000_000).contains(&c.guard.baseline_max_files) {
+            return Err("guard.baseline_max_files must be 1..=5000000".into());
+        }
+        if !(1..=1_048_576).contains(&c.guard.backup_quota_mb) {
+            return Err("guard.backup_quota_mb must be 1..=1048576".into());
+        }
+        if !(1..=16).contains(&c.driver.workers) {
+            return Err("driver.workers must be 1..=16".into());
+        }
+        if !(1..=600).contains(&c.guard.memory_scans_per_minute) {
+            return Err("guard.memory_scans_per_minute must be 1..=600".into());
         }
         Ok(c)
     }
@@ -190,10 +361,28 @@ impl Layout {
         self.data.join("quarantine")
     }
 
+    /// `guard/` (the guard's backup cache, journal, canary list and incident details).
+    #[must_use]
+    pub fn guard_dir(&self) -> PathBuf {
+        self.data.join("guard")
+    }
+
+    /// `findings/` (the desktop app's findings, activity counters and scan history).
+    #[must_use]
+    pub fn findings_dir(&self) -> PathBuf {
+        self.data.join("findings")
+    }
+
     /// `worker/` (the workers' private temporary directory).
     #[must_use]
     pub fn worker_dir(&self) -> PathBuf {
         self.data.join("worker")
+    }
+
+    /// `net-lists/` (indicator lists of the network monitor, `*.txt`; D-321).
+    #[must_use]
+    pub fn net_lists_dir(&self) -> PathBuf {
+        self.data.join("net-lists")
     }
 
     /// `run/` (pid file, Unix socket).
@@ -202,10 +391,13 @@ impl Layout {
         self.data.join("run")
     }
 
-    /// Creates the data directory (private) and its subdirectories.
+    /// Creates the data directory (private) and its subdirectories. An existing data directory
+    /// is adopted only if its owner is the service's account (Unix: the effective user;
+    /// Windows: the current user, SYSTEM or Administrators): an owner can always rewrite the
+    /// permissions, so a directory someone else created beforehand is refused (audit M-06).
     ///
     /// # Errors
-    /// I/O errors, a link anywhere in the path.
+    /// I/O errors, a link anywhere in the path, a data directory with another owner.
     pub fn create(&self) -> std::io::Result<()> {
         match std::fs::create_dir_all(&self.data) {
             Ok(()) => {}
@@ -215,6 +407,8 @@ impl Layout {
         let root = av_fs::open_dir_no_follow(&self.data)
             .map_err(|e| std::io::Error::other(format!("data directory: {e}")))?;
         root.make_private()?;
+        root.verify_private()
+            .map_err(|e| std::io::Error::new(e.kind(), format!("data directory: {e}")))?;
         for sub in ["config", "keys", "log", "worker", "run"] {
             match std::fs::create_dir(self.data.join(sub)) {
                 Ok(()) => {}
@@ -231,6 +425,62 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit M-06: an existing data directory open to others is made private and adopted.
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_open_data_directory_is_made_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let data = t.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let layout = Layout::new(&data);
+        layout.create().unwrap();
+        let mode = std::fs::metadata(&data).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+
+    /// Audit M-06: a data directory created beforehand by another account is refused.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "needs root: gives the data directory another owner"]
+    fn a_data_directory_owned_by_another_account_is_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let data = t.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        std::os::unix::fs::chown(&data, Some(65534), Some(65534)).unwrap();
+        let e = Layout::new(&data).create().unwrap_err();
+        assert!(e.to_string().contains("owned by uid 65534"), "{e}");
+        assert!(
+            !data.join("config").exists(),
+            "nothing is created inside it"
+        );
+    }
+
+    #[test]
+    fn install_choices_give_the_configuration() {
+        let c = InstallChoices {
+            protect: vec![PathBuf::from("/p")],
+            driver: true,
+            enforce: true,
+            ..InstallChoices::default()
+        }
+        .config();
+        assert!(c.guard.enabled && c.driver.enabled && c.driver.enforce);
+        assert!(!c.driver.block_suspicious);
+        assert_eq!(c.response, ResponseMode::Policy);
+        // Enforce without the driver turns nothing on.
+        let c = InstallChoices {
+            enforce: true,
+            passive: true,
+            ..InstallChoices::default()
+        }
+        .config();
+        assert!(!c.driver.enabled && !c.driver.enforce && !c.guard.enabled);
+        assert_eq!(c.response, ResponseMode::Passive);
+        assert_eq!(Config::parse(&c.render().unwrap()).unwrap(), c);
+    }
 
     #[test]
     fn config_defaults_and_validation() {

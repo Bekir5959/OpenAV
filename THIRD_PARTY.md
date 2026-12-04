@@ -728,6 +728,135 @@ The bindings are generated at build time from the headers of the installed Windo
 this repository. `bindgen` needs `libclang` from an LLVM installation (Apache-2.0 WITH
 LLVM-exception; build tool, not distributed).
 
+### Desktop app workspace only (`ui/Cargo.lock`, Phase 12 WP E, D-305)
+
+The desktop app `av-desktop` is its own Cargo workspace (`ui/`) and the only program that links
+Tauri 2 (`tauri` 2.13.0, `wry`, `tray-icon`; no Tauri plugins). The crates below are the ones its
+Windows build adds to those of the main workspace (generated from `cargo metadata
+--filter-platform x86_64-pc-windows-msvc`; every other crate in `ui/Cargo.lock` has the same
+version as in the main workspace or is a Linux-only Tauri dependency that is never compiled).
+Licences are checked by `cargo deny --manifest-path ui/Cargo.toml --config ui/deny.toml check`
+(CI `deny` job). At run time the app uses Microsoft's **WebView2 runtime**, a component of
+Windows 10/11 that is not redistributed with OpenAV. No font, image or other asset is bundled
+(D-306).
+
+| Crate | Version | Licence | Used by | Source |
+|---|---|---|---|---|
+| `alloc-no-stdlib` | 3.0.0 | BSD-3-Clause | desktop app | https://github.com/dropbox/rust-alloc-no-stdlib |
+| `alloc-stdlib` | 0.3.0 | BSD-3-Clause | desktop app | https://github.com/dropbox/rust-alloc-no-stdlib |
+| `bit-set` | 0.11.1 | Apache-2.0 OR MIT | desktop app | https://github.com/contain-rs/bit-vec |
+| `bit-vec` | 0.10.2 | Apache-2.0 OR MIT | desktop app | https://github.com/contain-rs/bit-vec |
+| `brotli` | 9.1.3 | BSD-3-Clause AND MIT | desktop app | https://github.com/dropbox/rust-brotli |
+| `brotli-decompressor` | 6.4.1 | BSD-3-Clause/MIT | desktop app | https://github.com/dropbox/rust-brotli-decompressor |
+| `bs58` | 0.5.1 | MIT/Apache-2.0 | desktop app | https://github.com/Nullus157/bs58-rs |
+| `byteorder` | 1.5.1 | Unlicense OR MIT | desktop app | https://github.com/BurntSushi/byteorder |
+| `camino` | 1.2.6 | MIT OR Apache-2.0 | desktop app | https://github.com/camino-rs/camino |
+| `cargo-platform` | 0.3.3 | MIT OR Apache-2.0 | desktop app | https://github.com/rust-lang/cargo |
+| `cargo_metadata` | 0.23.1 | MIT | desktop app | https://github.com/oli-obk/cargo_metadata |
+| `cargo_toml` | 1.0.1 | Apache-2.0 OR MIT | desktop app | https://gitlab.com/lib.rs/cargo_toml |
+| `cfb` | 0.14.0 | MIT | desktop app | https://github.com/mdsteele/rust-cfb |
+| `cookie` | 0.18.3 | MIT OR Apache-2.0 | desktop app | https://github.com/SergioBenitez/cookie-rs |
+| `cssparser` | 0.38.0 | MPL-2.0 | desktop app | https://github.com/servo/rust-cssparser |
+| `cssparser-macros` | 0.7.1 | MPL-2.0 | desktop app | https://github.com/servo/rust-cssparser |
+| `ctor` | 1.0.14 | Apache-2.0 OR MIT | desktop app | https://github.com/mmastrac/linktime |
+| `derive_more` | 2.1.1 | MIT | desktop app | https://github.com/JelteF/derive_more |
+| `derive_more-impl` | 2.1.1 | MIT | desktop app | https://github.com/JelteF/derive_more |
+| `dirs` | 7.0.0 | MIT OR Apache-2.0 | desktop app | https://codeberg.org/dirs/dirs-rs |
+| `dirs-sys` | 0.5.0 | MIT OR Apache-2.0 | desktop app | https://github.com/dirs-dev/dirs-sys-rs |
+| `dom_query` | 0.30.0 | MIT | desktop app | https://github.com/niklak/dom_query |
+| `dpi` | 0.1.2 | Apache-2.0 AND MIT | desktop app | https://github.com/rust-windowing/winit |
+| `dtoa` | 1.0.11 | MIT OR Apache-2.0 | desktop app | https://github.com/dtolnay/dtoa |
+| `dtoa-short` | 0.3.5 | MPL-2.0 | desktop app | https://github.com/upsuper/dtoa-short |
+| `dyn-clone` | 1.0.20 | MIT OR Apache-2.0 | desktop app | https://github.com/dtolnay/dyn-clone |
+| `embed-resource` | 3.0.12 | MIT | desktop app | https://github.com/nabijaczleweli/rust-embed-resource |
+| `erased-serde` | 0.4.11 | MIT OR Apache-2.0 | desktop app | https://github.com/dtolnay/erased-serde |
+| `fdeflate` | 0.3.7 | MIT OR Apache-2.0 | desktop app | https://github.com/image-rs/fdeflate |
+| `glob` | 0.3.4 | MIT OR Apache-2.0 | desktop app | https://github.com/rust-lang/glob |
+| `hashbrown` | 0.12.3 | MIT OR Apache-2.0 | desktop app | https://github.com/rust-lang/hashbrown |
+| `html5ever` | 0.40.1 | MIT OR Apache-2.0 | desktop app | https://github.com/servo/html5ever |
+| `http` | 1.6.0 | MIT OR Apache-2.0 | desktop app | https://github.com/hyperium/http |
+| `ico` | 0.6.0 | MIT | desktop app | https://github.com/mdsteele/rust-ico |
+| `indexmap` | 1.9.3 | Apache-2.0 OR MIT | desktop app | https://github.com/bluss/indexmap |
+| `infer` | 0.22.0 | MIT | desktop app | https://github.com/bojand/infer |
+| `jiff` | 0.2.46 | Unlicense OR MIT | desktop app | https://github.com/BurntSushi/jiff |
+| `jiff` | 1.0.3 | Unlicense OR MIT | desktop app | https://github.com/BurntSushi/jiff |
+| `jiff-core` | 0.1.8 | Unlicense OR MIT | desktop app | https://github.com/BurntSushi/jiff |
+| `jiff-core` | 1.0.2 | Unlicense OR MIT | desktop app | https://github.com/BurntSushi/jiff |
+| `jiff-tzdb` | 0.1.10 | Unlicense OR MIT | desktop app | https://github.com/BurntSushi/jiff |
+| `jiff-tzdb` | 1.0.0 | Unlicense OR MIT | desktop app | https://github.com/BurntSushi/jiff |
+| `jiff-tzdb-platform` | 0.1.3 | Unlicense OR MIT | desktop app | https://github.com/BurntSushi/jiff |
+| `jiff-tzdb-platform` | 1.0.0 | Unlicense OR MIT | desktop app | https://github.com/BurntSushi/jiff |
+| `json-patch` | 5.0.0 | MIT/Apache-2.0 | desktop app | https://github.com/idubrov/json-patch |
+| `jsonptr` | 0.8.2 | MIT OR Apache-2.0 | desktop app | https://github.com/chanced/jsonptr |
+| `keyboard-types` | 0.8.3 | MIT OR Apache-2.0 | desktop app | https://github.com/rust-windowing/keyboard-types |
+| `markup5ever` | 0.40.0 | MIT OR Apache-2.0 | desktop app | https://github.com/servo/html5ever |
+| `mime` | 0.3.18 | MIT OR Apache-2.0 | desktop app | https://github.com/hyperium/mime |
+| `miniz_oxide` | 0.8.9 | MIT OR Zlib OR Apache-2.0 | desktop app | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide |
+| `mio` | 1.2.5 | MIT | desktop app | https://github.com/tokio-rs/mio |
+| `muda` | 0.22.0 | Apache-2.0 OR MIT | desktop app | https://github.com/tauri-apps/muda |
+| `new_debug_unreachable` | 1.0.6 | MIT | desktop app | https://github.com/mbrubeck/rust-debug-unreachable |
+| `option-ext` | 0.2.0 | MPL-2.0 | desktop app | https://github.com/soc/option-ext.git |
+| `phf` | 0.14.0 | MIT | desktop app | https://github.com/rust-phf/rust-phf |
+| `phf_codegen` | 0.14.0 | MIT | desktop app | https://github.com/rust-phf/rust-phf |
+| `phf_generator` | 0.14.0 | MIT | desktop app | https://github.com/rust-phf/rust-phf |
+| `phf_macros` | 0.14.0 | MIT | desktop app | https://github.com/rust-phf/rust-phf |
+| `phf_shared` | 0.14.0 | MIT | desktop app | https://github.com/rust-phf/rust-phf |
+| `plist` | 1.10.5 | MIT | desktop app | https://github.com/ebarnard/rust-plist/ |
+| `png` | 0.18.1 | MIT OR Apache-2.0 | desktop app | https://github.com/image-rs/image-png |
+| `precomputed-hash` | 0.1.1 | MIT | desktop app | https://github.com/emilio/precomputed-hash |
+| `quick-xml` | 0.42.0 | MIT | desktop app | https://github.com/tafia/quick-xml |
+| `raw-window-handle` | 0.6.2 | MIT OR Apache-2.0 OR Zlib | desktop app | https://github.com/rust-windowing/raw-window-handle |
+| `ref-cast` | 1.0.27 | MIT OR Apache-2.0 | desktop app | https://github.com/dtolnay/ref-cast |
+| `ref-cast-impl` | 1.0.27 | MIT OR Apache-2.0 | desktop app | https://github.com/dtolnay/ref-cast |
+| `schemars` | 0.8.22 | MIT | desktop app | https://github.com/GREsau/schemars |
+| `schemars` | 0.9.0 | MIT | desktop app | https://github.com/GREsau/schemars |
+| `schemars` | 1.2.3 | MIT | desktop app | https://github.com/GREsau/schemars |
+| `schemars_derive` | 0.8.22 | MIT | desktop app | https://github.com/GREsau/schemars |
+| `selectors` | 0.41.0 | MPL-2.0 | desktop app | https://github.com/servo/stylo |
+| `serde-untagged` | 0.1.9 | MIT OR Apache-2.0 | desktop app | https://github.com/dtolnay/serde-untagged |
+| `serde_derive_internals` | 0.29.1 | MIT OR Apache-2.0 | desktop app | https://github.com/serde-rs/serde |
+| `serde_repr` | 0.1.21 | MIT OR Apache-2.0 | desktop app | https://github.com/dtolnay/serde-repr |
+| `serde_with` | 3.25.0 | MIT OR Apache-2.0 | desktop app | https://github.com/jonasbb/serde_with/ |
+| `serde_with_macros` | 3.25.0 | MIT OR Apache-2.0 | desktop app | https://github.com/jonasbb/serde_with/ |
+| `serialize-to-javascript` | 0.1.2 | MIT OR Apache-2.0 | desktop app | https://github.com/chippers/serialize-to-javascript |
+| `serialize-to-javascript-impl` | 0.1.2 | MIT OR Apache-2.0 | desktop app | https://github.com/chippers/serialize-to-javascript |
+| `servo_arc` | 0.5.0 | MIT OR Apache-2.0 | desktop app | https://github.com/servo/stylo |
+| `siphasher` | 1.0.4 | MIT OR Apache-2.0 | desktop app | https://github.com/jedisct1/rust-siphash |
+| `socket2` | 0.6.5 | MIT OR Apache-2.0 | desktop app | https://github.com/rust-lang/socket2 |
+| `softbuffer` | 0.4.8 | MIT OR Apache-2.0 | desktop app | https://github.com/rust-windowing/softbuffer |
+| `static_vcruntime` | 3.0.0 | MIT OR Apache-2.0 OR Zlib | desktop app | https://github.com/ChrisDenton/static_vcruntime |
+| `string_cache` | 0.11.0 | MIT OR Apache-2.0 | desktop app | https://github.com/servo/string-cache |
+| `string_cache_codegen` | 0.11.2 | MIT OR Apache-2.0 | desktop app | https://github.com/servo/string-cache |
+| `tao` | 0.38.0 | Apache-2.0 | desktop app | https://github.com/tauri-apps/tao |
+| `tauri` | 2.13.0 | Apache-2.0 OR MIT | desktop app | https://github.com/tauri-apps/tauri |
+| `tauri-build` | 2.8.0 | Apache-2.0 OR MIT | desktop app | https://github.com/tauri-apps/tauri |
+| `tauri-codegen` | 2.8.0 | Apache-2.0 OR MIT | desktop app | https://github.com/tauri-apps/tauri |
+| `tauri-macros` | 2.8.0 | Apache-2.0 OR MIT | desktop app | https://github.com/tauri-apps/tauri |
+| `tauri-runtime` | 2.13.0 | Apache-2.0 OR MIT | desktop app | https://github.com/tauri-apps/tauri |
+| `tauri-runtime-wry` | 2.13.0 | Apache-2.0 OR MIT | desktop app | https://github.com/tauri-apps/tauri |
+| `tauri-utils` | 2.11.0 | Apache-2.0 OR MIT | desktop app | https://github.com/tauri-apps/tauri |
+| `tauri-winres` | 0.3.7 | MIT | desktop app | https://github.com/tauri-apps/winres |
+| `tendril` | 0.5.1 | MIT OR Apache-2.0 | desktop app | https://github.com/servo/html5ever |
+| `tinyvec` | 1.13.3 | Zlib OR Apache-2.0 OR MIT | desktop app | https://github.com/Lokathor/tinyvec |
+| `tokio` | 1.54.1 | MIT | desktop app | https://github.com/tokio-rs/tokio |
+| `tray-icon` | 0.27.0 | MIT OR Apache-2.0 | desktop app | https://github.com/tauri-apps/tray-icon |
+| `typeid` | 1.0.3 | MIT OR Apache-2.0 | desktop app | https://github.com/dtolnay/typeid |
+| `unicode-segmentation` | 1.13.3 | MIT OR Apache-2.0 | desktop app | https://github.com/unicode-rs/unicode-segmentation |
+| `urlpattern` | 0.6.0 | MIT | desktop app | https://github.com/denoland/rust-urlpattern |
+| `vswhom` | 0.1.0 | MIT | desktop app | https://github.com/nabijaczleweli/vswhom.rs |
+| `vswhom-sys` | 0.1.3 | MIT | desktop app | https://github.com/nabijaczleweli/vswhom-sys.rs |
+| `web-time` | 1.1.0 | MIT OR Apache-2.0 | desktop app | https://github.com/daxpedda/web-time |
+| `web_atoms` | 0.3.0 | MIT OR Apache-2.0 | desktop app | https://github.com/servo/html5ever |
+| `webview2-com` | 0.39.1 | MIT | desktop app | https://github.com/wravery/webview2-rs |
+| `webview2-com-macros` | 0.8.1 | MIT | desktop app | https://github.com/wravery/webview2-rs |
+| `webview2-com-sys` | 0.39.1 | MIT | desktop app | https://github.com/wravery/webview2-rs |
+| `window-vibrancy` | 0.8.1 | Apache-2.0 OR MIT | desktop app | https://github.com/tauri-apps/tauri-plugin-vibrancy |
+| `windows-link` | 0.101.0 | MIT OR Apache-2.0 | desktop app | https://github.com/microsoft/windows-rs |
+| `windows-sys` | 0.101.0 | MIT OR Apache-2.0 | desktop app | https://github.com/microsoft/windows-rs |
+| `windows-version` | 0.1.7 | MIT OR Apache-2.0 | desktop app | https://github.com/microsoft/windows-rs |
+| `winreg` | 0.56.0 | MIT | desktop app | https://github.com/gentoo90/winreg-rs |
+| `wry` | 0.58.2 | Apache-2.0 OR MIT | desktop app | https://github.com/tauri-apps/wry |
+
 ## 3. Claude Code skills, agents and commands
 
 Imported into `.claude/` (development tooling, not part of the product). Sources, pinned commits,
@@ -777,8 +906,11 @@ the `windows-2022` runner image (`infverif`, `inf2cat`, `signtool`) and LLVM's `
 | **Public Suffix List** | Compiled into the `psl` crate (via `yara-x`), see §2 | MPL-2.0 — binary distributions point to its source |
 | **EMBER2024** feature dataset (Hugging Face `joyce8/EMBER2024`) | Test data of the Phase 7 parity test: `challenge.zip` is downloaded into the git-ignored `/data`; only SHA-256 hashes of 395 of its lines and of thrember's vectors for them are committed (`crates/av-ml/tests/golden/ember_challenge.json`, D-122). Training, validation and test data of Phase 7 WP B (never committed; streamed from the archives, D-126); the models in `models/` are our own artefacts trained on it (`docs/ML_REPORT.md`) | Apache-2.0; cite Joyce et al., "EMBER2024 — A Benchmark Dataset for Holistic Evaluation of Malware Classifiers" (KDD 2025) |
 | **No More Ransom** (nomoreransom.org) | Links only in `rules/ransom/families.toml` (Crypto Sheriff, decryption-tools page; per-family notes of what the portal listed on 2026-11-30); nothing downloaded, bundled or uploaded (D-152) | Website disclaimer read 2026-11-30: linking is not restricted, tools are supplied and supported by their owners, use is at the user's own risk, decryption is not guaranteed; the participants' names and logos are not used |
+| **GNU AGPLv3 logo**, Turkish adaptation ("Özgür Yazılım") | `docs/assets/agplv3-with-text-tr.png`, shown in the README's licence section; not compiled into or shipped with any program (D-294) | Public domain: the GNU Project's official licence logos (José Obed, https://www.gnu.org/graphics/license-logos.html) are public domain and the adaptation is offered the same way (`LICENSES/LicenseRef-PublicDomain.txt`, `REUSE.toml`) |
 | Publicly documented ransomware indicators (encrypted-file name patterns, note file names, fixed file markers) | Our own summary in `rules/ransom/families.toml`; no note text | Facts, written in our own words |
 | NTFS on-disk format (Linux-NTFS project documentation, Microsoft `FILE_RECORD_SEGMENT_HEADER` / attribute documentation) | Layouts implemented by `av-ransom::recovery::ntfs` (D-150); no code taken | Specifications only |
+| JA3 TLS client fingerprint (salesforce/ja3 README, BSD-3-Clause) and JA4 client fingerprint (FoxIO-LLC/ja4 `technical_details/JA4.md`, BSD-3-Clause) | Fingerprint definitions implemented by `av-net::fingerprint` (D-402); test vectors from the specifications' own examples; the JA4+ family (FoxIO licence) is not used | Specifications only; no code taken |
+| TLS 1.3 / 1.2 ClientHello (RFC 8446, RFC 5246), GREASE (RFC 8701), DNS (RFC 1035, RFC 3596), pcap / pcapng file formats (IETF drafts), `Microsoft-Windows-NDIS-PacketCapture` event layout | Formats implemented by `av-net::{tls, dns, pcap, packet, capture}` (D-402, D-404, D-405) | Specifications only; no code taken |
 
 <!-- REUSE-IgnoreEnd -->
 
@@ -811,7 +943,9 @@ committed):
 | `libmwemu` (Phase 6.5 emulation) | Apache-2.0, crates.io 1.0.2 | A dependency of the AGPL `av-emu-worker` since D-106 (admitted by D-105: `webpki-roots` CDLA-Permissive-2.0 allowed, the `tempdir`/`remove_dir_all` advisories ignored with a reason; section 2); its Windows-DLL download path is never used (D-98, D-99, D-107) |
 | Windows system DLLs needed by libmwemu | Microsoft software | Never bundled or downloaded by OpenAV; on Windows the worker reads the host's own `System32`/`SysWOW64` in place, elsewhere PE images are not emulated (D-99, D-107) |
 | Mandiant capa-rules (https://github.com/mandiant/capa-rules) | Apache-2.0 (upstream `LICENSE.txt` is the standard text, `LICENSES/Apache-2.0.txt`; no NOTICE file, no per-file headers; copyright 2020 Google LLC and the rule authors named in each rule's `meta.authors`) | Vendored **unmodified** at commit `ffd03fc584e87fed57ddf225c8ab3cd0345dc8cf` (2026-11-06) under `rules/capa/`: the 16 main folders (663 rules, plus upstream's `internal/limitation/static/README.md`), without `nursery/`, `malware-family/` and the repository files; compiled into `av-scan` and matched by the own Rust matcher `av-scan::capa` (the capa engine, Python, is not used). Every match shows the rule's authors, references, ATT&CK and MBC; `REUSE.toml` annotates the folder. Update procedure: `docs/RULES.md` section 9 (D-114, D-115) |
-| Neo23x0 signature-base (YARA rules) | To be verified before import | Import only after recording the exact licence; keep author/reference metadata; calibration required |
+| Neo23x0 signature-base (https://github.com/Neo23x0/signature-base) | Detection Rule License 1.1 (`LICENSES/LicenseRef-DRL-1.1.txt`); a few rules MIT, CC BY 4.0 or Open Government Licence v3 per their own meta (texts in `LICENSES/`); rules under other licences (CC BY-NC 4.0, Volexity, CAPEv2) are left out | Imported by `tools/rules-import/import_rules.py` (D-284) into `rules/yara/thirdparty_signature_base_1.yar`…`_3.yar` (YARA rules, parts below the 4 MiB rule-file limit), `rules/yara/thirdparty_signature_base_hashes.yar` (hash IOCs) and `rules/net/thirdparty_signature_base.txt` (C2 IOCs); original meta kept and author, source and licence named in every rule's description; commit recorded in each file's header |
+| ReversingLabs YARA rules (https://github.com/reversinglabs/reversinglabs-yara-rules) | MIT, © 2020 ReversingLabs (`LICENSES/MIT.txt`) | Imported by `tools/rules-import/import_rules.py` (D-284) into `rules/yara/thirdparty_reversinglabs.yar`; original meta kept, author and source named in every description; commit recorded in the file header |
+| abuse.ch Feodo Tracker IP blocklist and SSL Blacklist JA3 fingerprints | CC0 by abuse.ch's terms of use (`LICENSES/CC0-1.0.txt`); MalwareBazaar, ThreatFox and URLhaus are not used (Spamhaus-licensed since 2025) | `rules/net/thirdparty_abusech.txt`, generated by `tools/rules-import/import_rules.py` (D-284) |
 | CAPE Sandbox (CAPEv2) | GPL-3.0 | Separate service operated by the user, reached only over its REST API `apiv2` by `av-detonate` (Phase 11, D-99 (e), D-184); no code linked, vendored or ported; the endpoint list and answer shapes were read from `web/apiv2/urls.py` and `views.py` (2026-11-30) |
 | Claude API (Anthropic) / OpenAI-compatible chat-completions servers | Provider terms of service | Optional LLM analyst providers chosen and configured by the user (Phase 11, D-187); reached over HTTPS/HTTP only after consent; no SDK or provider code is used (requests are built by `av-llm`) |
 | Speakeasy, Unicorn, Qiling, DRAKVUF | MIT on GPL-2.0 Unicorn / GPL-2.0 / GPL / IPC-reaching licence | Not used (D-99) |
