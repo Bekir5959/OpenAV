@@ -32,8 +32,12 @@
 //! av-cli version
 //! av-cli recover shadows | shadow-copy | undelete list|extract | identify   (see recover.rs)
 //! av-cli boot baseline | check | restore | secureboot                          (see boot.rs)
-//! av-cli consent --config CFG grant <cape-lookup|cape-upload|llm> [--accept] | revoke <SCOPE> | status
+//! av-cli net pcap <FILE> [--lists DIR] [--format human|jsonl] | lists check <DIR>  (see net.rs)
+//! av-cli net watch [--lists DIR] [--tls] [--events] [--contain] [--for-secs N]   (Windows, admin)
+//! av-cli net contain --pid N [--for-secs N] | exposure [--format human|jsonl]
+//! av-cli consent --config CFG grant <cape-lookup|cape-upload|llm|local-sandbox> [--accept] | revoke <SCOPE> | status
 //! av-cli detonate --config CFG <FILE> [--lookup-only] [--consent-once] [--format human|jsonl]
+//! av-cli detonate --sandbox windows --config CFG <FILE> [--consent-once] [--run-secs N] [--networking]
 //! av-cli analyze --config CFG <FILE> [--detonate] [--lookup-only] [--consent-once] [--dry-run] …
 //! av-cli analysis-log verify (--config CFG | --log FILE) [--format human|jsonl]
 //! ```
@@ -275,6 +279,20 @@ enum Command {
     },
     /// Print version, rule and limit information.
     Version,
+    /// Inside Windows Sandbox only: record one detonation (started by the sandbox's logon
+    /// command that `detonate --sandbox windows` writes; refuses to run anywhere else).
+    #[command(hide = true)]
+    WsbRecord {
+        /// Confirms that this runs inside Windows Sandbox.
+        #[arg(long)]
+        inside_windows_sandbox: bool,
+        /// The job file (`C:\OpenAV\in\job.json`).
+        #[arg(long)]
+        job: PathBuf,
+        /// The output folder (`C:\OpenAV\out`).
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Phase 11: consent, detonate, analyze, analysis-log (opt-in; `av_cli::remote`).
     #[command(flatten)]
     Remote(av_cli::remote::RemoteCommand),
@@ -289,6 +307,12 @@ enum Command {
     Boot {
         #[command(subcommand)]
         command: av_cli::boot::BootCommand,
+    },
+    /// Network telemetry: capture analysis and live watch (JA3/JA4, DNS, indicator lists),
+    /// opt-in WFP containment, passive exposure checks (docs/NETWORK_PLAN.md).
+    Net {
+        #[command(subcommand)]
+        command: av_cli::net::NetCommand,
     },
 }
 
@@ -425,6 +449,64 @@ enum ServiceCommand {
         /// The update directory (`manifest.bin` + artefacts).
         dir: PathBuf,
     },
+    /// Replace the service configuration (administrator): validated, applied and recorded by
+    /// the service, which restarts the affected components.
+    SetConfig {
+        /// The new configuration file (TOML, at most 64 KiB); `-` reads standard input.
+        file: PathBuf,
+    },
+    /// Restore a vault entry to its original place (administrator).
+    VaultRestore {
+        /// Entry identifier.
+        id: String,
+    },
+    /// Delete a vault entry for good (administrator).
+    VaultDelete {
+        /// Entry identifier.
+        id: String,
+    },
+    /// Trust a finding's SHA-256: later detections of the same content get no response
+    /// (administrator).
+    Trust {
+        /// Finding identifier.
+        id: u64,
+    },
+    /// Change one configuration switch (administrator): respond, terminate, rollback,
+    /// block-network.
+    SetSwitch {
+        /// The switch.
+        #[arg(value_enum)]
+        switch: SwitchArg,
+        /// `on` or `off`.
+        #[arg(value_enum)]
+        state: OnOff,
+    },
+    /// Take a new baseline of the system disk's boot records in the service (administrator).
+    BootBaseline,
+}
+
+/// `service set-switch` names.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum SwitchArg {
+    /// Respond to malicious files (off: passive mode).
+    Respond,
+    /// Stop malicious processes.
+    Terminate,
+    /// Roll back ransomware changes (the guard).
+    Rollback,
+    /// Cut a suspicious process's network access.
+    BlockNetwork,
+    /// Watch network connections (the service's network monitor).
+    Network,
+}
+
+/// `on` / `off`.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum OnOff {
+    /// On.
+    On,
+    /// Off.
+    Off,
 }
 
 #[derive(Subcommand)]
@@ -495,6 +577,11 @@ enum DriverCommand {
         /// Extra signer list (TOML) merged into the bundled list.
         #[arg(long)]
         signers: Option<PathBuf>,
+        /// Freeze this process for the session (repeatable): in enforce mode the driver denies
+        /// its file changes and process creations (D-441). The driver releases it when the
+        /// session ends.
+        #[arg(long = "freeze", value_name = "PID")]
+        freeze: Vec<u64>,
     },
 }
 
@@ -670,7 +757,13 @@ fn main() -> ExitCode {
         },
         Command::Recover { command } => ExitCode::from(av_cli::recover::run(&mut out, command)),
         Command::Boot { command } => ExitCode::from(av_cli::boot::run(&mut out, command)),
+        Command::Net { command } => ExitCode::from(av_cli::net::run(&mut out, command)),
         Command::Remote(command) => av_cli::remote::run(&mut out, command),
+        Command::WsbRecord {
+            inside_windows_sandbox,
+            job,
+            out: out_dir,
+        } => av_cli::wsb::run_record(inside_windows_sandbox, &job, &out_dir),
         Command::Quarantine { store, command } => {
             run_quarantine(&mut out, store.as_deref(), command)
         }
@@ -689,6 +782,21 @@ fn main() -> ExitCode {
                     service::Action::AuthoriseStop { reason }
                 }
                 ServiceCommand::UpdateApply { dir } => service::Action::UpdateApply { dir },
+                ServiceCommand::SetConfig { file } => service::Action::SetConfig { file },
+                ServiceCommand::VaultRestore { id } => service::Action::VaultRestore { id },
+                ServiceCommand::VaultDelete { id } => service::Action::VaultDelete { id },
+                ServiceCommand::Trust { id } => service::Action::Trust { id },
+                ServiceCommand::SetSwitch { switch, state } => service::Action::SetSwitch {
+                    switch: match switch {
+                        SwitchArg::Respond => av_ipc::app::Switch::Respond,
+                        SwitchArg::Terminate => av_ipc::app::Switch::Terminate,
+                        SwitchArg::Rollback => av_ipc::app::Switch::Rollback,
+                        SwitchArg::BlockNetwork => av_ipc::app::Switch::BlockNetwork,
+                        SwitchArg::Network => av_ipc::app::Switch::NetworkMonitor,
+                    },
+                    on: matches!(state, OnOff::On),
+                },
+                ServiceCommand::BootBaseline => service::Action::BootBaseline,
             };
             let target = match service::ServiceTarget::resolve(
                 data_dir.as_deref(),
@@ -745,6 +853,7 @@ fn main() -> ExitCode {
                 fuzzy_families,
                 icon_references,
                 limits: ScanLimits::default(),
+                exec_profile: false,
             };
             let engine = match build_engine(&opts) {
                 Ok(e) => e,
@@ -880,6 +989,7 @@ fn main() -> ExitCode {
                 fuzzy_families,
                 icon_references,
                 limits,
+                exec_profile: false,
             };
             let engine = match build_engine(&opts) {
                 Ok(e) => e,
@@ -1478,6 +1588,37 @@ fn run_driver_command(out: &mut impl Write, command: DriverCommand) -> ExitCode 
         }
     }
 
+    // `listen` builds its engine before it connects: from the connection on, the driver sends
+    // its requests to this client, and compiling the built-in rules takes seconds since D-284.
+    // A request waiting for that would miss the driver's reply timeout (allowed, counted as
+    // `too late`; D-438).
+    let engine = if let DriverCommand::Listen {
+        rule_dirs,
+        no_builtin_rules,
+        hashdb,
+        clean_hashdb,
+        signers,
+        ..
+    } = &command
+    {
+        let opts = EngineOptions {
+            builtin_rules: !*no_builtin_rules,
+            rule_dirs: rule_dirs.clone(),
+            hashdb: hashdb.clone(),
+            clean_hashdb: clean_hashdb.clone(),
+            signers: signers.clone(),
+            fuzzy_families: None,
+            icon_references: None,
+            limits: ScanLimits::default(),
+            exec_profile: false,
+        };
+        match build_engine(&opts) {
+            Ok(e) => Some(Arc::new(e)),
+            Err(e) => return fail(&e),
+        }
+    } else {
+        None
+    };
     let port = match CommPort::connect(PORT_NAME) {
         Ok(p) => p,
         Err(e) => {
@@ -1512,25 +1653,11 @@ fn run_driver_command(out: &mut impl Write, command: DriverCommand) -> ExitCode 
             for_secs,
             workers,
             format,
-            rule_dirs,
-            no_builtin_rules,
-            hashdb,
-            clean_hashdb,
-            signers,
+            freeze,
+            ..
         } => {
-            let opts = EngineOptions {
-                builtin_rules: !no_builtin_rules,
-                rule_dirs,
-                hashdb,
-                clean_hashdb,
-                signers,
-                fuzzy_families: None,
-                icon_references: None,
-                limits: ScanLimits::default(),
-            };
-            let engine = match build_engine(&opts) {
-                Ok(e) => Arc::new(e),
-                Err(e) => return fail(&e),
+            let Some(engine) = engine else {
+                return fail("the scan engine was not built");
             };
             let listen = ListenOptions {
                 mode: match mode {
@@ -1541,6 +1668,7 @@ fn run_driver_command(out: &mut impl Write, command: DriverCommand) -> ExitCode 
                 block_suspicious,
                 duration: for_secs.map(std::time::Duration::from_secs),
                 workers,
+                freeze,
             };
             let mut output_failures = 0u64;
             let result = run_listen(Arc::new(port), engine, &listen, &mut |event| {
@@ -1659,6 +1787,16 @@ fn run_guard_command(out: &mut impl Write, command: GuardCommand) -> ExitCode {
             for_secs,
             quota_mb,
         } => {
+            // One guard per machine: the service's answers the processes when it runs.
+            if let Ok(target) = av_cli::service::ServiceTarget::resolve(None, None, None)
+                && av_cli::service::service_runs_guard(&target)
+            {
+                return fail(
+                    "the OpenAV service runs the ransomware guard; `guard run` would answer \
+                     the same processes a second time. Disable [guard] in the service \
+                     configuration (or stop the service) first",
+                );
+            }
             let engine = match build_engine(&EngineOptions::default()) {
                 Ok(e) => e,
                 Err(e) => return fail(&e),

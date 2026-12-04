@@ -259,10 +259,23 @@ fn valid_channel(c: &[u8]) -> bool {
 pub fn valid_name(name: &[u8]) -> bool {
     (1..=MAX_NAME).contains(&name.len())
         && name.first() != Some(&b'.')
+        // Windows drops a trailing dot, so `a.` would alias `a` (D-258).
+        && name.last() != Some(&b'.')
         && name.iter().all(|b| {
             b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
         })
         && name != b"manifest.bin"
+        && !is_reserved_device_name(name)
+}
+
+/// Windows device names (`con`, `nul`, `com1`, …) open the device whatever extension follows
+/// (`nul.yar`), so an artefact with such a stem never creates the file it describes (D-258).
+fn is_reserved_device_name(name: &[u8]) -> bool {
+    let stem = name.split(|b| *b == b'.').next().unwrap_or(name);
+    matches!(stem, b"con" | b"prn" | b"aux" | b"nul")
+        || (stem.len() == 4
+            && (stem.starts_with(b"com") || stem.starts_with(b"lpt"))
+            && stem.get(3).is_some_and(u8::is_ascii_digit))
 }
 
 impl Manifest {
@@ -518,6 +531,32 @@ impl SignedManifest {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn device_names_and_trailing_dots_are_not_artefact_names() {
+        for bad in [
+            &b"nul"[..],
+            b"con.yar",
+            b"aux.txt",
+            b"prn",
+            b"com1",
+            b"lpt9.bin",
+            b"a.",
+            b"rules.",
+        ] {
+            assert!(!valid_name(bad), "{}", String::from_utf8_lossy(bad));
+        }
+        for good in [
+            &b"rules.yar"[..],
+            b"console.txt",
+            b"com10",
+            b"nulls",
+            b"a.b",
+            b"compile.bin",
+        ] {
+            assert!(valid_name(good), "{}", String::from_utf8_lossy(good));
+        }
+    }
 
     pub(crate) fn sample() -> Manifest {
         Manifest {

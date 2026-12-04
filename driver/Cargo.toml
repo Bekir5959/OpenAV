@@ -6,7 +6,7 @@
 # `driver/.cargo/config.toml` applies. Never load the result outside the test-signing VM.
 [workspace]
 resolver = "3"
-members = ["av-flt-sys", "av-driver", "av-driver-logic"]
+members = ["av-flt-sys", "av-driver", "av-driver-logic", "av-disk"]
 
 [workspace.package]
 version = "0.0.1"

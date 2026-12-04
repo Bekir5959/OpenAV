@@ -1,0 +1,54 @@
+# The OpenAV desktop app (Phase 12 WP E, D-305): its own Cargo workspace.
+#
+# Separate from the main workspace so that Tauri's dependency tree (about 200 crates on the
+# Windows target) has its own lock file, licence/advisory gates (deny.toml, .cargo/audit.toml)
+# and never enters the service, the engine or their lock file. `av-desktop-model` (view models,
+# formats, the AV mark) is platform-independent and tested on Linux and Windows; `av-desktop`
+# (the Tauri shell) builds only on Windows (D-304).
+[workspace]
+resolver = "3"
+members = ["av-desktop-model", "av-desktop"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.95"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+av-core = { path = "../crates/av-core" }
+av-ipc = { path = "../crates/av-ipc" }
+av-tlog = { path = "../crates/av-tlog" }
+av-desktop-model = { path = "av-desktop-model" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+dbg_macro = "deny"
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+arithmetic_side_effects = "warn"
+undocumented_unsafe_blocks = "deny"
+mem_forget = "deny"
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+debug = "line-tables-only"
+overflow-checks = true
