@@ -16,16 +16,16 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    E_ACCESSDENIED, E_HANDLE, E_INVALIDARG, ERROR_CONNECTION_COUNT_LIMIT, ERROR_FILE_NOT_FOUND,
-    ERROR_FLT_NO_WAITER_FOR_REPLY, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE,
-    ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, ERROR_NO_SYSTEM_RESOURCES, ERROR_OPERATION_ABORTED,
-    ERROR_PATH_NOT_FOUND, GetLastError, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS,
-    STATUS_ACCESS_DENIED, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER,
-    STATUS_PORT_DISCONNECTED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    E_ACCESSDENIED, E_HANDLE, E_INVALIDARG, ERROR_ALREADY_EXISTS, ERROR_CONNECTION_COUNT_LIMIT,
+    ERROR_FILE_NOT_FOUND, ERROR_FLT_NO_WAITER_FOR_REPLY, ERROR_INSUFFICIENT_BUFFER,
+    ERROR_INVALID_HANDLE, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, ERROR_NO_SYSTEM_RESOURCES,
+    ERROR_OPERATION_ABORTED, ERROR_PATH_NOT_FOUND, ERROR_SERVICE_ALREADY_RUNNING, GetLastError,
+    HANDLE, INVALID_HANDLE_VALUE, NTSTATUS, STATUS_ACCESS_DENIED, STATUS_INSUFFICIENT_RESOURCES,
+    STATUS_INVALID_PARAMETER, STATUS_PORT_DISCONNECTED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::InstallableFileSystems::{
     FILTER_MESSAGE_HEADER, FILTER_REPLY_HEADER, FilterConnectCommunicationPort, FilterGetMessage,
-    FilterReplyMessage, FilterSendMessage,
+    FilterLoad, FilterReplyMessage, FilterSendMessage,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
@@ -134,6 +134,37 @@ impl CommPort {
     fn raw(&self) -> HANDLE {
         self.handle.as_raw_handle()
     }
+}
+
+/// The minifilter's service name (`driver/openav.inf`, D-272).
+pub const FILTER_SERVICE: &str = "OpenAVFilter";
+
+/// Loads the installed minifilter `service` (`FilterLoad`, as `fltmc load` does). The driver is
+/// demand-start (D-206), so nothing loads it at boot; the service calls this before it opens
+/// the port. A filter that is already loaded counts as loaded. The caller's token must have
+/// `SeLoadDriverPrivilege` enabled.
+///
+/// # Errors
+/// The filter is not installed ([`PortError::NotFound`]), the caller lacks the privilege
+/// ([`PortError::AccessDenied`]) or the load fails ([`PortError::Os`] with the `HRESULT`).
+pub fn load_filter(service: &str) -> Result<(), PortError> {
+    let wide: Vec<u16> = service.encode_utf16().chain(std::iter::once(0)).collect();
+    if wide
+        .iter()
+        .take(wide.len().saturating_sub(1))
+        .any(|&u| u == 0)
+    {
+        return Err(PortError::NotFound);
+    }
+    // SAFETY: `wide` is NUL-terminated and outlives the call.
+    let hr = unsafe { FilterLoad(wide.as_ptr()) };
+    if hr >= 0
+        || hr == hresult_from_win32(ERROR_ALREADY_EXISTS)
+        || hr == hresult_from_win32(ERROR_SERVICE_ALREADY_RUNNING)
+    {
+        return Ok(());
+    }
+    Err(map_hresult(hr))
 }
 
 /// A manual-reset event closed on drop.
