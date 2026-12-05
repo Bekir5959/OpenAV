@@ -1,0 +1,26 @@
+[package]
+name = "av-disk"
+description = "OpenAV disk upper filter (WDM): guards the boot area of every disk against raw writes; test-signing VM only"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# The kernel image; the CI job copies the produced av_disk.dll to openavdisk.sys (D-444).
+crate-type = ["cdylib"]
+# No host test harness: the decision logic is tested in av-driver-logic (module `disk`).
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+av-driver-logic.workspace = true
+av-flt-sys.workspace = true
+
+[build-dependencies]
+wdk-build.workspace = true
+
+[lints]
+workspace = true

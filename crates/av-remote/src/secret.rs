@@ -23,6 +23,14 @@ pub enum SecretSource {
 #[derive(Clone, PartialEq, Eq)]
 pub struct Secret(String);
 
+impl Drop for Secret {
+    /// The value is overwritten when the secret is dropped, so it does not linger in freed
+    /// memory (D-258).
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0);
+    }
+}
+
 impl fmt::Debug for Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Secret(<redacted>)")
@@ -83,13 +91,16 @@ impl std::error::Error for SecretError {}
 pub fn load(source: &SecretSource) -> Result<Secret, SecretError> {
     match source {
         SecretSource::Env(name) => {
-            let value = std::env::var(name).map_err(|_| SecretError::MissingEnv(name.clone()))?;
+            let value = zeroize::Zeroizing::new(
+                std::env::var(name).map_err(|_| SecretError::MissingEnv(name.clone()))?,
+            );
             Secret::new(&value)
         }
         SecretSource::File(path) => {
+            check_secret_file(path)?;
             let file =
                 std::fs::File::open(path).map_err(|e| SecretError::File(e.kind().to_string()))?;
-            let mut text = String::new();
+            let mut text = zeroize::Zeroizing::new(String::new());
             let limit = u64::try_from(MAX_SECRET_LEN)
                 .unwrap_or(4096)
                 .saturating_add(2);
@@ -99,6 +110,29 @@ pub fn load(source: &SecretSource) -> Result<Secret, SecretError> {
             Secret::new(&text)
         }
     }
+}
+
+/// A secret file must be a regular file, not a link (the configuration names the file, not
+/// whatever a link points to), and on Unix only its owner may read or write it, like an SSH key
+/// (D-258). On Windows the configuration directory's ACL protects it.
+fn check_secret_file(path: &std::path::Path) -> Result<(), SecretError> {
+    let meta =
+        std::fs::symlink_metadata(path).map_err(|e| SecretError::File(e.kind().to_string()))?;
+    if !meta.file_type().is_file() {
+        return Err(SecretError::File(
+            "not a regular file (links are refused)".into(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(SecretError::File(
+                "readable or writable by others than its owner (chmod 600)".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -124,11 +158,52 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("token");
         std::fs::write(&p, "tok-1\n").unwrap();
+        private(&p);
         assert_eq!(load(&SecretSource::File(p)).unwrap().expose(), "tok-1");
         let missing = SecretSource::Env("OPENAV_TEST_SURELY_UNSET_VARIABLE_1234".into());
         assert!(matches!(load(&missing), Err(SecretError::MissingEnv(_))));
         let big = dir.path().join("big");
         std::fs::write(&big, "a".repeat(MAX_SECRET_LEN + 10)).unwrap();
+        private(&big);
         assert_eq!(load(&SecretSource::File(big)), Err(SecretError::Invalid));
+    }
+
+    /// Secret files are private to their owner (D-258).
+    fn private(p: &std::path::Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        #[cfg(not(unix))]
+        let _ = p;
+    }
+
+    #[test]
+    fn shared_or_linked_secret_files_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("token");
+        std::fs::write(&p, "tok-1\n").unwrap();
+        private(&p);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(matches!(
+                load(&SecretSource::File(p.clone())),
+                Err(SecretError::File(_))
+            ));
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&p, &link).unwrap();
+            assert!(matches!(
+                load(&SecretSource::File(link)),
+                Err(SecretError::File(_))
+            ));
+        }
+        assert!(matches!(
+            load(&SecretSource::File(dir.path().to_path_buf())),
+            Err(SecretError::File(_))
+        ));
     }
 }
