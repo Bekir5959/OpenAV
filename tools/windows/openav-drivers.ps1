@@ -1,0 +1,117 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
+#
+# Install and remove the two boot-start drivers of a full test installation (dot-sourced by
+# install.ps1 and uninstall.ps1; test-signing mode only, docs/INSTALL.md section 8):
+#   - the disk upper filter openavdisk.sys (Phase 13 WP 6, D-444), from the minifilter's package
+#     (signed with the same test certificate, which driver\vm\install.ps1 trusts);
+#   - the early-launch driver openavelam.sys (Phase 13 WP 7, D-446), from its own package with
+#     the certificate that also signs av-service.exe (the service then runs protected).
+# The installed INF, certificate and thumbprint of each are recorded in a folder next to the
+# programs, so a later upgrade or uninstall removes exactly what was installed. The disk filter is
+# a boot-start class filter of every disk: it leaves the disk class's UpperFilters first, and the
+# removal stops if it is still listed (a listed filter whose driver is gone stops the boot disk).
+
+$script:OavDiskService = 'OpenAVDisk'
+$script:OavDiskClassKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e967-e325-11ce-bfc1-08002be10318}'
+$script:OavDiskServiceKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\OpenAVDisk'
+$script:OavElamServiceKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\OpenAVElam'
+
+function Invoke-OavInf([string]$Inf, [string]$Section) {
+    $output = & rundll32.exe 'setupapi.dll,InstallHinfSection' "$Section.NTamd64" '132' $Inf 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0) { throw "$Section of $Inf failed ($LASTEXITCODE): $output" }
+}
+
+function Get-OavDiskUpperFilters {
+    return @((Get-ItemProperty -Path $script:OavDiskClassKey -Name UpperFilters -ErrorAction SilentlyContinue).UpperFilters | Where-Object { $_ })
+}
+
+function Test-OavDiskFilterInstalled {
+    return ((Test-Path $script:OavDiskServiceKey) -or ((Get-OavDiskUpperFilters) -contains $script:OavDiskService))
+}
+
+function Test-OavElamInstalled {
+    return (Test-Path $script:OavElamServiceKey)
+}
+
+# Installs the disk filter from a package that holds openavdisk.sys/.inf/.cat; Mode 1 = enforce,
+# 0 = audit. Active after the next restart.
+function Install-OavDiskFilter([string]$Package, [bool]$Enforce, [string]$Record) {
+    foreach ($name in 'openavdisk.sys', 'openavdisk.inf', 'openavdisk.cat') {
+        if (-not (Test-Path (Join-Path $Package $name))) { throw "The driver package $Package has no $name (build it with install-full.ps1)." }
+    }
+    $inf = Join-Path $Package 'openavdisk.inf'
+    Invoke-OavInf $inf 'DefaultInstall'
+    if ((Get-OavDiskUpperFilters) -notcontains $script:OavDiskService) { throw 'openavdisk.inf did not add OpenAVDisk to the disk class UpperFilters.' }
+    # New-Item -Force would recreate an existing key and drop its values.
+    if (-not (Test-Path "$script:OavDiskServiceKey\Parameters")) { New-Item -Path "$script:OavDiskServiceKey\Parameters" | Out-Null }
+    Set-ItemProperty -Path "$script:OavDiskServiceKey\Parameters" -Name Mode -Value ([int]$Enforce) -Type DWord
+    if (Test-Path $Record) { Remove-Item -Recurse -Force $Record }
+    New-Item -ItemType Directory -Force $Record | Out-Null
+    Copy-Item $inf (Join-Path $Record 'openavdisk.inf') -Force
+    Write-Output "Disk filter installed ($(if ($Enforce) { 'enforce' } else { 'audit' }) mode; active after a restart)."
+}
+
+function Remove-OavDiskFilter([string]$Record) {
+    if (-not (Test-OavDiskFilterInstalled)) { return }
+    $remaining = @(Get-OavDiskUpperFilters | Where-Object { $_ -ne $script:OavDiskService })
+    if ($remaining.Count -gt 0) {
+        Set-ItemProperty -Path $script:OavDiskClassKey -Name UpperFilters -Value ([string[]]$remaining) -Type MultiString
+    } else {
+        Remove-ItemProperty -Path $script:OavDiskClassKey -Name UpperFilters -ErrorAction SilentlyContinue
+    }
+    if ((Get-OavDiskUpperFilters) -contains $script:OavDiskService) {
+        throw 'OpenAVDisk is still in the disk class UpperFilters; the disk filter is left installed.'
+    }
+    $inf = Join-Path $Record 'openavdisk.inf'
+    if (-not (Test-Path $inf)) { throw "The disk filter is installed, but its INF is not recorded in $Record; it stays installed (it is no longer in UpperFilters)." }
+    Invoke-OavInf $inf 'DefaultUninstall'
+    Remove-Item -Recurse -Force $Record
+    Write-Output 'Disk filter removed (it stays loaded until the next restart).'
+}
+
+# Installs the early-launch driver from a package that holds openavelam.sys/.inf/.cat,
+# openavelam-test.cer and openavelam-test.thumbprint; checks that $ServiceProgram is signed with
+# the same certificate.
+function Install-OavElam([string]$Package, [string]$ServiceProgram, [string]$Record) {
+    foreach ($name in 'openavelam.sys', 'openavelam.inf', 'openavelam.cat', 'openavelam-test.cer', 'openavelam-test.thumbprint') {
+        if (-not (Test-Path (Join-Path $Package $name))) { throw "The early-launch package $Package has no $name (build it with install-full.ps1)." }
+    }
+    $thumbprint = (Get-Content (Join-Path $Package 'openavelam-test.thumbprint') -Raw).Trim()
+    if ($thumbprint -notmatch '^[0-9A-F]{40}$') { throw "Bad thumbprint file in ${Package}: '$thumbprint'" }
+    $signer = (Get-AuthenticodeSignature $ServiceProgram).SignerCertificate
+    if (-not $signer -or $signer.Thumbprint -ne $thumbprint) {
+        throw "$ServiceProgram is not signed with the early-launch certificate $thumbprint (install-full.ps1 signs it)."
+    }
+    foreach ($store in 'Root', 'TrustedPublisher') {
+        Import-Certificate -FilePath (Join-Path $Package 'openavelam-test.cer') -CertStoreLocation "Cert:\LocalMachine\$store" | Out-Null
+    }
+    $inf = Join-Path $Package 'openavelam.inf'
+    Invoke-OavInf $inf 'DefaultInstall'
+    $key = Get-ItemProperty $script:OavElamServiceKey
+    if ($key.Start -ne 0 -or $key.Group -ne 'Early-Launch') {
+        throw "openavelam is not installed as a boot-start early-launch driver (Start $($key.Start), Group '$($key.Group)')."
+    }
+    if (Test-Path $Record) { Remove-Item -Recurse -Force $Record }
+    New-Item -ItemType Directory -Force $Record | Out-Null
+    foreach ($name in 'openavelam.inf', 'openavelam-test.cer', 'openavelam-test.thumbprint') {
+        Copy-Item (Join-Path $Package $name) (Join-Path $Record $name) -Force
+    }
+    Write-Output 'Early-launch driver installed (the service runs protected).'
+}
+
+# Run only after the OpenAV service is removed: a protected service whose early-launch driver is
+# gone cannot start.
+function Remove-OavElam([string]$Record) {
+    if (-not (Test-OavElamInstalled)) { return }
+    $inf = Join-Path $Record 'openavelam.inf'
+    if (-not (Test-Path $inf)) { throw "The early-launch driver is installed, but its INF is not recorded in $Record; it stays installed." }
+    Invoke-OavInf $inf 'DefaultUninstall'
+    $thumbprint = (Get-Content (Join-Path $Record 'openavelam-test.thumbprint') -Raw).Trim()
+    foreach ($store in 'Root', 'TrustedPublisher') {
+        Remove-Item -Path "Cert:\LocalMachine\$store\$thumbprint" -ErrorAction SilentlyContinue
+    }
+    if (Test-OavElamInstalled) { throw 'The early-launch driver service is still registered after its uninstall.' }
+    Remove-Item -Recurse -Force $Record
+    Write-Output 'Early-launch driver removed.'
+}

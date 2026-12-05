@@ -11,6 +11,7 @@ use av_driver_proto::Stats as WireStats;
 
 use crate::control::mode_to_wire;
 use crate::policy::{Action, Mode, SendOutcome, Verdict};
+use crate::registry::RegistryAction;
 
 /// Live counters.
 #[derive(Debug, Default)]
@@ -25,6 +26,10 @@ pub struct Stats {
     busy: AtomicU64,
     failures: AtomicU64,
     not_sent: AtomicU64,
+    process_denied: AtomicU64,
+    frozen_denied: AtomicU64,
+    registry_denied: AtomicU64,
+    registry_audited: AtomicU64,
 }
 
 /// A copy of the counters at one point in time.
@@ -36,7 +41,7 @@ pub struct StatsSnapshot {
     pub allowed_verdicts: u64,
     /// `Block` verdicts received (applied or, in `Audit`, only counted).
     pub blocked_verdicts: u64,
-    /// Section creations denied (`Block` in `Enforce`).
+    /// Decisions denied (`Block` in `Enforce`): section creations and process creations.
     pub denied: u64,
     /// Fail-open: no client connected.
     pub no_client: u64,
@@ -50,6 +55,15 @@ pub struct StatsSnapshot {
     pub failures: u64,
     /// Not sent because the mode is `Off`.
     pub not_sent: u64,
+    /// Process creations denied (Phase 13 WP 5, D-441): a block verdict (also counted in
+    /// `denied`, like every decision the client answered) or a frozen creator (counted only here).
+    pub process_denied: u64,
+    /// Modifying file operations of frozen processes denied.
+    pub frozen_denied: u64,
+    /// Changes to protected registry keys denied.
+    pub registry_denied: u64,
+    /// Changes to audited (or, in `Audit` mode, protected) registry keys counted.
+    pub registry_audited: u64,
 }
 
 fn bump(counter: &AtomicU64) {
@@ -72,6 +86,29 @@ impl Stats {
             busy: AtomicU64::new(0),
             failures: AtomicU64::new(0),
             not_sent: AtomicU64::new(0),
+            process_denied: AtomicU64::new(0),
+            frozen_denied: AtomicU64::new(0),
+            registry_denied: AtomicU64::new(0),
+            registry_audited: AtomicU64::new(0),
+        }
+    }
+
+    /// Records a denied process creation.
+    pub fn record_process_denied(&self) {
+        bump(&self.process_denied);
+    }
+
+    /// Records a denied file operation of a frozen process.
+    pub fn record_frozen_denied(&self) {
+        bump(&self.frozen_denied);
+    }
+
+    /// Records what the registry callback did with one change (`Allow` is not counted).
+    pub fn record_registry(&self, action: RegistryAction) {
+        match action {
+            RegistryAction::Allow => {}
+            RegistryAction::Audit => bump(&self.registry_audited),
+            RegistryAction::Deny => bump(&self.registry_denied),
         }
     }
 
@@ -108,15 +145,19 @@ impl Stats {
             busy: get(&self.busy),
             failures: get(&self.failures),
             not_sent: get(&self.not_sent),
+            process_denied: get(&self.process_denied),
+            frozen_denied: get(&self.frozen_denied),
+            registry_denied: get(&self.registry_denied),
+            registry_audited: get(&self.registry_audited),
         }
     }
 }
 
 impl StatsSnapshot {
-    /// The wire `Stats` message for this snapshot, the current mode and the number of protected
-    /// processes (at most 16, so it always fits the protocol's `u8`).
+    /// The wire `Stats` message for this snapshot, the current mode and the numbers of protected
+    /// and frozen processes (at most 16 each, so they always fit the protocol's `u8`).
     #[must_use]
-    pub fn to_wire(&self, mode: Mode, protected_pids: usize) -> WireStats {
+    pub fn to_wire(&self, mode: Mode, protected_pids: usize, frozen_pids: usize) -> WireStats {
         WireStats {
             requests: self.requests,
             allowed_verdicts: self.allowed_verdicts,
@@ -128,8 +169,13 @@ impl StatsSnapshot {
             busy: self.busy,
             failures: self.failures,
             not_sent: self.not_sent,
+            process_denied: self.process_denied,
+            frozen_denied: self.frozen_denied,
+            registry_denied: self.registry_denied,
+            registry_audited: self.registry_audited,
             mode: mode_to_wire(mode),
             protected_pids: u8::try_from(protected_pids).unwrap_or(u8::MAX),
+            frozen_pids: u8::try_from(frozen_pids).unwrap_or(u8::MAX),
         }
     }
 }
@@ -169,6 +215,7 @@ mod tests {
                 busy: 1,
                 failures: 1,
                 not_sent: 1,
+                ..StatsSnapshot::default()
             }
         );
     }
@@ -187,17 +234,22 @@ mod tests {
     fn wire_stats_encode_with_the_protocol() {
         let s = Stats::new();
         s.record(SendOutcome::Timeout, Action::Allow);
-        let wire = s.snapshot().to_wire(Mode::Enforce, 3);
+        let wire = s.snapshot().to_wire(Mode::Enforce, 3, 2);
         assert_eq!(wire.requests, 1);
         assert_eq!(wire.timeouts, 1);
         assert_eq!(wire.mode, av_driver_proto::Mode::Enforce);
         assert_eq!(wire.protected_pids, 3);
+        assert_eq!(wire.frozen_pids, 2);
         let mut buf = [0u8; av_driver_proto::STATS_LEN];
         assert_eq!(
             av_driver_proto::encode_stats(&mut buf, &wire),
             Ok(av_driver_proto::STATS_LEN)
         );
-        assert_eq!(s.snapshot().to_wire(Mode::Off, 999).protected_pids, u8::MAX);
+        assert_eq!(
+            s.snapshot().to_wire(Mode::Off, 999, 0).protected_pids,
+            u8::MAX
+        );
+        assert_eq!(s.snapshot().to_wire(Mode::Off, 0, 999).frozen_pids, u8::MAX);
     }
 
     #[test]
@@ -208,5 +260,35 @@ mod tests {
         let snap = s.snapshot();
         assert_eq!(snap.blocked_verdicts, 1);
         assert_eq!(snap.denied, 0);
+    }
+
+    #[test]
+    fn wp5_counters_are_separate() {
+        let s = Stats::new();
+        s.record_process_denied();
+        s.record_frozen_denied();
+        s.record_frozen_denied();
+        s.record_registry(RegistryAction::Allow);
+        s.record_registry(RegistryAction::Audit);
+        s.record_registry(RegistryAction::Deny);
+        s.record_registry(RegistryAction::Deny);
+        s.record_registry(RegistryAction::Deny);
+        let snap = s.snapshot();
+        assert_eq!(snap.process_denied, 1);
+        assert_eq!(snap.frozen_denied, 2);
+        assert_eq!(snap.registry_audited, 1);
+        assert_eq!(snap.registry_denied, 3);
+        assert_eq!(snap.requests, 0);
+        assert_eq!(snap.denied, 0);
+        let wire = snap.to_wire(Mode::Enforce, 1, 0);
+        assert_eq!(
+            (
+                wire.process_denied,
+                wire.frozen_denied,
+                wire.registry_audited,
+                wire.registry_denied
+            ),
+            (1, 2, 1, 3)
+        );
     }
 }
