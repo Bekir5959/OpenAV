@@ -46,6 +46,9 @@ pub enum FeatureError {
     Limit(LimitHit),
     /// An internal invariant failed (e.g. a built-in regex did not compile).
     Internal(&'static str),
+    /// A model could not evaluate the vector; the text names the model and the evaluator's
+    /// error (D-258).
+    Model(String),
 }
 
 impl From<LimitHit> for FeatureError {
@@ -60,6 +63,7 @@ impl std::fmt::Display for FeatureError {
             Self::Empty => f.write_str("empty input"),
             Self::Limit(l) => write!(f, "feature extraction stopped: {l}"),
             Self::Internal(what) => write!(f, "internal error: {what}"),
+            Self::Model(what) => write!(f, "model evaluation failed: {what}"),
         }
     }
 }

@@ -10,7 +10,6 @@ use av_ipc::{Endpoint, Request, Response};
 use av_tlog::{Entry, Severity};
 
 use crate::core::ServiceCore;
-use crate::realtime::Realtime;
 use crate::watchdog::{Decision, Probe, ServiceProcess, WatchdogConfig, WatchdogState};
 
 /// A named loop of the service.
@@ -21,7 +20,6 @@ type Loop = (&'static str, fn(&ServiceCore));
 pub struct Running {
     core: ServiceCore,
     threads: Vec<JoinHandle<()>>,
-    realtime: Option<Realtime>,
 }
 
 /// Starts the IPC server, the heartbeat, the integrity monitor, the watchdog guard (Windows)
@@ -61,20 +59,38 @@ pub fn run(core: &ServiceCore) -> Running {
             Err(e) => core.alarm("service.thread_failed", &format!("watchdog guard: {e}")),
         }
     }
-    let realtime = match Realtime::start(core) {
-        Ok(r) => r,
-        Err(e) => {
-            core.alarm(
-                "realtime.unavailable",
-                &format!("real-time protection could not start: {e}"),
-            );
-            None
+    // The configurable components run supervised whether or not they are on: one that is off
+    // waits as `disabled`, and a configuration change (set_config) restarts each with the new
+    // values (Phase 9.5 WP A–D).
+    type Body = fn(&ServiceCore, &crate::components::Component) -> Result<(), String>;
+    let components: [(&'static str, Option<Duration>, Body); 5] = [
+        ("realtime", None, crate::realtime::run_realtime),
+        (
+            "guard",
+            Some(crate::guard::GUARD_STALL),
+            crate::guard::run_hub,
+        ),
+        (
+            "memscan",
+            Some(crate::memscan::MEMSCAN_STALL),
+            crate::memscan::run_memscan,
+        ),
+        (
+            "driver",
+            Some(crate::driver::DRIVER_STALL),
+            crate::driver::run_driver,
+        ),
+        ("network", None, crate::netmon::run_netmon),
+    ];
+    for (name, stall, body) in components {
+        match core.supervise(name, stall, body) {
+            Ok(t) => threads.push(t),
+            Err(e) => core.alarm("service.thread_failed", &format!("{name}: {e}")),
         }
-    };
+    }
     Running {
         core: core.clone(),
         threads,
-        realtime,
     }
 }
 
@@ -95,9 +111,6 @@ impl Running {
     /// Stops every loop and records `service.stopped`.
     pub fn stop(self) {
         self.core.shutdown();
-        if let Some(rt) = self.realtime {
-            rt.stop(&self.core);
-        }
         for t in self.threads {
             let _ = t.join();
         }

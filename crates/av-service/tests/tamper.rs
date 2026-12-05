@@ -663,3 +663,93 @@ fn the_monitor_loop_finds_tampering_without_a_request() {
     );
     running.stop();
 }
+
+/// Audit I-1 and M-6 (D-450): a stop is authorised only when the launch protection was lifted,
+/// and an authorisation that expires unused arms it again.
+#[test]
+fn tamper_stop_authorisation_follows_the_launch_protection() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    let inst = Install::new();
+    let config = inst.options().data_dir.join("config").join("service.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let old = std::fs::read_to_string(&config).unwrap_or_default();
+    std::fs::write(&config, format!("launch_protected = true\n{old}")).unwrap();
+
+    let calls = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let fail = Arc::new(AtomicBool::new(true));
+    let mut opts = inst.options();
+    let (c, f) = (calls.clone(), fail.clone());
+    opts.launch_protector = Some(av_service::core::LaunchProtector(Arc::new(move |on| {
+        c.lock().unwrap().push(on);
+        if f.load(Ordering::SeqCst) {
+            Err("access denied".into())
+        } else {
+            Ok(())
+        }
+    })));
+    opts.stop_authorisation = Some(Duration::from_millis(300));
+    let (core, running) = start_running(&inst, opts);
+    let seen = || calls.lock().unwrap().clone();
+    let authorise = || {
+        call(
+            &inst.endpoint,
+            &Request::AuthoriseStop {
+                reason: "maintenance".into(),
+            },
+        )
+    };
+
+    // The lift fails: an error, and no stop is authorised.
+    match authorise() {
+        Response::Error { code, message } => {
+            assert_eq!(code, "failed");
+            assert!(message.contains("stop not authorised"), "{message}");
+            assert!(message.contains("access denied"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!core.request_stop(), "a failed lift authorises no stop");
+    assert_eq!(seen(), [false]);
+    assert!(
+        !records(&core)
+            .iter()
+            .any(|r| r.kind == "service.stop_authorised")
+    );
+
+    // The lift works and the authorisation is not used: armed again when it expires.
+    fail.store(false, Ordering::SeqCst);
+    match authorise() {
+        Response::Done { message } => {
+            assert!(message.contains("launch protection lifted"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while seen() != [false, false, true] && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(seen(), [false, false, true], "re-armed after the expiry");
+    assert!(
+        !core.request_stop(),
+        "the expired authorisation allows no stop"
+    );
+    assert_eq!(seen(), [false, false, true], "armed once");
+    assert!(
+        records(&core)
+            .iter()
+            .any(|r| r.kind == "service.stop_authorisation_expired")
+    );
+
+    // A used authorisation is not re-armed behind the stopping service.
+    match authorise() {
+        Response::Done { .. } => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(core.request_stop(), "an authorised stop is accepted");
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(seen(), [false, false, true, false]);
+    running.stop();
+}
