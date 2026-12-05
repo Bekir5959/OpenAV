@@ -64,6 +64,11 @@ pub enum SignalSource {
     /// at most 25 points or an `Info` non-vote. Capped at 25 and never decisive: the vote can
     /// only raise suspicion, never lower a verdict, and never reaches `Suspicious` on its own.
     Llm,
+    /// Network telemetry (network sub-phase, D-400, D-403, `av-net`): an indicator list hit for
+    /// a connection address, a DNS name or a TLS client fingerprint of a process. Capped at 60
+    /// and never decisive (D-50: detect and report only): network evidence alone reaches
+    /// `Suspicious` at most; it can convict only together with another layer's evidence.
+    Network,
 }
 
 /// Direction of a signal.
