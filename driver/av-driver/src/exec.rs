@@ -44,7 +44,9 @@ const SYSTEM_PID: u64 = 4;
 /// Request IDs, unique per driver load.
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
-const PASS: FLT_PREOP_CALLBACK_STATUS = _FLT_PREOP_CALLBACK_STATUS::FLT_PREOP_SUCCESS_NO_CALLBACK;
+/// Passes an operation down without a post-operation callback.
+pub const PASS: FLT_PREOP_CALLBACK_STATUS =
+    _FLT_PREOP_CALLBACK_STATUS::FLT_PREOP_SUCCESS_NO_CALLBACK;
 
 /// Pre-operation callback for `IRP_MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION`.
 pub unsafe extern "C" fn pre_acquire_section(
@@ -101,23 +103,28 @@ pub unsafe extern "C" fn pre_acquire_section(
     STATS.record(result, action);
     match action {
         Action::Allow => PASS,
-        Action::Deny => {
-            // SAFETY: `data` is the valid, non-null (checked above) callback data of this
-            // operation; this only computes the field's address.
-            let io_status = unsafe { &raw mut (*data).IoStatus };
-            // SAFETY: completing the operation with an error status (and no information) is how
-            // a pre-operation fails it; the field is valid for writes for the callback's duration.
-            unsafe {
-                io_status.write(_IO_STATUS_BLOCK {
-                    __bindgen_anon_1: _IO_STATUS_BLOCK__bindgen_ty_1 {
-                        Status: OPENAV_STATUS_ACCESS_DENIED,
-                    },
-                    Information: 0,
-                });
-            }
-            _FLT_PREOP_CALLBACK_STATUS::FLT_PREOP_COMPLETE
-        }
+        // `data` was checked for null above.
+        Action::Deny => deny(data),
     }
+}
+
+/// Completes a pre-operation with `STATUS_ACCESS_DENIED`. `data` must be the valid, non-null
+/// callback data of the operation (every caller checks it for null first).
+pub fn deny(data: PFLT_CALLBACK_DATA) -> FLT_PREOP_CALLBACK_STATUS {
+    // SAFETY: `data` is the valid, non-null callback data of this operation (caller contract);
+    // this only computes the field's address.
+    let io_status = unsafe { &raw mut (*data).IoStatus };
+    // SAFETY: completing the operation with an error status (and no information) is how a
+    // pre-operation fails it; the field is valid for writes for the callback's duration.
+    unsafe {
+        io_status.write(_IO_STATUS_BLOCK {
+            __bindgen_anon_1: _IO_STATUS_BLOCK__bindgen_ty_1 {
+                Status: OPENAV_STATUS_ACCESS_DENIED,
+            },
+            Information: 0,
+        });
+    }
+    _FLT_PREOP_CALLBACK_STATUS::FLT_PREOP_COMPLETE
 }
 
 /// Builds, sends and evaluates one request.
@@ -157,9 +164,8 @@ fn ask(
         flags = flags.union(ExecFlags::REMOVABLE);
     }
     let (volume_serial, file_id) = file_identity(objects);
-    let request_id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
     let request = ExecRequest {
-        request_id,
+        request_id: NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed),
         pid,
         process_create_time: requestor_create_time(data),
         volume_serial,
@@ -167,29 +173,84 @@ fn ask(
         flags,
         path: WidePath::Units(path),
     };
-
-    let Some(mut buffer) = PoolBuffer::new(OPENAV_POOL_FLAG_PAGED, MAX_EXEC_REQUEST_LEN) else {
-        return SendOutcome::Failed;
-    };
-    let Ok(len) = encode_exec_request(buffer.as_mut_slice(), &request) else {
-        return SendOutcome::Failed;
-    };
-    let Ok(len) = u32::try_from(len) else {
-        return SendOutcome::Failed;
-    };
+    let encoded = encode_request(&request);
+    let request_id = request.request_id;
     // Release the name before waiting: it is not needed any more.
     drop(name);
+    match encoded {
+        Ok((buffer, len)) => exchange(filter, buffer, len, request_id),
+        Err(outcome) => outcome,
+    }
+}
 
+/// Asks the client about a process creation (Phase 13 WP 5, D-441): `creator` creates a process
+/// from the image named `image` (`PS_CREATE_NOTIFY_INFO::ImageFileName`). The request carries
+/// `IMAGE | PROCESS` and no file identity (the notification has no filter instance to query it
+/// with); the client then judges the named file.
+pub fn ask_process(creator: u64, image: &[u16]) -> SendOutcome {
+    let Some(_slot) = IN_FLIGHT.try_enter() else {
+        return SendOutcome::Busy;
+    };
+    if CLIENT.pid().is_none() {
+        return SendOutcome::NoClient;
+    }
+    let filter = state::filter();
+    if filter.is_null() || image.is_empty() {
+        return SendOutcome::Failed;
+    }
+    let (path, truncated) = fit_path(image);
+    let mut flags = ExecFlags::IMAGE.union(ExecFlags::PROCESS);
+    if truncated {
+        flags = flags.union(ExecFlags::PATH_TRUNCATED);
+    }
+    let request = ExecRequest {
+        request_id: NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed),
+        pid: creator,
+        process_create_time: 0,
+        volume_serial: 0,
+        file_id: [0; 16],
+        flags,
+        path: WidePath::Units(path),
+    };
+    match encode_request(&request) {
+        Ok((buffer, len)) => exchange(filter, buffer, len, request.request_id),
+        Err(outcome) => outcome,
+    }
+}
+
+/// Encodes `request` into a pool buffer; returns the buffer and the message length.
+fn encode_request(request: &ExecRequest<'_>) -> Result<(PoolBuffer, u32), SendOutcome> {
+    let Some(mut buffer) = PoolBuffer::new(OPENAV_POOL_FLAG_PAGED, MAX_EXEC_REQUEST_LEN) else {
+        return Err(SendOutcome::Failed);
+    };
+    let Ok(len) = encode_exec_request(buffer.as_mut_slice(), request) else {
+        return Err(SendOutcome::Failed);
+    };
+    let Ok(len) = u32::try_from(len) else {
+        return Err(SendOutcome::Failed);
+    };
+    Ok((buffer, len))
+}
+
+/// Sends an encoded request (`len` bytes of `buffer`) to the client and evaluates the reply.
+/// The caller holds an in-flight slot.
+fn exchange(
+    filter: *mut av_flt_sys::_FLT_FILTER,
+    mut buffer: PoolBuffer,
+    len: u32,
+    request_id: u64,
+) -> SendOutcome {
     let mut reply = [0u8; EXEC_VERDICT_LEN];
     #[allow(clippy::cast_possible_truncation)] // EXEC_VERDICT_LEN = 32
     let mut reply_len = EXEC_VERDICT_LEN as u32;
     let mut timeout = _LARGE_INTEGER {
         QuadPart: relative_timeout_100ns(VERDICT_TIMEOUT_MS),
     };
-    // SAFETY: `filter` is registered; the client port variable's address is passed as the API
-    // requires (it synchronises with FltCloseClientPort); the request buffer holds `len` valid
-    // bytes; the reply buffer and its length describe `reply`; the timeout is a valid relative
-    // LARGE_INTEGER (never null, so the wait is bounded). IRQL is <= APC_LEVEL in this callback.
+    // SAFETY: `filter` is registered (non-null, checked by the callers); the client port
+    // variable's address is passed as the API requires (it synchronises with
+    // FltCloseClientPort); the request buffer holds `len` valid bytes; the reply buffer and its
+    // length describe `reply`; the timeout is a valid relative LARGE_INTEGER (never null, so the
+    // wait is bounded). Both callers run at PASSIVE_LEVEL or APC_LEVEL.
     let status = unsafe {
         FltSendMessage(
             filter,

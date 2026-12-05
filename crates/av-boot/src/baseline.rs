@@ -23,8 +23,8 @@
 //! The file is at most 64 MiB. [`Baseline::load`] checks the tag (constant time) **before**
 //! parsing anything else; [`decode_unverified`] exists for fuzzing and for diagnosing a damaged
 //! file. The key is 32 random bytes in its own file: on Windows wrapped with DPAPI (machine
-//! scope, `CRYPTPROTECT_LOCAL_MACHINE`), on Unix a mode-0600 file whose permissions are checked
-//! on load. The tag detects corruption and tampering by anyone who cannot read the key; an
+//! scope, `CRYPTPROTECT_LOCAL_MACHINE`) in a file with a protected owner/SYSTEM/Administrators
+//! DACL (D-258), on Unix a mode-0600 file whose permissions are checked on load. The tag detects corruption and tampering by anyone who cannot read the key; an
 //! administrator-level attacker can read the key, so the baseline and key are also meant to be
 //! copied to offline media (stated in the CLI output and `docs/`).
 
@@ -431,16 +431,39 @@ pub fn create_key(path: &Path) -> Result<BaselineKey, BaselineError> {
     let mut key: BaselineKey = Zeroizing::new([0_u8; KEY_LEN]);
     getrandom::fill(key.as_mut_slice()).map_err(|e| BaselineError::Key(e.to_string()))?;
     let stored = keyfile::encode(&key)?;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
+    #[cfg(windows)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        // The DPAPI blob is machine-scope (any process of the machine can unwrap it), so the
+        // file itself must be readable only by SYSTEM, Administrators and its creator: a
+        // protected DACL set on the new file through its creating handle (D-258).
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let name = path
+            .file_name()
+            .ok_or_else(|| BaselineError::Key("key path has no file name".into()))?;
+        let dir =
+            av_fs::open_dir_no_follow(parent).map_err(|e| BaselineError::Key(e.to_string()))?;
+        let f = dir.create_new(name)?;
+        f.make_private()?;
+        let mut w = f.file();
+        w.write_all(&stored)?;
+        w.sync_all()?;
     }
-    let mut f = opts.open(path)?;
-    f.write_all(&stored)?;
-    f.sync_all()?;
+    #[cfg(not(windows))]
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(path)?;
+        f.write_all(&stored)?;
+        f.sync_all()?;
+    }
     Ok(key)
 }
 

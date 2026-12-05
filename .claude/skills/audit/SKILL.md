@@ -44,6 +44,7 @@ It writes logs and `summary.tsv` to `target/audit/` (git-ignored) and prints a t
 | Sanitizers | `cargo +nightly test` with `-Zsanitizer=address` and C/C++ compiled with `-fsanitize=address,undefined` |
 | C/C++ first-party | `cppcheck`, `clang-tidy` (bugprone, cert, clang-analyzer, performance) — skipped when there is none |
 | C/C++ vendored | informational `cppcheck` over UnRAR in `unrar_sys` (not a gate; we do not patch upstream); `ring`'s C/asm (via libmwemu, only in `av-emu-worker`, dead code, D-106) is listed in `ffi-surface.txt` and not audited further |
+| Desktop app (`ui/`, Tauri 2 + HTML/CSS/JS) | `cargo fmt`/`clippy -D warnings`/tests of `av-desktop-model` (incl. the web-source guard: no HTML sinks, no inline script or style attributes, strict CSP, core-only capabilities), Windows clippy of the Tauri shell, `cargo deny`/`cargo audit` of `ui/Cargo.lock`, `node --check` of the front end; review rules in the `web-ui-safety` skill |
 | Licensing | `reuse lint` (every file has SPDX licence and copyright information, via header or `REUSE.toml`; D-63) |
 | Other files | `actionlint`, `taplo fmt --check`, `markdownlint` when installed |
 | Malware safety | no committed executables/archives, no literal EICAR string in tracked files |
