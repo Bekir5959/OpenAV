@@ -8,6 +8,9 @@
 param(
     [Parameter(Mandatory = $true)][string]$Package,
     [Parameter(Mandatory = $true)][string]$Snapshot,
+    # The thumbprint the CI `driver` job printed for this build. When given, the package's own
+    # certificate must match it, so a swapped artifact is not trusted as a root (VM procedure).
+    [string]$ExpectedThumbprint = '',
     [switch]$IAmInTheTestVm
 )
 . (Join-Path $PSScriptRoot 'common.ps1')
@@ -24,6 +27,9 @@ $thumbprint = (Get-Content (Join-Path $Package 'openav-test.thumbprint') -Raw).T
 if ($thumbprint -notmatch '^[0-9A-F]{40}$') { throw "Bad thumbprint file: '$thumbprint'" }
 $cert = New-Object Security.Cryptography.X509Certificates.X509Certificate2((Join-Path $Package 'openav-test.cer'))
 if ($cert.Thumbprint -ne $thumbprint) { throw "Certificate thumbprint $($cert.Thumbprint) does not match $thumbprint" }
+if ($ExpectedThumbprint -and ($thumbprint -ne $ExpectedThumbprint.Trim().ToUpperInvariant())) {
+    throw "Package certificate $thumbprint is not the expected build certificate $ExpectedThumbprint."
+}
 if ((Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) -or (Test-Path $DriverFile)) {
     throw 'An OpenAV driver is already installed; run uninstall.ps1 first.'
 }
@@ -33,33 +39,43 @@ if ((Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) -or (Test-Pat
 # Files only: the package also contains the vm\ folder, and Get-FileHash fails on a directory.
 Get-ChildItem -File -Recurse $Package | Get-FileHash -Algorithm SHA256 | Format-Table -AutoSize | Out-String -Width 200 | Write-Output
 
-# 2. Trust exactly this build's throw-away test certificate.
-foreach ($store in 'Root', 'TrustedPublisher') {
-    Import-Certificate -FilePath (Join-Path $Package 'openav-test.cer') -CertStoreLocation "Cert:\LocalMachine\$store" | Out-Null
-}
-$sig = Get-AuthenticodeSignature (Join-Path $Package 'openav.sys')
-Write-Output "openav.sys signature: $($sig.Status) ($($sig.SignerCertificate.Thumbprint))"
-if ($sig.SignerCertificate.Thumbprint -ne $thumbprint) { throw 'openav.sys is not signed by the package certificate.' }
+# Steps 2-4 change the machine; a failure in any of them removes what was already done
+# (certificate, service, driver file) before the error is reported.
+try {
+    # 2. Trust exactly this build's throw-away test certificate.
+    foreach ($store in 'Root', 'TrustedPublisher') {
+        Import-Certificate -FilePath (Join-Path $Package 'openav-test.cer') -CertStoreLocation "Cert:\LocalMachine\$store" | Out-Null
+    }
+    $sig = Get-AuthenticodeSignature (Join-Path $Package 'openav.sys')
+    Write-Output "openav.sys signature: $($sig.Status) ($($sig.SignerCertificate.Thumbprint))"
+    if ($sig.SignerCertificate.Thumbprint -ne $thumbprint) { throw 'openav.sys is not signed by the package certificate.' }
+    # A file changed after signing keeps its signer certificate; only a Valid status proves the content.
+    if ($sig.Status -ne 'Valid') { throw "openav.sys signature is not valid: $($sig.Status)" }
 
-# 3. Install the service from the INF (copies openav.sys, creates the service and its Instances key).
-$r = Invoke-Checked 'rundll32.exe' @('setupapi.dll,InstallHinfSection', 'DefaultInstall.NTamd64', '132', (Join-Path $Package 'openav.inf'))
-if (-not (Test-Path $ServiceKey) -or -not (Test-Path $DriverFile)) {
-    throw "INF install did not create the service or the driver file. $($r.Output)"
-}
+    # 3. Install the service from the INF (copies openav.sys, creates the service and its Instances key).
+    $r = Invoke-Checked 'rundll32.exe' @('setupapi.dll,InstallHinfSection', 'DefaultInstall.NTamd64', '132', (Join-Path $Package 'openav.inf'))
+    if (-not (Test-Path $ServiceKey) -or -not (Test-Path $DriverFile)) {
+        throw "INF install did not create the service or the driver file. $($r.Output)"
+    }
 
-# 4. Load. The loaded filters are printed first (diagnostics), and a filter that already uses
-#    our altitude stops the load with a clear message instead of error 0x801F0011.
-Write-Output 'Loaded filters before the load (fltmc filters):'
-Get-FilterLines | Write-Output
-$collisions = @(Get-AltitudeCollisions)
-if ($collisions.Count -gt 0) {
-    throw "Altitude $Altitude is already used by a loaded filter: $($collisions -join '; '). The OpenAV test altitude must be changed (driver/openav.inf, driver/vm/common.ps1, av-driver-logic altitude.rs)."
-}
-$r = Invoke-Checked 'fltmc.exe' @('load', $ServiceName)
-if ($r.Code -ne 0) {
-    Write-Output 'Loaded filters after the failed load (fltmc filters):'
+    # 4. Load. The loaded filters are printed first (diagnostics), and a filter that already uses
+    #    our altitude stops the load with a clear message instead of error 0x801F0011.
+    Write-Output 'Loaded filters before the load (fltmc filters):'
     Get-FilterLines | Write-Output
-    throw "fltmc load failed ($($r.Code)): $($r.Output)"
+    $collisions = @(Get-AltitudeCollisions)
+    if ($collisions.Count -gt 0) {
+        throw "Altitude $Altitude is already used by a loaded filter: $($collisions -join '; '). The OpenAV test altitude must be changed (driver/openav.inf, driver/vm/common.ps1, av-driver-logic altitude.rs)."
+    }
+    $r = Invoke-Checked 'fltmc.exe' @('load', $ServiceName)
+    if ($r.Code -ne 0) {
+        Write-Output 'Loaded filters after the failed load (fltmc filters):'
+        Get-FilterLines | Write-Output
+        throw "fltmc load failed ($($r.Code)): $($r.Output)"
+    }
+} catch {
+    Write-Output "Install failed; removing what was installed: $($_.Exception.Message)"
+    try { & (Join-Path $PSScriptRoot 'uninstall.ps1') -Package $Package -IAmInTheTestVm } catch { Write-Output "Cleanup failed too: $($_.Exception.Message)" }
+    throw
 }
 & (Join-Path $PSScriptRoot 'verify.ps1') -IAmInTheTestVm
 Write-Output "Installed. Keep '$Snapshot' for clean-check.ps1 after uninstall.ps1."

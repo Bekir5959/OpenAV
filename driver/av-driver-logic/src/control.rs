@@ -23,7 +23,7 @@ pub enum ControlResult {
     Invalid,
     /// The sender is not the connected client (`STATUS_ACCESS_DENIED`).
     NotClient,
-    /// The protected table is full (`STATUS_INSUFFICIENT_RESOURCES`).
+    /// The protected or frozen table is full (`STATUS_INSUFFICIENT_RESOURCES`).
     TableFull,
 }
 
@@ -36,6 +36,8 @@ pub struct ControlTargets<'a> {
     pub mode: &'a ModeCell,
     /// The protected processes.
     pub protected: &'a ProtectedPids,
+    /// The frozen processes (Phase 13 WP 5, D-441).
+    pub frozen: &'a ProtectedPids,
 }
 
 /// Maps the wire mode to the policy mode.
@@ -92,6 +94,22 @@ pub fn handle(captured: &[u8], sender_pid: u64, targets: ControlTargets<'_>) -> 
             ControlResult::Done
         }
         Control::QueryStats => ControlResult::SendStats,
+        Control::FreezePid(pid) => {
+            // A protected process (the client and the processes it registered) is never frozen:
+            // freezing the service would stop its own file writes.
+            if targets.protected.contains(pid) {
+                return ControlResult::Invalid;
+            }
+            match targets.frozen.insert(pid) {
+                Ok(()) => ControlResult::Done,
+                Err(ProtectError::InvalidPid) => ControlResult::Invalid,
+                Err(ProtectError::Full) => ControlResult::TableFull,
+            }
+        }
+        Control::UnfreezePid(pid) => {
+            let _ = targets.frozen.remove(pid);
+            ControlResult::Done
+        }
     }
 }
 
@@ -104,6 +122,7 @@ mod tests {
         client: ClientCell,
         mode: ModeCell,
         protected: ProtectedPids,
+        frozen: ProtectedPids,
     }
 
     impl State {
@@ -112,6 +131,7 @@ mod tests {
                 client: ClientCell::new(),
                 mode: ModeCell::new(),
                 protected: ProtectedPids::new(),
+                frozen: ProtectedPids::new(),
             };
             s.client.connect(client_pid).unwrap();
             s.protected.insert(client_pid).unwrap();
@@ -122,6 +142,7 @@ mod tests {
                 client: &self.client,
                 mode: &self.mode,
                 protected: &self.protected,
+                frozen: &self.frozen,
             }
         }
     }
@@ -172,6 +193,40 @@ mod tests {
         let (buf, len) = encoded(Control::UnprotectPid(300));
         assert_eq!(handle(&buf[..len], 100, s.targets()), ControlResult::Done);
         assert!(!s.protected.contains(300));
+    }
+
+    #[test]
+    fn freeze_and_unfreeze() {
+        let s = State::new(100);
+        let (m, n) = encoded(Control::FreezePid(300));
+        assert_eq!(handle(&m[..n], 100, s.targets()), ControlResult::Done);
+        assert!(s.frozen.contains(300));
+        // Only the client may freeze.
+        let (m, n) = encoded(Control::FreezePid(301));
+        assert_eq!(handle(&m[..n], 999, s.targets()), ControlResult::NotClient);
+        assert!(!s.frozen.contains(301));
+        let (m, n) = encoded(Control::UnfreezePid(300));
+        assert_eq!(handle(&m[..n], 100, s.targets()), ControlResult::Done);
+        assert!(!s.frozen.contains(300));
+    }
+
+    #[test]
+    fn a_protected_process_is_never_frozen() {
+        let s = State::new(100);
+        let (m, n) = encoded(Control::FreezePid(100));
+        assert_eq!(handle(&m[..n], 100, s.targets()), ControlResult::Invalid);
+        assert!(!s.frozen.contains(100));
+    }
+
+    #[test]
+    fn a_full_frozen_table_is_reported() {
+        let s = State::new(100);
+        for pid in 1000..1000 + crate::protected::PROTECTED_SLOTS as u64 {
+            let (m, n) = encoded(Control::FreezePid(pid));
+            assert_eq!(handle(&m[..n], 100, s.targets()), ControlResult::Done);
+        }
+        let (m, n) = encoded(Control::FreezePid(5000));
+        assert_eq!(handle(&m[..n], 100, s.targets()), ControlResult::TableFull);
     }
 
     #[test]
