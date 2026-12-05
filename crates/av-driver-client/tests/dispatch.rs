@@ -53,6 +53,8 @@ impl ScanService for FakeService {
             ScanOutcome::Malicious
         } else if name.ends_with("odd.exe") {
             ScanOutcome::Suspicious
+        } else if name.ends_with("refused.exe") {
+            ScanOutcome::Refused
         } else if name.ends_with("broken.exe") {
             ScanOutcome::Failed
         } else {
@@ -88,8 +90,13 @@ fn stats() -> Stats {
         busy: 0,
         failures: 0,
         not_sent: 0,
+        process_denied: 0,
+        frozen_denied: 0,
+        registry_denied: 0,
+        registry_audited: 0,
         mode: Mode::Audit,
         protected_pids: 1,
+        frozen_pids: 0,
     }
 }
 
@@ -223,6 +230,25 @@ fn block_suspicious_is_honoured() {
     assert_eq!(replies[0].verdict.verdict, Verdict::Block);
     dispatcher.stop();
     assert_eq!(port.controls(), vec![Control::SetMode(Mode::Enforce)]);
+}
+
+#[test]
+fn refused_is_blocked_without_block_suspicious() {
+    let port = Arc::new(MockPort::new());
+    let service = Arc::new(FakeService::default());
+    let cfg = DispatcherConfig {
+        mode: Mode::Enforce,
+        ..config()
+    };
+    assert!(!cfg.block_suspicious);
+    let dispatcher = Dispatcher::start(port.clone(), service, cfg).unwrap();
+    exec(&port, 1, "refused.exe");
+    exec(&port, 2, "odd.exe");
+    let mut replies = port.wait_replies(2, LONG);
+    replies.sort_by_key(|r| r.verdict.request_id);
+    assert_eq!(replies[0].verdict.verdict, Verdict::Block);
+    assert_eq!(replies[1].verdict.verdict, Verdict::Allow);
+    dispatcher.stop();
 }
 
 #[test]

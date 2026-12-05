@@ -7,7 +7,7 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$script:ServiceName = 'OpenAV'
+$script:ServiceName = 'OpenAVFilter'
 # The test altitude (not allocated by Microsoft; D-232). The same text is in openav.inf and in
 # av-driver-logic (altitude.rs), whose test compares the three.
 $script:Altitude = '324570.7'
@@ -24,7 +24,14 @@ function Assert-TestVm([switch]$Confirmed) {
     }
 }
 
+# Whether the running boot has test signing on. The kernel's own record of the boot options
+# (SystemStartOptions, e.g. "... TESTSIGNING ...") is language-independent; bcdedit's "Yes" is
+# localised, so it is only the fallback when the value cannot be read.
 function Test-TestSigning {
+    $options = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control' -Name SystemStartOptions -ErrorAction SilentlyContinue).SystemStartOptions
+    if ($null -ne $options) {
+        return (" $options " -match '(?i)\sTESTSIGNING\s')
+    }
     $out = & bcdedit.exe /enum '{current}' 2>&1 | Out-String
     if ($LASTEXITCODE -ne 0) { throw "bcdedit failed: $out" }
     return ($out -match '(?im)^\s*testsigning\s+Yes\s*$')
@@ -101,6 +108,31 @@ function Invoke-WithTimeout([string]$File, [string[]]$Arguments, [int]$Seconds, 
     [IO.File]::WriteAllText("$LogBase.out", $out)
     [IO.File]::WriteAllText("$LogBase.err", $err)
     return [pscustomobject]@{ TimedOut = $false; Code = $p.ExitCode; Output = "$out $err".Trim() }
+}
+
+# Deletes an installed driver file. The INFs set PnpLockdown = 1, so the copy in System32\drivers
+# carries an access list that lets administrators read but not delete it (D-457): when the plain
+# delete is refused, the Administrators group takes ownership of this one file of ours, grants
+# itself full control and the delete is tried again. Returns $null on success or a description of
+# why the file is still there (owner, access list, error), so the caller's failure shows the cause.
+function Remove-DriverFile([string]$File) {
+    if (-not (Test-Path -LiteralPath $File)) { return $null }
+    try {
+        Remove-Item -LiteralPath $File -Force -ErrorAction Stop
+        return $null
+    } catch {
+        $first = $_.Exception.Message
+    }
+    $own = Invoke-Checked 'takeown.exe' @('/F', $File, '/A')
+    $grant = Invoke-Checked 'icacls.exe' @($File, '/grant', '*S-1-5-32-544:F')
+    try {
+        Remove-Item -LiteralPath $File -Force -ErrorAction Stop
+        Write-Host "Removed $File after taking ownership (first attempt: $first)"
+        return $null
+    } catch {
+        $sddl = try { (Get-Acl -LiteralPath $File).Sddl } catch { "unreadable: $($_.Exception.Message)" }
+        return "$File not deleted: $($_.Exception.Message) (first attempt: $first; takeown $($own.Code): $($own.Output); icacls $($grant.Code): $($grant.Output); sddl $sddl)"
+    }
 }
 
 # The state the install changes, as one object that serialises to stable JSON (D-208).

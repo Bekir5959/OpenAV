@@ -325,12 +325,12 @@ impl MlModels {
             .inner
             .main
             .margin(&vector)
-            .map_err(|_| FeatureError::Internal("main model evaluation failed"))?;
+            .map_err(|e| FeatureError::Model(format!("main model: {e:?}")))?;
         let monotone_margin = self
             .inner
             .monotone
             .margin(&vector)
-            .map_err(|_| FeatureError::Internal("monotone model evaluation failed"))?;
+            .map_err(|e| FeatureError::Model(format!("monotone model: {e:?}")))?;
         Ok(MlScore {
             main_margin,
             monotone_margin,
