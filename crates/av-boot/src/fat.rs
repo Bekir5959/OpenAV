@@ -415,8 +415,25 @@ impl<'d, D: Disk + ?Sized> FatVolume<'d, D> {
                 .read_at(self.base.saturating_add(self.geo.root_offset), &mut r)?;
             r
         };
-        let mut stack: Vec<(String, Vec<u8>, u32)> = vec![(String::new(), root, 0)];
-        while let Some((dir, raw, depth)) = stack.pop() {
+        // Subdirectories are pushed by their first cluster and read only when they are popped, so
+        // the walk holds one directory's bytes at a time (D-258), not every sibling at once.
+        let mut stack: Vec<(String, DirSource, u32)> =
+            vec![(String::new(), DirSource::Bytes(root), 0)];
+        while let Some((dir, source, depth)) = stack.pop() {
+            let raw = match source {
+                DirSource::Bytes(raw) => raw,
+                DirSource::Cluster(cluster) => match self.read_dir(cluster, &mut budget) {
+                    Ok(raw) => raw,
+                    Err(_) if budget.check_deadline().is_err() => {
+                        listing.stopped_by = Some(LimitHit::Deadline);
+                        continue;
+                    }
+                    Err(_) => {
+                        listing.damaged = listing.damaged.saturating_add(1);
+                        continue;
+                    }
+                },
+            };
             listing.directories = listing.directories.saturating_add(1);
             let entries = match parse_dir(&raw, &mut budget) {
                 Ok((e, damaged)) => {
@@ -435,13 +452,7 @@ impl<'d, D: Disk + ?Sized> FatVolume<'d, D> {
                         listing.stopped_by = Some(LimitHit::Depth);
                         continue;
                     }
-                    match self.read_dir(e.cluster, &mut budget) {
-                        Ok(raw) => stack.push((path, raw, depth.saturating_add(1))),
-                        Err(_) if budget.check_deadline().is_err() => {
-                            listing.stopped_by = Some(LimitHit::Deadline);
-                        }
-                        Err(_) => listing.damaged = listing.damaged.saturating_add(1),
-                    }
+                    stack.push((path, DirSource::Cluster(e.cluster), depth.saturating_add(1)));
                     continue;
                 }
                 if listing.files.len() >= limits.max_files {
@@ -621,6 +632,14 @@ fn parse_dir(raw: &[u8], budget: &mut Budget) -> Result<(Vec<DirEntry>, u64), Li
         });
     }
     Ok((out, damaged))
+}
+
+/// Where a directory's entries come from during the tree walk.
+enum DirSource {
+    /// Already read (the root directory).
+    Bytes(Vec<u8>),
+    /// Read when the directory is visited.
+    Cluster(u32),
 }
 
 #[cfg(test)]

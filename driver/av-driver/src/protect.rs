@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 //! Handle protection (WP A3, D-204): object-manager callbacks that strip dangerous rights from
-//! handles other processes open to a protected process or its threads, and the process-exit
-//! notification that removes exited PIDs from the protected table.
+//! handles other processes open to a protected process or its threads, and the process
+//! notification: exited PIDs leave the protected and frozen tables, and a process creation is
+//! denied for a frozen creator or asked about (Phase 13 WP 5, D-441).
 //!
 //! Limits (T-262): an administrator can still unload the filter, and kernel-mode code is not
 //! restricted at all; this protects against user-mode termination, suspension, injection and
@@ -13,20 +14,30 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 use av_driver_logic::access::{ObjectKind, Opener, filter_access};
+use av_driver_logic::frozen::{CreationDecision, Creator, creation_decision};
+use av_driver_logic::policy::{Action, apply};
 use av_driver_logic::protected::ProtectedPids;
 use av_flt_sys::{
     __imp_PsProcessType, __imp_PsThreadType, _OB_CALLBACK_REGISTRATION, _OB_PREOP_CALLBACK_STATUS,
     HANDLE, NTSTATUS, OB_OPERATION_HANDLE_CREATE, OB_OPERATION_HANDLE_DUPLICATE,
     OB_OPERATION_REGISTRATION, OB_PREOP_CALLBACK_STATUS, OPENAV_OB_FLT_REGISTRATION_VERSION,
-    OPENAV_STATUS_SUCCESS, ObRegisterCallbacks, ObUnRegisterCallbacks, PEPROCESS,
-    POB_PRE_OPERATION_INFORMATION, PPS_CREATE_NOTIFY_INFO, PVOID, PsGetCurrentProcessId,
-    PsGetProcessId, PsGetThreadProcessId, PsSetCreateProcessNotifyRoutineEx, UNICODE_STRING,
+    OPENAV_STATUS_ACCESS_DENIED, OPENAV_STATUS_SUCCESS, ObRegisterCallbacks, ObUnRegisterCallbacks,
+    PCUNICODE_STRING, PEPROCESS, POB_PRE_OPERATION_INFORMATION, PPS_CREATE_NOTIFY_INFO, PVOID,
+    PsGetCurrentProcessId, PsGetProcessId, PsGetThreadProcessId, PsSetCreateProcessNotifyRoutineEx,
+    UNICODE_STRING,
 };
 
 use crate::filter::nt_success;
+use crate::port::{CLIENT, MODE, STATS};
 
 /// The protected processes: the connected client and the PIDs it registers.
 pub static PROTECTED: ProtectedPids = ProtectedPids::new();
+
+/// The frozen processes: convicted by the service (Phase 13 WP 5, D-441).
+pub static FROZEN: ProtectedPids = ProtectedPids::new();
+
+/// The System process ID.
+const SYSTEM_PID: u64 = 4;
 
 /// Handle returned by `ObRegisterCallbacks`; null when not registered.
 static OB_HANDLE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
@@ -34,9 +45,9 @@ static OB_HANDLE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 /// Whether the process notification routine is registered.
 static NOTIFY_REGISTERED: AtomicBool = AtomicBool::new(false);
 
-/// The object-callback altitude in UTF-16: the filter's test altitude
+/// The object- and registry-callback altitude in UTF-16: the filter's test altitude
 /// (`av_driver_logic::altitude`, D-206, D-232).
-static ALTITUDE: [u16; 8] = av_driver_logic::altitude::ALTITUDE_UTF16;
+pub static ALTITUDE: [u16; 8] = av_driver_logic::altitude::ALTITUDE_UTF16;
 
 /// A process ID as the kernel's `HANDLE`, widened to the logic's `u64`.
 fn pid_of(handle: HANDLE) -> u64 {
@@ -138,6 +149,7 @@ pub fn unregister() {
         unsafe { ObUnRegisterCallbacks(handle) };
     }
     PROTECTED.clear();
+    FROZEN.clear();
 }
 
 /// Object pre-operation callback for process and thread handles.
@@ -191,17 +203,74 @@ unsafe extern "C" fn pre_handle_operation(
     _OB_PREOP_CALLBACK_STATUS::OB_PREOP_SUCCESS
 }
 
-/// Process creation/exit notification: an exiting process leaves the protected table before its
-/// PID can be reused (T-271).
+/// Process creation/exit notification: an exiting process leaves the protected and frozen
+/// tables before its PID can be reused (T-271); a creation goes to [`on_create`].
 unsafe extern "C" fn process_notify(
     _process: PEPROCESS,
     process_id: HANDLE,
     create_info: PPS_CREATE_NOTIFY_INFO,
 ) {
     if create_info.is_null() {
-        // Exit notification. A PID that was not protected is simply not found.
-        let _ = PROTECTED.remove(pid_of(process_id));
+        // Exit notification. A PID that was not in a table is simply not found.
+        let pid = pid_of(process_id);
+        let _ = PROTECTED.remove(pid);
+        let _ = FROZEN.remove(pid);
+    } else {
+        on_create(create_info);
     }
+}
+
+/// A process creation (Phase 13 WP 5, D-441): denied at once for a frozen creator in enforce
+/// mode; otherwise, unless the creator is the client, a process it protects or the System
+/// process, the client is asked about the new process's image (`ExecFlags::PROCESS`) and a block
+/// verdict in enforce mode fails the creation. Every outcome is counted; failures allow.
+/// Runs at `PASSIVE_LEVEL` in the creating thread, so it may wait for the client.
+fn on_create(create_info: PPS_CREATE_NOTIFY_INFO) {
+    // SAFETY: the kernel passes a valid, non-null (checked by the caller) structure for the
+    // duration of the notification; only this routine accesses it meanwhile.
+    let info = unsafe { &mut *create_info };
+    let creator = pid_of(info.CreatingThreadId.UniqueProcess);
+    let mode = MODE.get();
+    let decision = creation_decision(
+        mode,
+        Creator {
+            trusted: CLIENT.is_client(creator) || PROTECTED.contains(creator),
+            system: creator == SYSTEM_PID,
+            frozen: FROZEN.contains(creator),
+        },
+    );
+    let deny = match decision {
+        CreationDecision::Pass => false,
+        CreationDecision::Deny => true,
+        CreationDecision::Ask => {
+            let result = crate::exec::ask_process(creator, image_units(info.ImageFileName));
+            let action = apply(mode, result);
+            STATS.record(result, action);
+            action == Action::Deny
+        }
+    };
+    if deny {
+        STATS.record_process_denied();
+        // Setting an error status in the structure is how the notification fails the creation.
+        info.CreationStatus = OPENAV_STATUS_ACCESS_DENIED;
+    }
+}
+
+/// The UTF-16 units of the image name the creation notification carries (empty when absent or
+/// misaligned).
+fn image_units<'a>(name: PCUNICODE_STRING) -> &'a [u16] {
+    // SAFETY: the kernel's image name is valid for the duration of the notification (null is
+    // checked by `as_ref`); the returned slice does not outlive `on_create`.
+    let Some(name) = (unsafe { name.as_ref() }) else {
+        return &[];
+    };
+    let units = usize::from(name.Length) / 2;
+    if name.Buffer.is_null() || !name.Buffer.is_aligned() || units == 0 {
+        return &[];
+    }
+    // SAFETY: the buffer holds `Length` bytes of UTF-16 and is aligned (checked); it lives for
+    // the duration of the notification, longer than the slice is used.
+    unsafe { core::slice::from_raw_parts(name.Buffer, units) }
 }
 
 // The rights the logic crate strips must match the kernel headers where they define them.

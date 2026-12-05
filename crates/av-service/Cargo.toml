@@ -13,8 +13,23 @@ av-quarantine = { path = "../av-quarantine" }
 # The platform sensors and the MotW probe of `av-cli watch` (Phase 9 WP I, D-174).
 av-cli = { path = "../av-cli" }
 av-rt = { path = "../av-rt" }
+# The ransomware guard and the behaviour engine on the protection hub (Phase 9.5 WP A).
+av-ransom = { path = "../av-ransom" }
+av-behavior = { path = "../av-behavior" }
+# The memory-scanner feed (Phase 9.5 WP B): regions read here, YARA in the worker.
+av-memscan = { path = "../av-memscan" }
+# The minifilter driver dispatcher (Phase 9.5 WP C).
+av-driver-client = { path = "../av-driver-client" }
+av-driver-proto = { path = "../av-driver-proto", features = ["std"] }
 av-fs = { path = "../av-fs" }
+# Mark-of-the-Web of found files (Phase 12 WP E2).
+av-device = { path = "../av-device" }
 av-ipc = { path = "../av-ipc" }
+# Machine checks for the desktop app (Phase 12 WP F, D-313..D-316): boot records, network
+# exposure, the script scanning provider; all first-party and already in the tree through av-cli.
+av-boot = { path = "../av-boot" }
+av-net = { path = "../av-net" }
+av-amsi = { path = "../av-amsi" }
 av-tlog = { path = "../av-tlog" }
 av-update = { path = "../av-update" }
 av-worker = { path = "../av-worker" }
@@ -33,9 +48,13 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_System_Antimalware",
     "Win32_System_EventLog",
+    "Win32_System_Registry",
     "Win32_System_Services",
+    "Win32_Storage_FileSystem",
     "Win32_System_Threading",
+    "Win32_UI_Shell",
 ] }
 
 [dev-dependencies]

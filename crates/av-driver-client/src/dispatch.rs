@@ -89,6 +89,10 @@ pub enum ScanOutcome {
     Suspicious,
     /// Malicious.
     Malicious,
+    /// Suspicious, and the service's policy refuses it whatever
+    /// [`DispatcherConfig::block_suspicious`] says (an unknown image started by an elevated
+    /// process, Phase 13 WP 3). Answered `Block`; the driver still applies its mode.
+    Refused,
     /// The scan did not complete (file unreadable, budget, engine error).
     Failed,
 }
@@ -342,7 +346,7 @@ impl Shared {
     fn answer_for(&self, outcome: ScanOutcome) -> Answer {
         let (verdict, fallback) = match outcome {
             ScanOutcome::Clean => (Verdict::Allow, None),
-            ScanOutcome::Malicious => (Verdict::Block, None),
+            ScanOutcome::Malicious | ScanOutcome::Refused => (Verdict::Block, None),
             ScanOutcome::Suspicious if self.config.block_suspicious => (Verdict::Block, None),
             ScanOutcome::Suspicious => (Verdict::Allow, None),
             ScanOutcome::Failed => (Verdict::Allow, Some(Fallback::Error)),
@@ -534,6 +538,16 @@ impl Dispatcher {
     /// Asks the driver to stop protecting process `pid`.
     pub fn unprotect_pid(&self, pid: u64) -> Result<(), ControlError> {
         client::unprotect_pid(self.shared.port.as_ref(), pid)
+    }
+
+    /// Asks the driver to freeze process `pid` (D-441).
+    pub fn freeze_pid(&self, pid: u64) -> Result<(), ControlError> {
+        client::freeze_pid(self.shared.port.as_ref(), pid)
+    }
+
+    /// Asks the driver to release frozen process `pid`.
+    pub fn unfreeze_pid(&self, pid: u64) -> Result<(), ControlError> {
+        client::unfreeze_pid(self.shared.port.as_ref(), pid)
     }
 
     /// Asks the driver for its statistics; they arrive at [`ScanService::stats`].

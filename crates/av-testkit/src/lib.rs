@@ -17,6 +17,8 @@
 //!   PNG `RT_ICON` data and builds PEs with a `.rsrc` section (H-8, D-76..D-78).
 //! - [`mock_http`] is a loopback HTTP/1.1 server that records requests: the mock CAPE and LLM
 //!   servers of the Phase 11 tests (D-180).
+//! - [`net`] builds TLS ClientHellos, DNS messages, IP/TCP/UDP frames and pcap / pcapng files
+//!   for the network sub-phase tests; no captured traffic is stored anywhere.
 //!
 //! Panics are allowed (test code): failures surface immediately via `expect`.
 
@@ -33,6 +35,7 @@ pub mod disk;
 pub mod emu;
 pub mod icons;
 pub mod mock_http;
+pub mod net;
 pub mod ntfs;
 
 use std::io::{Cursor, Write};

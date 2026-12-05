@@ -41,7 +41,8 @@ if (Test-Path $ServiceKey) {
     Write-Output 'Service key still present; removed.'
 }
 if (Test-Path $DriverFile) {
-    Remove-Item -Force $DriverFile
+    $left = Remove-DriverFile $DriverFile
+    if ($left) { throw $left }
     Write-Output 'Driver file still present; removed.'
 }
 
