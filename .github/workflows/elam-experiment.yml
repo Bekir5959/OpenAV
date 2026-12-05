@@ -111,8 +111,10 @@ jobs:
           & $cli service authorise-stop --reason 'elam experiment' 2>&1 | Write-Output
           & sc.exe stop OpenAV | Out-Null
           (Get-Service OpenAV).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(60))
-          $scm = [Elam]::OpenSCManagerW($null, $null, 0xF003F)
-          $svc = [Elam]::OpenServiceW($scm, 'OpenAV', 0xF01FF)
+          $scm = [Elam]::OpenSCManagerW([NullString]::Value, [NullString]::Value, 0xF003F); $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+          Write-Output "OpenSCManagerW: $scm (error $err)"
+          $svc = [Elam]::OpenServiceW($scm, 'OpenAV', 0xF01FF); $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+          Write-Output "OpenServiceW: $svc (error $err); status $((Get-Service OpenAV).Status)"
           $level = [uint32]3
           $set = [Elam]::ChangeServiceConfig2W($svc, 12, [ref]$level); $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
           Write-Output "ChangeServiceConfig2(LAUNCH_PROTECTED_ANTIMALWARE_LIGHT): $set (error $err)"
