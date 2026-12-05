@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 
 use av_tlog::{Entry, Fallback};
 use windows_sys::Win32::Foundation::{
-    ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_SPECIFIC_ERROR,
-    GetLastError, HANDLE, LocalFree, NO_ERROR,
+    ERROR_CALL_NOT_IMPLEMENTED, ERROR_FILE_NOT_FOUND, ERROR_SERVICE_ALREADY_RUNNING,
+    ERROR_SERVICE_SPECIFIC_ERROR, GetLastError, HANDLE, LocalFree, NO_ERROR,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -31,20 +31,27 @@ use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACL, DACL_SECURITY_INFORMATION, GetAce, GetTokenInformation,
     OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
+use windows_sys::Win32::System::Antimalware::InstallELAMCertificateInfo;
 use windows_sys::Win32::System::EventLog::{
     DeregisterEventSource, EVENTLOG_ERROR_TYPE, EVENTLOG_WARNING_TYPE, REPORT_EVENT_TYPE,
     RegisterEventSourceW, ReportEventW,
+};
+use windows_sys::Win32::System::Registry::{
+    HKEY, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+    RegCreateKeyExW, RegDeleteKeyValueW, RegSetValueExW,
 };
 use windows_sys::Win32::System::Services::{
     ChangeServiceConfig2W, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
     OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, RegisterServiceCtrlHandlerExW, SC_ACTION,
     SC_ACTION_RESTART, SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE,
     SC_STATUS_PROCESS_INFO, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS,
-    SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION, SERVICE_CONFIG_FAILURE_ACTIONS,
-    SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, SERVICE_CONFIG_SERVICE_SID_INFO,
-    SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
-    SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONS_FLAG,
-    SERVICE_FAILURE_ACTIONSW, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_SID_INFO,
+    SERVICE_AUTO_START, SERVICE_CHANGE_CONFIG, SERVICE_CONFIG_DESCRIPTION,
+    SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
+    SERVICE_CONFIG_LAUNCH_PROTECTED, SERVICE_CONFIG_SERVICE_SID_INFO, SERVICE_CONTROL_INTERROGATE,
+    SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL,
+    SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_FAILURE_ACTIONSW,
+    SERVICE_LAUNCH_PROTECTED_ANTIMALWARE_LIGHT, SERVICE_LAUNCH_PROTECTED_INFO,
+    SERVICE_LAUNCH_PROTECTED_NONE, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_SID_INFO,
     SERVICE_SID_TYPE_UNRESTRICTED, SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS,
     SERVICE_STATUS_PROCESS, SERVICE_STOP, SERVICE_STOP_PENDING, SERVICE_STOPPED,
     SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceObjectSecurity, SetServiceStatus,
@@ -57,7 +64,7 @@ use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_TERMINATE, TerminateProcess,
 };
 
-use crate::config::{Config, Layout, ResponseMode};
+use crate::config::{InstallChoices, Layout};
 use crate::core::{CoreOptions, ServiceCore};
 use crate::host::{Supervisor, WatchdogTarget, run_watchdog};
 use crate::install::{Allow, Role, Security, offending};
@@ -358,6 +365,8 @@ fn service_body(args: &HostArgs) -> Result<(), String> {
     opts.scm_names = Some((SERVICE_NAME.to_string(), WATCHDOG_NAME.to_string()));
     let core = ServiceCore::start(opts)?;
     let _ = CORE.set(core.clone());
+    // Lifted for an authorised stop that may not have happened; armed again for the next start.
+    core.set_launch_protection(true);
     let running = crate::host::run(&core);
     set_status(SERVICE_RUNNING, None, Duration::ZERO);
     while !core.sleep(Duration::from_secs(3600)) {}
@@ -446,6 +455,16 @@ pub fn run_service(data_dir: &Path) -> Result<(), String> {
 /// Not started by the SCM.
 pub fn run_watchdog_service(data_dir: &Path) -> Result<(), String> {
     dispatch(WATCHDOG_NAME, Mode::Watchdog, data_dir)
+}
+
+/// The process id of the running service `name` (`None` when it is not running or cannot be
+/// queried).
+#[must_use]
+pub fn service_pid(name: &str) -> Option<u32> {
+    let scm = open_scm(SC_MANAGER_CONNECT).ok()?;
+    let svc = open_service(&scm, name, SERVICE_QUERY_STATUS).ok()?;
+    let s = query_status(&svc).ok()?;
+    (s.dwCurrentState == SERVICE_RUNNING && s.dwProcessId != 0).then_some(s.dwProcessId)
 }
 
 /// Starts service `name` when it is not running (the service keeps its watchdog alive):
@@ -735,6 +754,57 @@ fn check_install_location(exe: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The early-launch driver below `%SystemRoot%` whose `MSElamCertInfoID` resource names the
+/// service's signer (D-446).
+pub const ELAM_DRIVER: &str = r"System32\drivers\openavelam.sys";
+
+/// Registers the signer named by [`ELAM_DRIVER`] with code integrity, so that the service may
+/// start as an anti-malware protected process without a reboot.
+fn install_elam_certificate() -> Result<(), String> {
+    use std::os::windows::io::AsRawHandle;
+    let root = std::env::var_os("SystemRoot").ok_or("SystemRoot is not set")?;
+    let path = Path::new(&root).join(ELAM_DRIVER);
+    let file = std::fs::File::open(&path).map_err(|e| {
+        format!(
+            "{}: {e} (install driver\\openavelam.inf first)",
+            path.display()
+        )
+    })?;
+    // SAFETY: an open file handle, valid for the call.
+    if unsafe { InstallELAMCertificateInfo(file.as_raw_handle()) } == 0 {
+        return Err(last_error("InstallELAMCertificateInfo"));
+    }
+    Ok(())
+}
+
+/// Sets the launch protection of service `name`: anti-malware protected process light, or
+/// none. Once the service runs protected, only a protected process (the service itself) may
+/// change it (D-446).
+///
+/// # Errors
+/// The service cannot be opened or its configuration cannot be changed.
+pub fn set_launch_protected(name: &str, protected: bool) -> Result<(), String> {
+    let scm = open_scm(SC_MANAGER_CONNECT)?;
+    let svc = open_service(&scm, name, SERVICE_CHANGE_CONFIG)?;
+    launch_protect(&svc, protected)
+}
+
+fn launch_protect(svc: &ScHandle, protected: bool) -> Result<(), String> {
+    let level = if protected {
+        SERVICE_LAUNCH_PROTECTED_ANTIMALWARE_LIGHT
+    } else {
+        SERVICE_LAUNCH_PROTECTED_NONE
+    };
+    change_config2(
+        svc,
+        SERVICE_CONFIG_LAUNCH_PROTECTED,
+        &SERVICE_LAUNCH_PROTECTED_INFO {
+            dwLaunchProtected: level,
+        },
+        "launch protection",
+    )
+}
+
 fn change_config2<T>(svc: &ScHandle, level: u32, info: &T, what: &str) -> Result<(), String> {
     // SAFETY: valid handle with SERVICE_CHANGE_CONFIG; `info` is the structure documented for
     // `level` and lives for the call.
@@ -865,17 +935,12 @@ pub(crate) fn create_service(
 }
 
 /// Writes the initial configuration into a freshly created private data directory.
-fn write_config(data_dir: &Path, watch: &[PathBuf], passive: bool) -> Result<(), String> {
+fn write_config(data_dir: &Path, choices: &InstallChoices) -> Result<(), String> {
     let layout = Layout::new(data_dir);
     layout
         .create()
         .map_err(|e| format!("data directory: {e}"))?;
-    let mut config = Config::default();
-    config.realtime.roots = watch.to_vec();
-    if passive {
-        config.response = ResponseMode::Passive;
-    }
-    let text = config.render()?;
+    let text = choices.config().render()?;
     std::fs::write(layout.config_file(), text).map_err(|e| format!("configuration: {e}"))
 }
 
@@ -884,7 +949,7 @@ fn write_config(data_dir: &Path, watch: &[PathBuf], passive: bool) -> Result<(),
 ///
 /// # Errors
 /// Any SCM or file error (a partly installed service is removed again).
-pub fn install(data_dir: &Path, watch: &[PathBuf], passive: bool) -> Result<(), String> {
+pub fn install(data_dir: &Path, choices: &InstallChoices) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("own path: {e}"))?;
     // Nothing is created before the location is known to be safe (D-231).
     check_install_location(&exe)?;
@@ -892,8 +957,11 @@ pub fn install(data_dir: &Path, watch: &[PathBuf], passive: bool) -> Result<(), 
         .parent()
         .ok_or_else(|| format!("{}: no directory", exe.display()))?;
     let data_dir = std::path::absolute(data_dir).map_err(|e| format!("data directory: {e}"))?;
-    write_config(&data_dir, watch, passive)?;
+    write_config(&data_dir, choices)?;
     crate::install::prepare(&Layout::new(&data_dir), install_dir)?;
+    if choices.launch_protected {
+        install_elam_certificate()?;
+    }
     let scm = open_scm(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)?;
     // Removes what was created; what cannot be removed is said with the error.
     let undo = |scm: &ScHandle, error: String| -> String {
@@ -936,6 +1004,9 @@ pub fn install(data_dir: &Path, watch: &[PathBuf], passive: bool) -> Result<(), 
             ],
         )
         .map_err(|e| undo(&scm, e))?;
+        if name == SERVICE_NAME && choices.launch_protected {
+            launch_protect(&svc, true).map_err(|e| undo(&scm, e))?;
+        }
         handles.push(svc);
     }
     for svc in &handles {
@@ -949,7 +1020,92 @@ pub fn install(data_dir: &Path, watch: &[PathBuf], passive: bool) -> Result<(), 
             ));
         }
     }
+    // The desktop app (Phase 12 WP E, D-310) or, without it, the lightweight tray (D-302)
+    // starts in every session from now on; an installation with neither has no tray.
+    let desktop = crate::core::program(install_dir, "av-desktop");
+    let tray = crate::core::program(install_dir, "av-tray");
+    let line = if desktop.is_file() {
+        Some(command_line(&desktop, &[OsStr::new("--background")]))
+    } else if tray.is_file() {
+        // The data directory lets the tray offer the settings window (D-303).
+        Some(command_line(
+            &tray,
+            &[OsStr::new("--data-dir"), data_dir.as_os_str()],
+        ))
+    } else {
+        None
+    };
+    if let Some(line) = line {
+        set_run_value(HKEY_LOCAL_MACHINE, RUN_KEY, RUN_VALUE, &line).map_err(|e| undo(&scm, e))?;
+    }
     Ok(())
+}
+
+/// The key whose values Windows starts in every user session at logon.
+pub(crate) const RUN_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+/// The tray's value under [`RUN_KEY`] (HKLM).
+pub(crate) const RUN_VALUE: &str = "OpenAV Tray";
+
+/// Writes the `REG_SZ` value `name` = `command` (NUL-terminated UTF-16) under `root\key`.
+pub(crate) fn set_run_value(
+    root: HKEY,
+    key: &str,
+    name: &str,
+    command: &[u16],
+) -> Result<(), String> {
+    let key_w = wide_str(key);
+    let name_w = wide_str(name);
+    let bytes = u32::try_from(command.len().saturating_mul(2))
+        .map_err(|_| "registry value too long".to_owned())?;
+    let mut hkey: HKEY = std::ptr::null_mut();
+    // SAFETY: valid NUL-terminated key name; out-pointer to a local handle; no class or
+    // security attributes.
+    let e = unsafe {
+        RegCreateKeyExW(
+            root,
+            key_w.as_ptr(),
+            0,
+            std::ptr::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            std::ptr::null(),
+            &mut hkey,
+            std::ptr::null_mut(),
+        )
+    };
+    if e != NO_ERROR {
+        return Err(format!("RegCreateKeyExW({key}) failed ({e})"));
+    }
+    // SAFETY: an open key with KEY_SET_VALUE; `command` is `bytes` bytes long.
+    let e = unsafe {
+        RegSetValueExW(
+            hkey,
+            name_w.as_ptr(),
+            0,
+            REG_SZ,
+            command.as_ptr().cast(),
+            bytes,
+        )
+    };
+    // SAFETY: the key opened above, closed once.
+    unsafe { RegCloseKey(hkey) };
+    if e != NO_ERROR {
+        return Err(format!("RegSetValueExW({key}\\{name}) failed ({e})"));
+    }
+    Ok(())
+}
+
+/// Deletes the value `name` under `root\key`; a missing key or value is not an error.
+pub(crate) fn delete_run_value(root: HKEY, key: &str, name: &str) -> Result<(), String> {
+    let key_w = wide_str(key);
+    let name_w = wide_str(name);
+    // SAFETY: valid NUL-terminated key and value names.
+    let e = unsafe { RegDeleteKeyValueW(root, key_w.as_ptr(), name_w.as_ptr()) };
+    if e == NO_ERROR || e == ERROR_FILE_NOT_FOUND {
+        Ok(())
+    } else {
+        Err(format!("RegDeleteKeyValueW({key}\\{name}) failed ({e})"))
+    }
 }
 
 /// Stops (when running) and deletes service `name`. A missing service is not an error.
@@ -986,6 +1142,8 @@ pub(crate) fn remove_service(scm: &ScHandle, name: &str) -> Result<(), String> {
 /// # Errors
 /// A service does not stop or cannot be deleted.
 pub fn uninstall() -> Result<(), String> {
+    // New sessions no longer start the tray; running trays show the service as unreachable.
+    delete_run_value(HKEY_LOCAL_MACHINE, RUN_KEY, RUN_VALUE)?;
     let scm = open_scm(SC_MANAGER_CONNECT)?;
     remove_service(&scm, SERVICE_NAME)?;
     remove_service(&scm, WATCHDOG_NAME)
@@ -994,6 +1152,52 @@ pub fn uninstall() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tray's `Run` value (Phase 12, D-302) is written and removed; exercised under a
+    /// throw-away key of the current user so that the test changes no machine setting.
+    #[test]
+    fn run_value_is_written_and_removed() {
+        use windows_sys::Win32::System::Registry::{
+            HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegDeleteTreeW, RegGetValueW,
+        };
+        let parent = format!(r"Software\OpenAV-Test-{}", std::process::id());
+        let key = format!(r"{parent}\Run");
+        let read = || -> Option<String> {
+            let (k, n) = (wide_str(&key), wide_str(RUN_VALUE));
+            let mut buf = [0u16; 512];
+            let mut size = u32::try_from(std::mem::size_of_val(&buf)).unwrap();
+            // SAFETY: valid names; `buf` holds `size` bytes.
+            let e = unsafe {
+                RegGetValueW(
+                    HKEY_CURRENT_USER,
+                    k.as_ptr(),
+                    n.as_ptr(),
+                    RRF_RT_REG_SZ,
+                    std::ptr::null_mut(),
+                    buf.as_mut_ptr().cast(),
+                    &mut size,
+                )
+            };
+            (e == NO_ERROR).then(|| {
+                let units = usize::try_from(size).unwrap() / 2;
+                String::from_utf16(&buf[..units.saturating_sub(1)]).unwrap()
+            })
+        };
+        let tray = Path::new(r"C:\Program Files\OpenAV\av-tray.exe");
+        set_run_value(HKEY_CURRENT_USER, &key, RUN_VALUE, &command_line(tray, &[])).unwrap();
+        assert_eq!(
+            read().as_deref(),
+            Some(r#""C:\Program Files\OpenAV\av-tray.exe""#)
+        );
+        delete_run_value(HKEY_CURRENT_USER, &key, RUN_VALUE).unwrap();
+        assert_eq!(read(), None);
+        // Missing value and missing key: not an error.
+        delete_run_value(HKEY_CURRENT_USER, &key, RUN_VALUE).unwrap();
+        let p = wide_str(&parent);
+        // SAFETY: a valid key name under the current user's hive, created by this test.
+        unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, p.as_ptr()) };
+        delete_run_value(HKEY_CURRENT_USER, &key, RUN_VALUE).unwrap();
+    }
 
     #[test]
     fn service_command_line_is_quoted() {

@@ -2,10 +2,20 @@
 # SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
 name: CI
 
-# Manual only: run from the Actions tab ("Run workflow") or `gh workflow run ci.yml` when needed.
-# Commits and pull requests do not trigger CI automatically.
+# Full CI (D-266): every job, the long tests and the acceptance steps. Run at phase closure and
+# before every merge: from the Actions tab ("Run workflow"), `gh workflow run ci.yml`, or by
+# pushing a tag `ci-full-*`. A phase closes only on a green full run. Ordinary pushes run the
+# quick CI (`quick.yml`) instead.
 on:
   workflow_dispatch:
+    inputs:
+      soak:
+        description: 'Also run the one-hour driver soak (Phase 10 acceptance step 6)'
+        type: boolean
+        default: false
+  push:
+    tags:
+      - 'ci-full-*'
 
 permissions:
   contents: read
@@ -23,15 +33,33 @@ jobs:
     name: Linux (fmt, clippy, test)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # The hosted Linux image ships large toolchains the project never uses; the debug build of
+      # the whole workspace with its test binaries does not fit next to them (full CI on dev ran
+      # out of disk while linking, D-270). Removing them changes nothing that is built or tested.
+      - name: Free disk space (unused preinstalled toolchains)
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
+          df -h /
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Toolchain (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      # Audit B-10 (D-280): the one root-only test (a data directory owned by another account is
+      # refused) runs as root here. The test binary is built as the runner user and only run
+      # with sudo; the step fails unless exactly that test passed. Blocking.
+      - name: Root-only service test (data directory owner)
+        run: |
+          bin=$(cargo test -p av-service --lib --locked --no-run --message-format=json \
+            | jq -r 'select(.profile.test == true and (.target.kind | index("lib"))) | .executable' | head -n1)
+          test -x "$bin"
+          sudo "$bin" --ignored --exact config::tests::a_data_directory_owned_by_another_account_is_refused | tee "$RUNNER_TEMP/root-test.txt"
+          grep -q '^test result: ok. 1 passed' "$RUNNER_TEMP/root-test.txt"
       # Phase 1.5 WP D acceptance (H-6, decision §6.4 of docs/PHASE1_5_DESIGN_CDE.md, D-74):
       # 10 M synthetic digests -> AVHASHDB v2 -> `hashdb bench` in a fresh release process.
       # The bench exits non-zero (failing the job) when the median lookup exceeds 2 µs, the peak
@@ -55,17 +83,57 @@ jobs:
           cargo tree -p av-rar-worker -e normal,build --target all --prefix none --format '{p} {l}' --locked
           cargo tree -i unrar_sys -e normal,build,dev --target all --locked
           cargo test -p av-rar-worker --test licence_boundary --locked
+      # Phase 12 WP E (D-305): the desktop app's own workspace. Its platform-independent view
+      # models and the web-source guard run here too; the Tauri shell builds in `desktop`.
+      - name: Desktop app models (ui workspace)
+        run: |
+          cargo fmt --manifest-path ui/Cargo.toml --check -p av-desktop-model -p av-desktop
+          cargo clippy --manifest-path ui/Cargo.toml -p av-desktop-model --all-targets --locked -- -D warnings
+          cargo test --manifest-path ui/Cargo.toml -p av-desktop-model --locked
+
+  desktop:
+    # Phase 12 WP E (D-305, D-304): the desktop app (Tauri 2) in its own workspace `ui/`, with
+    # its own lock file: lint, test (view models, web-source guard, the Tauri shell's build) and
+    # a release build, on Windows only.
+    name: Desktop app (build, lint, test)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - name: Keep the committed line endings
+        working-directory: ${{ github.workspace }}
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: ui -> target
+          key: desktop
+      - run: cargo fmt --check -p av-desktop-model -p av-desktop
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: cargo build -p av-desktop --release --locked
 
   windows:
     name: Windows (clippy, test)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      # The PowerShell tools (install scripts, the local CAPE VM setup) must parse (D-428).
+      - name: PowerShell tools parse and sizing tests
+        shell: pwsh
+        run: |
+          ./tools/windows/check-scripts.ps1
+          ./tools/windows/cape-vm/tests/sizing.tests.ps1
       - name: Toolchain (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked --no-fail-fast
       # Phase 1 acceptance (D-22): no Malicious and no unlisted Suspicious result on System32.
@@ -128,6 +196,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "ransomware guard acceptance failed" }
           cargo test -p av-ransom --locked --lib netblock -- --ignored --nocapture
           if ($LASTEXITCODE -ne 0) { throw "WFP dynamic-session test failed" }
+      # Network sub-phase acceptance (docs/NETWORK_PLAN.md, D-405..D-407): `net watch`
+      # attributes a live connection, a DNS query and the JA4 of a hand-built ClientHello
+      # (captured through the in-box NDIS capture ETW provider) to the test process; `net
+      # contain` blocks and releases a running copy of the test binary through a WFP dynamic
+      # session and refuses a shared service host; `net exposure` determines every check and
+      # agrees with Get-SmbServerConfiguration. One test at a time. Blocking.
+      - name: Network telemetry acceptance (ETW, NDIS capture, WFP containment, exposure)
+        run: cargo test -p av-cli --locked --test net_windows -- --ignored --nocapture --test-threads=1
       # Phase 5 acceptance (D-49): an obfuscated PowerShell script is scanned in its deobfuscated
       # form by the registered av_amsi.dll (passive; the test unregisters it again). Blocking.
       - name: Build AMSI provider DLL
@@ -155,6 +231,16 @@ jobs:
         run: |
           cargo build -p av-service -p av-worker -p av-cli --locked
           cargo test -p av-service --locked --test windows_scm -- --ignored --nocapture --test-threads=1
+      # Phase 9.5 WP A acceptance (D-262): the installed service with a protected folder suspends
+      # `av-sim ransom-sim` and rolls its changes back through its own ETW sensor (the
+      # simulator's byte-for-byte verifier), `av-cli guard run` refuses while the service runs
+      # the guard, and `logman stop` of the guard's session raises tamper.etw and the sensor
+      # runs again without a guard restart; the memory feed finds the simulator's in-memory
+      # payload (--memory-payload, Phase 9.5 WP B, D-263). Blocking.
+      - name: Service guard acceptance (ransomware guard in the service)
+        run: |
+          cargo build -p av-service -p av-worker -p av-cli -p av-sim --locked
+          cargo test -p av-service --locked --test windows_guard -- --ignored --nocapture --test-threads=1
 
   driver:
     # Phase 10 minifilter (docs/PHASE10_PLAN.md, D-207). BUILDS, lints, packages and test-signs
@@ -178,11 +264,15 @@ jobs:
       - name: Keep the committed line endings
         working-directory: ${{ github.workspace }}
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Toolchain (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: driver -> target
+          key: driver
       - name: WDK present
         shell: pwsh
         run: |
@@ -193,10 +283,13 @@ jobs:
       # Only the driver workspace's own crates: `--all` would follow the path dependency
       # ../crates/av-driver-proto into the whole main workspace, which the Linux job checks.
       # Nothing else formats driver/, so the check stays here.
-      - run: cargo fmt --check -p av-flt-sys -p av-driver -p av-driver-logic
+      - run: cargo fmt --check -p av-flt-sys -p av-driver -p av-driver-logic -p av-disk -p av-elam
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test -p av-driver-logic --locked
-      - run: cargo build -p av-driver --release --locked
+      # The minifilter, the disk upper filter (Phase 13 WP 6, D-444) and the early-launch driver
+      # (Phase 13 WP 7, D-446). This package's openavelam.sys has no certificate resource (only
+      # the boot driver report); driver-load builds one for its own throw-away certificate.
+      - run: cargo build -p av-driver -p av-disk -p av-elam --release --locked
       - name: Package, validate INF, catalog, throw-away test signature
         shell: pwsh
         run: |
@@ -217,10 +310,18 @@ jobs:
           Copy-Item target\release\av_driver.dll (Join-Path $pkg 'openav.sys')
           Copy-Item target\release\av_driver.pdb (Join-Path $pkg 'openav.pdb')
           Copy-Item openav.inf $pkg
+          Copy-Item target\release\av_disk.dll (Join-Path $pkg 'openavdisk.sys')
+          Copy-Item target\release\av_disk.pdb (Join-Path $pkg 'openavdisk.pdb')
+          Copy-Item openavdisk.inf $pkg
+          Copy-Item target\release\av_elam.dll (Join-Path $pkg 'openavelam.sys')
+          Copy-Item target\release\av_elam.pdb (Join-Path $pkg 'openavelam.pdb')
+          Copy-Item openavelam.inf $pkg
           Copy-Item -Recurse vm (Join-Path $pkg 'vm')
 
-          & $infverif /v (Join-Path $pkg 'openav.inf')
-          if ($LASTEXITCODE -ne 0) { throw "infverif failed ($LASTEXITCODE)" }
+          foreach ($inf in 'openav.inf', 'openavdisk.inf', 'openavelam.inf') {
+            & $infverif /v (Join-Path $pkg $inf)
+            if ($LASTEXITCODE -ne 0) { throw "infverif failed for $inf ($LASTEXITCODE)" }
+          }
           & $inf2cat "/driver:$pkg" '/os:10_X64'
           if ($LASTEXITCODE -ne 0) { throw "inf2cat failed ($LASTEXITCODE)" }
 
@@ -233,11 +334,13 @@ jobs:
             -HashAlgorithm SHA256 -NotAfter (Get-Date).AddDays(30)
           try {
             Export-Certificate -Cert $cert -FilePath (Join-Path $pkg 'openav-test.cer') | Out-Null
-            foreach ($file in 'openav.sys', 'openav.cat') {
+            foreach ($file in 'openav.sys', 'openav.cat', 'openavdisk.sys', 'openavdisk.cat', 'openavelam.sys', 'openavelam.cat') {
               & $signtool sign /fd SHA256 /sha1 $cert.Thumbprint /s My (Join-Path $pkg $file)
               if ($LASTEXITCODE -ne 0) { throw "signtool failed for $file ($LASTEXITCODE)" }
             }
             Set-Content -Path (Join-Path $pkg 'openav-test.thumbprint') -Value $cert.Thumbprint
+            # For the VM procedure: install.ps1 -ExpectedThumbprint <this value> (docs/VM_SETUP.md §5).
+            Write-Output "Test certificate thumbprint of this build: $($cert.Thumbprint)"
           } finally {
             Remove-Item -Path "Cert:\CurrentUser\My\$($cert.Thumbprint)" -DeleteKey
           }
@@ -253,7 +356,7 @@ jobs:
             if ($errors) { $failed = $true; $errors | ForEach-Object { Write-Output "$($script.Name): $_" } }
           }
           if ($failed) { throw 'VM script parse errors' }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: openav-driver-test-signed
           path: openav-driver
@@ -263,24 +366,30 @@ jobs:
     # Phase 10 runtime test on a disposable GitHub-hosted runner (D-223): the runner images ship
     # with test signing on and Secure Boot off, so the throw-away test-signed package of the
     # `driver` job loads without a reboot. Install, load, the user-mode acceptance steps 2-4 of
-    # docs/PHASE10_PLAN.md section 6, unload and the clean check, all with the driver/vm scripts.
-    # Handle protection with the service, Driver Verifier and the one-hour run stay in the VM.
+    # docs/PHASE10_PLAN.md section 6, the installed service with handle protection (step 5,
+    # D-265), unload and the clean check, all with the driver/vm scripts. The one-hour run is the
+    # optional driver-soak job; Driver Verifier stays in the VM.
     name: Driver load and acceptance (test signing, disposable runner)
     needs: driver
     runs-on: windows-2022
     # A hanging unload must end the job, not run into the default six-hour limit. The build of
-    # the client takes most of the time; the driver steps take a few minutes.
-    timeout-minutes: 60
+    # the client takes most of the time; the driver steps take a few minutes. The early-launch
+    # driver build of the protected service acceptance (D-446) adds the driver workspace build.
+    timeout-minutes: 75
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Toolchain (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-      # The client and the two worker programs the engine starts from beside av-cli.exe.
-      - run: cargo build --release --locked -p av-cli -p av-emu-worker -p av-rar-worker
-      - uses: actions/download-artifact@v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # The client, the two worker programs the engine starts from beside av-cli.exe, and the
+      # service with its parsing worker (service acceptance below).
+      # av-tray (a program of the av-agent package): the program the installer's Run value names
+      # (installer acceptance below).
+      # av-sim: the raw-disk simulator of the disk filter acceptance below.
+      - run: cargo build --release --locked -p av-cli -p av-emu-worker -p av-rar-worker -p av-service -p av-worker -p av-agent -p av-sim
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: openav-driver-test-signed
           path: openav-driver
@@ -295,6 +404,7 @@ jobs:
           if (-not (Test-Path $key)) { New-Item -Path $key -Force | Out-Null; Write-Output 'Created the TrustedPublisher store.' }
       # install.ps1 itself refuses to continue when test signing is off.
       - name: Install and load the minifilter
+        id: install
         shell: powershell
         run: |
           Set-ExecutionPolicy -Scope Process Bypass -Force
@@ -304,47 +414,218 @@ jobs:
         run: |
           Set-ExecutionPolicy -Scope Process Bypass -Force
           & .\openav-driver\vm\acceptance.ps1 -AvCli .\target\release\av-cli.exe -WorkDir "$env:RUNNER_TEMP\oav-acceptance" -IAmInTheTestVm
+      # Phase 9.5 WP C (D-265, amends D-223): the installed service connects in enforce mode, a
+      # suspicious copy is denied and an unchanged copy runs, taskkill /f of the protected
+      # service is refused, and after an authorised stop the driver has no client, audits and
+      # fails open. Leaves the filter unloaded and the service removed.
+      - name: Acceptance with the installed service (enforce, handle protection, authorised stop)
+        shell: powershell
+        run: |
+          Set-ExecutionPolicy -Scope Process Bypass -Force
+          & .\openav-driver\vm\service-acceptance.ps1 -Bin .\target\release -WorkDir "$env:RUNNER_TEMP\oav-service-acceptance" -IAmInTheTestVm
+      # Phase 13 WP 9: tools\windows\install.ps1 and uninstall.ps1 on the disposable runner: a
+      # pre-created data folder of another owner is refused, a fresh install and a second run
+      # (upgrade in place) end with both services automatic and running and exactly one Run
+      # value, the event log stays intact, uninstall removes everything but the data folder. The
+      # filter is installed (not loaded) here, so the installed service loads it itself.
+      - name: Installer acceptance (fresh install, upgrade in place, uninstall)
+        shell: powershell
+        run: |
+          Set-ExecutionPolicy -Scope Process Bypass -Force
+          & .\tools\windows\installer-acceptance.ps1 -Bin .\target\release -IAmOnADisposableMachine
+      # Phase 13 WP 6 (D-444): the disk upper filter refuses av-sim's write of sector 0 of a
+      # scratch virtual disk in enforce mode (sector read back unchanged, System event 2), records
+      # it in audit mode (event 1), and its uninstall restores the disk class's UpperFilters.
+      # Needs the package certificate that install.ps1 trusted, so it runs before the uninstall.
+      - name: Disk filter acceptance (enforce, audit, uninstall)
+        shell: powershell
+        run: |
+          Set-ExecutionPolicy -Scope Process Bypass -Force
+          & .\openav-driver\vm\disk-acceptance.ps1 -Package .\openav-driver -AvSim .\target\release\av-sim.exe -WorkDir "$env:RUNNER_TEMP\oav-acceptance\disk" -IAmInTheTestVm
+          if ($LASTEXITCODE -ne 0) { throw 'disk filter acceptance failed' }
+      # Phase 13 WP 7 (D-446): a throw-away certificate with the Early Launch EKU signs an
+      # openavelam.sys whose MSElamCertInfoID resource names that certificate (its SHA-256 over
+      # the whole DER and over the to-be-signed part: both forms are listed) and a page-hash
+      # signed av-service.exe. The private key is not exportable and is deleted at the end of
+      # this step.
+      - name: Protected service package (ELAM certificate resource, signatures)
+        shell: pwsh
+        env:
+          LIBCLANG_PATH: C:\Program Files\LLVM\bin
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots').KitsRoot10
+          function Find-KitTool([string]$name, [string]$arch) {
+            $tool = Get-ChildItem -Recurse -Filter $name (Join-Path $root 'bin'), (Join-Path $root 'Tools') -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match "\\$arch\\" } | Sort-Object FullName -Descending | Select-Object -First 1
+            if (-not $tool) { throw "$name ($arch) not found in the WDK" }
+            return $tool.FullName
+          }
+          $signtool = Find-KitTool 'signtool.exe' 'x64'
+          $inf2cat = Find-KitTool 'inf2cat.exe' 'x86'
+          $base = Join-Path $env:RUNNER_TEMP 'oav-elam'
+          $pkg = Join-Path $base 'package'
+          $bin = Join-Path $base 'bin'
+          New-Item -ItemType Directory -Force $pkg, $bin | Out-Null
+          $cert = New-SelfSignedCertificate -Type Custom -Subject 'CN=OpenAV ELAM Test Signing (throw-away CI certificate)' `
+            -KeyUsage DigitalSignature -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 `
+            -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3,1.3.6.1.4.1.311.61.4.1') `
+            -CertStoreLocation Cert:\CurrentUser\My -KeyExportPolicy NonExportable -NotAfter (Get-Date).AddDays(7)
+          try {
+            $raw = $cert.RawData
+            # DER length at $at: (length, number of length bytes).
+            function Get-Len([byte[]]$b, [int]$at) {
+              if ($b[$at] -lt 0x80) { return @([int]$b[$at], 1) }
+              $n = $b[$at] -band 0x7F; $len = 0
+              for ($i = 1; $i -le $n; $i++) { $len = ($len -shl 8) -bor $b[$at + $i] }
+              return @($len, (1 + $n))
+            }
+            # TBSCertificate: the first element of the outer SEQUENCE.
+            $tbsAt = 1 + (Get-Len $raw 1)[1]
+            $inner = Get-Len $raw ($tbsAt + 1)
+            $tbs = $raw[$tbsAt..($tbsAt + $inner[1] + $inner[0])]
+            $hashes = @([Security.Cryptography.SHA256]::HashData($raw), [Security.Cryptography.SHA256]::HashData([byte[]]$tbs)) |
+              ForEach-Object { [Convert]::ToHexString($_) }
+            $env:OPENAV_ELAM_CERT_HASHES = $hashes -join ','
+            Write-Output "ELAM certificate hashes: $env:OPENAV_ELAM_CERT_HASHES"
+            Push-Location driver
+            cargo build -p av-elam --release --locked
+            if ($LASTEXITCODE -ne 0) { throw "av-elam build failed ($LASTEXITCODE)" }
+            Pop-Location
+            Copy-Item driver\target\release\av_elam.dll (Join-Path $pkg 'openavelam.sys')
+            Copy-Item driver\openavelam.inf $pkg
+            & $inf2cat "/driver:$pkg" '/os:10_X64'
+            if ($LASTEXITCODE -ne 0) { throw "inf2cat failed ($LASTEXITCODE)" }
+            foreach ($name in 'av-service', 'av-worker', 'av-cli') { Copy-Item "target\release\$name.exe" $bin }
+            foreach ($file in (Join-Path $pkg 'openavelam.sys'), (Join-Path $pkg 'openavelam.cat')) {
+              & $signtool sign /fd SHA256 /sha1 $cert.Thumbprint /s My $file
+              if ($LASTEXITCODE -ne 0) { throw "signtool failed for $file ($LASTEXITCODE)" }
+            }
+            # A protected process needs page hashes in its signature.
+            & $signtool sign /fd SHA256 /ph /sha1 $cert.Thumbprint /s My (Join-Path $bin 'av-service.exe')
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed for av-service.exe ($LASTEXITCODE)" }
+            Export-Certificate -Cert $cert -FilePath (Join-Path $pkg 'openavelam-test.cer') | Out-Null
+            Set-Content -Path (Join-Path $pkg 'openavelam-test.thumbprint') -Value $cert.Thumbprint
+          } finally {
+            Remove-Item -Path "Cert:\CurrentUser\My\$($cert.Thumbprint)" -DeleteKey
+          }
+      - name: Protected service acceptance (ELAM certificate, PPL, taskkill, authorised stop)
+        shell: powershell
+        run: |
+          Set-ExecutionPolicy -Scope Process Bypass -Force
+          & .\openav-driver\vm\elam-acceptance.ps1 -Package "$env:RUNNER_TEMP\oav-elam\package" -Bin "$env:RUNNER_TEMP\oav-elam\bin" -WorkDir "$env:RUNNER_TEMP\oav-acceptance\elam" -IAmInTheTestVm
+          if ($LASTEXITCODE -ne 0) { throw 'protected service acceptance failed' }
+      # Runs whenever the driver was installed (also after a failed or cancelled step), but not
+      # when the install never ran: there is then nothing to remove and no snapshot to compare.
       - name: Unload, uninstall and clean check
-        if: always()
+        if: ${{ always() && steps.install.outcome != 'skipped' }}
         shell: powershell
         run: |
           Set-ExecutionPolicy -Scope Process Bypass -Force
           & .\openav-driver\vm\uninstall.ps1 -Package .\openav-driver -IAmInTheTestVm
           & .\openav-driver\vm\clean-check.ps1 -Before "$env:RUNNER_TEMP\state-before.json" -IAmInTheTestVm
           if ($LASTEXITCODE -ne 0) { throw 'clean-check found leftovers' }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: openav-driver-acceptance-logs
           path: ${{ runner.temp }}/oav-acceptance
           if-no-files-found: warn
 
+  driver-soak:
+    # Phase 10 acceptance step 6 on a disposable runner (D-268), only on a dispatched run with
+    # `soak` set (phase closure of Phase 10): install, load, one hour of ordinary use with the
+    # installed service in enforce mode (driver/vm/soak.ps1), unload and the clean check. Driver
+    # Verifier needs a reboot and stays a VM step.
+    name: Driver soak (one hour with the installed service, Phase 10 step 6)
+    needs: driver
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.soak }}
+    runs-on: windows-2022
+    # A hanging unload must end the job, not run into the default six-hour limit. The build of
+    # the client takes most of the time; the driver steps take a few minutes.
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # The client, the two worker programs the engine starts from beside av-cli.exe, and the
+      # service with its parsing worker (service acceptance below).
+      - run: cargo build --release --locked -p av-cli -p av-emu-worker -p av-rar-worker -p av-service -p av-worker
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: openav-driver-test-signed
+          path: openav-driver
+      - name: Test-signing preconditions
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          bcdedit.exe /enum '{current}'
+          try { Write-Output "Secure Boot: $(Confirm-SecureBootUEFI)" } catch { Write-Output "Secure Boot: not UEFI or not readable ($($_.Exception.Message))" }
+          # Import-Certificate needs the machine TrustedPublisher store to exist.
+          $key = 'HKLM:\SOFTWARE\Microsoft\SystemCertificates\TrustedPublisher'
+          if (-not (Test-Path $key)) { New-Item -Path $key -Force | Out-Null; Write-Output 'Created the TrustedPublisher store.' }
+      # install.ps1 itself refuses to continue when test signing is off.
+      - name: Install and load the minifilter
+        id: install
+        shell: powershell
+        run: |
+          Set-ExecutionPolicy -Scope Process Bypass -Force
+          & .\openav-driver\vm\install.ps1 -Package .\openav-driver -Snapshot "$env:RUNNER_TEMP\state-before.json" -IAmInTheTestVm
+      - name: One hour of ordinary use with the installed service in enforce mode
+        shell: powershell
+        run: |
+          Set-ExecutionPolicy -Scope Process Bypass -Force
+          & .\openav-driver\vm\soak.ps1 -Bin .\target\release -WorkDir "$env:RUNNER_TEMP\oav-soak" -Minutes 60 -IAmInTheTestVm
+      # Runs whenever the driver was installed (also after a failed or cancelled step), but not
+      # when the install never ran: there is then nothing to remove and no snapshot to compare.
+      - name: Unload, uninstall and clean check
+        if: ${{ always() && steps.install.outcome != 'skipped' }}
+        shell: powershell
+        run: |
+          Set-ExecutionPolicy -Scope Process Bypass -Force
+          & .\openav-driver\vm\uninstall.ps1 -Package .\openav-driver -IAmInTheTestVm
+          & .\openav-driver\vm\clean-check.ps1 -Before "$env:RUNNER_TEMP\state-before.json" -IAmInTheTestVm
+          if ($LASTEXITCODE -ne 0) { throw 'clean-check found leftovers' }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: openav-driver-soak-logs
+          path: ${{ runner.temp }}/oav-soak
+          if-no-files-found: warn
+
   msrv:
     name: MSRV 1.95 (check)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - run: rustup toolchain install 1.95 --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: msrv
       - run: cargo +1.95 check --workspace --all-targets --locked
 
   deny:
     name: cargo-deny
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          command: check
-          arguments: --all-features
-      # The separate fuzz/ workspace has its own config: the root policy plus an NCSA exception for
-      # libfuzzer-sys only (fuzz/deny.toml, docs/DECISIONS.md D-70).
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-deny
+      # The root workspace. The cargo-deny container action stopped working with the pinned
+      # toolchain (rust-toolchain.toml names a toolchain the container lacks), so every workspace is
+      # checked with the installed cargo-deny on the runner.
+      - name: cargo-deny (root workspace)
+        run: cargo deny --all-features check
+      # The separate fuzz/ workspace has its own config: the root policy plus an NCSA exception for
+      # libfuzzer-sys only (fuzz/deny.toml, docs/DECISIONS.md D-70).
       - name: cargo-deny (fuzz workspace)
         run: cargo deny --manifest-path fuzz/Cargo.toml --config fuzz/deny.toml check
       # The RAR worker's own permissive fuzz workspace (D-80), same policy.
@@ -353,15 +634,17 @@ jobs:
       # The Phase 10 driver workspace (D-200): root policy plus its build-only advisory exception.
       - name: cargo-deny (driver workspace)
         run: cargo deny --manifest-path driver/Cargo.toml --config driver/deny.toml check
+      - name: cargo-deny (desktop app workspace)
+        run: cargo deny --manifest-path ui/Cargo.toml --config ui/deny.toml check
 
   audit:
     name: cargo-audit
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-audit
       # Ignored advisories live in .cargo/audit.toml, each with its justification: the libmwemu
@@ -372,18 +655,29 @@ jobs:
       - name: cargo-audit (driver workspace)
         working-directory: driver
         run: cargo audit --deny warnings
+      # The desktop app workspace has its own lock file and exceptions (ui/.cargo/audit.toml,
+      # D-305).
+      - name: cargo-audit (desktop app workspace)
+        working-directory: ui
+        run: cargo audit --deny warnings
 
   fuzz:
     name: Fuzz targets (build + 30 s smoke run each)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - run: rustup toolchain install nightly --profile minimal
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-fuzz
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            fuzz -> target
+            crates/av-rar-worker/fuzz -> target
+          key: fuzz
       # Explicit target: the prebuilt cargo-fuzz binary otherwise defaults to its own (musl) host
       # triple, for which no sanitizer-capable std is installed.
       - run: cargo +nightly fuzz build --target x86_64-unknown-linux-gnu
@@ -411,7 +705,7 @@ jobs:
           done
       - name: Upload crash artifacts
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: fuzz-artifacts
           path: |
@@ -423,14 +717,14 @@ jobs:
     name: SBOM (CycloneDX)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-cyclonedx
       - run: cargo cyclonedx --all --format json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sbom-cyclonedx
           path: "**/*.cdx.json"

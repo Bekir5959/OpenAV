@@ -17,9 +17,11 @@
 
 mod exec;
 mod filter;
+mod freeze;
 mod pool;
 mod port;
 mod protect;
+mod registry;
 #[cfg(not(test))]
 mod rt;
 mod state;
