@@ -8,6 +8,7 @@ use std::fs;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -54,6 +55,10 @@ pub(crate) struct Shared {
     target: Arc<dyn ScanTarget>,
     probe: Arc<dyn OriginProbe>,
     observer: Arc<dyn Observer>,
+    /// Sensors started.
+    sensors: AtomicUsize,
+    /// Sensors that said they are armed ([`EventSender::armed`]).
+    armed: AtomicUsize,
 }
 
 fn wait<'a>(cv: &Condvar, guard: MutexGuard<'a, Core>) -> MutexGuard<'a, Core> {
@@ -67,6 +72,10 @@ fn wait_for<'a>(cv: &Condvar, guard: MutexGuard<'a, Core>, d: Duration) -> Mutex
 }
 
 impl Shared {
+    pub(crate) fn sensor_armed(&self) {
+        self.armed.fetch_add(1, Ordering::AcqRel);
+    }
+
     /// Calls embedder code; a panic there must not take a pipeline thread down.
     fn deliver(&self, notices: &[Notice]) {
         for notice in notices {
@@ -426,6 +435,8 @@ impl PipelineBuilder {
             target: self.target,
             probe: self.probe,
             observer: self.observer,
+            sensors: AtomicUsize::new(0),
+            armed: AtomicUsize::new(0),
         });
         let mut pipeline = Pipeline {
             shared,
@@ -443,6 +454,40 @@ impl PipelineBuilder {
             pipeline.add_sensor(sensor)?;
         }
         Ok(pipeline)
+    }
+}
+
+/// Whether a pipeline's sensors are armed ([`Pipeline::readiness`]).
+#[derive(Clone)]
+pub struct Readiness {
+    shared: Arc<Shared>,
+}
+
+impl fmt::Debug for Readiness {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (armed, sensors) = self.counts();
+        f.debug_struct("Readiness")
+            .field("armed", &armed)
+            .field("sensors", &sensors)
+            .finish()
+    }
+}
+
+impl Readiness {
+    /// Sensors armed and sensors started.
+    #[must_use]
+    pub fn counts(&self) -> (usize, usize) {
+        (
+            self.shared.armed.load(Ordering::Acquire),
+            self.shared.sensors.load(Ordering::Acquire),
+        )
+    }
+
+    /// Every started sensor said it is armed (a sensor that failed never does).
+    #[must_use]
+    pub fn all_armed(&self) -> bool {
+        let (armed, sensors) = self.counts();
+        armed >= sensors
     }
 }
 
@@ -494,7 +539,11 @@ impl Pipeline {
     /// Starts another sensor on its own thread.
     pub fn add_sensor(&mut self, sensor: Box<dyn Sensor>) -> Result<(), PipelineError> {
         let shared = Arc::clone(&self.shared);
-        let tx = self.sender();
+        let tx = EventSender {
+            shared: Arc::clone(&self.shared),
+            armed_once: Some(Arc::new(AtomicBool::new(false))),
+        };
+        self.shared.sensors.fetch_add(1, Ordering::AcqRel);
         let stop = self.sensor_stop.clone();
         let handle = thread::Builder::new()
             .name("av-rt-sensor".to_owned())
@@ -515,6 +564,16 @@ impl Pipeline {
     #[must_use]
     pub fn sender(&self) -> EventSender {
         EventSender {
+            shared: Arc::clone(&self.shared),
+            armed_once: None,
+        }
+    }
+
+    /// Whether the sensors are armed, for an embedder that reports "running" only once they
+    /// are (a handle that outlives this borrow).
+    #[must_use]
+    pub fn readiness(&self) -> Readiness {
+        Readiness {
             shared: Arc::clone(&self.shared),
         }
     }

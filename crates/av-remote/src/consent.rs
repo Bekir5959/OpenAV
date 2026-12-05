@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use crate::log::{AnalysisLog, LogError, LogRecord, Outcome, RecordKind};
 
 /// Version of the notice texts below; bump it whenever a text changes.
-pub const NOTICE_VERSION: u32 = 1;
+pub const NOTICE_VERSION: u32 = 2;
 
 /// What may be sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -27,11 +27,18 @@ pub enum Scope {
     CapeUpload,
     /// A minimised evidence summary is sent to an LLM provider.
     Llm,
+    /// The file is executed in a local Windows Sandbox on this PC (D-421).
+    LocalSandbox,
 }
 
 impl Scope {
     /// Every scope.
-    pub const ALL: [Self; 3] = [Self::CapeLookup, Self::CapeUpload, Self::Llm];
+    pub const ALL: [Self; 4] = [
+        Self::CapeLookup,
+        Self::CapeUpload,
+        Self::Llm,
+        Self::LocalSandbox,
+    ];
 
     /// Stable name used in the log and on the command line.
     #[must_use]
@@ -40,6 +47,7 @@ impl Scope {
             Self::CapeLookup => "cape-lookup",
             Self::CapeUpload => "cape-upload",
             Self::Llm => "llm",
+            Self::LocalSandbox => "local-sandbox",
         }
     }
 
@@ -72,10 +80,21 @@ any time."
                 "OpenAV will send a minimised evidence summary to the LLM provider named below: the \
 file's SHA-256, size and type, the scanner's verdict, score and signal identifiers with their \
 reasons (the scanned path and file name replaced by <file>), and, if available, a summary of the \
-sandbox report (signature names, ATT&CK techniques, network indicators, dropped-file hashes). \
+sandbox report (signature names, ATT&CK techniques, network indicators including HTTP request \
+lines, command lines of processes started in the sandbox, dropped-file hashes). \
 File contents are never sent. The exact data sent is shown and recorded in the local analysis \
 log. The provider may store it according to its own terms. You can revoke this consent at any \
 time."
+            }
+            Self::LocalSandbox => {
+                "OpenAV will EXECUTE each file you submit inside Windows Sandbox, a disposable virtual \
+machine on this PC, and record what it does there for the number of seconds you choose. The file \
+runs with administrator rights inside the sandbox. With the endpoint windows-sandbox:offline the \
+sandbox has no network adapter and nothing leaves this PC; with windows-sandbox:networked the \
+file can reach your network and the internet. The sandbox is closed after every run and its \
+contents are discarded, but a sandbox escape through an unknown vulnerability of Windows cannot \
+be ruled out. Every run and its result are recorded in the local analysis log. You can revoke \
+this consent at any time."
             }
         }
     }
@@ -93,6 +112,7 @@ time."
             Self::CapeLookup => &[Self::CapeLookup, Self::CapeUpload],
             Self::CapeUpload => &[Self::CapeUpload],
             Self::Llm => &[Self::Llm],
+            Self::LocalSandbox => &[Self::LocalSandbox],
         }
     }
 }
@@ -295,6 +315,12 @@ mod tests {
             assert_eq!(s.notice_sha256().len(), 64);
         }
         assert!(Scope::Llm.notice().contains("never sent"));
+        assert!(Scope::LocalSandbox.notice().contains("EXECUTE"));
+        assert!(
+            Scope::LocalSandbox
+                .notice()
+                .contains("windows-sandbox:offline")
+        );
         assert_eq!(Scope::parse("everything"), None);
     }
 }

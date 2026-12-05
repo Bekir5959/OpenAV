@@ -9,7 +9,11 @@
 # 2. Enforce: the same copy fails to start with "Access is denied"; an unchanged copy starts.
 # 3. Fail-open: with no client connected the listed copy starts again and the driver counts
 #    "no client".
-# 4. Unload while a client is connected (D-232): `fltmc unload` must finish (not hang on the
+# 4. Process, registry and frozen-process callbacks (Phase 13 WP 5, D-441), in enforce mode: a
+#    process frozen for the session cannot write a file or start a program; a change to the
+#    filter's service key is denied; a change to the user's Run key is counted; new processes
+#    are asked about at their creation. The driver's counters record each.
+# 5. Unload while a client is connected (D-232): `fltmc unload` must finish (not hang on the
 #    client's port), the client must end, the listed copy starts, and the filter loads again and
 #    serves a new client. The script ends with the filter UNLOADED (uninstall.ps1 handles that).
 # Sessions 1 and 2 must end with exit code 0 (nothing lost). Logs go to -WorkDir.
@@ -65,11 +69,12 @@ function Invoke-Program([string]$Path) {
     return "started:$($p.ExitCode)"
 }
 
-function Start-Listen([string]$Mode, [int]$Seconds, [string]$Name) {
+function Start-Listen([string]$Mode, [int]$Seconds, [string]$Name, [int[]]$Freeze = @()) {
     $out = Join-Path $WorkDir "$Name.jsonl"
     $err = Join-Path $WorkDir "$Name.err"
     $arguments = @('driver', 'listen', '--mode', $Mode, '--for-secs', "$Seconds", '--format', 'jsonl',
         '--hashdb', "`"$hashDb`"")
+    foreach ($id in $Freeze) { $arguments += @('--freeze', "$id") }
     $p = Start-Process -FilePath $AvCli -ArgumentList $arguments -NoNewWindow -PassThru `
         -RedirectStandardOutput $out -RedirectStandardError $err
     # Windows PowerShell 5.1: a process object from Start-Process -PassThru only reports its
@@ -157,7 +162,57 @@ if ($after.denied -lt 1) { throw 'The driver counted no denied mapping.' }
 if ($after.mode -ne 'audit') { throw "The driver did not return to audit mode after the client left (mode $($after.mode))." }
 Write-Output 'OK: fail-open without a client, counters recorded; acceptance steps 2-4 passed.'
 
-# 4. Unload while `driver listen` is connected. A client port that the unload leaves open keeps
+# 4. The WP 5 callbacks in one enforce session.
+# The frozen process waits for a signal file (reading stays allowed), then tries to write a file
+# and to start a program; its exit code says what worked (1: the write, 2: the start).
+$frozenFile = Join-Path $WorkDir 'frozen-write.txt'
+$goFile = Join-Path $WorkDir 'frozen-go.txt'
+$whoami = Join-Path $env:windir 'System32\whoami.exe'
+$victimScript = "`$d = (Get-Date).AddSeconds(240); while (-not (Test-Path '$goFile') -and (Get-Date) -lt `$d) { Start-Sleep -Milliseconds 200 }; " +
+    "`$c = 0; try { [IO.File]::WriteAllText('$frozenFile', 'x'); `$c += 1 } catch { }; " +
+    "try { `$p = Start-Process -FilePath '$whoami' -PassThru -WindowStyle Hidden; `$p.WaitForExit(); `$c += 2 } catch { }; exit `$c"
+$victim = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', $victimScript) `
+    -WindowStyle Hidden -PassThru
+$null = $victim.Handle
+$serviceKey = "HKLM\SYSTEM\CurrentControlSet\Services\$ServiceName"
+$runKey = 'HKCU\Software\Microsoft\Windows\CurrentVersion\Run'
+$before = Get-DriverStats
+$wp5 = Start-Listen 'enforce' 90 'wp5-callbacks' @($victim.Id)
+try {
+    Wait-Connected $wp5
+    Set-Content -Path $goFile -Value 'go'
+    if (-not $victim.WaitForExit(60000)) { throw 'The frozen process did not finish within 60 s.' }
+    $victim.WaitForExit()
+    if ($victim.ExitCode -ne 0) { throw "The frozen process could still act (exit code $($victim.ExitCode); 1: file write, 2: program start)." }
+    if (Test-Path $frozenFile) { throw 'The frozen process wrote its file.' }
+    Write-Output 'OK: a frozen process can neither write a file nor start a program.'
+    $r = Invoke-Checked 'reg.exe' @('add', $serviceKey, '/v', 'OpenAvAcceptance', '/t', 'REG_SZ', '/d', 'x', '/f')
+    if ($r.Code -eq 0) { throw "A change to the filter's service key was allowed: $($r.Output)" }
+    $r = Invoke-Checked 'reg.exe' @('query', $serviceKey, '/v', 'OpenAvAcceptance')
+    if ($r.Code -eq 0) { throw "The denied value exists in the filter's service key: $($r.Output)" }
+    Write-Output "OK: a change to the filter's service key is denied."
+    $r = Invoke-Checked 'reg.exe' @('add', $runKey, '/v', 'OpenAvAcceptance', '/t', 'REG_SZ', '/d', 'x', '/f')
+    if ($r.Code -ne 0) { throw "Writing the Run key failed ($($r.Code)): $($r.Output)" }
+    $r = Invoke-Checked 'reg.exe' @('delete', $runKey, '/v', 'OpenAvAcceptance', '/f')
+    if ($r.Code -ne 0) { throw "Deleting the Run key value failed ($($r.Code)): $($r.Output)" }
+    Write-Output 'OK: the Run key changes are allowed (audited).'
+} finally {
+    if (-not $victim.HasExited) { try { $victim.Kill() } catch { } }
+}
+Stop-Listen $wp5
+$processRequests = @(Get-Requests $wp5.Out | Where-Object { $_.process -eq $true -and $_.path -like '*reg.exe' })
+if ($processRequests.Count -eq 0) { throw 'No process-creation request for reg.exe was recorded.' }
+Write-Output "OK: process creations are asked about ($($processRequests.Count) request(s) for reg.exe)."
+$after = Get-DriverStats
+Write-Output "driver stats after the WP 5 session: $($after | ConvertTo-Json -Compress)"
+if ($after.frozen_denied -le $before.frozen_denied) { throw "The driver counted no denied operation of the frozen process ($($before.frozen_denied) -> $($after.frozen_denied))." }
+if ($after.process_denied -le $before.process_denied) { throw "The driver counted no denied process creation ($($before.process_denied) -> $($after.process_denied))." }
+if ($after.registry_denied -le $before.registry_denied) { throw "The driver counted no denied registry change ($($before.registry_denied) -> $($after.registry_denied))." }
+if ($after.registry_audited -lt $before.registry_audited + 2) { throw "The driver did not count both Run key changes ($($before.registry_audited) -> $($after.registry_audited))." }
+if ($after.frozen_pids -ne 0) { throw "Frozen processes remained after the client left ($($after.frozen_pids))." }
+Write-Output 'OK: the WP 5 callbacks denied and counted as expected.'
+
+# 5. Unload while `driver listen` is connected. A client port that the unload leaves open keeps
 #    the filter from unregistering: the unload would hang or the next load would fail.
 $held = Start-Listen 'audit' 300 'unload-while-connected'
 # Whatever fails below, the client must not outlive this step: a client that keeps its port open

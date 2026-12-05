@@ -5,13 +5,15 @@
 //! The service decodes what a possibly compromised worker writes; the worker decodes the
 //! service's requests. Arbitrary bytes as a frame stream, as request and response bodies and as
 //! a report: never a panic; an accepted response re-encodes to an equal value; an accepted
-//! report passes its validation; an accepted request re-encodes to the same bytes.
+//! report passes its validation; an accepted request re-encodes to the same bytes. `Match`
+//! requests and `Matched` answers (Phase 9.5 WP 0) go through the same decoders; a match report
+//! that passes its validation converts to engine signals without a panic.
 #![no_main]
 
 use av_worker::proto::{
     MAX_RESPONSE, decode_request, decode_response, encode_request, encode_response, read_frame,
 };
-use av_worker::report::WorkerReport;
+use av_worker::report::{MatchReport, WorkerReport};
 use libfuzzer_sys::fuzz_target;
 
 fn check(body: &[u8]) {
@@ -24,6 +26,11 @@ fn check(body: &[u8]) {
     }
     if let Ok(report) = serde_json::from_slice::<WorkerReport>(body) {
         let _ = report.validate();
+    }
+    if let Ok(report) = serde_json::from_slice::<MatchReport>(body)
+        && report.validate().is_ok()
+    {
+        let _ = report.to_signals();
     }
 }
 

@@ -71,6 +71,24 @@ if [ -f Cargo.toml ]; then
   else skip rust-audit "cargo-audit not installed"; fi
   run rust-doc env RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
+  # The desktop app workspace (Phase 12 WP E, D-305): its view models and the web-source guard
+  # on this host, the Tauri shell type-checked for Windows when that target is installed, its
+  # own licence/advisory gates, and the front end's JavaScript syntax.
+  if [ -f ui/Cargo.toml ]; then
+    run ui-fmt cargo fmt --manifest-path ui/Cargo.toml --check -p av-desktop-model -p av-desktop
+    run ui-clippy-model cargo clippy --manifest-path ui/Cargo.toml -p av-desktop-model --all-targets -- -D warnings
+    run ui-test-model cargo test --manifest-path ui/Cargo.toml -p av-desktop-model
+    if rustup target list --installed 2>/dev/null | grep -q x86_64-pc-windows-msvc; then
+      run ui-clippy-windows cargo clippy --manifest-path ui/Cargo.toml --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+    else skip ui-clippy-windows "rust-std for x86_64-pc-windows-msvc not installed"; fi
+    if cargo_has deny; then run ui-deny cargo deny --manifest-path ui/Cargo.toml --config ui/deny.toml check
+    else skip ui-deny "cargo-deny not installed"; fi
+    if cargo_has audit; then run ui-audit sh -c 'cd ui && cargo audit --deny warnings'
+    else skip ui-audit "cargo-audit not installed"; fi
+    if have node; then run ui-js-syntax node --check ui/av-desktop/web/app.js
+    else skip ui-js-syntax "node not installed"; fi
+  fi
+
   # Licence boundary of the RAR worker (D-80): UnRAR is linked into av-rar-worker only, and the
   # worker and its protocol crate depend on no AGPL crate (SPDX evaluation in the test).
   cargo tree -i unrar_sys -e normal,build,dev --target all --prefix none --format '{p}' > "$OUT/unrar-linkage.txt" 2>&1

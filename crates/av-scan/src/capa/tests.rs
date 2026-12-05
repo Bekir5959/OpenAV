@@ -765,3 +765,19 @@ fn deferred_regexes_match_like_checked_ones() {
     }
     assert!(deferred.iter().any(|p| p.test("hello world")));
 }
+
+/// D-447: the bundle is masked in the program and unmasked to exactly the rule files on disk.
+#[test]
+fn bundled_sources_are_the_rule_files() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rules/capa");
+    let sources = CapaRules::bundled_sources();
+    assert!(sources.len() > 100, "{} bundled rule files", sources.len());
+    for (rel, text) in &sources {
+        let on_disk = std::fs::read_to_string(root.join(rel)).unwrap();
+        assert_eq!(text, &on_disk, "{rel}");
+    }
+    for (rel, masked) in bundle::BUNDLED {
+        let on_disk = std::fs::read(root.join(rel)).unwrap();
+        assert_ne!(*masked, on_disk.as_slice(), "{rel} is masked");
+    }
+}
