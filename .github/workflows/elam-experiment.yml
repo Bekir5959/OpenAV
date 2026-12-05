@@ -105,8 +105,11 @@ jobs:
           foreach ($n in 'av-service', 'av-worker', 'av-cli') { Copy-Item (Join-Path $exp "$n.exe") $install }
           $data = Join-Path $env:RUNNER_TEMP 'exp-data'
           & (Join-Path $install 'av-service.exe') install --data-dir $data 2>&1 | Write-Output
-          Start-Sleep -Seconds 5
-          Stop-Service OpenAV -Force -ErrorAction SilentlyContinue
+          $cli = Join-Path $install 'av-cli.exe'
+          $deadline = (Get-Date).AddSeconds(180)
+          do { Start-Sleep -Seconds 2; & $cli service status *> $null } while ($LASTEXITCODE -ne 0 -and (Get-Date) -lt $deadline)
+          & $cli service authorise-stop --reason 'elam experiment' 2>&1 | Write-Output
+          & sc.exe stop OpenAV | Out-Null
           (Get-Service OpenAV).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(60))
           $scm = [Elam]::OpenSCManagerW($null, $null, 0xF003F)
           $svc = [Elam]::OpenServiceW($scm, 'OpenAV', 0xF01FF)
