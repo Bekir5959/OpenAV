@@ -44,6 +44,8 @@ pub enum DriverEvent {
         path: String,
         /// Image or data section.
         image: bool,
+        /// Asked at a process creation (`ExecFlags::PROCESS`, D-441), not at a section creation.
+        process: bool,
         /// What the scan found.
         outcome: ScanOutcome,
         /// The scan's main reason (first signal), if any.
@@ -72,6 +74,7 @@ fn outcome_name(outcome: ScanOutcome) -> &'static str {
     match outcome {
         ScanOutcome::Clean => "clean",
         ScanOutcome::Suspicious => "suspicious",
+        ScanOutcome::Refused => "refused",
         ScanOutcome::Malicious => "malicious",
         ScanOutcome::Failed => "failed",
     }
@@ -104,7 +107,7 @@ pub fn mode_name(mode: Mode) -> &'static str {
 
 /// The statistics as `(name, value)` pairs, in the driver's order.
 #[must_use]
-pub fn stats_fields(stats: &Stats) -> [(&'static str, u64); 10] {
+pub fn stats_fields(stats: &Stats) -> [(&'static str, u64); 14] {
     [
         ("requests", stats.requests),
         ("allowed_verdicts", stats.allowed_verdicts),
@@ -116,6 +119,10 @@ pub fn stats_fields(stats: &Stats) -> [(&'static str, u64); 10] {
         ("busy", stats.busy),
         ("failures", stats.failures),
         ("not_sent", stats.not_sent),
+        ("process_denied", stats.process_denied),
+        ("frozen_denied", stats.frozen_denied),
+        ("registry_denied", stats.registry_denied),
+        ("registry_audited", stats.registry_audited),
     ]
 }
 
@@ -129,6 +136,7 @@ pub fn stats_json(stats: &Stats) -> serde_json::Value {
     }
     map.insert("mode".into(), json!(mode_name(stats.mode)));
     map.insert("protected_pids".into(), json!(stats.protected_pids));
+    map.insert("frozen_pids".into(), json!(stats.frozen_pids));
     serde_json::Value::Object(map)
 }
 
@@ -142,6 +150,7 @@ impl DriverEvent {
                 pid,
                 path,
                 image,
+                process,
                 outcome,
                 reason,
                 duration_ms,
@@ -151,6 +160,7 @@ impl DriverEvent {
                 "pid": pid,
                 "path": path,
                 "section": if *image { "image" } else { "data" },
+                "process": process,
                 "outcome": outcome_name(*outcome),
                 "reason": reason,
                 "duration_ms": duration_ms,
@@ -187,12 +197,17 @@ impl DriverEvent {
                 pid,
                 path,
                 image,
+                process,
                 outcome,
                 reason,
                 duration_ms,
             } => format!(
                 "#{request_id} pid {pid} {} {} -> {}{} ({duration_ms} ms)",
-                if *image { "image" } else { "data" },
+                match (*process, *image) {
+                    (true, _) => "process",
+                    (false, true) => "image",
+                    (false, false) => "data",
+                },
                 crate::display_safe(path),
                 outcome_name(*outcome),
                 reason
@@ -214,9 +229,10 @@ impl DriverEvent {
             ),
             DriverEvent::Stats(stats) => {
                 let mut line = format!(
-                    "driver: mode {} | protected pids {}",
+                    "driver: mode {} | protected pids {} | frozen pids {}",
                     mode_name(stats.mode),
-                    stats.protected_pids
+                    stats.protected_pids,
+                    stats.frozen_pids
                 );
                 for (name, value) in stats_fields(stats) {
                     line.push_str(&format!(" | {name} {value}"));
@@ -249,14 +265,16 @@ pub fn win32_path_for(path: &str) -> String {
 
 /// Maps the requested path to a path this process can open.
 #[cfg(windows)]
-fn local_path(path: &str) -> PathBuf {
+#[must_use]
+pub fn local_path(path: &str) -> PathBuf {
     PathBuf::from(win32_path_for(path))
 }
 
 /// Maps the requested path to a path this process can open (outside Windows the mock driver
 /// sends ordinary paths).
 #[cfg(not(windows))]
-fn local_path(path: &str) -> PathBuf {
+#[must_use]
+pub fn local_path(path: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
@@ -351,6 +369,7 @@ impl ScanService for EngineService {
             pid: request.pid,
             path: nt_path,
             image: request.flags.contains(ExecFlags::IMAGE),
+            process: request.flags.contains(ExecFlags::PROCESS),
             outcome,
             reason,
             duration_ms: record.duration_ms,
@@ -376,7 +395,7 @@ impl ScanService for EngineService {
 }
 
 /// `driver listen` settings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListenOptions {
     /// Driver mode for this session (the driver returns to audit when the client
     /// disconnects, D-203).
@@ -387,6 +406,8 @@ pub struct ListenOptions {
     pub duration: Option<Duration>,
     /// Scan threads.
     pub workers: usize,
+    /// Processes to freeze for the session (D-441).
+    pub freeze: Vec<u64>,
 }
 
 /// What a `driver listen` session did.
@@ -460,6 +481,12 @@ pub fn run_listen(
     };
     let dispatcher = Dispatcher::start(port, service.clone(), config)
         .map_err(|e| format!("cannot start the driver client: {e}"))?;
+    for &pid in &opts.freeze {
+        if let Err(e) = dispatcher.freeze_pid(pid) {
+            let _ = dispatcher.stop();
+            return Err(format!("cannot freeze process {pid}: {e}"));
+        }
+    }
     let started = Instant::now();
     let mut last_stats = None;
     let mut disconnected = false;
@@ -552,8 +579,13 @@ mod tests {
             busy: 0,
             failures: 0,
             not_sent: 0,
+            process_denied: 2,
+            frozen_denied: 3,
+            registry_denied: 4,
+            registry_audited: 5,
             mode: Mode::Enforce,
             protected_pids: 1,
+            frozen_pids: 6,
         }
     }
 
@@ -568,18 +600,21 @@ mod tests {
         std::fs::write(&good, b"hello world\n").unwrap();
         let missing = dir.path().join("gone.exe");
 
+        // The engine exists before the driver sends requests, as in the service: the mock
+        // driver's reply timeout starts when a request is queued.
+        let engine = Arc::new(build_engine(&EngineOptions::default()).unwrap());
         let port = Arc::new(MockPort::new());
         port.set_stats(stats());
         request(&port, 1, &evil);
         request(&port, 2, &good);
         request(&port, 3, &missing);
 
-        let engine = Arc::new(build_engine(&EngineOptions::default()).unwrap());
         let opts = ListenOptions {
             mode: Mode::Enforce,
             block_suspicious: false,
             duration: Some(Duration::from_secs(3)),
             workers: 2,
+            freeze: Vec::new(),
         };
         let mut events = Vec::new();
         let summary =
@@ -648,6 +683,9 @@ mod tests {
         assert_ne!(identity_of(&evil), identity_of(&good));
         assert_ne!(identity_of(&evil), (0, [0; 16]));
 
+        // The engine exists before the driver sends requests, as in the service: the mock
+        // driver's reply timeout starts when a request is queued.
+        let engine = Arc::new(build_engine(&EngineOptions::default()).unwrap());
         let port = Arc::new(MockPort::new());
         port.set_stats(stats());
         // 1: the malicious file was mapped, its name now holds the clean file.
@@ -662,12 +700,12 @@ mod tests {
         // 5: the genuine identity.
         request(&port, 5, &good);
 
-        let engine = Arc::new(build_engine(&EngineOptions::default()).unwrap());
         let opts = ListenOptions {
             mode: Mode::Enforce,
             block_suspicious: false,
             duration: Some(Duration::from_secs(3)),
             workers: 2,
+            freeze: Vec::new(),
         };
         let mut events = Vec::new();
         let summary =
@@ -804,6 +842,7 @@ mod tests {
             block_suspicious: false,
             duration: None,
             workers: 1,
+            freeze: Vec::new(),
         };
         assert!(run_listen(port, engine.clone(), &opts, &mut |_| {}).is_err());
 
@@ -818,6 +857,23 @@ mod tests {
         assert!(summary.disconnected);
         assert_eq!(summary.exit_code(), 3);
         assert_eq!(summary.stats, None);
+    }
+
+    #[test]
+    fn listen_freezes_the_named_processes() {
+        let engine = Arc::new(build_engine(&EngineOptions::default()).unwrap());
+        let port = Arc::new(MockPort::new());
+        let opts = ListenOptions {
+            mode: Mode::Enforce,
+            block_suspicious: false,
+            duration: Some(Duration::from_millis(300)),
+            workers: 1,
+            freeze: vec![4242, 4343],
+        };
+        run_listen(port.clone(), engine, &opts, &mut |_| {}).unwrap();
+        let controls = port.controls();
+        assert!(controls.contains(&av_driver_proto::Control::FreezePid(4242)));
+        assert!(controls.contains(&av_driver_proto::Control::FreezePid(4343)));
     }
 
     #[test]
@@ -843,11 +899,21 @@ mod tests {
     fn stats_render_in_the_driver_order() {
         let s = stats();
         let line = DriverEvent::Stats(s).to_human();
-        assert!(line.starts_with("driver: mode enforce | protected pids 1 | requests 2"));
+        assert!(
+            line.starts_with(
+                "driver: mode enforce | protected pids 1 | frozen pids 6 | requests 2"
+            )
+        );
+        assert!(line.ends_with(
+            "| process_denied 2 | frozen_denied 3 | registry_denied 4 | registry_audited 5"
+        ));
         let json = stats_json(&s);
         assert_eq!(json["type"], "driver_stats");
         assert_eq!(json["blocked_verdicts"], 1);
         assert_eq!(json["mode"], "enforce");
-        assert_eq!(stats_fields(&s).len(), 10);
+        assert_eq!(json["frozen_pids"], 6);
+        assert_eq!(json["process_denied"], 2);
+        assert_eq!(json["registry_audited"], 5);
+        assert_eq!(stats_fields(&s).len(), 14);
     }
 }

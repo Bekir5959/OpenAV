@@ -74,7 +74,7 @@ openav.sys = 1,,
 [Strings]
 ProviderString     = "OpenAV project (test build)"
 ServiceDescription = "OpenAV minifilter (test-signing VM only)"
-ServiceName        = "OpenAV"
+ServiceName        = "OpenAVFilter"
 DriverName         = "openav"
 DiskId1            = "OpenAV driver package"
 DefaultInstance    = "OpenAV Instance"

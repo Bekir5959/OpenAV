@@ -53,6 +53,22 @@ fn undelete_list_and_extract_from_an_image() {
             .contains("never promised")
     );
 
+    // `--out` writes the same list to a new file and nothing to standard output (D-320); an
+    // existing file is never overwritten.
+    let list = dir.path().join("list.jsonl");
+    let list_arg = list.to_str().unwrap();
+    let (code, printed, err) = av_cli(&[
+        "recover", "undelete", "list", "--volume", vol, "--jsonl", "--out", list_arg,
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert!(printed.is_empty(), "{printed}");
+    assert_eq!(std::fs::read_to_string(&list).unwrap(), out);
+    let (code, _, _) = av_cli(&[
+        "recover", "undelete", "list", "--volume", vol, "--jsonl", "--out", list_arg,
+    ]);
+    assert_eq!(code, 3);
+    assert_eq!(std::fs::read_to_string(&list).unwrap(), out);
+
     let to = dir.path().join("thesis.recovered.odt");
     let rec = placed[1].record.to_string();
     let seq = placed[1].sequence.to_string();

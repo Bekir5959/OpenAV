@@ -10,9 +10,6 @@
   "permissions": {
     "deny": [
       "Agent(general-purpose)"
-    ],
-    "ask": [
-      "Agent(fable-solver)"
     ]
   }
 }

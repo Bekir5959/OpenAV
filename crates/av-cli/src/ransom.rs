@@ -40,11 +40,13 @@ impl ScanJudge {
 }
 
 impl ImageJudge for ScanJudge {
-    fn judge(&self, image: &Path) -> ImageFacts {
+    fn judge(&self, image: &Path) -> Option<ImageFacts> {
         let collected = collect_targets(&[image.to_path_buf()]);
-        let mut facts = ImageFacts::default();
+        // No report (the image could not be read or scanned): not judged.
+        let mut judged = None;
         let _ = run_scan(&self.engine, &collected, 1, &mut |record| {
             let Some(r) = &record.report else { return };
+            let facts = judged.insert(ImageFacts::default());
             facts.trusted = matches!(
                 r.reputation_basis,
                 Some(av_core::ReputationBasis::CleanHash | av_core::ReputationBasis::TrustedSigner)
@@ -55,10 +57,12 @@ impl ImageJudge for ScanJudge {
                 .any(|s| s.id.starts_with("SIG-SIGNER-BLOCKLIST") || s.id == "SIG-SIGNER-PUA");
             facts.hash_mismatch = r.signals.iter().any(|s| s.id == "SIG-HASH-MISMATCH");
         });
-        if facts.listed_signer || facts.hash_mismatch {
+        if let Some(facts) = &mut judged
+            && (facts.listed_signer || facts.hash_mismatch)
+        {
             facts.trusted = false;
         }
-        facts
+        judged
     }
 }
 
@@ -79,7 +83,7 @@ pub struct GuardRunOptions {
 /// Start-up failures (state directory, rules, WFP when requested) and sensor failures.
 pub fn run_guard(
     opts: &GuardRunOptions,
-    judge: Box<dyn ImageJudge + Send>,
+    judge: Box<dyn ImageJudge + Send + Sync>,
     stop: &AtomicBool,
     on_record: &mut dyn FnMut(&GuardRecord),
 ) -> Result<GuardSummary, String> {
@@ -104,18 +108,31 @@ fn run_sensor(
     stop: &AtomicBool,
     on_record: &mut dyn FnMut(&GuardRecord),
 ) -> Result<(), String> {
+    use std::cell::RefCell;
     let _ = opts.poll;
     let cfg = av_behavior::EtwConfig {
         max_duration: opts.duration,
         ..av_behavior::EtwConfig::default()
     };
-    av_behavior::win::run_etw_sensor(
+    // Events and the once-a-second tick are delivered on the same thread, one after the
+    // other: the guard and the record sink are shared through `RefCell`s. The tick lets
+    // deferred and drained rollbacks run when no event arrives (Phase 9.5 WP 0).
+    let guard = RefCell::new(guard);
+    let on_record = RefCell::new(on_record);
+    av_behavior::win::run_etw_sensor_ticking(
         &cfg,
         &mut |event| {
-            for r in guard.on_event(&event) {
-                on_record(&r);
+            let records = guard.borrow_mut().on_event(&event);
+            for r in &records {
+                (on_record.borrow_mut())(r);
             }
             true
+        },
+        &mut || {
+            let records = guard.borrow_mut().tick();
+            for r in &records {
+                (on_record.borrow_mut())(r);
+            }
         },
         stop,
     )

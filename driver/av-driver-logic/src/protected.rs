@@ -17,7 +17,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Number of slots: the service, the per-session agents and the worker processes of a few
 /// sessions. A full table is reported to the client, never silently ignored.
-pub const PROTECTED_SLOTS: usize = 16;
+pub const PROTECTED_SLOTS: usize = av_driver_proto::PID_TABLE_SLOTS;
 
 /// Why a PID could not be inserted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
