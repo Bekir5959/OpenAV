@@ -73,6 +73,17 @@ pub fn unprotect_pid(port: &dyn Port, pid: u64) -> Result<(), ControlError> {
     send(port, Control::UnprotectPid(pid))
 }
 
+/// Asks the driver to freeze process `pid` (in enforce mode its file changes and process
+/// creations are denied; Phase 13 WP 5, D-441).
+pub fn freeze_pid(port: &dyn Port, pid: u64) -> Result<(), ControlError> {
+    send(port, Control::FreezePid(pid))
+}
+
+/// Asks the driver to release a frozen process.
+pub fn unfreeze_pid(port: &dyn Port, pid: u64) -> Result<(), ControlError> {
+    send(port, Control::UnfreezePid(pid))
+}
+
 /// Asks the driver to send a `Stats` message (it arrives through `get_message`).
 ///
 /// The call returns when the message was picked up: the driver's message callback sends it and

@@ -59,7 +59,7 @@ mod walk;
 pub use config::{Metrics, PipelineConfig};
 #[cfg(target_os = "linux")]
 pub use inotify::{InotifyConfig, InotifySensor};
-pub use pipeline::{DrainPolicy, Pipeline, PipelineBuilder, PipelineError};
+pub use pipeline::{DrainPolicy, Pipeline, PipelineBuilder, PipelineError, Readiness};
 pub use sensor::{
     EventSender, FnSensor, PipelineStopped, Sensor, SensorError, StopToken, SyntheticSensor,
 };
