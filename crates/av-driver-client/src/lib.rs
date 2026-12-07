@@ -15,6 +15,10 @@
 //! The messages themselves are defined in `av-driver-proto`, which the driver compiles too.
 //! Nothing in this crate loads, installs or starts a driver.
 
+// Crate handles untrusted input (IPC requests and configuration, driver messages): use `get`
+// instead of slice indexing (D-258).
+#![deny(clippy::indexing_slicing)]
+
 pub mod client;
 pub mod dispatch;
 pub mod mock;

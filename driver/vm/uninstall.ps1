@@ -28,7 +28,7 @@ if (Test-FilterLoaded) {
 }
 
 # 2. INF uninstall: stops and deletes the service, deletes the driver file and the service key.
-$r = Invoke-Checked 'rundll32.exe' @('setupapi.dll,InstallHinfSection', 'DefaultUninstall.NTamd64', '132', (Join-Path $Package 'openav.inf'))
+$r = Invoke-Checked 'rundll32.exe' @('setupapi.dll,InstallHinfSection', 'DefaultUninstall.NTamd64', '128', (Join-Path $Package 'openav.inf'))
 Write-Output "INF uninstall finished. $($r.Output)"
 
 # 3. Anything the INF uninstall left behind is removed explicitly and reported.
@@ -41,7 +41,8 @@ if (Test-Path $ServiceKey) {
     Write-Output 'Service key still present; removed.'
 }
 if (Test-Path $DriverFile) {
-    Remove-Item -Force $DriverFile
+    $left = Remove-DriverFile $DriverFile
+    if ($left) { throw $left }
     Write-Output 'Driver file still present; removed.'
 }
 

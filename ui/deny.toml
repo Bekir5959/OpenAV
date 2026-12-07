@@ -1,0 +1,49 @@
+# cargo-deny configuration of the desktop app workspace (ui/Cargo.toml, Phase 12 WP E, D-305):
+# the main deny.toml licence policy (keep the two in sync) for the app's own dependency tree.
+# Run from the repository root: cargo deny --manifest-path ui/Cargo.toml --config ui/deny.toml check
+#
+# Only the Windows target is checked: the Tauri shell is Windows-only (D-304); on Linux only the
+# platform-independent av-desktop-model is built, from crates the main workspace already checks.
+# Tauri's Linux-only GTK/WebKitGTK dependencies appear in the lock file but are never compiled.
+[graph]
+targets = ["x86_64-pc-windows-msvc"]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.93
+unused-allowed-license = "allow"
+# Dependencies only; GPL/AGPL/LGPL stay banned (D-04, D-63).
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "0BSD",
+    "CC0-1.0",
+    "MPL-2.0",
+]
+exceptions = []
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
