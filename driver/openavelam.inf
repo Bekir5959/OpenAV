@@ -1,0 +1,77 @@
+;;; SPDX-License-Identifier: AGPL-3.0-or-later
+;;; SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
+;;;
+;;; OpenAV early-launch anti-malware driver (Phase 13 WP 7, D-446) - TEST-SIGNING VM AND
+;;; DISPOSABLE CI RUNNER ONLY.
+;;;
+;;; A primitive driver package (DefaultInstall). The service OpenAVElam is boot start in the
+;;; Early-Launch group, so the boot loader starts it before every other boot-start driver at the
+;;; next boot. It answers "unknown" for every boot driver (never refuses one) and writes one System
+;;; log record per boot driver (source OpenAVElam, events 3 and 4). Its MSElamCertInfoID resource
+;;; names the certificate of av-service.exe for the anti-malware protected service
+;;; (av-service install --protected). Take a VM snapshot before installing it (docs/VM_SETUP.md).
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderString%
+DriverVer   = 12/05/2026,0.0.1.0
+CatalogFile = openavelam.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+OpenAvElam.CopyDriverFiles = 12        ; %windir%\system32\drivers
+OpenAvElam.DelDriverFiles  = 12        ; %windir%\system32\drivers
+
+[DefaultInstall.NTamd64]
+OptionDesc = %ServiceDescription%
+CopyFiles  = OpenAvElam.CopyDriverFiles
+AddReg     = OpenAvElam.EventLog
+
+[DefaultInstall.NTamd64.Services]
+AddService = %ServiceName%,,OpenAvElam.Service
+
+[DefaultUninstall.NTamd64]
+LegacyUninstall = 1
+DelFiles        = OpenAvElam.DelDriverFiles
+DelReg          = OpenAvElam.DelRegistry
+
+[DefaultUninstall.NTamd64.Services]
+DelService = %ServiceName%,0x200       ; SPSVCINST_STOPSERVICE: stop before deleting
+
+[OpenAvElam.Service]
+DisplayName    = %ServiceName%
+Description    = %ServiceDescription%
+ServiceBinary  = %12%\%DriverName%.sys
+ServiceType    = 1                     ; SERVICE_KERNEL_DRIVER
+StartType      = 0                     ; SERVICE_BOOT_START
+ErrorControl   = 1                     ; SERVICE_ERROR_NORMAL
+LoadOrderGroup = "Early-Launch"
+
+[OpenAvElam.EventLog]
+HKLM,"SYSTEM\CurrentControlSet\Services\EventLog\System\%ServiceName%","EventMessageFile",0x00020000,"%%SystemRoot%%\System32\IoLogMsg.dll"
+HKLM,"SYSTEM\CurrentControlSet\Services\EventLog\System\%ServiceName%","TypesSupported",0x00010001,7
+
+[OpenAvElam.DelRegistry]
+HKLM,"SYSTEM\CurrentControlSet\Services\EventLog\System\%ServiceName%"
+HKLM,"SYSTEM\CurrentControlSet\Services\%ServiceName%"
+
+[OpenAvElam.CopyDriverFiles]
+%DriverName%.sys
+
+[OpenAvElam.DelDriverFiles]
+%DriverName%.sys
+
+[SourceDisksFiles]
+openavelam.sys = 1,,
+
+[SourceDisksNames]
+1 = %DiskId1%,,,
+
+[Strings]
+ProviderString     = "OpenAV project (test build)"
+ServiceDescription = "OpenAV early-launch anti-malware driver (test-signing VM only)"
+ServiceName        = "OpenAVElam"
+DriverName         = "openavelam"
+DiskId1            = "OpenAV ELAM driver package"

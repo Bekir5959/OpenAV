@@ -35,6 +35,8 @@ toml.workspace = true
 # Phase 10 minifilter client (`driver status|listen`, PHASE10_PLAN WP B2).
 av-driver-client = { path = "../av-driver-client" }
 av-driver-proto = { path = "../av-driver-proto", features = ["std"] }
+# Network telemetry sub-phase (docs/NETWORK_PLAN.md): `net pcap|lists|watch|contain|exposure`.
+av-net = { path = "../av-net" }
 serde.workspace = true
 serde_json.workspace = true
 clap = { version = "4.5", features = ["derive"] }

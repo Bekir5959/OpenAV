@@ -471,3 +471,25 @@ elsewhere instead); (3) update the commit in `THIRD_PARTY.md` and `REUSE.toml`; 
 explaining the difference in the commit message; (5) run the System32 calibration (0 Malicious,
 0 Suspicious must hold; review the capability histogram). Own capability rules (not shipped
 today) use the same format and are tested like the tests in `crates/av-scan/tests/capabilities.rs`.
+
+## 10. Imported third-party rules and lists (`thirdparty_*`, D-284)
+
+`tools/rules-import/import_rules.py` turns third-party detection data into the formats above. It
+fetches nothing itself:
+
+```sh
+git clone --depth 1 https://github.com/reversinglabs/reversinglabs-yara-rules rl     # MIT
+git clone --depth 1 https://github.com/Neo23x0/signature-base sb                     # DRL 1.1
+curl -o ipblocklist.txt https://feodotracker.abuse.ch/downloads/ipblocklist.txt      # CC0
+curl -o ja3.csv https://sslbl.abuse.ch/blacklist/ja3_fingerprints.csv                # CC0
+python3 -I tools/rules-import/import_rules.py --reversinglabs rl --signature-base sb \
+    --feodo ipblocklist.txt --ja3 ja3.csv --out . --drop tools/rules-import/drop.txt
+```
+
+What the tool does:
+- **Meta:** every imported YARA rule keeps its original meta and gets the six OpenAV fields appended: `id` = `RL-<name>`, `SB-<name>` or `SB-HASH-<digest>`, plus verdict, confidence, score, ATT&CK and description. The description names the rule's author, source, licence and file. The verdict mapping is in D-284.
+- **Licences:** a rule is taken only if its own `license` meta is empty or one of the accepted permissive licences (DRL 1.1, MIT, CC BY 4.0, OGL v3).
+- **Global rules** are left out.
+- **`drop.txt`:** lists rules that YARA-X cannot compile (external variables such as `filename`), plus duplicates of the project's own EICAR rule.
+- **Updating:** after an update, compile and scan with `cargo test -p av-scan yara`. The System32 false-positive calibration of the full CI decides whether the update can be kept. A false positive goes into `drop.txt` with a comment.
+- **Never imported:** sources whose terms do not allow redistribution (see D-284).
