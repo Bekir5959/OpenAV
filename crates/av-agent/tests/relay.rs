@@ -152,3 +152,37 @@ fn agent_reports_an_untrusted_server_and_sends_nothing() {
     assert_no_request_received(&common::records(&core));
     running.stop();
 }
+
+/// The tray's status poll (Phase 12, `fetch_status`) against the real service, and the model it
+/// feeds: a verified status, an impostor endpoint reported as untrusted.
+#[test]
+fn tray_status_poll_reads_the_verified_service() {
+    use av_agent::ui::{Health, Model, StatusError};
+    let inst = Install::new();
+    let (core, running) = start(&inst);
+    let target = av_agent::Target {
+        endpoint: inst.endpoint.clone(),
+        server: me(),
+    };
+    let status = av_agent::fetch_status(&target).unwrap();
+    assert_eq!(status.pid, std::process::id());
+    let mut model = Model::new();
+    let now = std::time::Instant::now();
+    assert!(model.on_status(Ok(status), now).is_none());
+    assert!(
+        matches!(model.health(), Health::Protected | Health::Degraded(_)),
+        "{:?}",
+        model.health()
+    );
+
+    let impostor = av_agent::Target {
+        endpoint: inst.endpoint.clone(),
+        server: inst.worker.clone(),
+    };
+    let e = av_agent::fetch_status(&impostor).unwrap_err();
+    assert!(matches!(e, StatusError::Untrusted(_)), "{e:?}");
+    assert!(model.on_status(Err(e), now).is_some());
+    assert!(matches!(model.health(), Health::Untrusted(_)));
+    assert_no_request_received(&common::records(&core));
+    running.stop();
+}

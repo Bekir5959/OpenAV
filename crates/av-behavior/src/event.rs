@@ -167,6 +167,11 @@ pub enum EventSource {
     Snapshot,
     /// Synthetic events (tests, replays).
     Synthetic,
+    /// An early copy of a `ProcessStart` the ETW sensor still holds back for ordering
+    /// (`EtwConfig::early_starts`, D-456): out of order, and the ordered event follows. Only
+    /// consumers that asked for early starts receive it; it must not go through code that
+    /// expects ordered events.
+    Early,
 }
 
 /// One normalized behaviour event.
