@@ -31,7 +31,7 @@ use av_flt_sys::{
 };
 
 use crate::filter::nt_success;
-use crate::protect::PROTECTED;
+use crate::protect::{FROZEN, PROTECTED};
 use crate::state;
 
 /// The policy mode (default `Audit`).
@@ -177,7 +177,7 @@ unsafe extern "C" fn connect_notify(
 }
 
 /// Closes the client port, if one is open, and resets the client state (no client, empty
-/// protected table, default mode). Used by the disconnect callback and by the unload, which must
+/// protected and frozen tables, default mode). Used by the disconnect callback and by the unload, which must
 /// not leave a connected client's port open (D-232). Idempotent by our own state
 /// ([`CLIENT_PORT_OPEN`]): only the call that takes the flag closes the port, so
 /// `FltCloseClientPort` is never called for a port variable that is null or already closed (the
@@ -198,6 +198,9 @@ pub fn disconnect_client() {
     }
     let _ = CLIENT.disconnect();
     PROTECTED.clear();
+    // The default mode never denies a frozen process; a new client freezes again what it still
+    // holds convicted.
+    FROZEN.clear();
     MODE.set(Mode::DEFAULT);
 }
 
@@ -238,6 +241,7 @@ unsafe extern "C" fn message_notify(
         client: &CLIENT,
         mode: &MODE,
         protected: &PROTECTED,
+        frozen: &FROZEN,
     };
     match handle(captured.bytes(), sender, targets) {
         ControlResult::Done => OPENAV_STATUS_SUCCESS,
@@ -256,12 +260,14 @@ fn send_stats() -> NTSTATUS {
     if filter.is_null() {
         return OPENAV_STATUS_INVALID_PARAMETER;
     }
-    let wire = STATS.snapshot().to_wire(MODE.get(), PROTECTED.len());
+    let wire = STATS
+        .snapshot()
+        .to_wire(MODE.get(), PROTECTED.len(), FROZEN.len());
     let mut message = [0u8; STATS_LEN];
     let Ok(len) = encode_stats(&mut message, &wire) else {
         return OPENAV_STATUS_INVALID_PARAMETER;
     };
-    #[allow(clippy::cast_possible_truncation)] // STATS_LEN = 104
+    #[allow(clippy::cast_possible_truncation)] // STATS_LEN = 136
     let len = len as u32;
     let mut timeout = _LARGE_INTEGER {
         QuadPart: relative_timeout_100ns(STATS_SEND_TIMEOUT_MS),

@@ -97,6 +97,19 @@ fn start_armed(core: &ServiceCore, dir: &Path) -> (host::Running, u64) {
     wait_rt(core, Duration::from_secs(30), "real-time start", || {
         records(core).iter().any(|r| r.kind == "realtime.started")
     });
+    // "Started" is written once every sensor is armed (audit M-42, Phase 9.5 WP 1).
+    let started = records(core)
+        .into_iter()
+        .find(|r| r.kind == "realtime.started")
+        .unwrap();
+    assert_ne!(started.fields["sensors"], "0", "{started:?}");
+    let status = core.status();
+    let rt = status
+        .components
+        .iter()
+        .find(|c| c.name == "realtime")
+        .expect("the realtime component");
+    assert_eq!(rt.state, "running", "{rt:?}");
     let probe = dir.join("armed-probe.txt");
     let mut n = 0u32;
     let mut next_write = Instant::now();

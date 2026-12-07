@@ -264,15 +264,10 @@ pub fn platform_sensors(
         sensors.push(Box::new(win::DeviceSensor::new(move |sink, stop| {
             // Every arrival goes to the pipeline first (it walks the volume), then its root is
             // listed for the USB heuristics on this sensor thread. Listing only reads.
-            let mut tee = av_device::FnSink(|event: av_core::ChangeEvent| {
-                let arrived =
-                    (event.reason == av_core::ChangeReason::VolumeArrived).then(|| event.clone());
-                let delivered = sink.emit(event);
-                if let Some(event) = arrived {
-                    inspector.observe(&event);
-                }
-                delivered
-            });
+            let mut tee = win::Tee {
+                sink,
+                inspect: |event: &av_core::ChangeEvent| inspector.observe(event),
+            };
             av_device::run_device_arrival(&cfg, &mut tee, stop).map(|_| ())
         })));
     }
@@ -300,7 +295,7 @@ mod win {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
-    use av_device::{EventSink, FnSink};
+    use av_device::EventSink;
     use av_rt::{EventSender, Sensor, SensorError, StopToken};
 
     type RunFn = Box<
@@ -309,6 +304,42 @@ mod win {
 
     pub(super) struct DeviceSensor {
         run: RunFn,
+    }
+
+    /// Hands the sensor's events and its armed notice to the pipeline.
+    struct Relay<'a>(&'a EventSender);
+
+    impl EventSink for Relay<'_> {
+        fn emit(&mut self, event: av_core::ChangeEvent) -> bool {
+            self.0.send(event).is_ok()
+        }
+
+        fn armed(&mut self) {
+            self.0.armed();
+        }
+    }
+
+    /// Hands every event to the pipeline and then each volume arrival to `inspect`; the
+    /// armed notice goes through.
+    pub(super) struct Tee<'a, F> {
+        pub(super) sink: &'a mut dyn EventSink,
+        pub(super) inspect: F,
+    }
+
+    impl<F: FnMut(&av_core::ChangeEvent)> EventSink for Tee<'_, F> {
+        fn emit(&mut self, event: av_core::ChangeEvent) -> bool {
+            let arrived =
+                (event.reason == av_core::ChangeReason::VolumeArrived).then(|| event.clone());
+            let delivered = self.sink.emit(event);
+            if let Some(event) = arrived {
+                (self.inspect)(&event);
+            }
+            delivered
+        }
+
+        fn armed(&mut self) {
+            self.sink.armed();
+        }
     }
 
     impl DeviceSensor {
@@ -341,7 +372,7 @@ mod win {
                     })
                     .map_err(|e| SensorError::io("cannot start the stop relay thread", e))?
             };
-            let mut sink = FnSink(|event| tx.send(event).is_ok());
+            let mut sink = Relay(&tx);
             let result = (self.run)(&mut sink, &flag);
             done.store(true, Ordering::Release);
             // A panicking relay thread changes nothing about the sensor's own result.

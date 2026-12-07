@@ -29,6 +29,7 @@ pub mod driver;
 pub mod fuzzy;
 pub mod hashdb;
 pub mod memscan;
+pub mod net;
 pub mod quarantine;
 pub mod ransom;
 pub mod recover;
@@ -36,6 +37,7 @@ pub mod remote;
 pub mod service;
 pub mod volume;
 pub mod watch;
+pub mod wsb;
 
 /// JSON report schema version.
 ///
@@ -64,6 +66,10 @@ pub struct EngineOptions {
     pub icon_references: Option<PathBuf>,
     /// Scan limits.
     pub limits: ScanLimits,
+    /// The fast execute-time profile of the driver dispatcher (Phase 9.5 WP C): hashes,
+    /// signers, YARA and ML; no emulation, capability rules, fuzzy families or icon matching
+    /// (the deep scan follows as a late result).
+    pub exec_profile: bool,
 }
 
 impl Default for EngineOptions {
@@ -77,6 +83,7 @@ impl Default for EngineOptions {
             fuzzy_families: None,
             icon_references: None,
             limits: ScanLimits::default(),
+            exec_profile: false,
         }
     }
 }
@@ -151,7 +158,13 @@ pub fn build_engine_with_ml(opts: &EngineOptions, ml: Option<MlModels>) -> Resul
         }
         sources.extend(found);
     }
-    let rules = RuleSet::compile(&sources).map_err(|e| e.to_string())?;
+    // The built-in set alone is compiled once per process (RuleSet::builtin).
+    let rules = if opts.builtin_rules && opts.rule_dirs.is_empty() {
+        RuleSet::builtin()
+    } else {
+        RuleSet::compile(&sources)
+    }
+    .map_err(|e| e.to_string())?;
     if rules.is_empty() {
         return Err("the rule set is empty; refusing to scan without YARA rules".to_string());
     }
@@ -163,7 +176,7 @@ pub fn build_engine_with_ml(opts: &EngineOptions, ml: Option<MlModels>) -> Resul
         None => HashDb::new(),
         Some(p) => load_hashdb(p, DbKind::Clean, "clean-hash list")?,
     };
-    let config = EngineConfig {
+    let mut config = EngineConfig {
         limits: opts.limits.clone(),
         signers: load_signers(opts.signers.as_deref())?,
         // RAR containers go to `av-rar-worker` next to this executable, never one found on PATH
@@ -188,6 +201,12 @@ pub fn build_engine_with_ml(opts: &EngineOptions, ml: Option<MlModels>) -> Resul
         }),
         ..EngineConfig::default()
     };
+    if opts.exec_profile {
+        config.emulation = None;
+        config.capabilities = EngineConfig::default().capabilities;
+        config.fuzzy_families = EngineConfig::default().fuzzy_families;
+        config.icon_references = EngineConfig::default().icon_references;
+    }
     // The OS trust provider is never replaced here (D-64, decision §6.7).
     Engine::new(config, rules, hashdb)
         .map(|engine| engine.with_clean_hashdb(clean))
