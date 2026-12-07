@@ -154,7 +154,7 @@ fn clean(s: &str, max: usize) -> String {
 #[must_use]
 pub fn redact(text: &str, path: Option<&str>) -> String {
     let Some(path) = path.filter(|p| !p.is_empty()) else {
-        return text.to_string();
+        return redact_paths(text);
     };
     let mut out = text.replace(path, "<file>");
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
@@ -163,6 +163,33 @@ pub fn redact(text: &str, path: Option<&str>) -> String {
         let stem = name.split('.').next().unwrap_or(name);
         if stem.chars().count() >= 4 {
             out = out.replace(stem, "<file>");
+        }
+    }
+    redact_paths(&out)
+}
+
+/// Replaces every path-like token (other paths than the scanned file's: archive members,
+/// embedded objects, directories) with `<path>` (D-258). A token is path-like when it contains
+/// a backslash, starts with `/` and has a second `/`, or names a member after a `/`
+/// (`a.zip/x.exe`).
+fn redact_paths(text: &str) -> String {
+    let path_like = |token: &str| {
+        let t = token.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | ',' | ';' | ':'));
+        t.contains('\\')
+            || (t.starts_with('/') && t.get(1..).is_some_and(|r| r.contains('/')))
+            || t.split_once('/').is_some_and(|(a, b)| {
+                !a.is_empty() && b.contains('.') && !b.starts_with('.') && a.contains('.')
+            })
+    };
+    let mut out = String::with_capacity(text.len());
+    for (i, token) in text.split(' ').enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        if token != "<file>" && path_like(token) {
+            out.push_str("<path>");
+        } else {
+            out.push_str(token);
         }
     }
     out
@@ -380,5 +407,26 @@ mod tests {
             "short stems are kept to avoid mangling text"
         );
         assert_eq!(redact("same", None), "same");
+    }
+
+    #[test]
+    fn other_paths_are_redacted_too() {
+        assert_eq!(
+            redact(r"member C:\Users\x\secret.doc in <file>", Some("/t/a.zip")),
+            "member <path> in <file>"
+        );
+        assert_eq!(
+            redact("in /home/user/docs/plan.txt now", None),
+            "in <path> now"
+        );
+        assert_eq!(
+            redact("child report.zip/inner.exe found", None),
+            "child <path> found"
+        );
+        // Ordinary reasons are left alone.
+        assert_eq!(
+            redact("score 3/5 for T1059.001 at 0x1000", None),
+            "score 3/5 for T1059.001 at 0x1000"
+        );
     }
 }

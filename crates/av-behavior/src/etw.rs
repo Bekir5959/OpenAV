@@ -49,6 +49,11 @@ pub struct EtwConfig {
     pub channel_capacity: usize,
     /// How long records are held for reordering and start merging.
     pub reorder_holdback: Duration,
+    /// Also deliver every process start as soon as both of its parts have arrived, as an
+    /// extra event with [`EventSource::Early`], ahead of the ordered event (which still follows
+    /// after the holdback). For consumers that must act on a process start within the
+    /// holdback (D-456); off by default.
+    pub early_starts: bool,
     /// Emit a `Snapshot` `ProcessStart` for every process running at start.
     pub snapshot: bool,
     /// Normalizer bounds.
@@ -62,6 +67,7 @@ impl Default for EtwConfig {
             max_duration: None,
             channel_capacity: 65_536,
             reorder_holdback: Duration::from_secs(3),
+            early_starts: false,
             snapshot: true,
             limits: NormalizerLimits::default(),
         }
@@ -532,6 +538,9 @@ pub struct Normalizer {
     /// Recently released starts: pid → (time, had kernel part, had proc part).
     released_starts: BoundedMap<u32, (u64, bool, bool)>,
     pids: BoundedMap<u32, u64>,
+    /// With early starts on: pid → start time of the processes announced early, so an early
+    /// start can name a parent whose own ordered start is still held back.
+    early: Option<BoundedMap<u32, u64>>,
     files: BoundedMap<u64, String>,
     keys: BoundedMap<u64, String>,
     renames: BoundedMap<u64, PendingRename>,
@@ -573,6 +582,7 @@ impl Normalizer {
             open_starts: HashMap::new(),
             released_starts: BoundedMap::new(4096),
             pids: BoundedMap::new(limits.max_processes),
+            early: None,
             files: BoundedMap::new(limits.max_file_objects),
             keys: BoundedMap::new(limits.max_registry_keys),
             renames: BoundedMap::new(limits.max_pending_renames),
@@ -591,6 +601,16 @@ impl Normalizer {
     #[must_use]
     pub fn with_value_reader(mut self, reader: ValueReader) -> Self {
         self.value_reader = Some(reader);
+        self
+    }
+
+    /// Also emits every process start as soon as both of its parts have arrived, as an extra
+    /// event with [`EventSource::Early`] (see [`EtwConfig::early_starts`]). The ordered stream
+    /// is unchanged: the same start is released again, in order, after the holdback. An early
+    /// start names no creator, and a start of which only one part arrives has no early copy.
+    #[must_use]
+    pub fn with_early_starts(mut self) -> Self {
+        self.early = Some(BoundedMap::new(self.limits.max_processes));
         self
     }
 
@@ -615,10 +635,10 @@ impl Normalizer {
         }
         match raw.kind {
             RawKind::KernelStart(k) => {
-                self.push_start(raw.time, raw.pid, raw.thread_id, Some(k), None);
+                self.push_start(raw.time, raw.pid, raw.thread_id, Some(k), None, out);
             }
             RawKind::ProcStart(p) => {
-                self.push_start(raw.time, raw.pid, raw.thread_id, None, Some(p));
+                self.push_start(raw.time, raw.pid, raw.thread_id, None, Some(p), out);
             }
             kind => {
                 let key = self.next_key(raw.time);
@@ -696,6 +716,7 @@ impl Normalizer {
         thread_id: Option<u32>,
         kernel: Option<KernelStart>,
         proc_part: Option<ProcStart>,
+        out: &mut Vec<Event>,
     ) {
         // Merge with an open start of the same pid that lacks this part.
         if let Some(key) = self.open_starts.get(&pid).copied()
@@ -709,11 +730,13 @@ impl Normalizer {
             if kernel.is_some() && k.is_none() {
                 *k = kernel;
                 self.open_starts.remove(&pid);
+                self.early_start(key, out);
                 return;
             }
             if proc_part.is_some() && p.is_none() {
                 *p = proc_part;
                 self.open_starts.remove(&pid);
+                self.early_start(key, out);
                 return;
             }
         }
@@ -737,6 +760,65 @@ impl Normalizer {
             },
         );
         self.open_starts.insert(pid, key);
+    }
+
+    /// The early copy of the complete start buffered under `key` (see
+    /// [`Self::with_early_starts`]). It changes nothing the ordered stream depends on.
+    fn early_start(&mut self, key: (u64, u64), out: &mut Vec<Event>) {
+        let Some(early) = self.early.as_mut() else {
+            return;
+        };
+        let Some(Slot::Start {
+            pid,
+            thread_id,
+            kernel: Some(k),
+            proc_part: Some(p),
+        }) = self.buffer.get(&key)
+        else {
+            return;
+        };
+        let start_time = if p.create_time == 0 {
+            key.0
+        } else {
+            p.create_time
+        };
+        // The parent as announced early or released in order, whichever is the newest owner of
+        // the pid that started before this process (as `reference_at`).
+        let parent_start = [early.get(&k.parent_pid), self.pids.get(&k.parent_pid)]
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|s| *s <= start_time)
+            .max()
+            .unwrap_or(0);
+        let event = Event {
+            time: key.0,
+            process: ProcessKey {
+                pid: *pid,
+                start_time,
+            },
+            thread_id: *thread_id,
+            kind: EventKind::ProcessStart {
+                parent: ProcessKey {
+                    pid: k.parent_pid,
+                    start_time: parent_start,
+                },
+                image: if p.image.is_empty() {
+                    k.image_file_name.clone()
+                } else {
+                    p.image.clone()
+                },
+                command_line: k.command_line.clone(),
+                command_line_truncated: k.command_line_truncated,
+                integrity: p.integrity,
+                session_id: k.session_id.or(p.session_id),
+                user_sid: k.user_sid.clone(),
+                creator: None,
+            },
+            source: EventSource::Early,
+        };
+        early.insert(*pid, start_time);
+        out.push(event);
     }
 
     fn pop_first(&mut self, out: &mut Vec<Event>) {
@@ -1186,6 +1268,80 @@ mod tests {
         }
         n.finish(&mut out);
         out
+    }
+
+    /// D-456: with early starts on, a complete start is delivered at once with its parent
+    /// (itself still held back) and again, unchanged, in the ordered stream; off, never.
+    #[test]
+    fn complete_starts_are_also_delivered_early_when_asked() {
+        let records = || {
+            vec![
+                raw(100 * S + 1, 20, kstart(10, "av-sim.exe", "av-sim x")),
+                raw(
+                    100 * S + 2,
+                    20,
+                    pstart(10, 10, 100 * S, r"\Device\X\av-sim.exe"),
+                ),
+                raw(
+                    100 * S + 9,
+                    30,
+                    pstart(20, 20, 100 * S + 8, r"\Device\X\vssadmin.exe"),
+                ),
+                raw(
+                    100 * S + 9,
+                    30,
+                    kstart(20, "vssadmin.exe", "vssadmin delete shadows"),
+                ),
+                // One part only: no early copy.
+                raw(100 * S + 9, 40, kstart(20, "cmd.exe", "cmd")),
+            ]
+        };
+        let mut n = norm().with_early_starts();
+        let mut early = Vec::new();
+        for r in records() {
+            n.push(r, &mut early);
+        }
+        assert_eq!(early.len(), 2, "{early:#?}");
+        assert!(early.iter().all(|e| e.source == EventSource::Early));
+        assert_eq!(n.buffered(), 3);
+        let mut ordered = Vec::new();
+        n.drain(u64::MAX, &mut ordered);
+        assert_eq!(ordered.len(), 3, "{ordered:#?}");
+        for (e, o) in early.iter().zip(&ordered) {
+            assert_eq!(o.source, EventSource::Etw);
+            assert_eq!(
+                Event {
+                    source: EventSource::Etw,
+                    ..e.clone()
+                },
+                *o
+            );
+        }
+        let EventKind::ProcessStart {
+            parent,
+            command_line,
+            integrity,
+            ..
+        } = &early[1].kind
+        else {
+            panic!("{early:?}")
+        };
+        assert_eq!(
+            *parent,
+            ProcessKey {
+                pid: 20,
+                start_time: 100 * S
+            }
+        );
+        assert_eq!(command_line, "vssadmin delete shadows");
+        assert_eq!(*integrity, Some(Integrity::Medium));
+
+        let mut n = norm();
+        let mut out = Vec::new();
+        for r in records() {
+            n.push(r, &mut out);
+        }
+        assert!(out.is_empty(), "{out:#?}");
     }
 
     #[test]

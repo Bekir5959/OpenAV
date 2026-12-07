@@ -1,0 +1,26 @@
+[package]
+name = "av-elam"
+description = "OpenAV early-launch anti-malware (ELAM) driver: reports every boot-start driver; carries the certificate hash of the protected service; test-signing VM only"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# The kernel image; the CI job copies the produced av_elam.dll to openavelam.sys (D-446).
+crate-type = ["cdylib"]
+# No host test harness: the decision logic is tested in av-driver-logic (module `elam`).
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+av-driver-logic.workspace = true
+av-flt-sys.workspace = true
+
+[build-dependencies]
+wdk-build.workspace = true
+
+[lints]
+workspace = true

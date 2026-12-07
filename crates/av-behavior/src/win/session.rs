@@ -10,9 +10,9 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::Diagnostics::Etw::{
     CONTROLTRACE_HANDLE, ControlTraceW, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-    EVENT_TRACE_CONTROL_QUERY, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_FLAG_PROCESS,
-    EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, EVENT_TRACE_SYSTEM_LOGGER_MODE,
-    EnableTraceEx2, StartTraceW, WNODE_FLAG_TRACED_GUID,
+    EVENT_TRACE_CONTROL_FLUSH, EVENT_TRACE_CONTROL_QUERY, EVENT_TRACE_CONTROL_STOP,
+    EVENT_TRACE_FLAG_PROCESS, EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE,
+    EVENT_TRACE_SYSTEM_LOGGER_MODE, EnableTraceEx2, StartTraceW, WNODE_FLAG_TRACED_GUID,
 };
 use windows_sys::core::GUID;
 
@@ -182,6 +182,26 @@ impl Session {
             events_lost: b.props.EventsLost,
             realtime_buffers_lost: b.props.RealTimeBuffersLost,
         })
+    }
+
+    /// Hands the session's partly filled buffers to its consumer now instead of at the next
+    /// `FlushTimer` period (1 s), for [`crate::EtwConfig::early_starts`] (D-458).
+    pub(super) fn flush(&self) -> Result<(), EtwError> {
+        let mut b = props_buf();
+        // SAFETY: as in `query`.
+        let rc = unsafe {
+            ControlTraceW(
+                self.handle,
+                ptr::null(),
+                &raw mut b.props,
+                EVENT_TRACE_CONTROL_FLUSH,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(win32("ControlTraceW(flush)", rc))
+        }
     }
 
     /// Stops the session (idempotent). A session that is already gone counts as stopped.

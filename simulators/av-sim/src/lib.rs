@@ -160,8 +160,36 @@ pub struct Invocation {
 }
 
 /// Usage text.
-pub const USAGE: &str = "usage: av-sim <office-child|shadow-list|shadow-delete-dryrun|run-key|encoded-ps|rename-burst|certutil-dryrun|mem-decrypt|raw-disk|driver-service|usb-autorun|smb-fanout|remote-service-dryrun|hidden-share-write> --i-am-in-a-vm --dir <TEST-DIR> [--undo]\n\
+pub const USAGE: &str = "usage: av-sim <office-child|shadow-list|shadow-delete-dryrun|run-key|encoded-ps|rename-burst|certutil-dryrun|mem-decrypt|raw-disk|driver-service|usb-autorun|smb-fanout|remote-service-dryrun|hidden-share-write> --i-am-in-a-vm --dir <TEST-DIR> [--undo] [--repeat N]\n\
 Harmless behaviour simulators for testing the behaviour engine. Run only in a disposable VM.";
+
+/// Most runs `--repeat` allows.
+pub const MAX_REPEAT: u32 = 60;
+
+/// Takes `--repeat N` (1..=[`MAX_REPEAT`], default 1) out of `args`: the simulator then runs
+/// `N` times, one second apart, printing a line after each run. A test sees from the lines how
+/// far a simulator got before a response stopped it (Phase 13 WP 3: the guard stops an
+/// elevated unknown program at its first shadow-copy deletion).
+///
+/// # Errors
+/// A usage message for a missing or out-of-range count.
+pub fn split_repeat(args: Vec<String>) -> Result<(Vec<String>, u32), String> {
+    let mut rest = Vec::with_capacity(args.len());
+    let mut repeat = 1;
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        if a == "--repeat" {
+            repeat = it
+                .next()
+                .and_then(|n| n.parse::<u32>().ok())
+                .filter(|n| (1..=MAX_REPEAT).contains(n))
+                .ok_or_else(|| format!("--repeat needs a count from 1 to {MAX_REPEAT}"))?;
+        } else {
+            rest.push(a);
+        }
+    }
+    Ok((rest, repeat))
+}
 
 /// Parses the arguments (without the program name). Requires `--i-am-in-a-vm` and `--dir`.
 ///
@@ -917,6 +945,31 @@ mod tests {
             undo: true,
         };
         assert!(run(&inv).unwrap().contains("nothing to undo"));
+    }
+
+    #[test]
+    fn repeat_is_taken_out_of_the_arguments() {
+        let args = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            split_repeat(args(&[
+                "shadow-delete-dryrun",
+                "--repeat",
+                "5",
+                "--dir",
+                "d"
+            ]))
+            .unwrap(),
+            (args(&["shadow-delete-dryrun", "--dir", "d"]), 5)
+        );
+        assert_eq!(split_repeat(args(&["x"])).unwrap(), (args(&["x"]), 1));
+        for bad in [
+            &["--repeat"][..],
+            &["--repeat", "0"],
+            &["--repeat", "61"],
+            &["--repeat", "x"],
+        ] {
+            assert!(split_repeat(args(bad)).is_err(), "{bad:?}");
+        }
     }
 
     #[cfg(not(windows))]

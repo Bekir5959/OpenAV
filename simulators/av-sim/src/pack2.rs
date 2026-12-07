@@ -202,8 +202,8 @@ mod win {
     use std::time::Instant;
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_FILE_NOT_FOUND, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL,
-        INVALID_HANDLE_VALUE, LUID, LocalFree,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, GENERIC_READ, GENERIC_WRITE,
+        HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LUID, LocalFree,
     };
     use windows_sys::Win32::NetworkManagement::WNet::WNetCancelConnection2W;
     use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
@@ -214,7 +214,7 @@ mod win {
     use windows_sys::Win32::Storage::FileSystem::{
         ACCESS_ALL, CreateFileW, DeleteVolumeMountPointW, FILE_FLAG_WRITE_THROUGH, FILE_SHARE_READ,
         FILE_SHARE_WRITE, GetVolumeNameForVolumeMountPointW, NetSessionDel, NetShareAdd,
-        NetShareDel, OPEN_EXISTING, SHARE_INFO_502, STYPE_DISKTREE, WriteFile,
+        NetShareDel, OPEN_EXISTING, ReadFile, SHARE_INFO_502, STYPE_DISKTREE, WriteFile,
     };
     use windows_sys::Win32::Storage::Vhd::{
         ATTACH_VIRTUAL_DISK_FLAG_NO_DRIVE_LETTER, ATTACH_VIRTUAL_DISK_PARAMETERS,
@@ -228,7 +228,7 @@ mod win {
         VIRTUAL_STORAGE_TYPE_DEVICE_UNKNOWN, VIRTUAL_STORAGE_TYPE_DEVICE_VHD,
         VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT, VIRTUAL_STORAGE_TYPE_VENDOR_UNKNOWN,
     };
-    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::IO::{DeviceIoControl, OVERLAPPED};
     use windows_sys::Win32::System::Ioctl::{FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME};
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_EXPAND_SZ,
@@ -484,12 +484,53 @@ mod win {
             )
         };
         if ok == 0 || written != 512 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == i32::try_from(ERROR_ACCESS_DENIED).ok() {
+                // A refused write (the OpenAV disk filter in enforce mode, D-444): show that the
+                // sector really stayed as it was.
+                let state = match read_first_sector(&disk, sector) {
+                    Ok(true) => "sector 0 CHANGED",
+                    Ok(false) => "sector 0 unchanged",
+                    Err(e) => return Err(format!("write to {physical} refused; {e}")),
+                };
+                return Err(format!("write to {physical} refused ({error}); {state}"));
+            }
+            return Err(format!("write to {physical} failed: {error}"));
+        }
+        Ok(())
+    }
+
+    /// Reads sector 0 of `disk` into `sector`; true if it holds the simulator's marker.
+    fn read_first_sector(disk: &Owned, sector: &mut [u8]) -> Result<bool, String> {
+        sector.fill(0);
+        let Ok(length) = u32::try_from(sector.len()) else {
+            return Err("sector buffer".to_owned());
+        };
+        // Offset 0 given explicitly: the failed write may have left the position anywhere.
+        // SAFETY: OVERLAPPED is plain data; all zero is offset 0 without an event.
+        let mut at: OVERLAPPED = unsafe { std::mem::zeroed() };
+        let mut read = 0u32;
+        // SAFETY: `sector` is a live writable buffer of `length` bytes; synchronous handle, so
+        // the call completes before it returns and `at` outlives it.
+        let ok = unsafe {
+            ReadFile(
+                disk.0,
+                sector.as_mut_ptr(),
+                length,
+                &raw mut read,
+                &raw mut at,
+            )
+        };
+        if ok == 0 || read != length {
             return Err(format!(
-                "write to {physical} failed: {}",
+                "read-back of sector 0 failed: {}",
                 std::io::Error::last_os_error()
             ));
         }
-        Ok(())
+        Ok(sector
+            .iter()
+            .zip(MARKER.iter().cycle())
+            .all(|(b, m)| b == m))
     }
 
     pub(crate) fn raw_disk(dir: &Path) -> Result<String, String> {
