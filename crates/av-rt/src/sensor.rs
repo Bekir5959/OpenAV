@@ -4,6 +4,7 @@
 
 use std::fmt;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -158,6 +159,9 @@ where
 #[derive(Clone)]
 pub struct EventSender {
     pub(crate) shared: Arc<crate::pipeline::Shared>,
+    /// Set once this sensor has said it is armed (`None` for embedder senders, which are not
+    /// sensors).
+    pub(crate) armed_once: Option<Arc<AtomicBool>>,
 }
 
 impl fmt::Debug for EventSender {
@@ -177,6 +181,17 @@ impl EventSender {
     /// entries removed.
     pub fn invalidate_all(&self) -> usize {
         self.shared.invalidate_all()
+    }
+
+    /// Says that this sensor is armed: from now on it reports every change it can see
+    /// (watches set, first request issued). Counted once per sensor; a no-op on a sender that
+    /// is not a sensor's. See [`crate::Readiness`].
+    pub fn armed(&self) {
+        if let Some(flag) = &self.armed_once
+            && !flag.swap(true, Ordering::AcqRel)
+        {
+            self.shared.sensor_armed();
+        }
     }
 }
 
@@ -208,6 +223,7 @@ impl SyntheticSensor {
 
 impl Sensor for SyntheticSensor {
     fn run(self: Box<Self>, tx: EventSender, stop: StopToken) -> Result<(), SensorError> {
+        tx.armed();
         for event in self.events {
             if stop.is_stopped() || tx.send(event).is_err() {
                 return Ok(());
