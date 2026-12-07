@@ -49,6 +49,7 @@ fn report_for(path: &Path, verdict: Verdict, decisive: bool) -> WorkerReport {
         }],
         sha256: av_update::hex(&sha),
         objects: 1,
+        explanation: None,
     }
 }
 

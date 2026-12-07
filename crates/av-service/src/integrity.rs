@@ -497,6 +497,15 @@ impl IntegrityMonitor {
         Ok(())
     }
 
+    /// Moves the baseline of the content item `name` to `digest` (an authorised change of the
+    /// file, Phase 9.5 WP D). An unknown name changes nothing.
+    pub fn rebaseline(&self, name: &str, digest: [u8; 32]) {
+        let mut items = crate::core::lock(&self.items);
+        if let Some((_, seen)) = items.iter_mut().find(|(i, _)| i.name == name) {
+            *seen = Seen::Digest(digest);
+        }
+    }
+
     /// Names of the protected items.
     #[must_use]
     pub fn items(&self) -> Vec<String> {
@@ -540,8 +549,8 @@ pub fn protect_defaults(core: &crate::ServiceCore) {
     }
     for name in crate::core::PROGRAMS {
         let p = crate::core::program(&opts.install_dir, name);
-        // Programs that are not part of this installation are not protected (av-agent and the
-        // helpers are optional); a program that disappears later is `missing`.
+        // Programs that are not part of this installation are not protected (av-agent, av-tray
+        // and the helpers are optional); a program that disappears later is `missing`.
         if p.is_file() && !programs.iter().any(|q| q == &p) {
             programs.push(p);
         }

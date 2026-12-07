@@ -1,0 +1,90 @@
+;;; SPDX-License-Identifier: AGPL-3.0-or-later
+;;; SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
+;;;
+;;; OpenAV disk upper filter (Phase 13 WP 6, D-444) - TEST-SIGNING VM AND DISPOSABLE CI RUNNER ONLY.
+;;;
+;;; A primitive driver package (DefaultInstall) that adds the service OpenAVDisk to the disk
+;;; class's UpperFilters, so Plug and Play attaches the filter to every disk stack it builds from
+;;; then on (disks that are already running get it at their next start or the next boot).
+;;; Boot start: a class filter of the disk that holds Windows must be loaded by the boot loader,
+;;; or that disk cannot start. The driver therefore never fails DriverEntry or AddDevice (fail
+;;; open). Take a VM snapshot before installing it (docs/VM_SETUP.md).
+;;; Parameters\Mode: 0 audit (default; an existing value is kept), 1 enforce. Read when the driver
+;;; loads. Records go to the System event log, source OpenAVDisk.
+;;; Uninstall removes only our name from UpperFilters (FLG_DELREG_MULTI_SZ_DELSTRING); the
+;;; partition manager and any other filter stay.
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = DiskDrive
+ClassGuid   = {4d36e967-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderString%
+DriverVer   = 12/04/2026,0.0.1.0
+CatalogFile = openavdisk.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+OpenAvDisk.CopyDriverFiles = 12        ; %windir%\system32\drivers
+OpenAvDisk.DelDriverFiles  = 12        ; %windir%\system32\drivers
+
+[DefaultInstall.NTamd64]
+OptionDesc = %ServiceDescription%
+CopyFiles  = OpenAvDisk.CopyDriverFiles
+AddReg     = OpenAvDisk.ClassFilter, OpenAvDisk.EventLog
+
+[DefaultInstall.NTamd64.Services]
+AddService = %ServiceName%,,OpenAvDisk.Service
+
+[DefaultUninstall.NTamd64]
+LegacyUninstall = 1
+DelFiles        = OpenAvDisk.DelDriverFiles
+DelReg          = OpenAvDisk.DelRegistry
+
+[DefaultUninstall.NTamd64.Services]
+DelService = %ServiceName%,0x200       ; SPSVCINST_STOPSERVICE: stop before deleting
+
+[OpenAvDisk.Service]
+DisplayName    = %ServiceName%
+Description    = %ServiceDescription%
+ServiceBinary  = %12%\%DriverName%.sys
+ServiceType    = 1                     ; SERVICE_KERNEL_DRIVER
+StartType      = 0                     ; SERVICE_BOOT_START (class filter of the boot disk)
+ErrorControl   = 1                     ; SERVICE_ERROR_NORMAL
+LoadOrderGroup = "PnP Filter"
+AddReg         = OpenAvDisk.Parameters
+
+[OpenAvDisk.Parameters]
+HKR,"Parameters","Mode",0x00010003,0   ; REG_DWORD, FLG_ADDREG_NOCLOBBER: audit unless already set
+
+[OpenAvDisk.ClassFilter]
+; FLG_ADDREG_TYPE_MULTI_SZ | FLG_ADDREG_APPEND: appended once, after the partition manager.
+HKLM,"SYSTEM\CurrentControlSet\Control\Class\{4d36e967-e325-11ce-bfc1-08002be10318}","UpperFilters",0x00010008,%ServiceName%
+
+[OpenAvDisk.EventLog]
+HKLM,"SYSTEM\CurrentControlSet\Services\EventLog\System\%ServiceName%","EventMessageFile",0x00020000,"%%SystemRoot%%\System32\IoLogMsg.dll"
+HKLM,"SYSTEM\CurrentControlSet\Services\EventLog\System\%ServiceName%","TypesSupported",0x00010001,7
+
+[OpenAvDisk.DelRegistry]
+; FLG_DELREG_MULTI_SZ_DELSTRING: removes only our entry from UpperFilters.
+HKLM,"SYSTEM\CurrentControlSet\Control\Class\{4d36e967-e325-11ce-bfc1-08002be10318}","UpperFilters",0x00018002,%ServiceName%
+HKLM,"SYSTEM\CurrentControlSet\Services\EventLog\System\%ServiceName%"
+HKLM,"SYSTEM\CurrentControlSet\Services\%ServiceName%"
+
+[OpenAvDisk.CopyDriverFiles]
+%DriverName%.sys
+
+[OpenAvDisk.DelDriverFiles]
+%DriverName%.sys
+
+[SourceDisksFiles]
+openavdisk.sys = 1,,
+
+[SourceDisksNames]
+1 = %DiskId1%,,,
+
+[Strings]
+ProviderString     = "OpenAV project (test build)"
+ServiceDescription = "OpenAV disk upper filter: boot-area protection (test-signing VM only)"
+ServiceName        = "OpenAVDisk"
+DriverName         = "openavdisk"
+DiskId1            = "OpenAV disk filter package"
