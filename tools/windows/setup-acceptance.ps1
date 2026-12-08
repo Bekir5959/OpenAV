@@ -81,6 +81,7 @@ $amsi = & $cli amsi status 2>&1 | Out-String
 Write-Output $amsi
 if ($amsi -notmatch '(?m)^provider_registered: true') { $failures += 'the AMSI provider is not registered' }
 if (-not (Test-Path (Join-Path $app 'dist\test-tools\av-sim.exe'))) { $failures += 'the simulators are missing' }
+if (-not (Test-Path (Join-Path $programs 'net-lists\README.md'))) { $failures += 'the network indicator lists are not installed' }
 if ($failures) { throw "Installed state:`n  $($failures -join "`n  ")" }
 
 # 3. Uninstallation through the setup's own uninstaller.

@@ -46,6 +46,13 @@ param(
     [switch]$NoNetworkMonitor
 )
 Set-StrictMode -Version Latest
+# Windows PowerShell started from PowerShell 7 (or from a program PowerShell 7 started, such as
+# OpenAV-Setup.exe) inherits PowerShell 7's module path, loads its modules and fails on the first
+# auto-loaded command (Get-AuthenticodeSignature on the installer runner, D-480): use the machine's
+# own module path.
+if ($PSVersionTable.PSEdition -eq 'Desktop') {
+    $env:PSModulePath = [Environment]::GetEnvironmentVariable('PSModulePath', 'Machine')
+}
 $ErrorActionPreference = 'Stop'
 
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())

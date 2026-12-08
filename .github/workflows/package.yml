@@ -70,6 +70,9 @@ jobs:
           Copy-Item -Recurse driver\vm (Join-Path $stage 'driver\vm')
           Copy-Item LICENSE, LICENSE-EXCEPTION, THIRD_PARTY.md $stage
           Copy-Item -Recurse LICENSES (Join-Path $stage 'LICENSES')
+          # install.ps1 installs the network indicator lists from rules\net (D-318).
+          New-Item -ItemType Directory -Force (Join-Path $stage 'rules') | Out-Null
+          Copy-Item -Recurse rules\net (Join-Path $stage 'rules\net')
           Copy-Item docs\INSTALL.md, docs\END_USER_TESTS.md (Join-Path $stage 'docs')
           Get-ChildItem -Recurse -File (Join-Path $stage 'dist') | Select-Object FullName, Length | Format-Table -AutoSize | Out-String -Width 200
       - name: Compile OpenAV-Setup.exe (Inno Setup)
