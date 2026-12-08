@@ -68,6 +68,13 @@ fn env(cape: &MockServer, llm: &MockServer, extra_cape: &str) -> Env {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("llm.key"), "sk-acceptance-key\n").unwrap();
     std::fs::write(dir.path().join("cape.token"), "cape-token\n").unwrap();
+    // Secret files must be private to their owner (D-258).
+    #[cfg(unix)]
+    for f in ["llm.key", "cape.token"] {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path().join(f), std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+    }
     let config = dir.path().join("phase11.toml");
     let key = dir.path().join("llm.key");
     let token = dir.path().join("cape.token");
@@ -248,6 +255,8 @@ fn failures_are_logged_too() {
         s(&e.sample),
         "--detonate",
         "--consent-once",
+        "--consent-once-upload",
+        "--consent-once-llm",
         "--format",
         "jsonl",
     ]);

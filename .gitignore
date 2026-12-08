@@ -7,6 +7,11 @@
 /crates/av-rar-worker/fuzz/corpus
 /crates/av-rar-worker/fuzz/artifacts
 /driver/target
+# The desktop app workspace (Phase 12 WP E): build output and files generated at build time
+# (icons rendered from the AV mark, Tauri schemas).
+/ui/target
+/ui/av-desktop/icons/
+/ui/av-desktop/gen/
 # Real malware samples and large datasets NEVER enter the repository.
 /samples
 /data
@@ -18,3 +23,6 @@
 # Local agent working files (escalation briefs, scratch plans); never committed.
 /.claude/escalations/
 /.claude/plan.md
+
+# Release build output of tools/windows/build-release.ps1
+/dist/

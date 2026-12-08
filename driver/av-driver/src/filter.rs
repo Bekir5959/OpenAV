@@ -3,7 +3,7 @@
 //! Driver entry, Filter Manager registration, instance setup and unload (WP A1).
 //!
 //! Load: `DriverEntry` registers the filter, creates the communication port, registers handle
-//! protection and starts filtering; a failure after registration
+//! protection and the process notification, the registry callback, and starts filtering; a failure after registration
 //! unregisters it again, so a failed load leaves nothing behind. Unload (`fltmc unload`, `sc stop`)
 //! tears down in the reverse order. The registration does **not** set
 //! `FLTFL_REGISTRATION_DO_NOT_SUPPORT_SERVICE_STOP`: the driver must always be unloadable in the
@@ -16,13 +16,15 @@ use av_flt_sys::{
     _FLT_FILESYSTEM_TYPE, FILE_DEVICE_CD_ROM_FILE_SYSTEM, FILE_DEVICE_DISK_FILE_SYSTEM,
     FILE_DEVICE_NETWORK_FILE_SYSTEM, FLT_FILESYSTEM_TYPE, FLT_FILTER_UNLOAD_FLAGS,
     FLT_INSTANCE_QUERY_TEARDOWN_FLAGS, FLT_INSTANCE_SETUP_FLAGS, FLT_OPERATION_REGISTRATION,
-    FLT_REGISTRATION, FltRegisterFilter, FltStartFiltering, FltUnregisterFilter, NTSTATUS,
-    OPENAV_FLT_REGISTRATION_VERSION, OPENAV_IRP_MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION,
-    OPENAV_IRP_MJ_OPERATION_END, OPENAV_STATUS_FLT_DO_NOT_ATTACH, OPENAV_STATUS_SUCCESS,
-    PCFLT_RELATED_OBJECTS, PCUNICODE_STRING, PDRIVER_OBJECT, ULONG,
+    FLT_REGISTRATION, FLTFL_OPERATION_REGISTRATION_SKIP_PAGING_IO, FltRegisterFilter,
+    FltStartFiltering, FltUnregisterFilter, NTSTATUS, OPENAV_FLT_REGISTRATION_VERSION,
+    OPENAV_IRP_MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION, OPENAV_IRP_MJ_CREATE,
+    OPENAV_IRP_MJ_OPERATION_END, OPENAV_IRP_MJ_SET_INFORMATION, OPENAV_IRP_MJ_WRITE,
+    OPENAV_STATUS_FLT_DO_NOT_ATTACH, OPENAV_STATUS_SUCCESS, PCFLT_RELATED_OBJECTS,
+    PCUNICODE_STRING, PDRIVER_OBJECT, ULONG,
 };
 
-use crate::{exec, port, protect, state};
+use crate::{exec, freeze, port, protect, registry, state};
 
 /// `NT_SUCCESS` (`ntdef.h`): success and informational codes are non-negative.
 pub const fn nt_success(status: NTSTATUS) -> bool {
@@ -43,14 +45,37 @@ struct Operations<const N: usize>([FLT_OPERATION_REGISTRATION; N]);
 // SAFETY: as for `Registration`: immutable, read-only static data.
 unsafe impl<const N: usize> Sync for Operations<N> {}
 
-/// Operation callbacks, terminated by `IRP_MJ_OPERATION_END`: only the pre-operation of
-/// image/executable section creation (D-201). No post-operation (name queries are not allowed
-/// there) and no `IRP_MJ_CREATE` callback (the service's own opens must never wait, T-268).
-static OPERATIONS: Operations<2> = Operations([
+/// Operation callbacks, terminated by `IRP_MJ_OPERATION_END`: the pre-operation of
+/// image/executable section creation (D-201) and the frozen-process checks of create, write and
+/// set-information (Phase 13 WP 5, D-441). No post-operation (name queries are not allowed
+/// there). The create callback never waits and queries nothing (the service's own opens must
+/// never wait, T-268); paging writes are skipped at registration.
+static OPERATIONS: Operations<5> = Operations([
     FLT_OPERATION_REGISTRATION {
         MajorFunction: OPENAV_IRP_MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION,
         Flags: 0,
         PreOperation: Some(exec::pre_acquire_section),
+        PostOperation: None,
+        Reserved1: ptr::null_mut(),
+    },
+    FLT_OPERATION_REGISTRATION {
+        MajorFunction: OPENAV_IRP_MJ_CREATE,
+        Flags: 0,
+        PreOperation: Some(freeze::pre_modify),
+        PostOperation: None,
+        Reserved1: ptr::null_mut(),
+    },
+    FLT_OPERATION_REGISTRATION {
+        MajorFunction: OPENAV_IRP_MJ_WRITE,
+        Flags: FLTFL_OPERATION_REGISTRATION_SKIP_PAGING_IO,
+        PreOperation: Some(freeze::pre_modify),
+        PostOperation: None,
+        Reserved1: ptr::null_mut(),
+    },
+    FLT_OPERATION_REGISTRATION {
+        MajorFunction: OPENAV_IRP_MJ_SET_INFORMATION,
+        Flags: FLTFL_OPERATION_REGISTRATION_SKIP_PAGING_IO,
+        PreOperation: Some(freeze::pre_modify),
         PostOperation: None,
         Reserved1: ptr::null_mut(),
     },
@@ -119,6 +144,12 @@ pub unsafe extern "system" fn driver_entry(
         return status;
     }
 
+    let status = registry::register(driver);
+    if !nt_success(status) {
+        teardown();
+        return status;
+    }
+
     // SAFETY: `filter` was returned by a successful FltRegisterFilter and is not yet unregistered.
     let status = unsafe { FltStartFiltering(filter) };
     if !nt_success(status) {
@@ -137,6 +168,7 @@ fn teardown() {
     // port is left to keep the filter from unregistering.
     port::close();
     port::disconnect_client();
+    registry::unregister();
     protect::unregister();
     unregister();
 }

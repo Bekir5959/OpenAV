@@ -1,0 +1,11 @@
+# cargo-audit configuration of the desktop app workspace (ui/, Phase 12 WP E, D-305). Every
+# ignored advisory needs a justification (docs/DECISIONS.md).
+[advisories]
+ignore = [
+    # RUSTSEC-2026-0543 "chrono is unmaintained" (informational, no vulnerability): chrono is in
+    # ui/Cargo.lock only as an optional dependency of serde_with (through Tauri's build-time
+    # utilities) whose feature nothing enables: `cargo tree -i chrono --target all -e all` prints
+    # nothing, so it is never compiled. The main workspace accepts the same advisory (D-250 (c)).
+    # Re-check on every Tauri update.
+    "RUSTSEC-2026-0543",
+]
