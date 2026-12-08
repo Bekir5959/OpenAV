@@ -7,7 +7,11 @@
 # simulators. See docs/INSTALL.md section 8. Run in an elevated PowerShell (Administrator):
 #
 #   powershell -ExecutionPolicy Bypass -File tools\windows\install-full.ps1 [-DriverPackage <dir>]
-#       [-AuditOnly] [-Passive]
+#       [-PrebuiltElam <dir>] [-ResumeAfterRestart] [-AuditOnly] [-Passive]
+#
+# OpenAV-Setup.exe (.github/workflows/package.yml, D-480) runs this script with everything
+# prebuilt: dist\OpenAV (av-service.exe signed for the early-launch driver), dist\test-tools,
+# -DriverPackage dist\openav-driver, -PrebuiltElam dist\openav-elam and -ResumeAfterRestart.
 #
 # The kernel driver is signed with a throw-away test certificate, so Windows loads it only in
 # test-signing mode, which needs Secure Boot off. This lowers the machine's security: use a test
@@ -19,10 +23,11 @@
 #   2. builds the programs (build-release.ps1 -WithSimulators) when dist\OpenAV is missing;
 #   3. takes the driver package (minifilter and disk filter) from -DriverPackage (for example the
 #      `openav-driver` artifact of a green CI run), or builds it: needs the Windows Driver Kit and
-#      LLVM (docs/INSTALL.md §8); the package is signed with a fresh test certificate whose
-#      private key is deleted after signing. The early-launch driver is always built here (its
+#      LLVM (docs/INSTALL.md §8; build-drivers.ps1); the package is signed with a fresh test
+#      certificate whose private key is deleted after signing. The early-launch driver comes from
+#      -PrebuiltElam when av-service.exe carries that package's signature, or is built here (its
 #      certificate resource must name the certificate that signs this machine's av-service.exe);
-#      without the WDK the service is installed unprotected, with a warning;
+#      without either the service is installed unprotected, with a warning;
 #   4. runs install.ps1 -Driver <package> -Enforce -DiskFilter -DiskEnforce -Elam <package> (audit
 #      mode for both filters with -AuditOnly); an existing installation is upgraded in place, so
 #      running this script again is safe. Restart Windows once afterwards: the disk filter and the
@@ -31,6 +36,8 @@
 # Nothing is downloaded by this script.
 param(
     [string]$DriverPackage = '',
+    [string]$PrebuiltElam = '',
+    [switch]$ResumeAfterRestart,
     [switch]$AuditOnly,
     [switch]$Passive
 )
@@ -49,6 +56,14 @@ function Test-SecureBootOn {
 # Test-TestSigning reads the running boot's options (language-independent, unlike bcdedit's text).
 . (Join-Path $repo 'driver\vm\common.ps1')
 function Test-TestSigningOn { return [bool](Test-TestSigning) }
+
+# -ResumeAfterRestart (the installer, D-480): when test signing has to be turned on, a scheduled
+# task runs this script again with the same arguments at the next sign-in of this user, elevated
+# and in a visible window; the resumed run removes the task first.
+$resumeTask = 'OpenAV setup (continue after restart)'
+if ($ResumeAfterRestart) {
+    Unregister-ScheduledTask -TaskName $resumeTask -Confirm:$false -ErrorAction SilentlyContinue
+}
 
 # 1. Boot settings for the test-signed driver.
 if (-not (Test-TestSigningOn)) {
@@ -72,7 +87,21 @@ keep the recovery key at hand.
     }
     & bcdedit.exe /set testsigning on
     if ($LASTEXITCODE -ne 0) { throw "bcdedit failed ($LASTEXITCODE)." }
-    Write-Output 'Test signing is on after a restart. Restart Windows now, then run this script again.'
+    if ($ResumeAfterRestart) {
+        $again = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-NoExit', '-File', "`"$PSCommandPath`"", '-ResumeAfterRestart')
+        if ($DriverPackage) { $again += @('-DriverPackage', "`"$((Resolve-Path $DriverPackage).Path)`"") }
+        if ($PrebuiltElam) { $again += @('-PrebuiltElam', "`"$((Resolve-Path $PrebuiltElam).Path)`"") }
+        if ($AuditOnly) { $again += '-AuditOnly' }
+        if ($Passive) { $again += '-Passive' }
+        $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+        $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ($again -join ' ')
+        $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+        $runAs = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
+        Register-ScheduledTask -TaskName $resumeTask -Action $action -Trigger $trigger -Principal $runAs -Force | Out-Null
+        Write-Output 'Test signing is on after a restart. Restart Windows now: the installation continues by itself when you sign in again.'
+    } else {
+        Write-Output 'Test signing is on after a restart. Restart Windows now, then run this script again.'
+    }
     exit 3
 }
 Write-Output 'Test signing: on.'
@@ -98,129 +127,40 @@ if (-not (Test-Path (Join-Path $dist 'av_amsi.dll'))) {
 }
 
 # 3. The driver packages: the minifilter with the disk upper filter (one test certificate), and
-#    the early-launch driver (its own certificate, which also signs av-service.exe).
-function Find-KitTool([string]$root, [string]$name, [string]$arch) {
-    $tool = Get-ChildItem -Recurse -Filter $name (Join-Path $root 'bin'), (Join-Path $root 'Tools') -ErrorAction SilentlyContinue |
-        Where-Object { $_.FullName -match "\\$arch\\" } | Sort-Object FullName -Descending | Select-Object -First 1
-    if (-not $tool) { throw "$name ($arch) not found in the Windows Driver Kit." }
-    return $tool.FullName
-}
+#    the early-launch driver (its own certificate, which also signs av-service.exe). Prebuilt
+#    packages (-DriverPackage, -PrebuiltElam; the installer brings both, D-480) are used as they
+#    are; missing ones are built by build-drivers.ps1, which needs the WDK and LLVM.
 $kits = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots' -ErrorAction SilentlyContinue).KitsRoot10
 $haveWdk = [bool]($kits -and (Get-ChildItem -Recurse -Filter fltMgr.lib (Join-Path $kits 'Lib') -ErrorAction SilentlyContinue))
-if ($haveWdk -and -not $env:LIBCLANG_PATH) {
-    $llvm = Join-Path $env:ProgramFiles 'LLVM\bin'
-    if (Test-Path (Join-Path $llvm 'libclang.dll')) { $env:LIBCLANG_PATH = $llvm } else { $haveWdk = $false }
+if ($haveWdk -and -not $env:LIBCLANG_PATH -and -not (Test-Path (Join-Path $env:ProgramFiles 'LLVM\bin\libclang.dll'))) {
+    $haveWdk = $false
 }
 if (-not $DriverPackage -and -not $haveWdk) {
     throw 'The Windows Driver Kit (WDK) and LLVM are needed to build the drivers: install them (docs/INSTALL.md section 8) or pass -DriverPackage <folder>.'
 }
-function Invoke-DriverBuild([string[]]$Packages) {
-    Push-Location (Join-Path $repo 'driver')
-    try {
-        $buildArgs = @('build', '--release', '--locked')
-        foreach ($p in $Packages) { $buildArgs += @('-p', $p) }
-        & cargo @buildArgs
-        if ($LASTEXITCODE -ne 0) { throw "Driver build failed ($LASTEXITCODE): $($Packages -join ', ')." }
-    } finally {
-        Pop-Location
-    }
-}
-function Invoke-Sign([string]$Thumbprint, [string[]]$Files, [switch]$PageHashes) {
-    foreach ($file in $Files) {
-        $signArgs = @('sign', '/fd', 'SHA256')
-        if ($PageHashes) { $signArgs += '/ph' }
-        $signArgs += @('/sha1', $Thumbprint, '/s', 'My', $file)
-        & $signtool @signArgs
-        if ($LASTEXITCODE -ne 0) { throw "signtool failed for $file ($LASTEXITCODE)." }
-    }
-}
-if ($haveWdk) {
-    $signtool = Find-KitTool $kits 'signtool.exe' 'x64'
-    $inf2cat = Find-KitTool $kits 'inf2cat.exe' 'x86'
-}
+$buildDrivers = Join-Path $PSScriptRoot 'build-drivers.ps1'
 if (-not $DriverPackage) {
-    Write-Output 'Building the minifilter and the disk filter (driver\: cargo build -p av-driver -p av-disk --release).'
-    Invoke-DriverBuild @('av-driver', 'av-disk')
+    & $buildDrivers -Driver -Dist $dist -Out (Join-Path $repo 'dist')
     $DriverPackage = Join-Path $repo 'dist\openav-driver'
-    if (Test-Path $DriverPackage) { Remove-Item -Recurse -Force $DriverPackage }
-    New-Item -ItemType Directory -Force $DriverPackage | Out-Null
-    Copy-Item (Join-Path $repo 'driver\target\release\av_driver.dll') (Join-Path $DriverPackage 'openav.sys')
-    Copy-Item (Join-Path $repo 'driver\target\release\av_disk.dll') (Join-Path $DriverPackage 'openavdisk.sys')
-    Copy-Item (Join-Path $repo 'driver\openav.inf'), (Join-Path $repo 'driver\openavdisk.inf') $DriverPackage
-    & $inf2cat "/driver:$DriverPackage" '/os:10_X64'
-    if ($LASTEXITCODE -ne 0) { throw "inf2cat failed ($LASTEXITCODE)." }
-    # A fresh test certificate for this build (D-207): the private key cannot be exported and is
-    # deleted right after signing; only the public certificate stays in the package.
-    $cert = New-SelfSignedCertificate -Type CodeSigningCert `
-        -Subject 'CN=OpenAV Test Signing (local throw-away certificate)' `
-        -CertStoreLocation Cert:\CurrentUser\My -KeyExportPolicy NonExportable `
-        -HashAlgorithm SHA256 -NotAfter (Get-Date).AddDays(30)
-    try {
-        Export-Certificate -Cert $cert -FilePath (Join-Path $DriverPackage 'openav-test.cer') | Out-Null
-        Invoke-Sign $cert.Thumbprint @('openav.sys', 'openav.cat', 'openavdisk.sys', 'openavdisk.cat' | ForEach-Object { Join-Path $DriverPackage $_ })
-        Set-Content -Path (Join-Path $DriverPackage 'openav-test.thumbprint') -Value $cert.Thumbprint
-    } finally {
-        Remove-Item -Path "Cert:\CurrentUser\My\$($cert.Thumbprint)" -DeleteKey
-    }
-    Write-Output "Driver package: $DriverPackage"
 }
 $DriverPackage = (Resolve-Path $DriverPackage).Path
 $withDisk = Test-Path (Join-Path $DriverPackage 'openavdisk.inf')
 if (-not $withDisk) { Write-Warning "$DriverPackage has no disk filter (openavdisk.inf): the disk filter is not installed." }
 
-# The early-launch driver is always built here: its certificate resource must name the
-# certificate that signs this machine's av-service.exe (D-446). A throw-away certificate with the
-# Early Launch EKU signs openavelam.sys and, with page hashes, dist\OpenAV\av-service.exe; its
-# private key is deleted at the end.
+# The early-launch driver's certificate resource must name the certificate that signs this
+# installation's av-service.exe (D-446): a prebuilt package is accepted only when av-service.exe
+# carries the package's signature; otherwise it is built here when the WDK is present.
 $elamPackage = ''
-if ($haveWdk) {
-    Write-Output 'Building the early-launch driver (driver\: cargo build -p av-elam --release).'
-    $elamPackage = Join-Path $repo 'dist\openav-elam'
-    if (Test-Path $elamPackage) { Remove-Item -Recurse -Force $elamPackage }
-    New-Item -ItemType Directory -Force $elamPackage | Out-Null
-    $cert = New-SelfSignedCertificate -Type Custom -Subject 'CN=OpenAV ELAM Test Signing (local throw-away certificate)' `
-        -KeyUsage DigitalSignature -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 `
-        -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3,1.3.6.1.4.1.311.61.4.1') `
-        -CertStoreLocation Cert:\CurrentUser\My -KeyExportPolicy NonExportable -NotAfter (Get-Date).AddDays(30)
-    try {
-        $raw = $cert.RawData
-        # DER length at $at: (length, number of length bytes).
-        function Get-DerLength([byte[]]$b, [int]$at) {
-            if ($b[$at] -lt 0x80) { return @([int]$b[$at], 1) }
-            $n = $b[$at] -band 0x7F; $len = 0
-            for ($i = 1; $i -le $n; $i++) { $len = ($len -shl 8) -bor $b[$at + $i] }
-            return @($len, (1 + $n))
-        }
-        # The resource lists the SHA-256 over the whole certificate and over its TBSCertificate
-        # (the first element of the outer SEQUENCE); both forms are accepted.
-        $tbsAt = 1 + (Get-DerLength $raw 1)[1]
-        $inner = Get-DerLength $raw ($tbsAt + 1)
-        $tbs = [byte[]]($raw[$tbsAt..($tbsAt + $inner[1] + $inner[0])])
-        $sha = [Security.Cryptography.SHA256]::Create()
-        try {
-            $hashes = @($sha.ComputeHash($raw), $sha.ComputeHash($tbs)) | ForEach-Object { ([BitConverter]::ToString($_)).Replace('-', '') }
-        } finally {
-            $sha.Dispose()
-        }
-        $env:OPENAV_ELAM_CERT_HASHES = $hashes -join ','
-        try {
-            Invoke-DriverBuild @('av-elam')
-        } finally {
-            Remove-Item Env:\OPENAV_ELAM_CERT_HASHES
-        }
-        Copy-Item (Join-Path $repo 'driver\target\release\av_elam.dll') (Join-Path $elamPackage 'openavelam.sys')
-        Copy-Item (Join-Path $repo 'driver\openavelam.inf') $elamPackage
-        & $inf2cat "/driver:$elamPackage" '/os:10_X64'
-        if ($LASTEXITCODE -ne 0) { throw "inf2cat failed ($LASTEXITCODE)." }
-        Invoke-Sign $cert.Thumbprint @((Join-Path $elamPackage 'openavelam.sys'), (Join-Path $elamPackage 'openavelam.cat'))
-        # A protected process needs page hashes in its signature.
-        Invoke-Sign $cert.Thumbprint @(Join-Path $dist 'av-service.exe') -PageHashes
-        Export-Certificate -Cert $cert -FilePath (Join-Path $elamPackage 'openavelam-test.cer') | Out-Null
-        Set-Content -Path (Join-Path $elamPackage 'openavelam-test.thumbprint') -Value $cert.Thumbprint
-    } finally {
-        Remove-Item -Path "Cert:\CurrentUser\My\$($cert.Thumbprint)" -DeleteKey
+if ($PrebuiltElam) {
+    $elamPackage = (Resolve-Path $PrebuiltElam).Path
+    $expected = (Get-Content (Join-Path $elamPackage 'openavelam-test.thumbprint') -TotalCount 1).Trim()
+    $signer = (Get-AuthenticodeSignature (Join-Path $dist 'av-service.exe')).SignerCertificate
+    if (-not $signer -or $signer.Thumbprint -ne $expected) {
+        throw "$dist\av-service.exe is not signed with the certificate of $elamPackage ($expected): use the av-service.exe that came with that package."
     }
-    Write-Output "Early-launch package: $elamPackage"
+} elseif ($haveWdk) {
+    & $buildDrivers -Elam -Dist $dist -Out (Join-Path $repo 'dist')
+    $elamPackage = Join-Path $repo 'dist\openav-elam'
 } else {
     Write-Warning 'The Windows Driver Kit or LLVM is missing: the early-launch driver cannot be built, so the service is installed without launch protection.'
 }
@@ -254,3 +194,6 @@ Write-Output "Disk filter: $(if ($withDisk) { if ($AuditOnly) { 'audit' } else {
 Write-Output 'Restart Windows once so that the disk filter and the early-launch driver load at boot.'
 Write-Output 'Simulators for docs/END_USER_TESTS.md: dist\test-tools\av-sim.exe.'
 Write-Output 'Uninstall: tools\windows\uninstall.ps1 (removes the services, the AMSI registration and the drivers), then, when done testing, bcdedit /set testsigning off.'
+# A clean end is exit code 0 even when a status command above returned non-zero (OpenAV-Setup.exe
+# reads the code, D-480); every failure above throws (exit code 1).
+exit 0
