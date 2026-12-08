@@ -126,6 +126,7 @@ Resolve-DnsName openav-test.example                  # NXDOMAIN is fine: the que
 | H1 | Task Manager → end `av-service.exe` | The watchdog restarts it within seconds; a `service.restarted` alarm. |
 | H2 | `sc stop OpenAV` (elevated) | Refused (unauthorised stop recorded). `av-cli service authorise-stop --reason test` allows one stop for 60 s. |
 | H3 | Edit `C:\ProgramData\OpenAV\config\service.toml` by hand | `tamper.config` alarm. |
+| H4 | Restart Windows, sign in, wait one minute; then `sc query OpenAV`, `sc query OpenAVWatchdog` (with the driver also `sc query OpenAVFilter`) and repeat C1. | Both services `RUNNING` without anything started by hand (automatic start); the desktop app is in the tray and shows Protected; with the driver the filter is running; C1 gives the same result as before the restart. The event log has a new `service.started` record after the boot. No CI runner can restart, so this is the only check of the start after a boot. |
 
 ## I. Boot records
 

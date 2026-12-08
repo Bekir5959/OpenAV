@@ -893,6 +893,11 @@ SHA-256 verified; GPL-2.0-or-later with the UPX stub exception; run only by the 
 never linked, shipped or committed; D-111 (g)). The CI `driver` job (D-207) uses the WDK tools of
 the `windows-2022` runner image (`infverif`, `inf2cat`, `signtool`) and LLVM's `libclang` for bindgen.
 
+Inno Setup 6 (the copy on the `windows-2022` runner image; Inno Setup License, a permissive
+licence allowing redistribution of compiled installers) compiles `OpenAV-Setup.exe` in
+`.github/workflows/package.yml` (D-480). Its setup and uninstaller stubs are part of that
+installer executable, a test artifact of the workflow; nothing of Inno Setup is committed.
+
 ## 5. Data, standards and specifications
 
 <!-- REUSE-IgnoreStart -->
