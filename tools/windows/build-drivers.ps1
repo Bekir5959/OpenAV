@@ -41,7 +41,8 @@ function Find-KitTool([string]$root, [string]$name, [string]$arch) {
     if (-not $tool) { throw "$name ($arch) not found in the Windows Driver Kit." }
     return $tool.FullName
 }
-$kits = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots' -ErrorAction SilentlyContinue).KitsRoot10
+$kitsKey = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots' -ErrorAction SilentlyContinue
+$kits = if ($kitsKey -and $kitsKey.PSObject.Properties['KitsRoot10']) { $kitsKey.KitsRoot10 } else { $null }
 $haveWdk = [bool]($kits -and (Get-ChildItem -Recurse -Filter fltMgr.lib (Join-Path $kits 'Lib') -ErrorAction SilentlyContinue))
 if ($haveWdk -and -not $env:LIBCLANG_PATH) {
     $llvm = Join-Path $env:ProgramFiles 'LLVM\bin'

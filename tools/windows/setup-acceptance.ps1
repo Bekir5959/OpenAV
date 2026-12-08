@@ -45,7 +45,13 @@ if ($code -ne 0) { throw "OpenAV-Setup.exe failed (exit code $code)." }
 $result = Join-Path $app 'install-result.txt'
 if (-not (Test-Path $result)) { throw "$result is missing: the install script did not run." }
 $scriptCode = (Get-Content $result -TotalCount 1).Trim()
-if ($scriptCode -ne '0') { throw "install-full.ps1 ended with exit code $scriptCode." }
+if ($scriptCode -ne '0') {
+    Get-ChildItem $env:TEMP -Filter 'openav-install*.log' -ErrorAction SilentlyContinue | ForEach-Object {
+        Write-Output "---- $($_.FullName)"
+        Get-Content $_.FullName -Tail 60
+    }
+    throw "install-full.ps1 ended with exit code $scriptCode."
+}
 
 # 2. The installed state.
 Write-Output '== installed state'

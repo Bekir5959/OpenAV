@@ -9,12 +9,14 @@ name: Installer
 # The setup is installed and uninstalled once on this disposable runner (test signing is on
 # there) before it is uploaded. Not an acceptance result for a phase: that stays the full ci.yml.
 # A manual run needs this file on the default branch; until then (and for test builds) a push
-# to the branch `golden/installer` runs it.
+# to a branch `golden/installer` or `golden/installer-*` runs it (each branch its own run, so a
+# new build does not cancel one still running).
 on:
   workflow_dispatch:
   push:
     branches:
       - 'golden/installer'
+      - 'golden/installer-*'
 
 permissions:
   contents: read
@@ -50,6 +52,8 @@ jobs:
             ui -> target
             driver -> target
           key: installer
+          # Keep the build cache when the acceptance fails: the build itself took 25 minutes.
+          cache-on-failure: true
       - name: Build the programs and the simulators (release, x86-64 baseline)
         shell: pwsh
         run: ./tools/windows/build-release.ps1 -WithSimulators -Out stage\dist\OpenAV
@@ -78,6 +82,14 @@ jobs:
           & $iscc "/DStage=$((Resolve-Path stage).Path)" "/DAppVersion=$version" "/O$env:GITHUB_WORKSPACE\out" tools\windows\openav-setup.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
           Get-FileHash out\OpenAV-Setup.exe -Algorithm SHA256 | Format-List
+      # Uploaded before the acceptance below, so a build is never lost to a failing test; the
+      # run's result says whether that installer passed its install and uninstall here.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: OpenAV-Setup
+          path: out/OpenAV-Setup.exe
+          if-no-files-found: error
+          retention-days: 30
       - name: Install and uninstall the setup on this runner
         shell: pwsh
         timeout-minutes: 45
@@ -95,9 +107,3 @@ jobs:
           name: openav-setup-logs
           path: ${{ runner.temp }}/oav-setup-logs
           if-no-files-found: warn
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: OpenAV-Setup
-          path: out/OpenAV-Setup.exe
-          if-no-files-found: error
-          retention-days: 30

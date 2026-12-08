@@ -49,6 +49,11 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     throw 'Run this script in an elevated PowerShell (Run as administrator).'
 }
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+# Everything this run prints, errors included, also goes to a log (the setup runs this script in
+# its own window, which closes at the end; D-480).
+$transcript = Join-Path $env:TEMP ('openav-install-full-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
+Start-Transcript -Path $transcript | Out-Null
+Write-Output "Log of this run: $transcript"
 
 function Test-SecureBootOn {
     try { return [bool](Confirm-SecureBootUEFI) } catch { return $false }
@@ -130,7 +135,9 @@ if (-not (Test-Path (Join-Path $dist 'av_amsi.dll'))) {
 #    the early-launch driver (its own certificate, which also signs av-service.exe). Prebuilt
 #    packages (-DriverPackage, -PrebuiltElam; the installer brings both, D-480) are used as they
 #    are; missing ones are built by build-drivers.ps1, which needs the WDK and LLVM.
-$kits = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots' -ErrorAction SilentlyContinue).KitsRoot10
+# No WDK: the key or its value is missing (a property of $null fails under strict mode).
+$kitsKey = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots' -ErrorAction SilentlyContinue
+$kits = if ($kitsKey -and $kitsKey.PSObject.Properties['KitsRoot10']) { $kitsKey.KitsRoot10 } else { $null }
 $haveWdk = [bool]($kits -and (Get-ChildItem -Recurse -Filter fltMgr.lib (Join-Path $kits 'Lib') -ErrorAction SilentlyContinue))
 if ($haveWdk -and -not $env:LIBCLANG_PATH -and -not (Test-Path (Join-Path $env:ProgramFiles 'LLVM\bin\libclang.dll'))) {
     $haveWdk = $false

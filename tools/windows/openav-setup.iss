@@ -75,9 +75,10 @@ begin
   if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Params, ExpandConstant('{app}'),
       SW_SHOW, ewWaitUntilTerminated, ResultCode) then
   begin
-    MsgBox('PowerShell could not be started (' + SysErrorMessage(ResultCode) + ').', mbCriticalError, MB_OK);
+    SuppressibleMsgBox('PowerShell could not be started (' + SysErrorMessage(ResultCode) + ').', mbCriticalError, MB_OK, IDOK);
     exit;
   end;
+  // Suppressible message boxes: a silent run (/SUPPRESSMSGBOXES) must never wait for a click.
   // The script's exit code, for silent runs (the installer workflow's acceptance reads it).
   SaveStringToFile(ExpandConstant('{app}\install-result.txt'), IntToStr(ResultCode), False);
   case ResultCode of
@@ -86,12 +87,12 @@ begin
     3:
       begin
         RestartNeeded := True;
-        MsgBox('Test-signing mode was turned on. Restart Windows now; after the restart, sign in with the same account and the installation continues by itself in a PowerShell window.', mbInformation, MB_OK);
+        SuppressibleMsgBox('Test-signing mode was turned on. Restart Windows now; after the restart, sign in with the same account and the installation continues by itself in a PowerShell window.', mbInformation, MB_OK, IDOK);
       end;
     2:
-      MsgBox('Secure Boot is on, so Windows will not load the test-signed drivers. Turn Secure Boot off in the firmware (for a Hyper-V VM: Settings > Security > clear "Enable Secure Boot"), start Windows and run OpenAV-Setup.exe again.', mbError, MB_OK);
+      SuppressibleMsgBox('Secure Boot is on, so Windows will not load the test-signed drivers. Turn Secure Boot off in the firmware (for a Hyper-V VM: Settings > Security > clear "Enable Secure Boot"), start Windows and run OpenAV-Setup.exe again.', mbError, MB_OK, IDOK);
   else
-    MsgBox('The installation script failed (exit code ' + IntToStr(ResultCode) + '). Its log is %TEMP%\openav-install-<time>.log; the files stay in ' + ExpandConstant('{app}') + ', where you can run tools\windows\install-full.ps1 again.', mbError, MB_OK);
+    SuppressibleMsgBox('The installation script failed (exit code ' + IntToStr(ResultCode) + '). Its log is %TEMP%\openav-install-<time>.log; the files stay in ' + ExpandConstant('{app}') + ', where you can run tools\windows\install-full.ps1 again.', mbError, MB_OK, IDOK);
   end;
 end;
 
