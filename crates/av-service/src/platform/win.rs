@@ -25,11 +25,14 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-    GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
+    EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, GetSecurityInfo, NO_MULTIPLE_TRUSTEE,
+    SDDL_REVISION_1, SE_FILE_OBJECT, SE_KERNEL_OBJECT, SetEntriesInAclW, SetSecurityInfo,
+    TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACL, DACL_SECURITY_INFORMATION, GetAce, GetTokenInformation,
-    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    ACCESS_ALLOWED_ACE, ACL, CreateWellKnownSid, DACL_SECURITY_INFORMATION, GetAce,
+    GetTokenInformation, NO_INHERITANCE, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    TOKEN_QUERY, TOKEN_USER, TokenUser, WinInteractiveSid,
 };
 use windows_sys::Win32::System::Antimalware::InstallELAMCertificateInfo;
 use windows_sys::Win32::System::EventLog::{
@@ -61,7 +64,8 @@ use windows_sys::Win32::System::Services::{
 use av_ipc::Endpoint;
 use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_TERMINATE, TerminateProcess,
+    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_TERMINATE, TerminateProcess,
 };
 
 use crate::config::{InstallChoices, Layout};
@@ -360,7 +364,101 @@ fn watchdog_body(args: &HostArgs) -> Result<(), String> {
     Ok(())
 }
 
+/// Lets interactive users (the desktop app, the tray, an unelevated `av-cli`) open this process
+/// with `PROCESS_QUERY_LIMITED_INFORMATION` only, so that their IPC client can read the image of
+/// the process serving the pipe and check it is this program (D-168, D-482). The default DACL of
+/// a SYSTEM service grants users nothing. That right reads the image name, times and exit code;
+/// it cannot read memory, duplicate handles, suspend or terminate.
+fn allow_interactive_image_query() -> Result<(), String> {
+    // SAFETY: pseudo handle of this process; never closed.
+    let process = unsafe { GetCurrentProcess() };
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: valid handle; `dacl` points into `sd`, a LocalAlloc'd descriptor freed below.
+    let rc = unsafe {
+        GetSecurityInfo(
+            process,
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if rc != NO_ERROR {
+        return Err(format!("GetSecurityInfo(process) failed ({rc})"));
+    }
+    // SECURITY_MAX_SID_SIZE (68 bytes), 4-byte aligned for a SID.
+    let mut sid = [0u32; 17];
+    let mut sid_len = u32::try_from(std::mem::size_of_val(&sid)).unwrap_or(0);
+    // SAFETY: `sid` is writable for `sid_len` bytes; no domain SID is needed for this SID.
+    let made = unsafe {
+        CreateWellKnownSid(
+            WinInteractiveSid,
+            std::ptr::null_mut(),
+            sid.as_mut_ptr().cast(),
+            &mut sid_len,
+        )
+    };
+    if made == 0 {
+        let e = last_error("CreateWellKnownSid(Interactive)");
+        // SAFETY: allocated by GetSecurityInfo; freed once.
+        unsafe { LocalFree(sd) };
+        return Err(e);
+    }
+    let entry = EXPLICIT_ACCESS_W {
+        grfAccessPermissions: PROCESS_QUERY_LIMITED_INFORMATION,
+        grfAccessMode: GRANT_ACCESS,
+        grfInheritance: NO_INHERITANCE,
+        Trustee: TRUSTEE_W {
+            pMultipleTrustee: std::ptr::null_mut(),
+            MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+            TrusteeForm: TRUSTEE_IS_SID,
+            TrusteeType: TRUSTEE_IS_WELL_KNOWN_GROUP,
+            ptstrName: sid.as_mut_ptr().cast(),
+        },
+    };
+    let mut new_dacl: *mut ACL = std::ptr::null_mut();
+    // SAFETY: one valid entry whose SID outlives the call; `dacl` is alive (inside `sd`);
+    // `new_dacl` receives a LocalAlloc'd ACL freed below.
+    let rc = unsafe { SetEntriesInAclW(1, &entry, dacl, &mut new_dacl) };
+    // SAFETY: allocated by GetSecurityInfo; `dacl` is not used after this.
+    unsafe { LocalFree(sd) };
+    if rc != NO_ERROR {
+        return Err(format!("SetEntriesInAclW failed ({rc})"));
+    }
+    // SAFETY: valid handle (the pseudo handle has full access to its own process); `new_dacl`
+    // is a valid ACL.
+    let rc = unsafe {
+        SetSecurityInfo(
+            process,
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            new_dacl,
+            std::ptr::null(),
+        )
+    };
+    // SAFETY: allocated by SetEntriesInAclW; freed once.
+    unsafe { LocalFree(new_dacl.cast()) };
+    if rc != NO_ERROR {
+        return Err(format!("SetSecurityInfo(process) failed ({rc})"));
+    }
+    Ok(())
+}
+
 fn service_body(args: &HostArgs) -> Result<(), String> {
+    // Before the pipe is served. Without it only elevated clients can verify the service; the
+    // service runs on and says so.
+    if let Err(e) = allow_interactive_image_query() {
+        EventLogFallback::report(
+            EVENTLOG_WARNING_TYPE,
+            &format!("OpenAV service: standard users' clients cannot verify the service: {e}"),
+        );
+    }
     let mut opts = CoreOptions::for_data_dir(&args.data_dir)?;
     opts.scm_names = Some((SERVICE_NAME.to_string(), WATCHDOG_NAME.to_string()));
     let core = ServiceCore::start(opts)?;
