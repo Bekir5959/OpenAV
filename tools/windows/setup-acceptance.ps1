@@ -80,6 +80,25 @@ if (-not $connected) { $failures += 'the service is not connected to the minifil
 $amsi = & $cli amsi status 2>&1 | Out-String
 Write-Output $amsi
 if ($amsi -notmatch '(?m)^provider_registered: true') { $failures += 'the AMSI provider is not registered' }
+# A standard user's client (the desktop app, the tray) reaches the service: the client checks the
+# server's image only, never its token (D-481).
+$userName = 'oavstd' + (Get-Random -Maximum 100000)
+$password = 'Oa1!' + [Guid]::NewGuid().ToString('N')
+$secure = ConvertTo-SecureString $password -AsPlainText -Force
+New-LocalUser -Name $userName -Password $secure -AccountNeverExpires | Out-Null
+try {
+    $out = Join-Path $env:RUNNER_TEMP 'oav-std-status.txt'
+    $err = Join-Path $env:RUNNER_TEMP 'oav-std-status.err'
+    $credential = New-Object System.Management.Automation.PSCredential ("$env:COMPUTERNAME\$userName", $secure)
+    $p = Start-Process -FilePath $cli -ArgumentList 'service', 'status' -Credential $credential -LoadUserProfile `
+        -WorkingDirectory $programs -RedirectStandardOutput $out -RedirectStandardError $err -PassThru -Wait
+    $stdText = ((Get-Content $out -Raw -ErrorAction SilentlyContinue) + (Get-Content $err -Raw -ErrorAction SilentlyContinue))
+    Write-Output "service status as a standard user (exit code $($p.ExitCode)):"
+    Write-Output $stdText
+    if ($p.ExitCode -ne 0 -or $stdText -notmatch '(?m)^driver: connected') { $failures += 'a standard user cannot reach the service' }
+} finally {
+    Remove-LocalUser -Name $userName -ErrorAction SilentlyContinue
+}
 if (-not (Test-Path (Join-Path $app 'dist\test-tools\av-sim.exe'))) { $failures += 'the simulators are missing' }
 if (-not (Test-Path (Join-Path $programs 'net-lists\README.md'))) { $failures += 'the network indicator lists are not installed' }
 if ($failures) { throw "Installed state:`n  $($failures -join "`n  ")" }

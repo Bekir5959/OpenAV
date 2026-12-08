@@ -69,6 +69,11 @@ pub(crate) struct Conn {
 }
 
 impl Conn {
+    pub(crate) fn peer_image(&self) -> io::Result<(u32, std::path::PathBuf)> {
+        let peer = self.peer()?;
+        Ok((peer.pid, peer.image))
+    }
+
     pub(crate) fn peer(&self) -> io::Result<PeerInfo> {
         let cred = rustix::net::sockopt::socket_peercred(&self.stream)?;
         let pid = u32::try_from(cred.pid.as_raw_nonzero().get())

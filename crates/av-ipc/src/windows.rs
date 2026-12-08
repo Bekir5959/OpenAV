@@ -324,8 +324,10 @@ fn sid_string(sid: *mut c_void) -> io::Result<String> {
     Ok(s)
 }
 
-/// What the OS says about process `pid`.
-pub(crate) fn process_identity(pid: u32) -> io::Result<PeerInfo> {
+/// The image of process `pid` and an open query handle to it. Needs only
+/// `PROCESS_QUERY_LIMITED_INFORMATION`, which Windows grants for any process, a protected (PPL)
+/// one included, so a standard user's client can check the service's image (D-481).
+fn process_image(pid: u32) -> io::Result<(OwnedHandle, PathBuf)> {
     // SAFETY: plain call; the handle is checked and owned.
     let process = owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })?;
     let mut buf = vec![0u16; 32_768];
@@ -341,6 +343,14 @@ pub(crate) fn process_identity(pid: u32) -> io::Result<PeerInfo> {
         buf.get(..usize::try_from(len).unwrap_or(0))
             .unwrap_or_default(),
     ));
+    Ok((process, image))
+}
+
+/// What the OS says about process `pid`: its image and its token's user and groups. Opening the
+/// token of another user's process (the SYSTEM service from a standard user's client, or a
+/// protected service) is refused; the server side uses this for its clients only.
+pub(crate) fn process_identity(pid: u32) -> io::Result<PeerInfo> {
+    let (process, image) = process_image(pid)?;
     let mut token_raw: HANDLE = std::ptr::null_mut();
     // SAFETY: valid process handle; `token_raw` receives a token handle owned below.
     if unsafe { OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY, &mut token_raw) } == 0 {
@@ -389,6 +399,18 @@ pub(crate) fn process_identity(pid: u32) -> io::Result<PeerInfo> {
 
 impl Conn {
     pub(crate) fn peer(&self) -> io::Result<PeerInfo> {
+        process_identity(self.peer_pid()?)
+    }
+
+    /// The process id and image of the other end, without its token (a client checks the
+    /// server's image this way, D-481).
+    pub(crate) fn peer_image(&self) -> io::Result<(u32, PathBuf)> {
+        let pid = self.peer_pid()?;
+        let (_process, image) = process_image(pid)?;
+        Ok((pid, image))
+    }
+
+    fn peer_pid(&self) -> io::Result<u32> {
         let mut pid = 0u32;
         let h = self.file.as_raw_handle();
         // SAFETY: valid pipe handle; output pointer.
@@ -402,7 +424,7 @@ impl Conn {
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }
-        process_identity(pid)
+        Ok(pid)
     }
 
     pub(crate) fn read_exact_timeout(
@@ -478,6 +500,14 @@ mod tests {
         let me = process_identity(std::process::id()).unwrap();
         assert_eq!(me.image, std::env::current_exe().unwrap());
         assert!(me.user.starts_with("S-1-"));
+    }
+
+    /// The client's server check needs the image only (D-481); it matches the full identity's.
+    #[test]
+    fn own_process_image() {
+        let (_process, image) = process_image(std::process::id()).unwrap();
+        assert_eq!(image, std::env::current_exe().unwrap());
+        assert_eq!(image, process_identity(std::process::id()).unwrap().image);
     }
 
     /// The allow entries (trustee SID, access mask) in the DACL of the pipe instance `h`, as

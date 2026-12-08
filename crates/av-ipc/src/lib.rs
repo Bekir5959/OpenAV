@@ -253,12 +253,13 @@ pub fn call_with_timeout(
         inner: imp::connect(endpoint, timeout).map_err(CallError::Connect)?,
     };
     if let Some(expected) = expected_server {
-        let peer = conn.peer().map_err(CallError::Io)?;
-        if !policy::same_image(&peer.image, expected) {
+        // Only the server's image: its token is not readable from a standard user's client
+        // (the service runs as SYSTEM, after a restart also protected; D-481).
+        let (pid, image) = conn.inner.peer_image().map_err(CallError::Io)?;
+        if !policy::same_image(&image, expected) {
             return Err(CallError::WrongServer(format!(
-                "pid {} runs {}",
-                peer.pid,
-                peer.image.display()
+                "pid {pid} runs {}",
+                image.display()
             )));
         }
     }
