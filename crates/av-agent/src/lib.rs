@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
-//! The per-session agent's alarm relay (Phase 9 WP J, D-179).
+//! The per-session agent's alarm relay (Phase 9 WP J, D-179) and the tray (Phase 12).
 //!
 //! `av-agent` runs in a user's session, connects to the service over the ACL'd IPC with the
 //! **agent** role (read-only verbs: `status`, `ping`, `alarms`), verifies before every request
 //! that the endpoint is served by the expected service program, and relays new warning and
-//! alarm records to its session. Until the Phase 12 notification UI exists, "relaying" means one
-//! line per record on standard output (human or JSON Lines).
+//! alarm records to its session: `av-agent` as one line per record on standard output (human or
+//! JSON Lines), `av-tray` (Windows, Phase 12, D-301..D-303) as a notification-area icon with
+//! notifications, drawn from the platform-independent [`ui`] model by `tray`; the settings
+//! window ([`settings`], `settings_win`) runs elevated and applies through the administrator CLI.
 //!
 //! It never trusts what it reads: records are rendered with control and bidi characters escaped,
 //! and a server that is not the service (pipe squatting, D-168) is reported as an
@@ -16,8 +18,15 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use av_ipc::{CallError, Endpoint, Request, Response};
+use av_ipc::{CallError, Endpoint, Request, Response, ServiceStatus};
 use av_tlog::{Record, Severity};
+
+pub mod settings;
+#[cfg(windows)]
+pub mod settings_win;
+#[cfg(windows)]
+pub mod tray;
+pub mod ui;
 
 /// Default time between two polls.
 pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(5);
@@ -69,6 +78,13 @@ pub enum Event {
     Reset {
         /// The new head.
         head: u64,
+    },
+    /// Records after `since` were in a log segment the service sealed (rotated) since the last
+    /// poll; they are not relayed (Phase 9.5 WP D, audit M-10 of 8–11): read them with
+    /// `av-cli tlog verify` on the sealed segment.
+    Rotated {
+        /// The last sequence number relayed before the gap.
+        since: u64,
     },
 }
 
@@ -147,13 +163,16 @@ fn poll(
 ) -> (bool, Polled) {
     let request = Request::Alarms { since, max: BATCH };
     match av_ipc::call(&target.endpoint, Some(&target.server), &request) {
-        Ok(Response::Alarms { records, head }) => {
+        Ok(Response::Alarms { records, head, gap }) => {
             if *state != State::Up {
                 sink(Event::Connected { head });
                 *state = State::Up;
             }
             if since == u64::MAX {
                 return (false, Polled::Head(head));
+            }
+            if gap {
+                sink(Event::Rotated { since });
             }
             let full = records.len() >= usize::try_from(BATCH).unwrap_or(usize::MAX);
             let last = records.iter().map(|r| r.seq).max();
@@ -192,6 +211,25 @@ fn poll(
             }
             (false, Polled::Nothing)
         }
+    }
+}
+
+/// Asks the verified service for its status (the tray's health poll, Phase 12).
+///
+/// # Errors
+/// The service is unreachable, the endpoint is served by an unexpected process, or the service
+/// answered with an error or something that is not a status.
+pub fn fetch_status(target: &Target) -> Result<ServiceStatus, ui::StatusError> {
+    match av_ipc::call(&target.endpoint, Some(&target.server), &Request::Status) {
+        Ok(Response::Status(s)) => Ok(s),
+        Ok(Response::Error { code, message }) => {
+            Err(ui::StatusError::Refused(format!("{code}: {message}")))
+        }
+        Ok(_) => Err(ui::StatusError::Refused(
+            "unexpected response to status".into(),
+        )),
+        Err(CallError::WrongServer(e)) => Err(ui::StatusError::Untrusted(e)),
+        Err(e) => Err(ui::StatusError::Unreachable(e.to_string())),
     }
 }
 
@@ -275,6 +313,10 @@ pub fn event_line(e: &Event) -> String {
         Event::Reset { head } => {
             format!("the service's log restarted its numbering (head {head}); relaying from there")
         }
+        Event::Rotated { since } => format!(
+            "WARNING records after {since} were in a log segment the service sealed since the last \
+             poll and are not shown here; check the sealed segment with `av-cli tlog verify`"
+        ),
     }
 }
 
@@ -289,6 +331,7 @@ pub fn event_json(e: &Event) -> String {
         Event::UntrustedServer(m) => json!({"type": "agent_untrusted_server", "message": m}),
         Event::Refused(m) => json!({"type": "agent_refused", "message": m}),
         Event::Reset { head } => json!({"type": "agent_reset", "head": head}),
+        Event::Rotated { since } => json!({"type": "agent_rotated", "since": since}),
     }
     .to_string()
 }

@@ -8,7 +8,8 @@
 //! av-service watchdog --data-dir <dir> --supervise [--interval S]   development watchdog
 //! av-service service --data-dir <dir>             (Windows, started by the SCM)
 //! av-service watchdog-service --data-dir <dir>    (Windows, started by the SCM)
-//! av-service install --data-dir <dir> [--watch <root>]... [--passive]   (Windows, admin)
+//! av-service install --data-dir <dir> [--watch <root>]... [--protect <dir>]... [--driver
+//!     [--enforce] [--block-suspicious]] [--passive]   (Windows, admin)
 //! av-service uninstall                            (Windows, admin; authorise the stop first)
 //! ```
 //!
@@ -90,9 +91,25 @@ enum Cmd {
         /// Real-time roots.
         #[arg(long = "watch")]
         watch: Vec<PathBuf>,
+        /// Folders the ransomware guard protects (turns the guard on).
+        #[arg(long = "protect")]
+        protect: Vec<PathBuf>,
+        /// Connect to the minifilter driver (audit mode unless `--enforce`).
+        #[arg(long)]
+        driver: bool,
+        /// Driver enforce mode (with `--driver`).
+        #[arg(long)]
+        enforce: bool,
+        /// Block suspicious images too (with `--driver`).
+        #[arg(long)]
+        block_suspicious: bool,
         /// Passive response mode instead of the P-VK-1 policy.
         #[arg(long)]
         passive: bool,
+        /// Run the service as an anti-malware protected process (needs the early-launch driver
+        /// openavelam.sys that names the service's signer; D-446).
+        #[arg(long)]
+        launch_protected: bool,
     },
     /// Windows: stops and removes both services (administrator; authorise the stop first with
     /// `av-cli service authorise-stop`).
@@ -170,8 +187,24 @@ fn run(cli: Cli) -> Result<(), String> {
         Cmd::Install {
             data_dir,
             watch,
+            protect,
+            driver,
+            enforce,
+            block_suspicious,
             passive,
-        } => install(&data_dir, &watch, passive),
+            launch_protected,
+        } => install(
+            &data_dir,
+            &av_service::config::InstallChoices {
+                watch,
+                protect,
+                driver,
+                enforce,
+                block_suspicious,
+                passive,
+                launch_protected,
+            },
+        ),
         Cmd::Uninstall => uninstall(),
     }
 }
@@ -195,8 +228,8 @@ fn service_main(data_dir: &Path) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn install(data_dir: &Path, watch: &[PathBuf], passive: bool) -> Result<(), String> {
-    av_service::platform::win::install(data_dir, watch, passive)
+fn install(data_dir: &Path, choices: &av_service::config::InstallChoices) -> Result<(), String> {
+    av_service::platform::win::install(data_dir, choices)
 }
 
 #[cfg(windows)]
@@ -220,7 +253,7 @@ fn service_main(_: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-fn install(_: &Path, _: &[PathBuf], _: bool) -> Result<(), String> {
+fn install(_: &Path, _: &av_service::config::InstallChoices) -> Result<(), String> {
     Err("installing a service is supported only on Windows".into())
 }
 
