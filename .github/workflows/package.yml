@@ -52,6 +52,8 @@ jobs:
             ui -> target
             driver -> target
           key: installer
+          # Keep the build cache when the acceptance fails: the build itself took 25 minutes.
+          cache-on-failure: true
       - name: Build the programs and the simulators (release, x86-64 baseline)
         shell: pwsh
         run: ./tools/windows/build-release.ps1 -WithSimulators -Out stage\dist\OpenAV
@@ -68,6 +70,9 @@ jobs:
           Copy-Item -Recurse driver\vm (Join-Path $stage 'driver\vm')
           Copy-Item LICENSE, LICENSE-EXCEPTION, THIRD_PARTY.md $stage
           Copy-Item -Recurse LICENSES (Join-Path $stage 'LICENSES')
+          # install.ps1 installs the network indicator lists from rules\net (D-318).
+          New-Item -ItemType Directory -Force (Join-Path $stage 'rules') | Out-Null
+          Copy-Item -Recurse rules\net (Join-Path $stage 'rules\net')
           Copy-Item docs\INSTALL.md, docs\END_USER_TESTS.md (Join-Path $stage 'docs')
           Get-ChildItem -Recurse -File (Join-Path $stage 'dist') | Select-Object FullName, Length | Format-Table -AutoSize | Out-String -Width 200
       - name: Compile OpenAV-Setup.exe (Inno Setup)
@@ -80,6 +85,14 @@ jobs:
           & $iscc "/DStage=$((Resolve-Path stage).Path)" "/DAppVersion=$version" "/O$env:GITHUB_WORKSPACE\out" tools\windows\openav-setup.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
           Get-FileHash out\OpenAV-Setup.exe -Algorithm SHA256 | Format-List
+      # Uploaded before the acceptance below, so a build is never lost to a failing test; the
+      # run's result says whether that installer passed its install and uninstall here.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: OpenAV-Setup
+          path: out/OpenAV-Setup.exe
+          if-no-files-found: error
+          retention-days: 30
       - name: Install and uninstall the setup on this runner
         shell: pwsh
         timeout-minutes: 45
@@ -97,9 +110,3 @@ jobs:
           name: openav-setup-logs
           path: ${{ runner.temp }}/oav-setup-logs
           if-no-files-found: warn
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: OpenAV-Setup
-          path: out/OpenAV-Setup.exe
-          if-no-files-found: error
-          retention-days: 30
