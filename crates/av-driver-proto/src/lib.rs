@@ -36,6 +36,8 @@
 //! | `0x0302` | [`Control::ProtectPid`] | service → driver | `FilterSendMessage`, no output buffer | 24 |
 //! | `0x0303` | [`Control::UnprotectPid`] | service → driver | `FilterSendMessage`, no output buffer | 24 |
 //! | `0x0304` | [`Control::QueryStats`] | service → driver | `FilterSendMessage`, no output buffer | 16 |
+//! | `0x0305` | [`Control::FreezePid`] | service → driver | `FilterSendMessage`, no output buffer | 24 |
+//! | `0x0306` | [`Control::UnfreezePid`] | service → driver | `FilterSendMessage`, no output buffer | 24 |
 //!
 //! Control messages are at most [`MAX_CONTROL_LEN`] bytes, so the driver can reject longer input
 //! by its length before copying it out of the raw user buffer. The driver answers a control
@@ -62,12 +64,16 @@ pub mod fltmgr;
 /// Message magic.
 pub const MAGIC: [u8; 4] = *b"OAVD";
 /// The protocol version this crate speaks.
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 /// Length of the message header.
 pub const HEADER_LEN: usize = 16;
 
 /// Name of the driver's communication port.
 pub const PORT_NAME: &str = "\\OpenAvPort";
+/// Slots of each of the driver's PID tables (protected processes, frozen processes): a
+/// [`Control::ProtectPid`] or [`Control::FreezePid`] beyond it is refused. The service keeps no
+/// more frozen processes than this (audit M-5 of Phase 13 WP 5–7).
+pub const PID_TABLE_SLOTS: usize = 16;
 /// [`PORT_NAME`] as UTF-16 code units, without a terminating NUL.
 pub const PORT_NAME_UTF16: [u16; 11] = ascii_to_utf16(PORT_NAME);
 
@@ -81,7 +87,7 @@ pub const MAX_EXEC_REQUEST_LEN: usize = HEADER_LEN + EXEC_REQUEST_FIXED_LEN + 2 
 /// Length of an [`ExecVerdict`]: the driver's `FltSendMessage` reply buffer length.
 pub const EXEC_VERDICT_LEN: usize = HEADER_LEN + 16;
 /// Length of a [`Stats`] message.
-pub const STATS_LEN: usize = HEADER_LEN + 88;
+pub const STATS_LEN: usize = HEADER_LEN + 120;
 /// Longest control message ([`Control`]).
 pub const MAX_CONTROL_LEN: usize = HEADER_LEN + 8;
 /// Longest message of this protocol.
@@ -99,6 +105,8 @@ const KIND_SET_MODE: u16 = 0x0301;
 const KIND_PROTECT_PID: u16 = 0x0302;
 const KIND_UNPROTECT_PID: u16 = 0x0303;
 const KIND_QUERY_STATS: u16 = 0x0304;
+const KIND_FREEZE_PID: u16 = 0x0305;
+const KIND_UNFREEZE_PID: u16 = 0x0306;
 
 const fn ascii_to_utf16<const N: usize>(s: &str) -> [u16; N] {
     let bytes = s.as_bytes();
@@ -249,7 +257,11 @@ impl ExecFlags {
     pub const REMOVABLE: Self = Self(1 << 2);
     /// The path was cut to [`MAX_PATH_UNITS`].
     pub const PATH_TRUNCATED: Self = Self(1 << 3);
-    const KNOWN: u16 = 0x0f;
+    /// The request comes from the process-creation notification (Phase 13 WP 5, D-440), not
+    /// from a section creation: the PID is the creating process and the path the new process's
+    /// image. Always together with [`ExecFlags::IMAGE`].
+    pub const PROCESS: Self = Self(1 << 4);
+    const KNOWN: u16 = 0x1f;
 
     /// No flag set.
     pub const fn empty() -> Self {
@@ -401,10 +413,20 @@ pub struct Stats {
     pub failures: u64,
     /// Requests that could not be sent (allowed).
     pub not_sent: u64,
+    /// Process creations denied (enforce mode; a block verdict or a frozen creator).
+    pub process_denied: u64,
+    /// Writes, renames, deletions and write opens of frozen processes denied (enforce mode).
+    pub frozen_denied: u64,
+    /// Changes to protected registry keys denied (enforce mode, client connected).
+    pub registry_denied: u64,
+    /// Changes to audited registry keys (autostart and Defender policy keys) seen.
+    pub registry_audited: u64,
     /// Current mode.
     pub mode: Mode,
     /// Number of protected PIDs.
     pub protected_pids: u8,
+    /// Number of frozen PIDs.
+    pub frozen_pids: u8,
 }
 
 /// A control message from the service.
@@ -418,6 +440,11 @@ pub enum Control {
     UnprotectPid(u64),
     /// Ask the driver to send a [`Stats`] message.
     QueryStats,
+    /// Freeze a process (non-zero PID) the service convicted: in enforce mode its writes,
+    /// renames, deletions, write opens and process creations are denied (Phase 13 WP 5, D-440).
+    FreezePid(u64),
+    /// Release a frozen process (non-zero PID).
+    UnfreezePid(u64),
 }
 
 /// Any message of the protocol.
@@ -444,6 +471,8 @@ impl<'a> Message<'a> {
             Message::Control(Control::ProtectPid(_)) => KIND_PROTECT_PID,
             Message::Control(Control::UnprotectPid(_)) => KIND_UNPROTECT_PID,
             Message::Control(Control::QueryStats) => KIND_QUERY_STATS,
+            Message::Control(Control::FreezePid(_)) => KIND_FREEZE_PID,
+            Message::Control(Control::UnfreezePid(_)) => KIND_UNFREEZE_PID,
         }
     }
 
@@ -484,6 +513,10 @@ impl<'a> Message<'a> {
                 if image == data {
                     return Err(Error::BadFlags);
                 }
+                // A process creation is an image.
+                if r.flags.contains(ExecFlags::PROCESS) && !image {
+                    return Err(Error::BadFlags);
+                }
                 // A cut path is a full-length path.
                 if r.flags.contains(ExecFlags::PATH_TRUNCATED)
                     && r.path.len_units() != MAX_PATH_UNITS
@@ -491,7 +524,12 @@ impl<'a> Message<'a> {
                     return Err(Error::BadFlags);
                 }
             }
-            Message::Control(Control::ProtectPid(pid) | Control::UnprotectPid(pid)) => {
+            Message::Control(
+                Control::ProtectPid(pid)
+                | Control::UnprotectPid(pid)
+                | Control::FreezePid(pid)
+                | Control::UnfreezePid(pid),
+            ) => {
                 if *pid == 0 {
                     return Err(Error::OutOfRange);
                 }
@@ -543,11 +581,15 @@ impl<'a> Message<'a> {
                     s.busy,
                     s.failures,
                     s.not_sent,
+                    s.process_denied,
+                    s.frozen_denied,
+                    s.registry_denied,
+                    s.registry_audited,
                 ] {
                     w.u64(counter)?;
                 }
-                w.bytes(&[s.mode.code(), s.protected_pids])?;
-                w.bytes(&[0; 6])?;
+                w.bytes(&[s.mode.code(), s.protected_pids, s.frozen_pids])?;
+                w.bytes(&[0; 5])?;
             }
             Message::ExecVerdict(v) => {
                 w.u64(v.request_id)?;
@@ -558,7 +600,12 @@ impl<'a> Message<'a> {
                 w.u32(u32::from(mode.code()))?;
                 w.u32(0)?;
             }
-            Message::Control(Control::ProtectPid(pid) | Control::UnprotectPid(pid)) => {
+            Message::Control(
+                Control::ProtectPid(pid)
+                | Control::UnprotectPid(pid)
+                | Control::FreezePid(pid)
+                | Control::UnfreezePid(pid),
+            ) => {
                 w.u64(*pid)?;
             }
             Message::Control(Control::QueryStats) => {}
@@ -603,7 +650,8 @@ impl<'a> Message<'a> {
             }
             KIND_STATS => fixed(STATS_LEN - HEADER_LEN)?,
             KIND_EXEC_VERDICT => fixed(EXEC_VERDICT_LEN - HEADER_LEN)?,
-            KIND_SET_MODE | KIND_PROTECT_PID | KIND_UNPROTECT_PID => {
+            KIND_SET_MODE | KIND_PROTECT_PID | KIND_UNPROTECT_PID | KIND_FREEZE_PID
+            | KIND_UNFREEZE_PID => {
                 fixed(MAX_CONTROL_LEN - HEADER_LEN)?;
             }
             KIND_QUERY_STATS => fixed(0)?,
@@ -644,7 +692,7 @@ impl<'a> Message<'a> {
                 })
             }
             KIND_STATS => {
-                let mut counters = [0u64; 10];
+                let mut counters = [0u64; 14];
                 for counter in &mut counters {
                     *counter = r.u64()?;
                 }
@@ -659,9 +707,13 @@ impl<'a> Message<'a> {
                     busy,
                     failures,
                     not_sent,
+                    process_denied,
+                    frozen_denied,
+                    registry_denied,
+                    registry_audited,
                 ] = counters;
-                let [mode, protected_pids] = r.array::<2>()?;
-                if r.array::<6>()? != [0; 6] {
+                let [mode, protected_pids, frozen_pids] = r.array::<3>()?;
+                if r.array::<5>()? != [0; 5] {
                     return Err(Error::ReservedNotZero);
                 }
                 Message::Stats(Stats {
@@ -675,8 +727,13 @@ impl<'a> Message<'a> {
                     busy,
                     failures,
                     not_sent,
+                    process_denied,
+                    frozen_denied,
+                    registry_denied,
+                    registry_audited,
                     mode: Mode::from_code(u32::from(mode))?,
                     protected_pids,
+                    frozen_pids,
                 })
             }
             KIND_EXEC_VERDICT => {
@@ -696,6 +753,8 @@ impl<'a> Message<'a> {
             KIND_PROTECT_PID => Message::Control(Control::ProtectPid(r.u64()?)),
             KIND_UNPROTECT_PID => Message::Control(Control::UnprotectPid(r.u64()?)),
             KIND_QUERY_STATS => Message::Control(Control::QueryStats),
+            KIND_FREEZE_PID => Message::Control(Control::FreezePid(r.u64()?)),
+            KIND_UNFREEZE_PID => Message::Control(Control::UnfreezePid(r.u64()?)),
             other => return Err(Error::UnknownKind(other)),
         };
         if r.pos != total {

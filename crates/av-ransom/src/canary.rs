@@ -4,12 +4,14 @@
 //!
 //! A canary is a decoy document planted in a protected folder. Nobody has a reason to change it,
 //! so any process other than the guard that modifies, renames or deletes one raises
-//! [`crate::detect::CANARY_ID`]. Canaries are opt-in (planting files in a user's folders is a
-//! visible change), created create-new without following links, named like an Office lock file
+//! [`crate::detect::CANARY_ID`]. Canaries are an option of the guard (planting files in a user's
+//! folders is a visible change; the service turns it on by default since D-439), created create-new without following links, named like an Office lock file
 //! (`~$openav-canary-<random>.docx`) and hidden on Windows. Their content is a ZIP signature
 //! followed by random bytes: plausible enough to be encrypted, and it carries no information
 //! about the user or the machine (a leaked canary reveals nothing). [`CanarySet::remove_all`]
-//! deletes only canaries whose file id is still the one we created.
+//! deletes only canaries whose file id is still the one we created. The planted set is listed in
+//! the guard's state directory ([`CANARY_LIST`]), so canaries a run left behind (crash, kill) are
+//! removed by the next start ([`CanarySet::reconcile`], Phase 9.5 WP 0).
 
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
@@ -17,6 +19,7 @@ use std::path::{Path, PathBuf};
 
 use av_core::FileRef;
 use av_fs::{FileId, open_dir_no_follow};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::detect::FileIdentity;
@@ -25,6 +28,20 @@ use crate::detect::FileIdentity;
 pub const CANARY_PREFIX: &str = "~$openav-canary-";
 /// Size of a canary file.
 pub const CANARY_SIZE: usize = 8 * 1024;
+/// The list of planted canaries in the guard's state directory.
+pub const CANARY_LIST: &str = "canaries.json";
+/// Largest canary list read back.
+const MAX_LIST_BYTES: u64 = 1024 * 1024;
+
+/// One canary as listed in [`CANARY_LIST`].
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Listed {
+    path: PathBuf,
+    volume: u64,
+    index: u128,
+    sha256: [u8; 32],
+}
 
 /// One planted canary.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +107,85 @@ impl CanarySet {
             id: file.id(),
             sha256,
         })
+    }
+
+    /// Lists the canaries in `state_dir` (replacing an earlier list), written aside and
+    /// renamed into place.
+    ///
+    /// # Errors
+    /// I/O errors.
+    pub fn save(&self, state_dir: &Path) -> io::Result<()> {
+        let listed: Vec<Listed> = self
+            .canaries
+            .iter()
+            .map(|c| Listed {
+                path: c.path.clone(),
+                volume: c.id.volume,
+                index: c.id.index,
+                sha256: c.sha256,
+            })
+            .collect();
+        let text = serde_json::to_vec(&listed).map_err(io::Error::other)?;
+        let tmp = state_dir.join(format!("{CANARY_LIST}.tmp"));
+        {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&text)?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, state_dir.join(CANARY_LIST))
+    }
+
+    /// Removes the list in `state_dir` (the canaries are gone).
+    ///
+    /// # Errors
+    /// I/O errors other than a missing list.
+    pub fn forget(state_dir: &Path) -> io::Result<()> {
+        match std::fs::remove_file(state_dir.join(CANARY_LIST)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    /// Removes the canaries an earlier run listed in `state_dir` and left behind, with the same
+    /// rule as [`CanarySet::remove_all`] (only files with the identity and content we
+    /// created), then the list. Returns how many were removed and the ones left alone; no list
+    /// is `(0, [])`.
+    ///
+    /// # Errors
+    /// An unreadable or malformed list (it is removed all the same, so it cannot block every
+    /// later start).
+    pub fn reconcile(state_dir: &Path) -> io::Result<(usize, Vec<(PathBuf, String)>)> {
+        let path = state_dir.join(CANARY_LIST);
+        let file = match std::fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((0, Vec::new())),
+            Err(e) => return Err(e),
+        };
+        let mut text = Vec::new();
+        let read = file
+            .take(MAX_LIST_BYTES.saturating_add(1))
+            .read_to_end(&mut text);
+        let listed = read.and_then(|_| {
+            if u64::try_from(text.len()).unwrap_or(u64::MAX) > MAX_LIST_BYTES {
+                return Err(io::Error::other("canary list too large"));
+            }
+            serde_json::from_slice::<Vec<Listed>>(&text).map_err(io::Error::other)
+        });
+        Self::forget(state_dir)?;
+        let mut set = Self {
+            canaries: listed?
+                .into_iter()
+                .map(|l| Canary {
+                    path: l.path,
+                    id: FileId {
+                        volume: l.volume,
+                        index: l.index,
+                    },
+                    sha256: l.sha256,
+                })
+                .collect(),
+        };
+        set.remove_all()
     }
 
     /// The planted canaries.
@@ -223,6 +319,39 @@ mod tests {
         assert_eq!(left.len(), 1);
         assert!(!c.path.exists());
         assert_eq!(std::fs::read(&second).unwrap(), b"user file");
+    }
+
+    /// Phase 9.5 WP 0: canaries left behind by a run that ended without removing them are
+    /// removed at the next start; a canary the user replaced is left alone.
+    #[test]
+    fn leaked_canaries_are_removed_by_the_next_start() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let docs = t.path().join("docs");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::create_dir(&docs).unwrap();
+        let other = t.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        let set = CanarySet::plant(&[docs.clone(), other.clone()]).unwrap();
+        set.save(&state).unwrap();
+        let leaked = set.canaries()[0].path.clone();
+        let replaced = set.canaries()[1].path.clone();
+        std::fs::remove_file(&replaced).unwrap();
+        std::fs::write(&replaced, b"user file").unwrap();
+        // The run ends without removing them (crash): the set is dropped.
+        drop(set);
+        assert!(leaked.exists());
+        let (removed, left) = CanarySet::reconcile(&state).unwrap();
+        assert_eq!(removed, 1);
+        assert_eq!(left.len(), 1);
+        assert!(!leaked.exists());
+        assert_eq!(std::fs::read(&replaced).unwrap(), b"user file");
+        assert!(!state.join(CANARY_LIST).exists());
+        // No list: nothing to do. A malformed list is removed and reported.
+        assert_eq!(CanarySet::reconcile(&state).unwrap(), (0, Vec::new()));
+        std::fs::write(state.join(CANARY_LIST), b"not json").unwrap();
+        assert!(CanarySet::reconcile(&state).is_err());
+        assert!(!state.join(CANARY_LIST).exists());
     }
 
     #[test]

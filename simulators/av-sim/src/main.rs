@@ -43,21 +43,29 @@ fn main() -> ExitCode {
             }
         };
     }
-    let inv = match av_sim::parse_args(args) {
-        Ok(inv) => inv,
+    let parsed = av_sim::split_repeat(args)
+        .and_then(|(args, repeat)| av_sim::parse_args(args).map(|inv| (inv, repeat)));
+    let (inv, repeat) = match parsed {
+        Ok(p) => p,
         Err(e) => {
             eprintln!("av-sim: {e}\n{}", av_sim::USAGE);
             return ExitCode::from(2);
         }
     };
-    match av_sim::run(&inv) {
-        Ok(report) => {
-            println!("{report}");
-            ExitCode::SUCCESS
+    for run in 1..=repeat {
+        if run > 1 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
         }
-        Err(e) => {
-            eprintln!("av-sim: {e}");
-            ExitCode::from(1)
+        match av_sim::run(&inv) {
+            Ok(report) => {
+                println!("{report}");
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+            }
+            Err(e) => {
+                eprintln!("av-sim: {e}");
+                return ExitCode::from(1);
+            }
         }
     }
+    ExitCode::SUCCESS
 }
