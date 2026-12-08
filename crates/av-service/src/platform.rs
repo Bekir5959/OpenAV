@@ -53,3 +53,19 @@ pub fn ensure_running(name: &str) -> Option<String> {
         None
     }
 }
+
+/// Sets the anti-malware launch protection of service `name` (Windows, D-446).
+///
+/// # Errors
+/// The SCM refuses the change; always off Windows.
+pub fn set_launch_protected(name: &str, protected: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        win::set_launch_protected(name, protected)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (name, protected);
+        Err("launch protection exists only on Windows".into())
+    }
+}
