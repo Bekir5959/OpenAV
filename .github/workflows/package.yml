@@ -1,0 +1,103 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Bekir <195922150+Bekir5959@users.noreply.github.com>
+name: Installer
+
+# OpenAV-Setup.exe (D-480): the full TEST installation with every part prebuilt (programs, AMSI
+# provider, simulators, the test-signed minifilter, disk filter and early-launch driver, with
+# av-service.exe signed for the protected service). Manual or on its own branch, in the public
+# repository only (D-271).
+# The setup is installed and uninstalled once on this disposable runner (test signing is on
+# there) before it is uploaded. Not an acceptance result for a phase: that stays the full ci.yml.
+# A manual run needs this file on the default branch; until then (and for test builds) a push
+# to the branch `golden/installer` runs it.
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'golden/installer'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: installer-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  installer:
+    name: OpenAV-Setup.exe (build, install, uninstall)
+    # windows-2022 ships the WDK, LLVM and Inno Setup 6 (docs/RESEARCH.md §7).
+    runs-on: windows-2022
+    timeout-minutes: 150
+    env:
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+    steps:
+      - name: Keep the committed line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            . -> target
+            ui -> target
+            driver -> target
+          key: installer
+      - name: Build the programs and the simulators (release, x86-64 baseline)
+        shell: pwsh
+        run: ./tools/windows/build-release.ps1 -WithSimulators -Out stage\dist\OpenAV
+      - name: Build and test-sign the driver packages; sign av-service.exe for the protected service
+        shell: pwsh
+        run: ./tools/windows/build-drivers.ps1 -Driver -Elam -Dist stage\dist\OpenAV -Out stage\dist
+      - name: Stage the installer contents
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = (Resolve-Path stage).Path
+          New-Item -ItemType Directory -Force (Join-Path $stage 'tools'), (Join-Path $stage 'driver'), (Join-Path $stage 'docs') | Out-Null
+          Copy-Item -Recurse tools\windows (Join-Path $stage 'tools\windows')
+          Copy-Item -Recurse driver\vm (Join-Path $stage 'driver\vm')
+          Copy-Item LICENSE, LICENSE-EXCEPTION, THIRD_PARTY.md $stage
+          Copy-Item -Recurse LICENSES (Join-Path $stage 'LICENSES')
+          Copy-Item docs\INSTALL.md, docs\END_USER_TESTS.md (Join-Path $stage 'docs')
+          Get-ChildItem -Recurse -File (Join-Path $stage 'dist') | Select-Object FullName, Length | Format-Table -AutoSize | Out-String -Width 200
+      - name: Compile OpenAV-Setup.exe (Inno Setup)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path $iscc)) { throw "Inno Setup 6 not found at $iscc" }
+          $version = "0.0.1+$($env:GITHUB_SHA.Substring(0, 7))"
+          & $iscc "/DStage=$((Resolve-Path stage).Path)" "/DAppVersion=$version" "/O$env:GITHUB_WORKSPACE\out" tools\windows\openav-setup.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
+          Get-FileHash out\OpenAV-Setup.exe -Algorithm SHA256 | Format-List
+      - name: Install and uninstall the setup on this runner
+        shell: pwsh
+        timeout-minutes: 45
+        run: ./tools/windows/setup-acceptance.ps1 -Setup out\OpenAV-Setup.exe -IAmOnADisposableMachine
+      - name: Setup and install logs
+        if: always()
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\oav-setup-logs" | Out-Null
+          Get-ChildItem $env:RUNNER_TEMP, $env:TEMP -Filter 'openav-*.log' -ErrorAction SilentlyContinue |
+            Copy-Item -Destination "$env:RUNNER_TEMP\oav-setup-logs" -Force
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: openav-setup-logs
+          path: ${{ runner.temp }}/oav-setup-logs
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: OpenAV-Setup
+          path: out/OpenAV-Setup.exe
+          if-no-files-found: error
+          retention-days: 30
